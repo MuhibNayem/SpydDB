@@ -1,50 +1,54 @@
-//! A staging area that makes the write of a page to the store recoverable.
+//! The staging area: the only path by which a page reaches the store.
 //!
-//! A page reaches the store with a single write of sixteen kilobytes. A power
-//! loss during that write can leave the page half written, and a page whose
-//! checksum does not match its contents cannot be interpreted: the tree cannot
-//! descend past it, so the store cannot be opened at all. The write ahead log
-//! does not help either, because it holds the records and not the pages, and
-//! the pages that were flushed earlier are no longer in the log.
+//! The store file is changed only by a checkpoint that has been committed in
+//! full. Between two checkpoints the store holds exactly the state of the last
+//! one, and the write-ahead log describes every change since. That is the
+//! invariant that makes recovery correct.
 //!
-//! The staging area removes the failure. Every page that is about to be
-//! written is copied into the staging area first, and the staging area is made
-//! durable before the page is written to the store. A page that a power loss
-//! tore is therefore still available in its complete form, and the recovery
-//! restores it before the log is replayed. This is the double write buffer of
-//! InnoDB, and it is the reason an InnoDB database survives a power loss in
-//! the middle of a flush.
+//! # Why the store must not change between checkpoints
 //!
-//! # Ordering
+//! A change to the B+ tree can touch several pages at once: a split rewrites
+//! the leaf, fills a new sibling, and adds a separator to the parent. The log
+//! records the key that was written, not the pages that changed, so recovery
+//! can only redo the records behind the last checkpoint. A store that received
+//! one page of a split but not the others would lose the keys that the split
+//! moved, because those keys came from before the checkpoint and no record
+//! behind it brings them back. A page that the buffer pool evicts is therefore
+//! written here and not to the store, and it is read back from here.
 //!
-//! The staging area is only useful when the copy it holds is newer than the
-//! copy the store holds, and it is only needed when the store copy is torn.
-//! Both properties follow from the order of the steps:
+//! # Checkpoints
 //!
-//! 1. the pages are copied into the staging area and the staging area is made
-//!    durable, so the copies survive a crash that happens from here on;
-//! 2. the pages are written to the store, where a crash may tear them;
-//! 3. the store is made durable;
-//! 4. the staging area is emptied, because the store now holds the same pages.
+//! A checkpoint writes every page that changed since the last one, together
+//! with the metadata page, into the staging area. It then appends a commit
+//! footer, which carries a digest of the checksum of every staged page, and
+//! makes the staging area durable with a single synchronisation. Only then are
+//! the pages copied into the store. The store is made durable and the staging
+//! area is emptied.
 //!
-//! A crash between steps one and two leaves the store untouched, so there is
-//! nothing to restore. A crash between steps two and three leaves torn pages
-//! in the store and complete copies in the staging area. A crash after step
-//! four leaves a staging area that is empty, so there is nothing to restore.
+//! # Recovery
 //!
-//! A copy that is older than the copy the store holds is never restored. The
-//! version that every page carries orders the two copies, and a staged copy
-//! that does not carry a higher version than the stored one is discarded. That
-//! rule keeps a staging area that was left behind by an earlier flush from
-//! rolling newer pages back to an older state.
+//! A staging area with a commit footer whose digest matches every staged page
+//! holds a whole checkpoint, and recovery copies it into the store again. That
+//! repairs a store page that a power loss tore while the checkpoint was being
+//! copied, and it is harmless when the copy had already completed. A staging
+//! area without a valid footer holds a checkpoint that never committed, or
+//! pages that were evicted after the last checkpoint. The store never saw any
+//! of them, so they are discarded and the log is replayed from the checkpoint
+//! that the store holds.
+//!
+//! One synchronisation suffices for the commit, because the footer only
+//! verifies when every staged page reached the disk with the content that the
+//! digest describes. A crash that lets the footer reach the disk before a page
+//! leaves a digest that does not match, and the checkpoint counts as never
+//! committed. That is safe, because the store is not touched before the
+//! synchronisation returns.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use parking_lot::Mutex;
-use sonic_core::SonicResult;
+use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use sonic_core::{PageId, SonicError, SonicResult};
 
 use crate::mmap::MmapRegion;
 use crate::page::{PAGE_SIZE, Page};
@@ -52,20 +56,152 @@ use crate::page::{PAGE_SIZE, Page};
 /// Name of the staging file inside the data directory.
 pub const DOUBLE_WRITE_FILE_NAME: &str = "doublewrite.db";
 
+/// Magic bytes that open the commit footer.
+const COMMIT_MAGIC: [u8; 8] = *b"SNDWCMT1";
+
+/// Size of the commit footer that follows the staged pages.
+///
+/// The footer holds the magic, the number of staged pages, the digest of their
+/// checksums, and a checksum of the footer itself.
+pub const COMMIT_FOOTER_SIZE: usize = 32;
+
+/// Number of staged pages that a checkpoint copies into the store at once.
+///
+/// The pages are read back from the staging area in batches, so that copying
+/// a large checkpoint does not hold every page of it in memory.
+const APPLY_BATCH_PAGES: usize = 256;
+
+/// What recovery found in the staging area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StagingRecovery {
+    /// Number of pages of a committed checkpoint that were copied into the
+    /// store because the store did not hold them intact.
+    pub restored_pages: usize,
+
+    /// Number of staged pages that were discarded because no checkpoint had
+    /// committed them. The store never held them, so nothing was lost.
+    pub discarded_pages: u64,
+}
+
+struct Staging {
+    file: File,
+
+    /// The slot and the version of the copy of every staged page.
+    index: HashMap<PageId, (u64, u64)>,
+
+    /// The checksum of the page held by every slot, in slot order.
+    checksums: Vec<u32>,
+
+    /// Whether the file is known to hold nothing but the slots of the index.
+    ///
+    /// A staging area that was left behind by a crash has to be recovered
+    /// before a page is staged into it, or the new pages would be mixed with
+    /// the remains of the old ones.
+    ready: bool,
+}
+
+impl Staging {
+    fn slot_count(&self) -> u64 {
+        self.checksums.len() as u64
+    }
+
+    fn stage(&mut self, pages: &[Page]) -> SonicResult<()> {
+        if !self.ready {
+            return Err(SonicError::Internal(
+                "the staging area has to be recovered before a page is staged".to_owned(),
+            ));
+        }
+
+        for page in pages {
+            let mut sealed = page.clone();
+            sealed.seal();
+            let page_id = sealed.page_id();
+            let version = sealed.version();
+
+            let slot = match self.index.get(&page_id) {
+                // A copy that is older than the staged one must not replace
+                // it. The pool can hand over an older copy of a page while a
+                // newer one is already staged, when the older copy was waiting
+                // in its pending list.
+                Some(&(_, staged)) if version < staged => continue,
+                Some(&(slot, _)) => slot,
+                None => self.slot_count(),
+            };
+
+            write_at(&self.file, sealed.as_bytes(), slot * PAGE_SIZE as u64)?;
+
+            let checksum = sealed.compute_checksum();
+            if slot == self.slot_count() {
+                self.checksums.push(checksum);
+            } else {
+                self.checksums[slot as usize] = checksum;
+            }
+            self.index.insert(page_id, (slot, version));
+        }
+
+        Ok(())
+    }
+
+    /// Append the commit footer. The commit is durable once the file is
+    /// synchronised.
+    fn write_footer(&mut self) -> SonicResult<()> {
+        let footer = encode_footer(self.slot_count(), digest(&self.checksums));
+        write_at(&self.file, &footer, self.slot_count() * PAGE_SIZE as u64)
+    }
+
+    fn read_slot(&self, slot: u64) -> SonicResult<Page> {
+        let mut buffer = vec![0u8; PAGE_SIZE];
+        read_at(&self.file, &mut buffer, slot * PAGE_SIZE as u64)?;
+        let page = Page::from_bytes(&buffer)?;
+        page.verify_checksum()?;
+        Ok(page)
+    }
+
+    /// Empty the staging area without making the emptying durable.
+    ///
+    /// That is only correct once the store holds every staged page durably.
+    /// A crash that loses the emptying then leaves either the committed
+    /// checkpoint, which recovery copies into the store again without
+    /// changing it, or a commit whose pages were overwritten by later ones,
+    /// which no longer verifies and is discarded.
+    fn reset(&mut self) -> SonicResult<()> {
+        self.file.set_len(0)?;
+        self.index.clear();
+        self.checksums.clear();
+        self.ready = true;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> SonicResult<()> {
+        self.reset()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
 /// The staging area of the store.
 pub struct DoubleWriteBuffer {
     path: PathBuf,
-    file: Mutex<File>,
+    state: RwLock<Staging>,
 }
 
 impl DoubleWriteBuffer {
     /// Open the staging area, creating it when it does not exist.
+    ///
+    /// A staging area that holds pages has to be recovered with
+    /// [`DoubleWriteBuffer::repair`] before a page can be staged into it.
     pub fn open(path: &Path) -> SonicResult<Self> {
         let file = crate::security::open_private_file(path)?;
+        let ready = file.metadata()?.len() == 0;
 
         Ok(Self {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            state: RwLock::new(Staging {
+                file,
+                index: HashMap::new(),
+                checksums: Vec::new(),
+                ready,
+            }),
         })
     }
 
@@ -74,145 +210,255 @@ impl DoubleWriteBuffer {
         &self.path
     }
 
-    /// Copy the pages that are about to be written into the staging area.
+    /// Stage pages without committing them.
     ///
-    /// The staging area holds the pages in the order they are given and each
-    /// page is sealed, so that a staged page carries a checksum that describes
-    /// its contents. A page that the staging write itself tore is detected by
-    /// that checksum instead of being restored into the store.
-    ///
-    /// The pages are appended. The staging area is emptied when the store
-    /// holds the same pages durably, and a batch that is staged in the
-    /// meantime must not be able to drop the pages of the batch that came
-    /// before it.
+    /// The pages are not durable, and they do not have to be: a page that is
+    /// staged without a checkpoint is discarded by recovery, because the store
+    /// never saw it. A page that is staged again replaces its older copy.
     pub fn stage(&self, pages: &[Page]) -> SonicResult<()> {
-        let mut file = self.file.lock();
-        file.seek(SeekFrom::End(0))?;
+        self.state.write().stage(pages)
+    }
 
-        for page in pages {
-            let mut sealed = page.clone();
-            sealed.seal();
-            file.write_all(sealed.as_bytes())?;
+    /// Commit the pages that are staged.
+    ///
+    /// The commit is durable when the call returns. The pages are not copied
+    /// into the store; [`DoubleWriteBuffer::repair`] does that, and so does a
+    /// [`DoubleWriteBuffer::checkpoint`].
+    pub fn commit(&self) -> SonicResult<()> {
+        let mut state = self.state.write();
+        state.write_footer()?;
+        state.file.sync_all()?;
+        Ok(())
+    }
+
+    /// The staged copy of a page, when the staging area holds one.
+    pub fn read_page(&self, page_id: PageId) -> SonicResult<Option<Page>> {
+        let state = self.state.read();
+        match state.index.get(&page_id) {
+            Some(&(slot, _)) => state.read_slot(slot).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Stage `pages`, commit every staged page, and copy them into the store.
+    ///
+    /// The store is durable and the staging area is empty when the call
+    /// returns. Pages can be read from the staging area while the commit is
+    /// synchronised and while the pages are copied, because neither changes
+    /// the staged pages. Staging a page has to wait: a page staged behind the
+    /// footer would break the commit, and a page staged between the copy and
+    /// the emptying of the staging area would be lost.
+    pub fn checkpoint(&self, region: &MmapRegion, pages: &[Page]) -> SonicResult<()> {
+        let mut state = self.state.write();
+        state.stage(pages)?;
+        state.write_footer()?;
+
+        let state = RwLockWriteGuard::downgrade_to_upgradable(state);
+        state.file.sync_all()?;
+
+        let slots = state.slot_count();
+        let mut slot = 0u64;
+        while slot < slots {
+            let end = (slot + APPLY_BATCH_PAGES as u64).min(slots);
+            let batch = (slot..end)
+                .map(|index| state.read_slot(index))
+                .collect::<SonicResult<Vec<_>>>()?;
+            region.write_pages(&batch)?;
+            slot = end;
+        }
+        region.sync()?;
+
+        let mut state = RwLockUpgradableReadGuard::upgrade(state);
+        state.reset()
+    }
+
+    /// Recover the staging area after the store was opened.
+    ///
+    /// A committed checkpoint is copied into the store again, and anything
+    /// else is discarded. A staged page is copied only when the store does
+    /// not hold an intact copy that is at least as new, so that a staging
+    /// area cannot roll the store back. A page that names a slot beyond the
+    /// end of the store is never copied, because the store never allocated
+    /// that slot.
+    ///
+    /// A committed checkpoint whose pages fail their own checksums after the
+    /// digest matched cannot be produced by a crash, and it is reported as
+    /// corruption instead of being discarded.
+    pub fn repair(&self, region: &MmapRegion) -> SonicResult<StagingRecovery> {
+        let mut state = self.state.write();
+        let length = state.file.metadata()?.len();
+
+        if length == 0 {
+            state.ready = true;
+            return Ok(StagingRecovery::default());
         }
 
-        Ok(())
+        let Some(slots) = committed_slot_count(&state, length)? else {
+            let discarded = length / PAGE_SIZE as u64;
+            state.clear()?;
+            return Ok(StagingRecovery {
+                restored_pages: 0,
+                discarded_pages: discarded,
+            });
+        };
+
+        let page_limit = region.page_count() as u64;
+        let mut restored = 0usize;
+        let mut slot = 0u64;
+        while slot < slots {
+            let end = (slot + APPLY_BATCH_PAGES as u64).min(slots);
+            let mut batch = Vec::new();
+            for index in slot..end {
+                let page = state.read_slot(index)?;
+                if page.page_id() >= page_limit {
+                    continue;
+                }
+                match region.read_page(page.page_id()) {
+                    Ok(stored) if stored.version() >= page.version() => {}
+                    _ => batch.push(page),
+                }
+            }
+            restored += batch.len();
+            region.write_pages(&batch)?;
+            slot = end;
+        }
+
+        if restored > 0 {
+            region.sync()?;
+        }
+        state.clear()?;
+
+        Ok(StagingRecovery {
+            restored_pages: restored,
+            discarded_pages: 0,
+        })
     }
 
-    /// Make the staged pages durable.
-    pub fn sync(&self) -> SonicResult<()> {
-        let file = self.file.lock();
-        file.sync_all()?;
-        Ok(())
-    }
-
-    /// Drop the staged pages.
-    ///
-    /// The staged copies are only redundant once the store holds the same
-    /// pages durably. The truncation is made durable as well, so that a
-    /// power loss cannot leave a stale copy behind that a later recovery would
-    /// restore over a newer page.
+    /// Drop every staged page.
     pub fn clear(&self) -> SonicResult<()> {
-        let file = self.file.lock();
-        file.set_len(0)?;
-        file.sync_all()?;
-        Ok(())
+        self.state.write().clear()
     }
 
     /// Number of bytes that the staging area currently holds.
     pub fn len(&self) -> SonicResult<u64> {
-        Ok(self.file.lock().metadata()?.len())
+        Ok(self.state.read().file.metadata()?.len())
     }
 
     /// Whether the staging area holds no pages.
     pub fn is_empty(&self) -> SonicResult<bool> {
         Ok(self.len()? == 0)
     }
+}
 
-    /// Restore the pages that the store lost, and report how many were
-    /// restored.
-    ///
-    /// A staged page is restored when the store holds no readable copy of it,
-    /// or when the copy in the store is older than the staged one. A staged
-    /// page that is not newer than the stored one is discarded, because
-    /// restoring it would roll the store back to an older state.
-    ///
-    /// A staged page that names a slot beyond the end of the store file is
-    /// discarded as well: the store never allocated that slot, so the staged
-    /// page cannot belong to it.
-    pub fn repair(&self, region: &MmapRegion) -> SonicResult<usize> {
-        let staged = self.read_staged_pages(region.page_count() as u64)?;
-
-        if staged.is_empty() {
-            return Ok(0);
-        }
-
-        let mut restored = Vec::new();
-
-        for page in staged {
-            if page.page_id() as usize >= region.page_count() {
-                continue;
-            }
-
-            match region.read_page(page.page_id()) {
-                Ok(stored) if stored.version() >= page.version() => continue,
-                _ => restored.push(page),
-            }
-        }
-
-        if restored.is_empty() {
-            return Ok(0);
-        }
-
-        region.write_pages(&restored)?;
-        Ok(restored.len())
+/// The number of pages of a committed checkpoint, or `None` when the staging
+/// area does not hold one.
+///
+/// A checkpoint is committed when the file ends with a footer that verifies,
+/// the length of the file matches the number of pages that the footer names,
+/// and the digest of the checksums of those pages matches the footer. A page
+/// that fails its own checksum cannot match the digest, so a staging area
+/// whose pages were torn before the commit reached the disk is reported as
+/// uncommitted.
+fn committed_slot_count(state: &Staging, length: u64) -> SonicResult<Option<u64>> {
+    if length < COMMIT_FOOTER_SIZE as u64 {
+        return Ok(None);
     }
 
-    /// Read the staged pages, keeping the newest copy of every page.
-    ///
-    /// A block that does not describe a page, or whose checksum does not match
-    /// its contents, is skipped: it is a copy that the staging write itself
-    /// tore, and it cannot be restored.
-    ///
-    /// A page that names a slot beyond the end of the store is skipped as
-    /// well, because the store never allocated that slot and the page can
-    /// therefore never be restored. The skip happens while the file is read
-    /// rather than afterwards, so that a staging area that was replaced with
-    /// a file of a size that the store cannot justify does not have to be held
-    /// in memory before it is discarded.
-    fn read_staged_pages(&self, page_limit: u64) -> SonicResult<Vec<Page>> {
-        let mut file = self.file.lock();
-        let length = file.metadata()?.len();
+    let mut footer = [0u8; COMMIT_FOOTER_SIZE];
+    read_at(&state.file, &mut footer, length - COMMIT_FOOTER_SIZE as u64)?;
+    let Some((slots, expected_digest)) = decode_footer(&footer) else {
+        return Ok(None);
+    };
 
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-
-        file.seek(SeekFrom::Start(0))?;
-
-        let mut buffer = vec![0u8; PAGE_SIZE];
-        let mut staged: HashMap<u64, Page> = HashMap::new();
-        let mut offset = 0u64;
-
-        while offset + PAGE_SIZE as u64 <= length {
-            file.read_exact(&mut buffer)?;
-
-            if let Ok(page) = Page::from_bytes(&buffer)
-                && page.verify_checksum().is_ok()
-                && page.page_id() < page_limit
-            {
-                let replace = staged
-                    .get(&page.page_id())
-                    .is_none_or(|held| held.version() < page.version());
-                if replace {
-                    staged.insert(page.page_id(), page);
-                }
-            }
-
-            offset += PAGE_SIZE as u64;
-        }
-
-        Ok(staged.into_values().collect())
+    let expected_length = slots
+        .checked_mul(PAGE_SIZE as u64)
+        .and_then(|bytes| bytes.checked_add(COMMIT_FOOTER_SIZE as u64));
+    if expected_length != Some(length) {
+        return Ok(None);
     }
+
+    let mut checksums = Vec::with_capacity(slots.min(1 << 20) as usize);
+    let mut buffer = vec![0u8; PAGE_SIZE];
+    for slot in 0..slots {
+        read_at(&state.file, &mut buffer, slot * PAGE_SIZE as u64)?;
+        match Page::from_bytes(&buffer) {
+            Ok(page) if page.verify_checksum().is_ok() => checksums.push(page.compute_checksum()),
+            _ => return Ok(None),
+        }
+    }
+
+    if digest(&checksums) != expected_digest {
+        return Ok(None);
+    }
+
+    Ok(Some(slots))
+}
+
+/// The digest of the checksums of the staged pages, in slot order.
+fn digest(checksums: &[u32]) -> u32 {
+    checksums.iter().fold(0u32, |digest, checksum| {
+        crc32c::crc32c_append(digest, &checksum.to_le_bytes())
+    })
+}
+
+fn encode_footer(slots: u64, digest: u32) -> [u8; COMMIT_FOOTER_SIZE] {
+    let mut footer = [0u8; COMMIT_FOOTER_SIZE];
+    footer[0..8].copy_from_slice(&COMMIT_MAGIC);
+    footer[8..16].copy_from_slice(&slots.to_le_bytes());
+    footer[16..20].copy_from_slice(&digest.to_le_bytes());
+    let checksum = crc32c::crc32c(&footer[0..20]);
+    footer[20..24].copy_from_slice(&checksum.to_le_bytes());
+    footer
+}
+
+fn decode_footer(footer: &[u8; COMMIT_FOOTER_SIZE]) -> Option<(u64, u32)> {
+    if footer[0..8] != COMMIT_MAGIC {
+        return None;
+    }
+    let stored = u32::from_le_bytes(footer[20..24].try_into().ok()?);
+    if crc32c::crc32c(&footer[0..20]) != stored {
+        return None;
+    }
+    let slots = u64::from_le_bytes(footer[8..16].try_into().ok()?);
+    let digest = u32::from_le_bytes(footer[16..20].try_into().ok()?);
+    Some((slots, digest))
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> SonicResult<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(bytes, offset)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> SonicResult<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> SonicResult<()> {
+    use std::os::windows::fs::FileExt;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        written += file.seek_write(&bytes[written..], offset + written as u64)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> SonicResult<()> {
+    use std::os::windows::fs::FileExt;
+    let mut read = 0usize;
+    while read < buffer.len() {
+        match file.seek_read(&mut buffer[read..], offset + read as u64)? {
+            0 => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+            count => read += count,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,71 +485,138 @@ mod tests {
         region
     }
 
+    fn buffer_in(dir: &TempDir) -> DoubleWriteBuffer {
+        DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap()
+    }
+
     #[test]
-    fn test_a_staged_page_is_restored_after_the_store_lost_it() {
+    fn test_a_committed_page_is_restored_after_the_store_lost_it() {
         let dir = TempDir::new().unwrap();
         let region = region_with(&dir.path().join("data.db"), 4);
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
         buffer.stage(&[page(3, b"key")]).unwrap();
-        buffer.sync().unwrap();
+        buffer.commit().unwrap();
 
-        assert_eq!(buffer.repair(&region).unwrap(), 1);
+        assert_eq!(buffer.repair(&region).unwrap().restored_pages, 1);
         assert_eq!(region.read_page(3).unwrap().key(0).unwrap(), b"key");
+        assert!(buffer.is_empty().unwrap());
+    }
+
+    #[test]
+    fn test_pages_that_were_never_committed_are_discarded() {
+        let dir = TempDir::new().unwrap();
+        let region = region_with(&dir.path().join("data.db"), 4);
+        let buffer = buffer_in(&dir);
+
+        buffer.stage(&[page(1, b"a"), page(2, b"b")]).unwrap();
+        drop(buffer);
+
+        let buffer = buffer_in(&dir);
+        let recovery = buffer.repair(&region).unwrap();
+        assert_eq!(recovery.restored_pages, 0);
+        assert_eq!(recovery.discarded_pages, 2);
+        assert!(
+            region.read_page(1).is_err(),
+            "an uncommitted page reached the store"
+        );
+        assert!(buffer.is_empty().unwrap());
+    }
+
+    #[test]
+    fn test_a_staging_area_must_be_recovered_before_it_is_used() {
+        let dir = TempDir::new().unwrap();
+        let buffer = buffer_in(&dir);
+        buffer.stage(&[page(1, b"a")]).unwrap();
+        drop(buffer);
+
+        let buffer = buffer_in(&dir);
+        assert!(buffer.stage(&[page(2, b"b")]).is_err());
     }
 
     #[test]
     fn test_an_empty_staging_area_restores_nothing() {
         let dir = TempDir::new().unwrap();
         let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
-        assert_eq!(buffer.repair(&region).unwrap(), 0);
+        assert_eq!(buffer.repair(&region).unwrap(), StagingRecovery::default());
     }
 
     #[test]
     fn test_a_cleared_staging_area_restores_nothing() {
         let dir = TempDir::new().unwrap();
         let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
         buffer.stage(&[page(3, b"key")]).unwrap();
-        buffer.sync().unwrap();
+        buffer.commit().unwrap();
         buffer.clear().unwrap();
 
-        assert_eq!(buffer.repair(&region).unwrap(), 0);
+        assert_eq!(buffer.repair(&region).unwrap().restored_pages, 0);
     }
 
     #[test]
-    fn test_a_staged_page_that_was_torn_is_not_restored() {
+    fn test_a_commit_whose_page_was_torn_counts_as_never_committed() {
         let dir = TempDir::new().unwrap();
-        let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+        let region = region_with(&dir.path().join("data.db"), 4);
+        let path = dir.path().join(DOUBLE_WRITE_FILE_NAME);
+        let buffer = DoubleWriteBuffer::open(&path).unwrap();
+
+        buffer.stage(&[page(1, b"a"), page(3, b"key")]).unwrap();
+        buffer.commit().unwrap();
+        drop(buffer);
+
+        // The footer reached the disk, a page did not: the commit never
+        // completed, and the store was never touched.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[PAGE_SIZE + 100] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let buffer = DoubleWriteBuffer::open(&path).unwrap();
+        let recovery = buffer.repair(&region).unwrap();
+        assert_eq!(recovery.restored_pages, 0);
+        assert!(
+            region.read_page(1).is_err(),
+            "half a checkpoint reached the store"
+        );
+    }
+
+    #[test]
+    fn test_a_torn_footer_counts_as_never_committed() {
+        let dir = TempDir::new().unwrap();
+        let region = region_with(&dir.path().join("data.db"), 4);
         let path = dir.path().join(DOUBLE_WRITE_FILE_NAME);
         let buffer = DoubleWriteBuffer::open(&path).unwrap();
 
         buffer.stage(&[page(3, b"key")]).unwrap();
-        buffer.sync().unwrap();
+        buffer.commit().unwrap();
         drop(buffer);
 
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[100] ^= 0xFF;
+        let last = bytes.len() - 10;
+        bytes[last] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();
 
         let buffer = DoubleWriteBuffer::open(&path).unwrap();
-        assert_eq!(buffer.repair(&region).unwrap(), 0);
+        assert_eq!(buffer.repair(&region).unwrap().restored_pages, 0);
+        assert!(region.read_page(3).is_err());
     }
 
     #[test]
-    fn test_a_torn_page_in_the_store_is_repaired_from_the_staging_area() {
+    fn test_a_torn_page_in_the_store_is_repaired_from_a_committed_checkpoint() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("data.db");
         let region = region_with(&path, 4);
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
         buffer.stage(&[page(3, b"key")]).unwrap();
-        buffer.sync().unwrap();
-        buffer.repair(&region).unwrap();
+        buffer.commit().unwrap();
+        drop(buffer);
 
+        // The checkpoint was being copied when the power went away, and the
+        // copy of page 3 was torn.
+        region.write_pages(&[page(3, b"key")]).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[3 * PAGE_SIZE + 100] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();
@@ -311,13 +624,13 @@ mod tests {
         let reopened = MmapRegion::open(&path).unwrap();
         assert!(reopened.read_page(3).is_err());
 
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
-        assert_eq!(buffer.repair(&reopened).unwrap(), 1);
+        let buffer = buffer_in(&dir);
+        assert_eq!(buffer.repair(&reopened).unwrap().restored_pages, 1);
         assert_eq!(reopened.read_page(3).unwrap().key(0).unwrap(), b"key");
     }
 
     #[test]
-    fn test_a_staged_page_that_is_older_than_the_stored_one_is_not_restored() {
+    fn test_a_committed_page_that_is_older_than_the_stored_one_is_not_restored() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("data.db");
         let region = region_with(&path, 4);
@@ -328,84 +641,83 @@ mod tests {
 
         let mut older = page(1, b"old");
         older.set_version(3);
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
         buffer.stage(&[older]).unwrap();
-        buffer.sync().unwrap();
+        buffer.commit().unwrap();
 
         // The store already holds the newer copy, so the staged copy must not
         // roll it back.
-        assert_eq!(buffer.repair(&region).unwrap(), 0);
+        assert_eq!(buffer.repair(&region).unwrap().restored_pages, 0);
         assert_eq!(region.read_page(1).unwrap().key(0).unwrap(), b"new");
     }
 
     #[test]
-    fn test_a_staged_page_that_is_newer_than_the_stored_one_is_restored() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("data.db");
-        let region = region_with(&path, 4);
-
-        let mut older = page(1, b"old");
-        older.set_version(3);
-        region.write_pages(&[older]).unwrap();
-
-        let mut newer = page(1, b"new");
-        newer.set_version(9);
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
-        buffer.stage(&[newer]).unwrap();
-        buffer.sync().unwrap();
-
-        assert_eq!(buffer.repair(&region).unwrap(), 1);
-        assert_eq!(region.read_page(1).unwrap().key(0).unwrap(), b"new");
-    }
-
-    #[test]
-    fn test_a_staged_page_for_a_slot_the_store_never_allocated_is_discarded() {
+    fn test_a_committed_page_for_a_slot_the_store_never_allocated_is_discarded() {
         let dir = TempDir::new().unwrap();
         let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
         buffer.stage(&[page(9, b"key")]).unwrap();
-        buffer.sync().unwrap();
+        buffer.commit().unwrap();
 
-        assert_eq!(buffer.repair(&region).unwrap(), 0);
+        assert_eq!(buffer.repair(&region).unwrap().restored_pages, 0);
         assert_eq!(region.page_count(), 1);
     }
 
     #[test]
-    fn test_the_newest_copy_of_a_page_wins_when_the_staging_area_holds_several() {
+    fn test_staging_a_page_again_keeps_one_slot_with_the_newest_copy() {
         let dir = TempDir::new().unwrap();
-        let region = region_with(&dir.path().join("data.db"), 4);
-        let buffer = DoubleWriteBuffer::open(&dir.path().join(DOUBLE_WRITE_FILE_NAME)).unwrap();
+        let buffer = buffer_in(&dir);
 
         let mut older = page(1, b"old");
         older.set_version(3);
         let mut newer = page(1, b"new");
         newer.set_version(9);
 
-        buffer.stage(&[older, newer]).unwrap();
-        buffer.sync().unwrap();
+        buffer.stage(&[older.clone()]).unwrap();
+        buffer.stage(&[newer]).unwrap();
+        // A copy older than the staged one is ignored.
+        buffer.stage(&[older]).unwrap();
 
-        assert_eq!(buffer.repair(&region).unwrap(), 1);
-        assert_eq!(region.read_page(1).unwrap().key(0).unwrap(), b"new");
+        assert_eq!(buffer.len().unwrap(), PAGE_SIZE as u64);
+        let staged = buffer.read_page(1).unwrap().unwrap();
+        assert_eq!(staged.key(0).unwrap(), b"new");
     }
 
     #[test]
-    fn test_a_partially_written_block_is_ignored() {
+    fn test_a_checkpoint_reaches_the_store_and_empties_the_staging_area() {
+        let dir = TempDir::new().unwrap();
+        let region = region_with(&dir.path().join("data.db"), 4);
+        let buffer = buffer_in(&dir);
+
+        buffer.stage(&[page(1, b"evicted")]).unwrap();
+        buffer.checkpoint(&region, &[page(2, b"dirty")]).unwrap();
+
+        assert!(buffer.is_empty().unwrap());
+        assert!(buffer.read_page(1).unwrap().is_none());
+        assert_eq!(region.read_page(1).unwrap().key(0).unwrap(), b"evicted");
+        assert_eq!(region.read_page(2).unwrap().key(0).unwrap(), b"dirty");
+    }
+
+    #[test]
+    fn test_a_staging_area_of_any_length_without_a_commit_is_discarded() {
         let dir = TempDir::new().unwrap();
         let region = region_with(&dir.path().join("data.db"), 4);
         let path = dir.path().join(DOUBLE_WRITE_FILE_NAME);
-        let buffer = DoubleWriteBuffer::open(&path).unwrap();
 
-        buffer.stage(&[page(1, b"key")]).unwrap();
-        buffer.sync().unwrap();
-        drop(buffer);
-
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes.truncate(PAGE_SIZE + 100);
-        std::fs::write(&path, &bytes).unwrap();
-
-        let buffer = DoubleWriteBuffer::open(&path).unwrap();
-        assert_eq!(buffer.repair(&region).unwrap(), 1);
-        assert_eq!(region.read_page(1).unwrap().key(0).unwrap(), b"key");
+        for length in [
+            1usize,
+            31,
+            32,
+            33,
+            PAGE_SIZE,
+            PAGE_SIZE + 32,
+            2 * PAGE_SIZE + 7,
+        ] {
+            std::fs::write(&path, vec![0xABu8; length]).unwrap();
+            let buffer = DoubleWriteBuffer::open(&path).unwrap();
+            assert_eq!(buffer.repair(&region).unwrap().restored_pages, 0);
+            assert!(buffer.is_empty().unwrap());
+        }
     }
 }

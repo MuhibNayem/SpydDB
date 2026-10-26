@@ -618,13 +618,6 @@ fn flushing_with_no_dirty_pages_is_a_no_op() {
 }
 
 #[test]
-fn flushing_an_unknown_page_is_a_no_op() {
-    let dir = TempDir::new().unwrap();
-    let pool = pool_with(&dir.path().join("data.db"), 8);
-    pool.flush_page(4242).unwrap();
-}
-
-#[test]
 fn a_read_against_a_page_that_is_rewritten_continuously_still_answers() {
     // A writer that rewrites the page faster than the reader can descend must
     // not keep the reader going forever, and it must not make the reader fail

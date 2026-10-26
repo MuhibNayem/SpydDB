@@ -58,11 +58,11 @@ use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
-use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer};
+use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer, StagingRecovery};
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
-use crate::page::{PAGE_SIZE, Page, PageType};
+use crate::page::{PAGE_SIZE, PageType};
 use crate::row_store::btree::validate_entry;
 use crate::row_store::{BTree, MAX_ENTRY_PAYLOAD};
 use crate::security;
@@ -111,6 +111,14 @@ pub struct RecoveryReport {
     /// could reach, so nothing that the store could still recover was lost,
     /// but the operator has to be able to see that the log was shortened.
     pub log_repair: LogRepair,
+
+    /// What had to be done with the staging area when the store was opened.
+    ///
+    /// Restored pages belong to a checkpoint that committed before a crash
+    /// and was not fully copied into the store. Discarded pages were never
+    /// part of the store, so discarding them loses nothing that the log does
+    /// not hold.
+    pub staging: StagingRecovery,
 }
 
 /// Counters describing the state of the engine.
@@ -146,13 +154,11 @@ pub struct EngineStats {
 
 /// The shared state of an open engine.
 struct EngineInner {
-    region: Arc<MmapRegion>,
     pool: Arc<BufferPool>,
     tree: Arc<BTree>,
     wal: Arc<WalWriter>,
     memtables: Arc<MemTables>,
     meta: Mutex<MetaPage>,
-    double_write: Arc<DoubleWriteBuffer>,
 
     /// Serialises the position in the log with the publication of a write.
     ///
@@ -224,20 +230,12 @@ impl EngineInner {
                 meta.encode()
             };
 
-            self.write_pages_and_meta(&meta_page)?;
-
-            // The store is made durable before the log records the checkpoint.
-            // The log segments that the checkpoint covers may only be released
-            // after that point, because until then neither the pages nor the
-            // log can be trusted.
-            self.region.sync()?;
-
-            // The store holds the pages durably now, so the staged copies are
-            // no longer needed. They are dropped before the log records the
-            // checkpoint, because a failure of the log must not leave the
-            // staged copies behind: a later recovery would then be tempted to
-            // restore them over a page that the store already holds.
-            self.double_write.clear()?;
+            // The pages and the metadata reach the store as one atomic
+            // checkpoint, and the store is durable when it returns. The log
+            // segments that the checkpoint covers may only be released after
+            // that point, because until then the log is the only record of the
+            // writes that the memtable carries.
+            self.pool.checkpoint(std::slice::from_ref(&meta_page))?;
 
             self.wal.append(&Record::Checkpoint {
                 checkpoint_lsn: applied_lsn,
@@ -252,24 +250,6 @@ impl EngineInner {
             self.memtables.release_oldest();
         }
 
-        Ok(())
-    }
-
-    /// Write the dirty pages and the metadata to the store.
-    ///
-    /// The pages and the metadata are copied into the staging area and made
-    /// durable before they reach the store. A page that a power loss tears
-    /// while it is written is then still available in its complete form, and
-    /// the next start of the engine restores it before the log is replayed.
-    fn write_pages_and_meta(&self, meta_page: &Page) -> SonicResult<()> {
-        self.pool.flush_all_staged(|pages| {
-            let mut staged = pages.to_vec();
-            staged.push(meta_page.clone());
-            self.double_write.stage(&staged)?;
-            self.double_write.sync()
-        })?;
-
-        self.region.write_pages(std::slice::from_ref(meta_page))?;
         Ok(())
     }
 
@@ -344,29 +324,20 @@ impl StorageEngine {
             config.buffer_pool.pool_size_pages,
         ));
 
-        // A page that a power loss tore while it was written to the store is
-        // restored from the staging area before the metadata is read. The
-        // metadata may itself have been torn, and the tree cannot be opened at
-        // all while a page of it is unreadable.
+        // A checkpoint that committed before a crash is copied into the store
+        // again, which also restores a page that the power loss tore while the
+        // checkpoint was being copied, and pages that no checkpoint committed
+        // are discarded. That happens before the metadata is read, because
+        // the metadata is part of every checkpoint.
         let double_write = Arc::new(DoubleWriteBuffer::open(
             &data_directory.join(DOUBLE_WRITE_FILE_NAME),
         )?);
+        let staging = double_write.repair(&region)?;
 
-        // The pool writes a page back on its own when it evicts a frame. That
-        // page is staged as well, because a page that a power loss tears
-        // while it is written cannot be interpreted and the tree cannot
-        // descend past it.
-        let staging_buffer = Arc::clone(&double_write);
-        pool.set_staging_hook(Arc::new(move |pages: &[Page]| {
-            staging_buffer.stage(pages)?;
-            staging_buffer.sync()
-        }))?;
-
-        let repaired = double_write.repair(&region)?;
-        if repaired > 0 {
-            region.sync()?;
-            double_write.clear()?;
-        }
+        // The pool never writes a page to the store on its own. The pages it
+        // evicts go into the staging area until the next checkpoint commits
+        // them.
+        pool.set_staging(Arc::clone(&double_write))?;
 
         let (mut meta, initialized) = load_or_create_meta(&region, &pool)?;
         let tree = Arc::new(BTree::open(Arc::clone(&pool), meta.root_page_id));
@@ -402,16 +373,7 @@ impl StorageEngine {
             meta.page_count = pool.allocated_pages().max(meta.page_count);
             meta.version = meta.version.saturating_add(1);
 
-            let meta_page = meta.encode();
-            pool.flush_all_staged(|pages| {
-                let mut staged = pages.to_vec();
-                staged.push(meta_page.clone());
-                double_write.stage(&staged)?;
-                double_write.sync()
-            })?;
-            region.write_pages(&[meta_page])?;
-            region.sync()?;
-            double_write.clear()?;
+            pool.checkpoint(&[meta.encode()])?;
         }
 
         let wal = Arc::new(WalWriter::open_with_minimum_lsn(
@@ -439,13 +401,11 @@ impl StorageEngine {
         let memtables = Arc::new(MemTables::new(config.memtable.max_size_bytes));
 
         let inner = Arc::new(EngineInner {
-            region,
             pool,
             tree,
             wal,
             memtables,
             meta: Mutex::new(meta),
-            double_write,
             write_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             flush_requested: AtomicBool::new(false),
@@ -470,6 +430,7 @@ impl StorageEngine {
                 last_replayed_lsn: summary.last_lsn,
                 truncated_tail: summary.truncated_tail,
                 log_repair,
+                staging,
             },
             closed: false,
         })
@@ -614,24 +575,10 @@ impl StorageEngine {
 
     /// Wait until every write accepted so far is durable in the log.
     ///
-    /// The pages that the store holds are written back under the same lock
-    /// that a flush uses. Two write backs of the same page must not run at the
-    /// same time: the one that finishes last would then put the older copy of
-    /// the page into the store, and the store would hold a page that is older
-    /// than the log that describes it.
+    /// The row store needs nothing here: it only changes through a committed
+    /// checkpoint, and every write behind the last checkpoint is in the log.
     pub fn sync(&self) -> SonicResult<()> {
-        self.inner.wal.sync()?;
-
-        let _flush_guard = self.inner.flush_lock.lock();
-        self.inner.pool.flush_all_staged(|pages| {
-            self.inner.double_write.stage(pages)?;
-            self.inner.double_write.sync()
-        })?;
-        self.inner.region.sync()?;
-
-        // The store holds the pages durably, so the staged copies are no
-        // longer needed.
-        self.inner.double_write.clear()
+        self.inner.wal.sync()
     }
 
     /// Flush every buffered write, stop the background flusher, and close the
@@ -747,12 +694,11 @@ fn load_or_create_meta(
         let root_page_id = root.page_id();
         drop(root);
 
-        // The root page must be durable before the metadata claims that it
-        // exists.
-        pool.flush_all()?;
-
+        // The root and the metadata that names it reach the store as one
+        // checkpoint, so a crash cannot leave a metadata page that claims a
+        // root the store does not hold.
         let meta = MetaPage::new(root_page_id);
-        write_meta(region, &meta)?;
+        pool.checkpoint(&[meta.encode()])?;
         pool.restore_page_id_counter(meta.page_count)?;
 
         return Ok((meta, true));
@@ -764,11 +710,6 @@ fn load_or_create_meta(
     pool.restore_page_id_counter(meta.page_count)?;
 
     Ok((meta, false))
-}
-
-/// Write the metadata page to the store file.
-fn write_meta(region: &MmapRegion, meta: &MetaPage) -> SonicResult<()> {
-    region.write_pages(&[meta.encode()])
 }
 
 /// The directory that holds the row store and the write-ahead log.

@@ -18,6 +18,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use sonic_core::error::StorageError;
 use sonic_core::{PageId, SonicError, SonicResult};
 
+use crate::double_write::DoubleWriteBuffer;
 use crate::mmap::MmapRegion;
 use crate::page::{PAGE_SIZE, Page, PageType};
 
@@ -188,21 +189,13 @@ struct PoolState {
     free_frames: Vec<FrameId>,
 }
 
-/// The number of pages that the pool writes back in one batch.
+/// The number of evicted pages that the pool writes back in one batch.
 ///
-/// A page that the pool evicts is written back in a batch, so that the
-/// staging area is made durable once for the whole batch and not once for
-/// every page. A synchronisation costs a few milliseconds, and a pool that
-/// synchronised once per evicted page would spend most of a flush waiting for
-/// the disk.
+/// An evicted page is written back without a synchronisation, because the
+/// staging area only has to be durable when a checkpoint commits. The batch
+/// keeps the write back lock and the staging lock from being taken for every
+/// single eviction.
 const WRITEBACK_BATCH_SIZE: usize = 64;
-
-/// The staging of the pages that are about to be written to the store.
-///
-/// The hook copies the pages into a staging area and makes that area durable
-/// before the pages reach the store. A page that a power loss tears while it
-/// is written can then be restored from the staging area.
-pub type StagingHook = Arc<dyn Fn(&[Page]) -> SonicResult<()> + Send + Sync>;
 
 /// A clock-sweep cache of page frames.
 pub struct BufferPool {
@@ -216,12 +209,14 @@ pub struct BufferPool {
     misses: AtomicU64,
     flushed_pages: AtomicU64,
 
-    /// The hook that stages the pages that the pool writes back on its own.
+    /// The staging area that takes the pages that the pool evicts.
     ///
-    /// A page that the pool writes back when it evicts a frame has to be
-    /// staged as well, because a page that a power loss tears while it is
-    /// written cannot be interpreted and the tree cannot descend past it.
-    staging: OnceLock<StagingHook>,
+    /// A pool with a staging area never writes a page to the store on its
+    /// own. An evicted page goes into the staging area and is read back from
+    /// there, and the store only changes when a checkpoint commits. A pool
+    /// without one writes evicted pages straight to the store, which is only
+    /// correct for a store that nothing recovers, such as a tree in a test.
+    staging: OnceLock<Arc<DoubleWriteBuffer>>,
 
     /// The pages that were evicted and that are waiting for the next write back.
     ///
@@ -268,15 +263,14 @@ impl BufferPool {
         }
     }
 
-    /// Install the hook that stages the pages that the pool writes back.
+    /// Install the staging area that takes the pages that the pool evicts.
     ///
-    /// The hook is installed once, before the pool serves a page. A pool
-    /// without a hook writes the pages that it evicts straight to the store,
-    /// and a page that a power loss tears while it is written is then lost.
-    pub fn set_staging_hook(&self, staging: StagingHook) -> SonicResult<()> {
+    /// The staging area is installed once, before the pool serves a page, and
+    /// it has to be recovered already.
+    pub fn set_staging(&self, staging: Arc<DoubleWriteBuffer>) -> SonicResult<()> {
         self.staging
             .set(staging)
-            .map_err(|_| SonicError::Internal("the staging hook is already installed".to_owned()))
+            .map_err(|_| SonicError::Internal("the staging area is already installed".to_owned()))
     }
 
     /// Fetch a page, loading it from the store when it is not resident.
@@ -381,7 +375,7 @@ impl BufferPool {
             }
             None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                self.region.read_page(page_id)
+                self.read_written_page(page_id)
             }
         };
 
@@ -416,6 +410,19 @@ impl BufferPool {
         }
 
         Ok(Some(PageGuard { frame }))
+    }
+
+    /// Read a page that no frame holds and that no write back is waiting for.
+    ///
+    /// A page that was written back since the last checkpoint is in the
+    /// staging area, and every other page is in the store.
+    fn read_written_page(&self, page_id: PageId) -> SonicResult<Page> {
+        if let Some(staging) = self.staging.get()
+            && let Some(page) = staging.read_page(page_id)?
+        {
+            return Ok(page);
+        }
+        self.region.read_page(page_id)
     }
 
     /// The newest copy of a page that was evicted and that waits for its
@@ -462,35 +469,27 @@ impl BufferPool {
         })
     }
 
-    /// Write every dirty page back to the store.
+    /// Write every modified page to the store, without metadata.
     ///
-    /// The pages are handed to the operating system but are not made durable.
-    /// A page cache writeback does not need to be durable, because the
-    /// write-ahead log holds every mutation that the page contains and can
-    /// rebuild it during recovery.
-    ///
-    /// The pages are staged through the installed hook when the pool has
-    /// one, so that a page that a power loss tears while it is written is
-    /// still available in its complete form.
+    /// This is a checkpoint that carries no page of its own, which suits a
+    /// tree that is used without the engine. See [`BufferPool::checkpoint`].
     pub fn flush_all(&self) -> SonicResult<()> {
-        self.flush_all_staged(|pages| match self.staging.get() {
-            Some(staging) => staging(pages),
-            None => Ok(()),
-        })
+        self.checkpoint(&[])
     }
 
-    /// Write every dirty page back to the store, staging the pages first.
+    /// Write every modified page and `extra` to the store as one atomic unit.
     ///
-    /// The staging callback receives the pages that are about to be written
-    /// and runs before they reach the store. It can copy them into a staging
-    /// area and make that area durable, so that a page that a power loss
-    /// tears while it is written can be restored from the staging area. The
-    /// callback runs even when no page is dirty, so that the caller can stage
-    /// a page of its own.
-    pub fn flush_all_staged(
-        &self,
-        stage: impl FnOnce(&[Page]) -> SonicResult<()>,
-    ) -> SonicResult<()> {
+    /// The pages that frames hold, the pages that wait for their write back,
+    /// and `extra`, which carries the metadata page of the engine, are
+    /// committed to the staging area together with every page that was
+    /// evicted into it since the last checkpoint, and only then copied into
+    /// the store. A crash at any point leaves the store either at the previous
+    /// checkpoint or, after recovery, at this one, and never at a mixture of
+    /// the two. The store is durable when the call returns.
+    ///
+    /// No page may be modified while a checkpoint runs; the engine guarantees
+    /// that by running checkpoints under its flush lock.
+    pub fn checkpoint(&self, extra: &[Page]) -> SonicResult<()> {
         // The write back and the evictions are ordered against each other, so
         // that a page cannot be written twice with two different versions.
         let _write_back = self.write_back.lock();
@@ -538,18 +537,19 @@ impl BufferPool {
 
         let mut pages: Vec<Page> = newest.into_values().map(|(_, page)| page).collect();
         pages.sort_unstable_by_key(Page::page_id);
+        let written = pages.len();
+        pages.extend(extra.iter().cloned());
 
-        // The staging callback runs even when no page is dirty, because the
-        // caller may stage a page of its own, such as the metadata.
-        stage(&pages)?;
-
-        if pages.is_empty() {
-            return Ok(());
+        match self.staging.get() {
+            Some(staging) => staging.checkpoint(&self.region, &pages)?,
+            None if pages.is_empty() => {}
+            None => {
+                self.region.write_pages(&pages)?;
+                self.region.sync()?;
+            }
         }
-
-        self.region.write_pages(&pages)?;
         self.flushed_pages
-            .fetch_add(pages.len() as u64, Ordering::Relaxed);
+            .fetch_add(written as u64, Ordering::Relaxed);
 
         for (frame, page_id, version, _) in captured {
             clear_dirty_if_unchanged(&frame, page_id, version);
@@ -564,36 +564,6 @@ impl BufferPool {
                     .any(|(_, written)| Arc::ptr_eq(written, queued))
             });
         }
-
-        Ok(())
-    }
-
-    /// Write every dirty page back to the store and make them durable.
-    pub fn flush_all_and_sync(&self) -> SonicResult<()> {
-        self.flush_all()?;
-        self.region.sync()
-    }
-
-    /// Write back a single page if it holds unflushed modifications.
-    pub fn flush_page(&self, page_id: PageId) -> SonicResult<()> {
-        let frame_id = match self.state.lock().table.get(&page_id) {
-            Some(&frame_id) => frame_id,
-            None => return Ok(()),
-        };
-        let frame = &self.frames[frame_id];
-
-        if !frame.is_dirty() {
-            return Ok(());
-        }
-
-        let (version, page) = {
-            let guard = frame.read();
-            (guard.version(), guard.clone())
-        };
-        self.region.write_pages(&[page])?;
-        self.flushed_pages.fetch_add(1, Ordering::Relaxed);
-
-        clear_dirty_if_unchanged(frame, page_id, version);
 
         Ok(())
     }
@@ -788,11 +758,8 @@ impl BufferPool {
             };
 
             if queued {
-                // The pages are written back in a batch, so that the staging
-                // area is made durable once for the whole batch and not once
-                // for every page. A synchronisation costs a few milliseconds,
-                // and a pool that synchronised once per evicted page would
-                // spend most of a flush waiting for the disk.
+                // The pages are written back in a batch, so that the locks of
+                // the write back are not taken for every single eviction.
                 let full = self.pending.lock().len() >= WRITEBACK_BATCH_SIZE;
                 if full {
                     let _write_back = self.write_back.lock();
@@ -817,16 +784,13 @@ impl BufferPool {
 
     /// Write the pages that were evicted and that are waiting for it.
     ///
-    /// The pages are staged and the staging area is made durable before they
-    /// reach the store, so that a page that a power loss tears while it is
-    /// written is still available in its complete form. The staged copies stay
-    /// in the staging area until the store is made durable, which the engine
-    /// does before it records the checkpoint that covers the pages.
+    /// The pages go into the staging area, not into the store, and they are
+    /// not made durable: the store only changes when a checkpoint commits, and
+    /// the next checkpoint commits these pages together with everything else.
     ///
-    /// The pages are removed from the pending list only after they have
-    /// reached the store. A read of a page that is being written back is
-    /// therefore served from the pending list, and never from the older copy
-    /// that the store holds until the write reaches it.
+    /// The pages are removed from the pending list only after they have been
+    /// written. A read of a page that is being written back is therefore
+    /// served from the pending list.
     ///
     /// The caller holds the write back lock.
     fn write_back_pending(&self) -> SonicResult<()> {
@@ -843,11 +807,10 @@ impl BufferPool {
         // up while a megabyte of pages is copied.
         let pages: Vec<Page> = batch.iter().map(|(_, page)| (**page).clone()).collect();
 
-        if let Some(staging) = self.staging.get() {
-            staging(&pages)?;
+        match self.staging.get() {
+            Some(staging) => staging.stage(&pages)?,
+            None => self.region.write_pages(&pages)?,
         }
-
-        self.region.write_pages(&pages)?;
 
         // Only the copies that were written leave the list. A newer copy of a
         // page that was queued while the batch was written stays, because it
@@ -1003,88 +966,67 @@ mod tests {
         assert_eq!(stored.version(), 201, "the store holds an older version");
     }
 
-    #[test]
-    fn test_an_evicted_dirty_page_is_staged_before_it_reaches_the_store() {
-        let (dir, pool) = pool_with(2);
+    fn pool_with_staging(pages: usize) -> (TempDir, Arc<BufferPool>, Arc<DoubleWriteBuffer>) {
+        let (dir, pool) = pool_with(pages);
+        let staging = Arc::new(
+            DoubleWriteBuffer::open(&dir.path().join(crate::double_write::DOUBLE_WRITE_FILE_NAME))
+                .unwrap(),
+        );
+        pool.set_staging(Arc::clone(&staging)).unwrap();
+        (dir, pool, staging)
+    }
 
-        let region = Arc::clone(pool.region());
-        let staged = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&staged);
-        pool.set_staging_hook(Arc::new(move |pages: &[Page]| {
-            for page in pages {
-                // The page must not have reached the store yet, because a page
-                // that a power loss tears while it is written can only be
-                // restored from a copy that was made durable first.
-                assert!(
-                    region.read_page(page.page_id()).is_err(),
-                    "the page reached the store before it was staged"
-                );
-            }
-            recorder
-                .lock()
-                .extend(pages.iter().map(|page| page.page_id()));
-            Ok(())
-        }))
-        .unwrap();
+    #[test]
+    fn test_an_evicted_page_reaches_the_store_only_through_a_checkpoint() {
+        let (_dir, pool, staging) = pool_with_staging(2);
 
         let guard = pool.allocate_page(PageType::Leaf).unwrap();
         let page_id = guard.page_id();
-        {
-            let mut page = guard.write();
-            page.insert(0, b"key", b"value").unwrap();
-        }
+        guard.write().insert(0, b"key", b"value").unwrap();
         pool.mark_dirty(page_id).unwrap();
         drop(guard);
 
-        // The pool holds two frames, so the third page forces the eviction of
-        // the frame that holds the dirty page.
-        let _second = pool.allocate_page(PageType::Leaf).unwrap();
-        let _third = pool.allocate_page(PageType::Leaf).unwrap();
+        // Enough allocations to evict the page and to write back the batch
+        // that carries it.
+        for _ in 0..(WRITEBACK_BATCH_SIZE + 4) {
+            let guard = pool.allocate_page(PageType::Leaf).unwrap();
+            let id = guard.page_id();
+            drop(guard);
+            pool.mark_dirty(id).unwrap();
+        }
 
-        // The evicted page is written back in a batch, and the batch is
-        // written when the store is flushed.
-        pool.flush_all().unwrap();
-
-        let staged = staged.lock().clone();
         assert!(
-            staged.contains(&page_id),
-            "the dirty page reached the store without being staged"
+            pool.region().read_page(page_id).is_err(),
+            "an evicted page reached the store outside of a checkpoint"
+        );
+        assert!(staging.read_page(page_id).unwrap().is_some());
+        assert_eq!(
+            pool.fetch(page_id).unwrap().read().payload(0).unwrap(),
+            b"value"
         );
 
-        let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
-        assert_eq!(region.read_page(page_id).unwrap().key(0).unwrap(), b"key");
+        pool.flush_all().unwrap();
+
+        assert_eq!(
+            pool.region().read_page(page_id).unwrap().key(0).unwrap(),
+            b"key"
+        );
+        assert!(staging.is_empty().unwrap());
     }
 
     #[test]
     fn test_a_page_that_is_being_evicted_is_never_read_from_the_store() {
-        let (_dir, pool) = pool_with(2);
+        let (_dir, pool, _staging) = pool_with_staging(2);
 
-        // The staging hook parks the first write back while it holds the
-        // write back lock, which is the moment at which an eviction used to
-        // leave its page neither in the page table nor in the pending list.
-        let (parked_sender, parked) = std::sync::mpsc::channel::<()>();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = Mutex::new(Some(released));
-        let parked_sender = Mutex::new(Some(parked_sender));
-        pool.set_staging_hook(Arc::new(move |_: &[Page]| {
-            if let Some(sender) = parked_sender.lock().take() {
-                sender.send(()).unwrap();
-                if let Some(receiver) = released.lock().take() {
-                    receiver.recv().unwrap();
-                }
-            }
-            Ok(())
-        }))
-        .unwrap();
+        // The write back lock is held for the whole test, which is what a
+        // checkpoint that is copying pages does. An eviction used to remove
+        // its page from the page table and then wait for this lock before the
+        // page reached the pending list, so a read in between found the page
+        // nowhere and read the store instead.
+        let write_back = pool.write_back.lock();
 
-        let flusher_pool = Arc::clone(&pool);
-        let flusher = std::thread::spawn(move || flusher_pool.flush_all().unwrap());
-        parked.recv().unwrap();
-
-        // A page that the store has never seen is modified and then evicted,
-        // and read back while the write back is still parked. The work runs
-        // on its own thread, so that a pool that blocks the eviction behind
-        // the parked write back fails the test instead of hanging it.
+        // The work runs on its own thread, so that a pool that blocks the
+        // eviction behind the lock fails the test instead of hanging it.
         let worker_pool = Arc::clone(&pool);
         let (done, outcome) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1106,14 +1048,13 @@ mod tests {
 
         let fetched = outcome
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the eviction waited for the parked write back");
+            .expect("the eviction waited for the write back lock");
         assert_eq!(
             fetched.expect("the evicted page must stay readable"),
             b"value"
         );
 
-        release.send(()).unwrap();
-        flusher.join().unwrap();
+        drop(write_back);
     }
 
     #[test]

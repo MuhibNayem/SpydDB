@@ -687,9 +687,9 @@ fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others
 
 /// Stage the pages of the store and tear some of them.
 ///
-/// This is the state a power loss in the middle of a flush leaves behind: the
-/// staging area holds the complete pages, and one page in the store was torn
-/// by the power that went away.
+/// This is the state a power loss in the middle of a checkpoint leaves behind:
+/// the staging area holds the committed pages, and a page in the store was
+/// torn while the checkpoint was being copied into it.
 ///
 /// The pages are staged before the tearing, because a page that is already
 /// torn can no longer be read and would therefore be missing from the staged
@@ -709,7 +709,7 @@ fn tear_pages(directory: &Path, page_ids: &[u64]) {
         sonic_storage::double_write::DoubleWriteBuffer::open(&directory.join("doublewrite.db"))
             .unwrap();
     buffer.stage(&staged).unwrap();
-    buffer.sync().unwrap();
+    buffer.commit().unwrap();
 
     let mut bytes = std::fs::read(&store).unwrap();
     for page_id in page_ids {
@@ -940,9 +940,9 @@ fn a_stale_staged_page_does_not_replace_a_newer_page_in_the_store() {
     engine.flush().unwrap();
     drop(engine);
 
-    // Stage a copy of the root that carries an older value for the same key,
-    // which is what a staging area that was left behind by an earlier flush
-    // looks like.
+    // Commit a copy of the root that carries an older value for the same key,
+    // which is what a staging area that was left behind by an earlier
+    // checkpoint would look like.
     let store = directory.path().join("data.db");
     let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
     let root = region.read_page(1).unwrap();
@@ -956,7 +956,7 @@ fn a_stale_staged_page_does_not_replace_a_newer_page_in_the_store() {
     )
     .unwrap();
     buffer.stage(&[stale]).unwrap();
-    buffer.sync().unwrap();
+    buffer.commit().unwrap();
 
     let engine = StorageEngine::open(&config(directory.path())).unwrap();
     assert_eq!(
