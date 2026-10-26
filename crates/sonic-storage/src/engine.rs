@@ -59,6 +59,7 @@ use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
 use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer, StagingRecovery};
+use crate::memtable::skiplist::lsn_of;
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
@@ -257,12 +258,16 @@ impl EngineInner {
             // definition, and its store may run ahead of its log.
             self.wal.wait_until_durable(applied_lsn)?;
 
-            // The row store is updated in the order of the log. The skip list
-            // that holds the memtable is ordered by key, so the entries are
-            // collected and sorted by the log sequence number that they carry.
-            // The order matters because the log sequence number of a page has
-            // to describe the newest change that the page holds.
-            for (lsn, key, value) in memtable.entries_in_log_order() {
+            // The row store is updated in the order of the keys, which is the
+            // order of the skip list. Consecutive entries then land in the
+            // same leaf, which the pool holds already, instead of a random
+            // leaf for every entry. The order does not change the outcome: a
+            // memtable holds one entry for every key, and a page raises its
+            // log sequence number to the newest change that it receives, in
+            // whatever order the changes arrive. The checkpoint that follows
+            // commits the memtable as a whole.
+            for (key, value) in memtable.iter() {
+                let lsn = lsn_of(&value);
                 match payload_of(&value) {
                     Some(payload) => {
                         self.tree.put(&key, payload, lsn)?;
@@ -291,6 +296,12 @@ impl EngineInner {
             // that point, because until then the log is the only record of the
             // writes that the memtable carries.
             self.pool.checkpoint(std::slice::from_ref(&meta_page))?;
+
+            // The flush is the only writer of the tree, so the shape of the
+            // tree is settled until the next flush, and reads route straight
+            // to their leaves from here on. A snapshot that cannot be built is
+            // left empty, and reads descend through the tree instead.
+            let _ = self.tree.refresh_routing();
 
             self.wal.append(&Record::Checkpoint {
                 checkpoint_lsn: applied_lsn,
@@ -557,6 +568,10 @@ impl StorageEngine {
 
             pool.checkpoint(&[meta.encode()])?;
         }
+
+        // A store whose interior pages cannot be read still opens: the reads
+        // that cross a damaged page report it, and the others answer.
+        let _ = tree.refresh_routing();
 
         let wal = Arc::new(WalWriter::open_with_minimum_lsn(
             &wal_directory,

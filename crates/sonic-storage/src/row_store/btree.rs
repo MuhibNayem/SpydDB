@@ -83,6 +83,71 @@ const FREE_PAGE_LATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 /// the guard.
 const MAX_UNGUARDED_DEPTH: usize = 64;
 
+/// A snapshot of which leaf owns which range of keys.
+///
+/// The interior levels of the tree change only when a split or a merge
+/// changes the shape of the tree, and a reader that routes a key through this
+/// snapshot touches no interior page: it reads the leaf directly, so readers
+/// do not contend for the pages at the top of the tree. The snapshot is built
+/// from the interior levels and carries the shape epoch at which it was built.
+struct Routing {
+    /// The lower bounds of the leaves, concatenated, in key order.
+    bounds: Vec<u8>,
+
+    /// The end of every lower bound in `bounds`.
+    ends: Vec<u32>,
+
+    /// The leaves, in the order of their lower bounds.
+    leaves: Vec<PageId>,
+
+    /// The shape epoch at which the snapshot was taken.
+    epoch: u64,
+}
+
+impl Routing {
+    fn empty() -> Self {
+        Self {
+            bounds: Vec::new(),
+            ends: Vec::new(),
+            leaves: Vec::new(),
+            epoch: u64::MAX,
+        }
+    }
+
+    fn bound(&self, index: usize) -> &[u8] {
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1] as usize
+        };
+        &self.bounds[start..self.ends[index] as usize]
+    }
+
+    /// The leaf whose range holds `key`: the last leaf whose lower bound is
+    /// not greater than the key.
+    fn leaf_for(&self, key: &[u8]) -> Option<PageId> {
+        if self.leaves.is_empty() {
+            return None;
+        }
+        let (mut low, mut high) = (0usize, self.leaves.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.bound(middle) <= key {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Some(self.leaves[low.saturating_sub(1)])
+    }
+}
+
+/// What a leaf says about a key.
+enum LeafAnswer {
+    Found(Vec<u8>),
+    Absent,
+}
+
 /// The pages that the tree released, chained through their right links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreeList {
@@ -177,6 +242,16 @@ pub struct BTree {
     /// The pages that the tree released and that it reuses before it grows
     /// the file. It changes only under the exclusive structure guard.
     free_list: parking_lot::Mutex<FreeList>,
+
+    /// The snapshot that routes a read straight to its leaf.
+    routing: arc_swap::ArcSwap<Routing>,
+
+    /// Counts the changes of the shape of the tree.
+    ///
+    /// The epoch moves before a split or a merge changes the first page, so a
+    /// reader that read a leaf and still sees the epoch of its routing
+    /// snapshot knows that no page has moved since the snapshot was taken.
+    shape_epoch: AtomicU64,
 }
 
 impl BTree {
@@ -197,6 +272,8 @@ impl BTree {
             root_page_id: AtomicU64::new(root_page_id),
             structure: RwLock::new(()),
             free_list: parking_lot::Mutex::new(free_list),
+            routing: arc_swap::ArcSwap::from_pointee(Routing::empty()),
+            shape_epoch: AtomicU64::new(0),
         }
     }
 
@@ -235,13 +312,156 @@ impl BTree {
     /// first descent finds is current. Anything else that the first descent
     /// meets, an error included, is decided again under the guard, where the
     /// tree is stable and an error is real.
+    ///
+    /// The read first goes straight to the leaf that the routing snapshot
+    /// names. A key lives in exactly one leaf, so a leaf that holds the key
+    /// gives the current value however old the snapshot is. A leaf that does
+    /// not hold the key gives a final answer only when the shape of the tree
+    /// has not changed since the snapshot was taken; otherwise the read
+    /// descends as described above.
     pub fn get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+        let routing = self.routing.load();
+        if let Some(leaf_id) = routing.leaf_for(key) {
+            match self.lookup_leaf(leaf_id, key) {
+                Some(LeafAnswer::Found(value)) => return Ok(Some(value)),
+                Some(LeafAnswer::Absent)
+                    if self.shape_epoch.load(Ordering::SeqCst) == routing.epoch =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
         if let Ok(Some(value)) = self.lookup(key, MAX_UNGUARDED_DEPTH) {
             return Ok(Some(value));
         }
 
         let _structure = self.structure.read();
         self.lookup(key, usize::MAX)
+    }
+
+    /// Read `key` from the page that the routing snapshot names, or `None`
+    /// when that page is no longer a leaf of the tree, or cannot be read.
+    fn lookup_leaf(&self, leaf_id: PageId, key: &[u8]) -> Option<LeafAnswer> {
+        let guard = self.pool.fetch(leaf_id).ok()?;
+        let page = guard.read();
+        if page.is_freed() || page.page_type().ok()? != PageType::Leaf {
+            return None;
+        }
+        match page.find_slot(key).ok()? {
+            SlotPosition::Found(slot) => Some(LeafAnswer::Found(page.payload(slot).ok()?.to_vec())),
+            SlotPosition::Absent(_) => Some(LeafAnswer::Absent),
+        }
+    }
+
+    /// Rebuild the routing snapshot from the interior levels of the tree.
+    ///
+    /// The structure guard is held in shared mode, so no split or merge runs
+    /// while the snapshot is built and the epoch that it records is exact.
+    ///
+    /// The snapshot only speeds reads up. When an interior page cannot be
+    /// read, the snapshot is emptied and the error returned: every read then
+    /// descends through the tree, and a read whose path crosses the damaged
+    /// page reports it, while the reads that do not cross it still answer.
+    pub fn refresh_routing(&self) -> SonicResult<()> {
+        self.build_routing().inspect_err(|_| {
+            self.routing.store(Arc::new(Routing::empty()));
+        })
+    }
+
+    fn build_routing(&self) -> SonicResult<()> {
+        let _structure = self.structure.read();
+        let epoch = self.shape_epoch.load(Ordering::SeqCst);
+
+        let mut routing = Routing {
+            bounds: Vec::new(),
+            ends: Vec::new(),
+            leaves: Vec::new(),
+            epoch,
+        };
+        // Every leaf sits at the same depth, so the depth of the leftmost leaf
+        // tells which interior level points at leaves, and the leaves are
+        // recorded without being read.
+        let mut height = 0usize;
+        let mut node_id = self.root_page_id();
+        loop {
+            let guard = self.pool.fetch(node_id)?;
+            let page = guard.read();
+            match page.page_type()? {
+                PageType::Leaf => break,
+                PageType::Internal => {
+                    node_id = read_child_id(&page, 0)?;
+                    height += 1;
+                }
+                PageType::Meta => {
+                    return Err(SonicError::Corruption(format!(
+                        "page {node_id} is a metadata page and cannot hold tree entries"
+                    )));
+                }
+            }
+        }
+
+        let record = |routing: &mut Routing, leaf: PageId, low: &[u8]| -> SonicResult<()> {
+            routing.bounds.extend_from_slice(low);
+            routing
+                .ends
+                .push(u32::try_from(routing.bounds.len()).map_err(|_| {
+                    SonicError::Internal("the routing snapshot outgrew 4 GiB".to_owned())
+                })?);
+            routing.leaves.push(leaf);
+            Ok(())
+        };
+
+        if height == 0 {
+            record(&mut routing, self.root_page_id(), b"")?;
+        } else {
+            let mut stack: Vec<(PageId, Vec<u8>, usize)> =
+                vec![(self.root_page_id(), Vec::new(), 1)];
+            while let Some((node_id, low, depth)) = stack.pop() {
+                let guard = self.pool.fetch(node_id)?;
+                let page = guard.read();
+                if page.page_type()? != PageType::Internal {
+                    return Err(SonicError::Corruption(format!(
+                        "page {node_id} sits at depth {depth} of the tree but is not an interior page"
+                    )));
+                }
+                let count = page.slot_count();
+                if depth == height {
+                    for slot in 0..count {
+                        let bound = if slot == 0 {
+                            low.clone()
+                        } else {
+                            page.key(slot)?.to_vec()
+                        };
+                        record(&mut routing, read_child_id(&page, slot)?, &bound)?;
+                    }
+                } else {
+                    // The children are pushed in reverse, so that they are
+                    // visited, and their leaves recorded, in key order.
+                    for slot in (0..count).rev() {
+                        let bound = if slot == 0 {
+                            low.clone()
+                        } else {
+                            page.key(slot)?.to_vec()
+                        };
+                        stack.push((read_child_id(&page, slot)?, bound, depth + 1));
+                    }
+                }
+            }
+        }
+
+        self.routing.store(Arc::new(routing));
+        Ok(())
+    }
+
+    /// Mark the start of a change of the shape of the tree.
+    ///
+    /// The caller holds the exclusive structure guard and has not changed a
+    /// page yet. A reader that reads a page after the change sees the new
+    /// epoch, because the change is ordered after this increment.
+    fn begin_shape_change(&self) {
+        self.shape_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Walk from the root to the leaf that owns `key` and read the key from it.
@@ -315,6 +535,7 @@ impl BTree {
     /// the new sibling is published into it.
     fn put_with_split(&self, key: &[u8], value: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
         let _structure = self.structure.write();
+        self.begin_shape_change();
 
         let descent = self.descend(key)?;
         let leaf_guard = self.pool.fetch(descent.leaf_id)?;
@@ -490,6 +711,7 @@ impl BTree {
     /// back to look again under the guard.
     fn rebalance(&self, key: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
         let _structure = self.structure.write();
+        self.begin_shape_change();
         let descent = self.descend(key)?;
 
         let mut child_id = descent.leaf_id;
@@ -1535,6 +1757,49 @@ mod tests {
             matches!(outcome, Err(SonicError::Corruption(_))),
             "a page in use was handed out of the free list: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn test_a_stale_routing_snapshot_never_gives_a_wrong_answer() {
+        let (_dir, tree) = tree(256);
+        let value = |index: u32| index.to_le_bytes().repeat(25);
+        let mut lsn = 0u64;
+
+        for index in (0..4_000u32).step_by(2) {
+            lsn += 1;
+            tree.put(&key_of(index), &value(index), lsn).unwrap();
+        }
+        tree.refresh_routing().unwrap();
+
+        // The snapshot is now left behind while splits, merges, releases, and
+        // reuse change the shape of the tree under it.
+        for round in 0..3u32 {
+            for index in (1..4_000u32).step_by(2) {
+                lsn += 1;
+                if round % 2 == 0 {
+                    tree.put(&key_of(index), &value(index), lsn).unwrap();
+                } else {
+                    tree.delete(&key_of(index), lsn).unwrap();
+                }
+            }
+            for index in 0..4_000u32 {
+                let expected = (index % 2 == 0 || round % 2 == 0).then(|| value(index));
+                assert_eq!(
+                    tree.get(&key_of(index)).unwrap(),
+                    expected,
+                    "key {index} after round {round}"
+                );
+            }
+            assert!(tree.get(&key_of(9_999)).unwrap().is_none());
+        }
+
+        // A fresh snapshot answers the same. The last round wrote every key.
+        tree.refresh_routing().unwrap();
+        for index in 0..4_000u32 {
+            assert_eq!(tree.get(&key_of(index)).unwrap(), Some(value(index)));
+        }
+        assert!(tree.get(&key_of(9_999)).unwrap().is_none());
+        check_invariants(&tree);
     }
 
     #[test]
