@@ -4,8 +4,8 @@
 //! shared across all SonicDB crates. This crate is dependency-free from other
 //! SonicDB crates and defines the canonical representations for:
 //!
-//! - **Data types and values** ([`types::DataType`], [`types::Value`])
-//! - **Schema definitions** ([`types::Schema`], [`types::Field`])
+//! - **Data types and values** ([`types::datum::DataType`], [`types::datum::Value`])
+//! - **Schema definitions** ([`types::schema::Schema`], [`types::schema::Field`])
 //! - **Page-level constants** ([`PAGE_SIZE`], [`PageId`], [`LogSequenceNumber`])
 //! - **Error hierarchy** ([`error::SonicError`])
 //! - **Engine configuration** ([`config::SonicConfig`])
