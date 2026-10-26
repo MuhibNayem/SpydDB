@@ -15,7 +15,13 @@ pub const META_PAGE_ID: PageId = 0;
 pub const FILE_MAGIC: [u8; 4] = *b"SNDB";
 
 /// On-disk format version understood by this build.
-pub const FORMAT_VERSION: u16 = 1;
+///
+/// Version 2 brought the free list into the metadata page, the commit footer
+/// of the staging area, the empty separator of the leftmost child of every
+/// level, and the limit of an entry to half a page. A store of version 1 may
+/// carry a separator that routes keys away from the leaf that holds them, so
+/// it is refused rather than read.
+pub const FORMAT_VERSION: u16 = 2;
 
 const MAGIC_OFFSET: usize = PAGE_HEADER_SIZE;
 const VERSION_OFFSET: usize = MAGIC_OFFSET + 4;
@@ -230,6 +236,19 @@ impl MetaPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_store_of_an_earlier_format_is_refused() {
+        let mut page = MetaPage::new(1).encode();
+        page.as_bytes_mut()[VERSION_OFFSET..VERSION_OFFSET + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        page.seal();
+        let error = MetaPage::decode(&page).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported format version 1"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn test_meta_roundtrip() {
