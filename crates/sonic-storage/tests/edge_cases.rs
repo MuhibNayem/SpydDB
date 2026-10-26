@@ -228,7 +228,10 @@ fn page_version_increments_monotonically() {
 fn checksum_detects_every_single_byte_corruption() {
     let mut page = leaf();
     for index in 0..16u16 {
-        page.insert(index, format!("k{index}").as_bytes(), b"value")
+        // The keys are padded, because the keys of a page are kept in
+        // ascending order and an unpadded number does not sort the way a
+        // number reads.
+        page.insert(index, format!("k{index:02}").as_bytes(), b"value")
             .unwrap();
     }
     page.seal();

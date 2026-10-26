@@ -218,7 +218,7 @@ impl BTree {
                 // all, because the space that the entry occupies is freed
                 // before the new one is written. The page does not have to be
                 // split for it.
-                if leaf.can_fit_replacing(slot, key.len(), value.len()) {
+                if leaf.can_fit_replacing(slot, key.len(), value.len())? {
                     insert_into_page(&mut leaf, key, value)?;
                     leaf.bump_version();
                     leaf.raise_lsn(lsn);
@@ -676,7 +676,7 @@ pub(crate) fn validate_entry(key: &[u8], value: &[u8]) -> SonicResult<()> {
 /// replaces occupies.
 fn fits_in_page(page: &Page, key: &[u8], value: &[u8]) -> SonicResult<bool> {
     match page.find_slot(key)? {
-        SlotPosition::Found(slot) => Ok(page.can_fit_replacing(slot, key.len(), value.len())),
+        SlotPosition::Found(slot) => page.can_fit_replacing(slot, key.len(), value.len()),
         SlotPosition::Absent(_) => Ok(page.can_fit(key.len(), value.len())),
     }
 }

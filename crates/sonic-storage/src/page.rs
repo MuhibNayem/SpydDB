@@ -324,23 +324,37 @@ impl Page {
     /// The space that the replaced tuple occupies is available to the new
     /// one, so a value that grew does not need a page that holds nothing
     /// else.
-    pub fn can_fit_replacing(&self, index: u16, key_len: usize, payload_len: usize) -> bool {
+    ///
+    /// A slot that points outside the tuple region of the page makes the
+    /// question unanswerable, so the page is reported as corrupt instead of
+    /// the free space of a damaged slot being believed.
+    pub fn can_fit_replacing(
+        &self,
+        index: u16,
+        key_len: usize,
+        payload_len: usize,
+    ) -> SonicResult<bool> {
         let count = self.slot_count();
         if index >= count {
-            return false;
+            return Ok(false);
         }
 
         let tuple_len = Self::tuple_len(key_len, payload_len);
-        let (_, freed) = self.read_slot(index);
+        let (start, end) = self.slot_bounds(index)?;
+        let freed = end - start;
         let slot_area_start = self.slot_area_start(count as usize);
         let available = (self.data_end() as usize)
-            .saturating_sub(freed as usize)
+            .saturating_sub(freed)
             .saturating_add(tuple_len);
 
-        available <= slot_area_start
+        Ok(available <= slot_area_start)
     }
 
     /// Number of bytes that the tuple at the given slot index occupies.
+    ///
+    /// The length is read out of the slot directory, which a damaged page can
+    /// hold at any value, so the slot is resolved through the bounds check
+    /// that every other reader of a slot uses.
     pub fn tuple_len_at(&self, index: u16) -> SonicResult<usize> {
         let count = self.slot_count();
         if index >= count {
@@ -349,8 +363,8 @@ impl Page {
             )));
         }
 
-        let (_, len) = self.read_slot(index);
-        Ok(len as usize)
+        let (start, end) = self.slot_bounds(index)?;
+        Ok(end - start)
     }
 
     /// Total on-disk size of a tuple with the given dimensions.
@@ -405,8 +419,13 @@ impl Page {
         Ok((start, end))
     }
 
-    /// Key stored at the given slot index.
-    pub fn key(&self, index: u16) -> SonicResult<&[u8]> {
+    /// Resolve the tuple that a slot holds.
+    ///
+    /// The range of the tuple must lie inside the tuple region of the page,
+    /// and the header of the tuple must describe it exactly. Every reader of a
+    /// slot resolves the tuple this way, so a slot that contradicts itself is
+    /// reported in the same way everywhere.
+    fn slot_tuple(&self, index: u16) -> SonicResult<(usize, usize, usize)> {
         let (start, end) = self.slot_bounds(index)?;
         let len = end - start;
         let key_len = u16::from_le_bytes(self.bytes[start..start + 2].try_into().unwrap()) as usize;
@@ -417,21 +436,18 @@ impl Page {
                 "slot {index} declares an inconsistent tuple length"
             )));
         }
+        Ok((start, end, key_len))
+    }
+
+    /// Key stored at the given slot index.
+    pub fn key(&self, index: u16) -> SonicResult<&[u8]> {
+        let (start, _, key_len) = self.slot_tuple(index)?;
         Ok(&self.bytes[start + 4..start + 4 + key_len])
     }
 
     /// Payload stored at the given slot index.
     pub fn payload(&self, index: u16) -> SonicResult<&[u8]> {
-        let (start, end) = self.slot_bounds(index)?;
-        let len = end - start;
-        let key_len = u16::from_le_bytes(self.bytes[start..start + 2].try_into().unwrap()) as usize;
-        let payload_len =
-            u16::from_le_bytes(self.bytes[start + 2..start + 4].try_into().unwrap()) as usize;
-        if 4 + key_len + payload_len != len {
-            return Err(SonicError::Corruption(format!(
-                "slot {index} declares an inconsistent tuple length"
-            )));
-        }
+        let (start, end, key_len) = self.slot_tuple(index)?;
         Ok(&self.bytes[start + 4 + key_len..end])
     }
 
@@ -484,6 +500,13 @@ impl Page {
     }
 
     /// Insert a key/payload pair at the given slot index.
+    ///
+    /// The keys of a page are kept in ascending order, because the row store
+    /// searches a page with a binary search, which is only correct while the
+    /// keys are ordered. An insert that would break the order is refused, so
+    /// that a page cannot be built that the store would refuse to read back.
+    /// A key that repeats the key of its neighbour is allowed, because the
+    /// order of the page is not broken by it.
     pub fn insert(&mut self, index: u16, key: &[u8], payload: &[u8]) -> SonicResult<()> {
         if key.len() > u16::MAX as usize || payload.len() > u16::MAX as usize {
             return Err(SonicError::InvalidArgument(
@@ -495,6 +518,17 @@ impl Page {
         if index > count {
             return Err(SonicError::InvalidArgument(format!(
                 "slot index {index} exceeds the slot count {count}"
+            )));
+        }
+
+        if index > 0 && self.key(index - 1)? > key {
+            return Err(SonicError::InvalidArgument(format!(
+                "the key at slot {index} is smaller than the key before it"
+            )));
+        }
+        if index < count && self.key(index)? < key {
+            return Err(SonicError::InvalidArgument(format!(
+                "the key at slot {index} is greater than the key after it"
             )));
         }
 
@@ -556,20 +590,35 @@ impl Page {
     }
 
     /// Rewrite the tuple region so that no dead space remains.
+    ///
+    /// Every slot is resolved through the bounds check that the readers of a
+    /// slot use, so a page whose slot directory points outside its own tuple
+    /// region is reported as corrupt instead of being copied out of bounds.
+    ///
+    /// The tuples of a healthy page tile its tuple region without overlapping,
+    /// so their lengths add up to at most the size of that region. A page
+    /// whose slots overlap claims more space than it has, and is reported as
+    /// corrupt rather than compacted into a region that does not fit.
     pub fn compact(&mut self) -> SonicResult<()> {
         let count = self.slot_count() as usize;
         let mut data = Vec::with_capacity(self.data_end() as usize - DATA_START);
         let mut relocated = Vec::with_capacity(count);
 
         for index in 0..count {
-            let (offset, len) = self.read_slot(index as u16);
-            let start = offset as usize;
-            let end = start + len as usize;
+            let (start, end) = self.slot_bounds(index as u16)?;
+            let len = end - start;
             data.extend_from_slice(&self.bytes[start..end]);
-            relocated.push((DATA_START + data.len() - len as usize, len));
+            relocated.push((DATA_START + data.len() - len, len as u16));
         }
 
         let data_len = data.len();
+        if DATA_START + data_len > self.data_end() as usize {
+            return Err(SonicError::Corruption(format!(
+                "the tuples of page {} claim more space than its tuple region holds",
+                self.page_id()
+            )));
+        }
+
         self.bytes[DATA_START..DATA_START + data_len].copy_from_slice(&data);
 
         for (index, (offset, len)) in relocated.iter().enumerate() {
@@ -632,6 +681,10 @@ impl Page {
     /// hold, or whose tuple region overlaps the slot array, is corrupt. Such a
     /// page is rejected instead of being interpreted, so that damaged storage
     /// can never drive an out-of-bounds access.
+    ///
+    /// The slot directory of the page is verified as well, so that a page
+    /// which contradicts itself is refused before a single entry of it is
+    /// read.
     pub fn validate(&self) -> SonicResult<()> {
         let page_type = PageType::from_u8(self.bytes[OFFSET_PAGE_TYPE])?;
 
@@ -688,6 +741,57 @@ impl Page {
         if data_end > slot_area_start {
             return Err(SonicError::Corruption(format!(
                 "page {} has a tuple region that overlaps the slot array",
+                self.page_id()
+            )));
+        }
+
+        self.validate_slots()?;
+
+        Ok(())
+    }
+
+    /// Verify that the slot directory describes the page that holds it.
+    ///
+    /// Three things have to hold for a page to mean what it says. Every slot
+    /// has to point at a tuple inside the tuple region of the page. The keys
+    /// of the slots have to be in ascending order, because the row store
+    /// searches a page with a binary search, which is only correct while the
+    /// keys are ordered. And the tuples have to fill the tuple region
+    /// exactly, so that every byte of the region belongs to exactly one
+    /// entry.
+    ///
+    /// A page that breaks one of these rules contradicts itself. It is
+    /// refused instead of being interpreted, because a page whose slot
+    /// directory is wrong can answer a read with the wrong entry, and no
+    /// later write can repair an answer that was already given.
+    ///
+    /// The tuple region of a healthy page is filled exactly. An insert
+    /// appends its tuple and shifts the slots, so no tuple is ever orphaned,
+    /// and a removal compacts the region, so no space is ever left behind.
+    fn validate_slots(&self) -> SonicResult<()> {
+        let count = self.slot_count() as usize;
+        let mut previous: Option<&[u8]> = None;
+        let mut occupied = 0usize;
+
+        for index in 0..count {
+            let (start, end, key_len) = self.slot_tuple(index as u16)?;
+            occupied += end - start;
+
+            let key = &self.bytes[start + 4..start + 4 + key_len];
+            if let Some(previous) = previous
+                && previous > key
+            {
+                return Err(SonicError::Corruption(format!(
+                    "the keys of page {} are not in ascending order at slot {index}",
+                    self.page_id()
+                )));
+            }
+            previous = Some(key);
+        }
+
+        if occupied != self.data_end() as usize - DATA_START {
+            return Err(SonicError::Corruption(format!(
+                "the tuples of page {} do not fill its tuple region",
                 self.page_id()
             )));
         }
@@ -885,6 +989,128 @@ mod tests {
 
         page.as_bytes_mut()[DATA_START] ^= 0xFF;
         assert!(page.verify_checksum().is_err());
+    }
+
+    #[test]
+    fn test_compact_rejects_a_slot_that_points_outside_the_page() {
+        let mut page = leaf();
+        for index in 0..8u16 {
+            page.insert(index, &index.to_le_bytes(), &index.to_le_bytes())
+                .unwrap();
+        }
+
+        page.write_slot(7, u16::MAX, u16::MAX);
+
+        assert!(page.compact().is_err());
+    }
+
+    #[test]
+    fn test_compact_rejects_a_slot_that_points_into_the_header() {
+        let mut page = leaf();
+        for index in 0..8u16 {
+            page.insert(index, &index.to_le_bytes(), &index.to_le_bytes())
+                .unwrap();
+        }
+
+        page.write_slot(7, 0, 64);
+
+        assert!(page.compact().is_err());
+    }
+
+    #[test]
+    fn test_compact_rejects_slots_that_claim_the_same_tuple() {
+        let mut page = leaf();
+        for index in 0..4u16 {
+            page.insert(index, &index.to_le_bytes(), &index.to_le_bytes())
+                .unwrap();
+        }
+
+        let (offset, len) = page.read_slot(0);
+        page.write_slot(2, offset, len);
+        page.write_slot(3, offset, len);
+
+        // Two slots that claim the same tuple contradict each other, so the
+        // page is refused instead of being interpreted.
+        assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn test_a_page_whose_keys_are_not_ordered_is_refused() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+
+        // The two slots are swapped, so the page holds the greater key
+        // before the smaller one.
+        let first = page.read_slot(0);
+        let second = page.read_slot(1);
+        page.write_slot(0, second.0, second.1);
+        page.write_slot(1, first.0, first.1);
+
+        assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn test_an_insert_that_would_break_the_order_is_refused() {
+        let mut page = leaf();
+        page.insert(0, b"m", b"1").unwrap();
+
+        assert!(page.insert(1, b"a", b"2").is_err());
+        assert!(page.insert(0, b"z", b"2").is_err());
+        assert!(page.insert(1, b"n", b"2").is_ok());
+    }
+
+    #[test]
+    fn test_a_page_with_a_repeated_key_is_accepted() {
+        let mut page = leaf();
+        page.insert(0, b"key", b"1").unwrap();
+        page.insert(0, b"key", b"2").unwrap();
+
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn test_a_page_that_a_removal_left_behind_is_still_a_valid_page() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+        page.remove(0).unwrap();
+
+        // The removal compacts the page, so the region holds exactly the one
+        // tuple that is left.
+        assert!(page.validate().is_ok());
+        assert_eq!(page.slot_count(), 1);
+    }
+
+    #[test]
+    fn test_a_page_whose_tuples_do_not_fill_its_region_is_refused() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+
+        // The region claims four bytes that no tuple of the page occupies.
+        let mut bytes = page.as_bytes().to_vec();
+        let data_end = u16::from_le_bytes(
+            bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+                .try_into()
+                .unwrap(),
+        );
+        bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2].copy_from_slice(&(data_end + 4).to_le_bytes());
+
+        assert!(Page::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_a_damaged_slot_is_reported_by_every_reader_of_a_slot() {
+        let mut page = leaf();
+        page.insert(0, b"alpha", b"one").unwrap();
+        page.write_slot(0, u16::MAX, u16::MAX);
+
+        assert!(page.key(0).is_err());
+        assert!(page.payload(0).is_err());
+        assert!(page.entry(0).is_err());
+        assert!(page.tuple_len_at(0).is_err());
+        assert!(page.can_fit_replacing(0, 1, 1).is_err());
     }
 
     #[test]
