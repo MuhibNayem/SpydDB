@@ -969,35 +969,41 @@ fn a_stale_staged_page_does_not_replace_a_newer_page_in_the_store() {
 // ------------------------------------------------------- oversized entries
 
 #[test]
-fn two_values_that_do_not_share_a_page_are_stored_in_two_leaves() {
+fn values_of_the_largest_size_are_split_across_leaves() {
     let directory = TempDir::new().unwrap();
     let engine = StorageEngine::open(&config(directory.path())).unwrap();
 
-    let value = vec![0xABu8; 8200];
-    engine.put(b"a", &value).unwrap();
-    engine.put(b"b", &value).unwrap();
+    // Two entries of the largest size fill a page, so the third one forces a
+    // split.
+    let value = vec![0xABu8; MAX_TUPLE_SIZE - 1];
+    for key in [b"a", b"b", b"c"] {
+        engine.put(key, &value).unwrap();
+    }
     engine.flush().unwrap();
 
-    assert_eq!(engine.get(b"a").unwrap().unwrap(), value);
-    assert_eq!(engine.get(b"b").unwrap().unwrap(), value);
+    for key in [b"a", b"b", b"c"] {
+        assert_eq!(engine.get(key).unwrap().unwrap(), value);
+    }
 }
 
 #[test]
 fn a_store_whose_leaves_had_to_split_can_be_opened_again() {
     let directory = TempDir::new().unwrap();
+    let value = vec![0xABu8; MAX_TUPLE_SIZE - 1];
 
     {
         let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
-        let value = vec![0xABu8; 8200];
-        engine.put(b"a", &value).unwrap();
-        engine.put(b"b", &value).unwrap();
+        for key in [b"a", b"b", b"c"] {
+            engine.put(key, &value).unwrap();
+        }
         engine.flush().unwrap();
         engine.close().unwrap();
     }
 
     let engine = StorageEngine::open(&config(directory.path())).unwrap();
-    assert_eq!(engine.get(b"a").unwrap().unwrap().len(), 8200);
-    assert_eq!(engine.get(b"b").unwrap().unwrap().len(), 8200);
+    for key in [b"a", b"b", b"c"] {
+        assert_eq!(engine.get(key).unwrap().unwrap(), value);
+    }
 }
 
 #[test]
@@ -1005,11 +1011,77 @@ fn a_value_that_grows_replaces_the_value_that_is_there() {
     let directory = TempDir::new().unwrap();
     let engine = StorageEngine::open(&config(directory.path())).unwrap();
 
-    engine.put(b"k", &vec![0xABu8; 8000]).unwrap();
-    engine.put(b"k", &vec![0xCDu8; 8300]).unwrap();
+    // The neighbours leave no room for the value to grow in place, so the
+    // replacement has to split the leaf.
+    engine.put(b"j", &vec![0x01u8; 6000]).unwrap();
+    engine.put(b"k", &vec![0xABu8; 3000]).unwrap();
+    engine.put(b"l", &vec![0x02u8; 6000]).unwrap();
     engine.flush().unwrap();
 
-    assert_eq!(engine.get(b"k").unwrap().unwrap(), vec![0xCDu8; 8300]);
+    let grown = vec![0xCDu8; MAX_TUPLE_SIZE - 1];
+    engine.put(b"k", &grown).unwrap();
+    engine.flush().unwrap();
+
+    assert_eq!(engine.get(b"k").unwrap().unwrap(), grown);
+    assert_eq!(engine.get(b"j").unwrap().unwrap(), vec![0x01u8; 6000]);
+    assert_eq!(engine.get(b"l").unwrap().unwrap(), vec![0x02u8; 6000]);
+}
+
+#[test]
+fn a_large_entry_between_two_large_entries_does_not_make_the_store_unopenable() {
+    let directory = TempDir::new().unwrap();
+    let largest = vec![0xBBu8; MAX_TUPLE_SIZE - 1];
+
+    // Two entries that leave less than half of a page free, and a third entry
+    // of the largest size between them. A store that accepted the write and
+    // could not split the page would fail every flush and every recovery.
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        engine.put(b"a", &vec![0xAAu8; 6000]).unwrap();
+        engine.put(b"c", &vec![0xCCu8; 6000]).unwrap();
+        engine.flush().unwrap();
+        engine.put(b"b", &largest).unwrap();
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(engine.get(b"a").unwrap().unwrap(), vec![0xAAu8; 6000]);
+    assert_eq!(engine.get(b"b").unwrap().unwrap(), largest);
+    assert_eq!(engine.get(b"c").unwrap().unwrap(), vec![0xCCu8; 6000]);
+}
+
+#[test]
+fn every_layout_of_large_entries_can_be_flushed_and_reopened() {
+    let directory = TempDir::new().unwrap();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut expected = std::collections::BTreeMap::new();
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for round in 0..600u32 {
+            let key = ((next() % 64) as u16).to_be_bytes();
+            let len = (next() as usize) % MAX_TUPLE_SIZE.saturating_sub(key.len());
+            let value = vec![(round % 251) as u8; len];
+            engine.put(&key, &value).unwrap();
+            expected.insert(key.to_vec(), value);
+            if round % 50 == 49 {
+                engine.flush().unwrap();
+            }
+        }
+        engine.close().unwrap();
+    }
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    for (key, value) in &expected {
+        assert_eq!(&engine.get(key).unwrap().unwrap(), value);
+    }
 }
 
 #[test]

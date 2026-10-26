@@ -69,7 +69,10 @@ answers as soon as it reaches the leaf that owns the key; a reader that does
 not find the key descends a second time while the structure guard is held in
 shared mode, so that no split can move the key while the answer is decided. A
 split allocates every page that it needs before it moves the first entry, so a
-split that cannot get a page leaves the tree exactly as it was.
+split that cannot get a page leaves the tree exactly as it was. A key and its
+value may take at most half of a page (8,152 bytes together), so that every
+page that overflows can be split in two: a store that accepted an entry it
+could not split would fail every flush and every recovery that followed.
 
 **The buffer pool.** Pages are cached in frames that are managed by a CLOCK
 sweep. A frame is only reused after its page has been written back, and the

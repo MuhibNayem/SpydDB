@@ -62,9 +62,9 @@ use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer};
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
-use crate::page::{MAX_TUPLE_PAYLOAD, PAGE_SIZE, Page, PageType};
-use crate::row_store::BTree;
+use crate::page::{PAGE_SIZE, Page, PageType};
 use crate::row_store::btree::validate_entry;
+use crate::row_store::{BTree, MAX_ENTRY_PAYLOAD};
 use crate::security;
 use crate::wal::{LogRepair, Record, WalReader, WalWriter};
 
@@ -77,12 +77,11 @@ const WAL_DIRECTORY_NAME: &str = "wal";
 /// Interval at which the background flusher re-checks the memtable budget.
 const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Largest key-plus-value payload that fits into a single page tuple.
+/// Largest key-plus-value payload that the store accepts.
 ///
-/// A tuple is framed as a four byte header followed by the key and the value,
-/// and it must fit between the page header and the slot array of a page that
-/// already holds one slot.
-pub const MAX_TUPLE_SIZE: usize = MAX_TUPLE_PAYLOAD;
+/// An entry may take at most half of a page, so that every page that
+/// overflows can be split in two. See [`MAX_ENTRY_PAYLOAD`].
+pub const MAX_TUPLE_SIZE: usize = MAX_ENTRY_PAYLOAD;
 
 /// Outcome of the recovery pass that runs when a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,8 +601,15 @@ impl StorageEngine {
     }
 
     /// Move every buffered write into the row store and make it durable.
+    ///
+    /// A flush that fails takes the engine out of service, exactly like a
+    /// failure of the background flusher. The log and the row store can no
+    /// longer be shown to agree, and accepting further writes would
+    /// acknowledge work that no flush may ever be able to apply.
     pub fn flush(&self) -> SonicResult<()> {
-        self.inner.flush_once()
+        self.inner.flush_once().inspect_err(|error| {
+            self.inner.record_failure(error);
+        })
     }
 
     /// Wait until every write accepted so far is durable in the log.

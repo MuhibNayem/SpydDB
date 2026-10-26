@@ -20,7 +20,7 @@ use parking_lot::RwLock;
 use sonic_core::{LogSequenceNumber, PageId, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
-use crate::page::{MAX_TUPLE_PAYLOAD, PAGE_CAPACITY, Page, PageType, SLOT_SIZE, SlotPosition};
+use crate::page::{PAGE_CAPACITY, Page, PageType, SLOT_SIZE, SlotPosition, TUPLE_HEADER_SIZE};
 
 /// Width of the child page identifier stored in an interior node entry.
 const CHILD_ID_WIDTH: usize = 8;
@@ -33,6 +33,22 @@ const CHILD_ID_WIDTH: usize = 8;
 /// an interior page, and a key that is larger than this could never be routed
 /// to once the tree grew around it.
 pub const MAX_KEY_SIZE: usize = (PAGE_CAPACITY - 2 * SLOT_SIZE - 2 * (4 + CHILD_ID_WIDTH)) / 2;
+
+/// Largest key-plus-value payload that a leaf entry can carry.
+///
+/// A page that overflows is split in two, and the split has to succeed for
+/// every write that the store accepts: a write that the log holds and the tree
+/// cannot apply would fail every flush and every recovery after it, and the
+/// store could never be opened again.
+///
+/// The split always succeeds when no entry costs more than half of a page.
+/// The entries of an overflowing page cost at most a page plus the entry that
+/// is written. Take the longest run of leading entries that fits into a page;
+/// the entry that follows it did not fit, so the entries behind the run cost
+/// less than the written entry plus that next entry, which is at most two
+/// halves of a page. Both sides of the cut therefore fit. This is the rule that
+/// keeps at least two entries in every page, which InnoDB applies as well.
+pub const MAX_ENTRY_PAYLOAD: usize = PAGE_CAPACITY / 2 - TUPLE_HEADER_SIZE - SLOT_SIZE;
 
 /// The route taken to reach a leaf, captured before any lock is held.
 struct Descent {
@@ -644,9 +660,10 @@ fn read_child_id(page: &Page, slot: u16) -> SonicResult<PageId> {
 
 /// Reject an entry that the tree cannot store.
 ///
-/// A tuple that is larger than a page could never be written, and a key that
-/// is larger than an interior page could never be routed to once the tree
-/// grew around it. Both are refused before the entry reaches the tree, because
+/// An entry that costs more than half of a page could leave a page that no
+/// split can divide (see [`MAX_ENTRY_PAYLOAD`]), and a key that is larger than
+/// half of an interior page could never be routed to once the tree grew
+/// around it. Both are refused before the entry reaches the tree, because
 /// a write that the tree accepts and cannot carry would leave the tree in a
 /// state that it cannot recover from.
 ///
@@ -663,9 +680,9 @@ pub(crate) fn validate_entry(key: &[u8], value: &[u8]) -> SonicResult<()> {
     }
 
     let payload_len = key.len() + value.len();
-    if payload_len > MAX_TUPLE_PAYLOAD {
+    if payload_len > MAX_ENTRY_PAYLOAD {
         return Err(SonicError::InvalidArgument(format!(
-            "key and value total {payload_len} bytes, which exceeds the {MAX_TUPLE_PAYLOAD} byte limit"
+            "key and value total {payload_len} bytes, which exceeds the {MAX_ENTRY_PAYLOAD} byte limit"
         )));
     }
 
@@ -771,11 +788,11 @@ fn choose_split_point(
         }
     }
 
-    // A split that cannot leave a page on each side would leave the tree in a
-    // state that it cannot recover from, so the write is refused before the
-    // page is touched.
+    // The limits of an entry guarantee that a split exists, so a page that
+    // cannot be split is a defect of the tree and not of the write. It is still
+    // refused before the page is touched, so the tree stays as it was.
     if combined[best] > PAGE_CAPACITY || total_cost - combined[best] > PAGE_CAPACITY {
-        return Err(SonicError::InvalidArgument(
+        return Err(SonicError::Internal(
             "the entries of the page cannot be split into two pages".to_owned(),
         ));
     }
