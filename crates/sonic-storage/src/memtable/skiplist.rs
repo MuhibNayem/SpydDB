@@ -141,6 +141,11 @@ impl MemTable {
         self.size_bytes.load(Ordering::Relaxed)
     }
 
+    /// Number of bytes that the arena of the memtable holds.
+    pub fn arena_bytes(&self) -> usize {
+        self.arena.allocated_bytes()
+    }
+
     /// Highest log sequence number written into the memtable.
     pub fn max_lsn(&self) -> LogSequenceNumber {
         self.max_lsn.load(Ordering::Relaxed)

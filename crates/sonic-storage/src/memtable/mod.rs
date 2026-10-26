@@ -14,9 +14,15 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use sonic_core::{LogSequenceNumber, SonicResult};
 
-use crate::buffer_pool::arena::Arena;
+use crate::buffer_pool::arena::{Arena, DEFAULT_CHUNK_SIZE};
 
 pub use skiplist::{MemTable, MemValue, payload_of};
+
+/// Smallest arena chunk that a memtable reserves.
+///
+/// A chunk is reserved as a whole, so a chunk that is much larger than the
+/// budget of the memtable would hold more memory than the memtable needs.
+const MIN_ARENA_CHUNK_SIZE: usize = 64 * 1024;
 
 struct MemTableState {
     mutable: Arc<MemTable>,
@@ -26,23 +32,30 @@ struct MemTableState {
 /// The set of memtables that buffer writes before they reach the row store.
 pub struct MemTables {
     state: RwLock<MemTableState>,
-    arena: Arc<Arena>,
+    chunk_size: usize,
     max_size_bytes: usize,
 }
 
 impl MemTables {
     /// Create a memtable set that freezes the mutable memtable once it grows
     /// past `max_size_bytes`.
+    ///
+    /// Every memtable owns the arena that backs its values. The arena never
+    /// releases a range, so a shared arena would hold the memory of every
+    /// value that the store ever wrote. An arena that belongs to a single
+    /// memtable is released together with that memtable, and the memory that
+    /// the store holds therefore follows the memtables that wait to be
+    /// flushed.
     pub fn new(max_size_bytes: usize) -> Self {
-        let arena = Arc::new(Arena::default());
-        let mutable = Arc::new(MemTable::new(Arc::clone(&arena)));
+        let chunk_size = max_size_bytes.clamp(MIN_ARENA_CHUNK_SIZE, DEFAULT_CHUNK_SIZE);
+        let mutable = Arc::new(MemTable::new(Arc::new(Arena::new(chunk_size))));
 
         Self {
             state: RwLock::new(MemTableState {
                 mutable,
                 immutable: Vec::new(),
             }),
-            arena,
+            chunk_size,
             max_size_bytes,
         }
     }
@@ -91,14 +104,28 @@ impl MemTables {
         let mut state = self.state.write();
         let frozen = std::mem::replace(
             &mut state.mutable,
-            Arc::new(MemTable::new(Arc::clone(&self.arena))),
+            Arc::new(MemTable::new(Arc::new(Arena::new(self.chunk_size)))),
         );
         state.immutable.push(Arc::clone(&frozen));
         frozen
     }
 
-    /// Remove the oldest immutable memtable so that it can be flushed.
-    pub fn take_oldest(&self) -> Option<Arc<MemTable>> {
+    /// The oldest immutable memtable, which is the one that a flush drains.
+    ///
+    /// The memtable stays visible to readers until it is released. A flush
+    /// therefore never removes a memtable from the view of a reader before the
+    /// row store holds the entries that it carries, and a key is never missing
+    /// from the memtable and from the row store at the same time.
+    pub fn oldest(&self) -> Option<Arc<MemTable>> {
+        self.state.read().immutable.first().cloned()
+    }
+
+    /// Release the oldest immutable memtable.
+    ///
+    /// A memtable may only be released after the row store holds its entries
+    /// durably. A flush that failed keeps the memtable, so that the entries
+    /// that it still holds are applied by a later flush instead of being lost.
+    pub fn release_oldest(&self) -> Option<Arc<MemTable>> {
         let mut state = self.state.write();
         if state.immutable.is_empty() {
             return None;
@@ -142,9 +169,18 @@ impl MemTables {
         total
     }
 
-    /// Arena that backs the values written into every memtable.
-    pub fn arena(&self) -> &Arc<Arena> {
-        &self.arena
+    /// Number of bytes that the arenas of the memtables hold.
+    ///
+    /// The figure covers the arenas of the memtables that wait to be flushed
+    /// and the arena of the mutable memtable. The arena of a memtable that was
+    /// flushed is released together with that memtable.
+    pub fn arena_bytes(&self) -> usize {
+        let state = self.state.read();
+        let mut total = state.mutable.arena_bytes();
+        for memtable in &state.immutable {
+            total += memtable.arena_bytes();
+        }
+        total
     }
 }
 
@@ -198,20 +234,49 @@ mod tests {
     }
 
     #[test]
-    fn test_take_oldest_removes_in_order() {
+    fn test_a_memtable_is_released_only_after_it_was_drained() {
         let tables = MemTables::new(1024 * 1024);
         tables.put(b"a", b"1", 1).unwrap();
         tables.freeze();
         tables.put(b"b", b"2", 2).unwrap();
         tables.freeze();
 
-        let oldest = tables.take_oldest().unwrap();
+        let oldest = tables.oldest().unwrap();
         assert_eq!(payload_of(&oldest.get(b"a").unwrap()).unwrap(), b"1");
 
-        let next = tables.take_oldest().unwrap();
+        // The oldest memtable is still visible while it is being drained, so
+        // that a reader never sees a key disappear from the memtable before
+        // the row store holds it.
+        assert_eq!(tables.immutable_count(), 2);
+        assert_eq!(payload_of(&tables.get(b"a").unwrap()).unwrap(), b"1");
+
+        tables.release_oldest();
+        assert_eq!(tables.immutable_count(), 1);
+        assert!(tables.get(b"a").is_none());
+
+        let next = tables.oldest().unwrap();
         assert_eq!(payload_of(&next.get(b"b").unwrap()).unwrap(), b"2");
 
-        assert!(tables.take_oldest().is_none());
+        tables.release_oldest();
+        assert!(tables.oldest().is_none());
+    }
+
+    #[test]
+    fn test_the_memory_of_a_flushed_memtable_is_released() {
+        let budget = 64 * 1024;
+        let tables = MemTables::new(budget);
+
+        for round in 1..=256u64 {
+            tables.put(b"key", &vec![0xABu8; 1024], round).unwrap();
+            tables.freeze();
+            tables.release_oldest();
+        }
+
+        assert!(
+            tables.arena_bytes() <= 2 * budget,
+            "the store holds {} bytes of arena for a {budget} byte memtable budget",
+            tables.arena_bytes()
+        );
     }
 
     #[test]

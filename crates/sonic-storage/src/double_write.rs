@@ -80,10 +80,14 @@ impl DoubleWriteBuffer {
     /// page is sealed, so that a staged page carries a checksum that describes
     /// its contents. A page that the staging write itself tore is detected by
     /// that checksum instead of being restored into the store.
+    ///
+    /// The pages are appended. The staging area is emptied when the store
+    /// holds the same pages durably, and a batch that is staged in the
+    /// meantime must not be able to drop the pages of the batch that came
+    /// before it.
     pub fn stage(&self, pages: &[Page]) -> SonicResult<()> {
         let mut file = self.file.lock();
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
+        file.seek(SeekFrom::End(0))?;
 
         for page in pages {
             let mut sealed = page.clone();

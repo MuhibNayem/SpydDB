@@ -965,3 +965,60 @@ fn a_stale_staged_page_does_not_replace_a_newer_page_in_the_store() {
         "a stale staged copy replaced the newer page in the store"
     );
 }
+
+// ------------------------------------------------------- oversized entries
+
+#[test]
+fn two_values_that_do_not_share_a_page_are_stored_in_two_leaves() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    let value = vec![0xABu8; 8200];
+    engine.put(b"a", &value).unwrap();
+    engine.put(b"b", &value).unwrap();
+    engine.flush().unwrap();
+
+    assert_eq!(engine.get(b"a").unwrap().unwrap(), value);
+    assert_eq!(engine.get(b"b").unwrap().unwrap(), value);
+}
+
+#[test]
+fn a_store_whose_leaves_had_to_split_can_be_opened_again() {
+    let directory = TempDir::new().unwrap();
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        let value = vec![0xABu8; 8200];
+        engine.put(b"a", &value).unwrap();
+        engine.put(b"b", &value).unwrap();
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(engine.get(b"a").unwrap().unwrap().len(), 8200);
+    assert_eq!(engine.get(b"b").unwrap().unwrap().len(), 8200);
+}
+
+#[test]
+fn a_value_that_grows_replaces_the_value_that_is_there() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"k", &vec![0xABu8; 8000]).unwrap();
+    engine.put(b"k", &vec![0xCDu8; 8300]).unwrap();
+    engine.flush().unwrap();
+
+    assert_eq!(engine.get(b"k").unwrap().unwrap(), vec![0xCDu8; 8300]);
+}
+
+#[test]
+fn a_key_that_cannot_live_in_an_interior_node_is_rejected() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    let error = engine.put(&vec![0xABu8; 9000], b"value").unwrap_err();
+
+    assert!(matches!(error, sonic_core::SonicError::InvalidArgument(_)));
+    assert!(engine.get(&vec![0xABu8; 9000]).unwrap().is_none());
+}

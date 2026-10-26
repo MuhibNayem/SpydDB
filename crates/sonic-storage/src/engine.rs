@@ -62,10 +62,11 @@ use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer};
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
-use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SLOT_SIZE};
+use crate::page::{MAX_TUPLE_PAYLOAD, PAGE_SIZE, Page, PageType};
 use crate::row_store::BTree;
+use crate::row_store::btree::validate_entry;
 use crate::security;
-use crate::wal::{Record, WalReader, WalWriter};
+use crate::wal::{LogRepair, Record, WalReader, WalWriter};
 
 /// Name of the row store file inside the data directory.
 const DATA_FILE_NAME: &str = "data.db";
@@ -81,7 +82,7 @@ const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A tuple is framed as a four byte header followed by the key and the value,
 /// and it must fit between the page header and the slot array of a page that
 /// already holds one slot.
-pub const MAX_TUPLE_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE - 4;
+pub const MAX_TUPLE_SIZE: usize = MAX_TUPLE_PAYLOAD;
 
 /// Outcome of the recovery pass that runs when a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,14 @@ pub struct RecoveryReport {
     /// A truncated tail is the expected outcome of a crash during an append
     /// and is not an error.
     pub truncated_tail: bool,
+
+    /// What had to be repaired in the log when the store was opened.
+    ///
+    /// The repair is reported because it discarded bytes of the log. The
+    /// bytes that were discarded were the remains of a record that no reader
+    /// could reach, so nothing that the store could still recover was lost,
+    /// but the operator has to be able to see that the log was shortened.
+    pub log_repair: LogRepair,
 }
 
 /// Counters describing the state of the engine.
@@ -144,7 +153,7 @@ struct EngineInner {
     wal: Arc<WalWriter>,
     memtables: Arc<MemTables>,
     meta: Mutex<MetaPage>,
-    double_write: DoubleWriteBuffer,
+    double_write: Arc<DoubleWriteBuffer>,
 
     /// Serialises the position in the log with the publication of a write.
     ///
@@ -188,7 +197,7 @@ impl EngineInner {
             self.memtables.freeze();
         }
 
-        while let Some(memtable) = self.memtables.take_oldest() {
+        while let Some(memtable) = self.memtables.oldest() {
             let applied_lsn = memtable.max_lsn();
 
             // The row store is updated in the order of the log. The skip list
@@ -235,6 +244,13 @@ impl EngineInner {
                 checkpoint_lsn: applied_lsn,
             })?;
             self.wal.prune_flushed(applied_lsn)?;
+
+            // The memtable is released only after the whole flush succeeded.
+            // A flush that failed keeps the memtable, so that the entries that
+            // it still holds are applied by a later flush instead of being
+            // dropped. Releasing it earlier would also hide a key from the
+            // readers for as long as the row store does not hold it.
+            self.memtables.release_oldest();
         }
 
         Ok(())
@@ -333,7 +349,20 @@ impl StorageEngine {
         // restored from the staging area before the metadata is read. The
         // metadata may itself have been torn, and the tree cannot be opened at
         // all while a page of it is unreadable.
-        let double_write = DoubleWriteBuffer::open(&data_directory.join(DOUBLE_WRITE_FILE_NAME))?;
+        let double_write = Arc::new(DoubleWriteBuffer::open(
+            &data_directory.join(DOUBLE_WRITE_FILE_NAME),
+        )?);
+
+        // The pool writes a page back on its own when it evicts a frame. That
+        // page is staged as well, because a page that a power loss tears
+        // while it is written cannot be interpreted and the tree cannot
+        // descend past it.
+        let staging_buffer = Arc::clone(&double_write);
+        pool.set_staging_hook(Arc::new(move |pages: &[Page]| {
+            staging_buffer.stage(pages)?;
+            staging_buffer.sync()
+        }))?;
+
         let repaired = double_write.repair(&region)?;
         if repaired > 0 {
             region.sync()?;
@@ -386,7 +415,13 @@ impl StorageEngine {
             double_write.clear()?;
         }
 
-        let wal = Arc::new(WalWriter::open(&wal_directory, &config.wal)?);
+        let wal = Arc::new(WalWriter::open_with_minimum_lsn(
+            &wal_directory,
+            &config.wal,
+            meta.last_lsn,
+        )?);
+        let log_repair = wal.repair();
+
         if summary.records_replayed > 0 {
             wal.prune_flushed(meta.last_lsn)?;
         }
@@ -435,6 +470,7 @@ impl StorageEngine {
                 mutations_replayed,
                 last_replayed_lsn: summary.last_lsn,
                 truncated_tail: summary.truncated_tail,
+                log_repair,
             },
             closed: false,
         })
@@ -571,8 +607,16 @@ impl StorageEngine {
     }
 
     /// Wait until every write accepted so far is durable in the log.
+    ///
+    /// The pages that the store holds are written back under the same lock
+    /// that a flush uses. Two write backs of the same page must not run at the
+    /// same time: the one that finishes last would then put the older copy of
+    /// the page into the store, and the store would hold a page that is older
+    /// than the log that describes it.
     pub fn sync(&self) -> SonicResult<()> {
         self.inner.wal.sync()?;
+
+        let _flush_guard = self.inner.flush_lock.lock();
         self.inner.pool.flush_all_staged(|pages| {
             self.inner.double_write.stage(pages)?;
             self.inner.double_write.sync()
@@ -624,7 +668,7 @@ impl StorageEngine {
             resident_pages: pool_stats.resident_pages,
             flushed_pages: pool_stats.flushed_pages,
             allocated_pages: self.inner.pool.allocated_pages(),
-            memtable_bytes: self.inner.memtables.size_bytes(),
+            memtable_bytes: self.inner.memtables.arena_bytes(),
             immutable_memtables: self.inner.memtables.immutable_count(),
             last_lsn: self.inner.wal.last_lsn(),
             wal_segments: self.inner.wal.segment_count().unwrap_or(0),
@@ -718,18 +762,6 @@ fn load_or_create_meta(
 /// Write the metadata page to the store file.
 fn write_meta(region: &MmapRegion, meta: &MetaPage) -> SonicResult<()> {
     region.write_pages(&[meta.encode()])
-}
-
-/// Reject a key and value that cannot be stored in a page tuple.
-fn validate_entry(key: &[u8], value: &[u8]) -> SonicResult<()> {
-    let total = key.len() + value.len();
-    if total > MAX_TUPLE_SIZE {
-        return Err(SonicError::InvalidArgument(format!(
-            "key and value total {total} bytes, which exceeds the {MAX_TUPLE_SIZE} byte limit"
-        )));
-    }
-
-    Ok(())
 }
 
 /// The directory that holds the row store and the write-ahead log.

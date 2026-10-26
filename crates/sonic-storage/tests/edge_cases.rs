@@ -1032,15 +1032,18 @@ fn memtable_stores_a_zero_length_value() {
 }
 
 #[test]
-fn memtable_freeze_and_take_preserve_the_newest_version() {
+fn memtable_freeze_and_release_preserve_the_newest_version() {
     let tables = MemTables::new(1 << 20);
     tables.put(b"key", b"first", 1).unwrap();
     tables.freeze();
     tables.put(b"key", b"second", 2).unwrap();
 
-    let oldest = tables.take_oldest().unwrap();
+    let oldest = tables.oldest().unwrap();
     assert_eq!(payload_of(&oldest.get(b"key").unwrap()).unwrap(), b"first");
     assert_eq!(payload_of(&tables.get(b"key").unwrap()).unwrap(), b"second");
+
+    tables.release_oldest();
+    assert_eq!(tables.immutable_count(), 0);
 }
 
 // --------------------------------------------------------------------- b+ tree
