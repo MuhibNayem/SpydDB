@@ -86,8 +86,10 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 The write phase took 0.98s and the flush into the row store took 2.55s. The
 flush writes every page twice, once into the double write buffer and once into
-the store, which is the price of the torn page guarantee. The numbers move by
-a few microseconds between runs; the margin against the budget does not.
+the store, which is the price of the torn page guarantee. The read latency
+depends on what else the host is doing: the worst p99 has been observed
+between 12µs on an idle host and 38µs on a busy one, and the margin against
+the budget never fell below thirteen times.
 
 Run the acceptance harness with:
 
