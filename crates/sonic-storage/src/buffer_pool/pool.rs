@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -36,6 +36,140 @@ const FILE_GROWTH_CHUNK: usize = 64 * 1024 * 1024;
 
 /// Page identifier reserved for frames that are not currently in use.
 const NO_PAGE: PageId = u64::MAX;
+
+/// Bit of the pin count of a frame that an eviction claimed.
+const CLAIMED: usize = 1 << (usize::BITS - 1);
+
+/// Number of page identifiers that one chunk of the page table maps.
+const TABLE_CHUNK: usize = 1 << 16;
+
+/// Number of chunks of the page table, which bounds the page identifiers
+/// that the pool can hold to 2^32, a store of 64 TiB.
+const TABLE_CHUNKS: usize = 1 << 16;
+
+/// The page table: which frame holds a page.
+///
+/// Page identifiers are dense, so the table is an array indexed by them, in
+/// chunks that are allocated when the first page of their range is mapped.
+/// A lookup is two loads and takes no lock, so readers that hit the pool do
+/// not write to memory that they share. Entries change only under the lock of
+/// the pool.
+struct PageTable {
+    chunks: Box<[OnceLock<Box<[AtomicU32; TABLE_CHUNK]>>]>,
+    resident: AtomicUsize,
+}
+
+impl PageTable {
+    fn new() -> Self {
+        Self {
+            chunks: (0..TABLE_CHUNKS).map(|_| OnceLock::new()).collect(),
+            resident: AtomicUsize::new(0),
+        }
+    }
+
+    fn slot(&self, page_id: PageId) -> Option<&AtomicU32> {
+        if page_id >> 32 != 0 {
+            return None;
+        }
+        let chunk = self.chunks[(page_id >> 16) as usize].get()?;
+        Some(&chunk[(page_id as usize) & (TABLE_CHUNK - 1)])
+    }
+
+    /// The frame that holds `page_id`, when one does.
+    fn get(&self, page_id: PageId) -> Option<FrameId> {
+        match self.slot(page_id)?.load(Ordering::Acquire) {
+            0 => None,
+            entry => Some(entry as usize - 1),
+        }
+    }
+
+    /// Map `page_id` to `frame_id`. The caller holds the lock of the pool.
+    fn insert(&self, page_id: PageId, frame_id: FrameId) -> SonicResult<()> {
+        if page_id >> 32 != 0 {
+            return Err(SonicError::Storage(StorageError::PageIdExhausted {
+                page_id,
+            }));
+        }
+        let chunk = self.chunks[(page_id >> 16) as usize].get_or_init(|| {
+            let slots: Box<[AtomicU32]> = (0..TABLE_CHUNK).map(|_| AtomicU32::new(0)).collect();
+            slots.try_into().expect("a chunk has the size of a chunk")
+        });
+        let previous = chunk[(page_id as usize) & (TABLE_CHUNK - 1)]
+            .swap(frame_id as u32 + 1, Ordering::AcqRel);
+        if previous == 0 {
+            self.resident.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Unmap `page_id` when it maps to `frame_id`. The caller holds the lock
+    /// of the pool.
+    fn remove(&self, page_id: PageId, frame_id: FrameId) {
+        if let Some(slot) = self.slot(page_id)
+            && slot
+                .compare_exchange(frame_id as u32 + 1, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.resident.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn contains(&self, page_id: PageId) -> bool {
+        self.get(page_id).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.resident.load(Ordering::Relaxed)
+    }
+}
+
+/// A counter that many threads increment without sharing a cache line.
+///
+/// Every page lookup counts a hit or a miss. A single atomic would make every
+/// reader write to the same cache line, and the line would travel between the
+/// cores on every lookup. The counter is spread over stripes on cache lines of
+/// their own, and a thread keeps to one stripe.
+struct StripedCounter {
+    stripes: Box<[PaddedCounter]>,
+}
+
+#[repr(align(128))]
+struct PaddedCounter(AtomicU64);
+
+/// Number of stripes of a [`StripedCounter`].
+const COUNTER_STRIPES: usize = 32;
+
+impl StripedCounter {
+    fn new() -> Self {
+        Self {
+            stripes: (0..COUNTER_STRIPES)
+                .map(|_| PaddedCounter(AtomicU64::new(0)))
+                .collect(),
+        }
+    }
+
+    fn increment(&self) {
+        self.stripes[thread_stripe()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn sum(&self) -> u64 {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+/// The stripe that the calling thread uses, handed out round robin.
+fn thread_stripe() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % COUNTER_STRIPES;
+    }
+    STRIPE.with(|stripe| *stripe)
+}
 
 /// Clear the dirty flag of a frame that was written back.
 ///
@@ -113,8 +247,49 @@ impl Frame {
         self.page.try_write_for(timeout)
     }
 
+    /// Pin a frame that the caller owns already, or that nothing can claim.
     fn pin(&self) {
         self.pin_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Pin a frame that the caller found without the lock of the pool.
+    ///
+    /// The pin fails while an eviction claims the frame, and the caller then
+    /// takes the slow path, which waits for the eviction under the lock.
+    fn try_pin(&self) -> bool {
+        let mut current = self.pin_count.load(Ordering::Acquire);
+        loop {
+            if current & CLAIMED != 0 {
+                return false;
+            }
+            match self.pin_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Claim a frame that no thread pins, for an eviction.
+    ///
+    /// The claim succeeds only on a frame without pins, and it keeps every
+    /// later pin out until [`Frame::finish_claim`] hands the frame over.
+    fn try_claim(&self) -> bool {
+        self.pin_count
+            .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Hand a claimed frame to the evicting thread as a frame that it pins.
+    fn finish_claim(&self) {
+        let released =
+            self.pin_count
+                .compare_exchange(CLAIMED, 1, Ordering::AcqRel, Ordering::Relaxed);
+        debug_assert!(released.is_ok(), "a claimed frame was pinned");
     }
 
     fn unpin(&self) {
@@ -143,32 +318,35 @@ impl Frame {
 
 /// A pinned handle to a page frame.
 ///
-/// The frame stays resident in the pool for as long as the guard lives.
-pub struct PageGuard {
-    frame: Arc<Frame>,
+/// The frame stays resident in the pool for as long as the guard lives. The
+/// guard borrows the frame from the pool instead of sharing ownership of it:
+/// the frames live as long as the pool, and a reference count would make
+/// every reader of a hot page, such as the root, write to the same memory.
+pub struct PageGuard<'pool> {
+    frame: &'pool Frame,
 }
 
-impl PageGuard {
+impl<'pool> PageGuard<'pool> {
     /// Identifier of the page held by this guard.
     pub fn page_id(&self) -> PageId {
         self.frame.page_id()
     }
 
     /// The underlying frame.
-    pub fn frame(&self) -> &Arc<Frame> {
-        &self.frame
+    pub fn frame(&self) -> &'pool Frame {
+        self.frame
     }
 }
 
-impl Deref for PageGuard {
+impl Deref for PageGuard<'_> {
     type Target = Frame;
 
     fn deref(&self) -> &Frame {
-        &self.frame
+        self.frame
     }
 }
 
-impl Drop for PageGuard {
+impl Drop for PageGuard<'_> {
     fn drop(&mut self) {
         self.frame.unpin();
     }
@@ -189,11 +367,9 @@ pub struct BufferPoolStats {
 
 /// The mutable bookkeeping of the pool.
 ///
-/// The page table and the free list share one lock so that a frame can never
-/// be handed to two threads at the same time. A frame is claimed by pinning
-/// it while the lock is held, which keeps the clock sweep away from it.
+/// Every change of the page table and of the free list happens under this
+/// lock, so a frame can never be handed to two threads at the same time.
 struct PoolState {
-    table: HashMap<PageId, FrameId>,
     free_frames: Vec<FrameId>,
 }
 
@@ -208,13 +384,21 @@ const WRITEBACK_BATCH_SIZE: usize = 64;
 /// A clock-sweep cache of page frames.
 pub struct BufferPool {
     frames: Vec<Arc<Frame>>,
+    /// The lock under which the page table and the free list change.
+    ///
+    /// A reader that hits the pool takes no lock: it finds the frame in the
+    /// page table and pins it, and the pin fails while an eviction claims the
+    /// frame, which keeps the two apart.
     state: Mutex<PoolState>,
+
+    /// Which frame holds a page.
+    table: PageTable,
     clock_hand: AtomicUsize,
     next_page_id: AtomicU64,
     region: Arc<MmapRegion>,
     prefetcher: Prefetcher,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    hits: StripedCounter,
+    misses: StripedCounter,
     flushed_pages: AtomicU64,
 
     /// The staging area that takes the pages that the pool evicts.
@@ -247,6 +431,8 @@ pub struct BufferPool {
 impl BufferPool {
     /// Create a pool that caches up to `pool_size_pages` pages.
     pub fn new(region: Arc<MmapRegion>, pool_size_pages: usize) -> Self {
+        // The page table names a frame in 32 bits.
+        let pool_size_pages = pool_size_pages.min(u32::MAX as usize - 1);
         let frames = (0..pool_size_pages)
             .map(|_| Arc::new(Frame::empty()))
             .collect::<Vec<_>>();
@@ -254,16 +440,14 @@ impl BufferPool {
 
         Self {
             frames,
-            state: Mutex::new(PoolState {
-                table: HashMap::new(),
-                free_frames,
-            }),
+            state: Mutex::new(PoolState { free_frames }),
+            table: PageTable::new(),
             clock_hand: AtomicUsize::new(0),
             next_page_id: AtomicU64::new(1),
             region,
             prefetcher: Prefetcher::default(),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: StripedCounter::new(),
+            misses: StripedCounter::new(),
             flushed_pages: AtomicU64::new(0),
             staging: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
@@ -282,7 +466,7 @@ impl BufferPool {
     }
 
     /// Fetch a page, loading it from the store when it is not resident.
-    pub fn fetch(self: &Arc<Self>, page_id: PageId) -> SonicResult<PageGuard> {
+    pub fn fetch(self: &Arc<Self>, page_id: PageId) -> SonicResult<PageGuard<'_>> {
         self.fetch_page(page_id, true)
     }
 
@@ -293,7 +477,11 @@ impl BufferPool {
     /// number of pages that the pool can hold, because every level of the
     /// nesting holds a pin on its own page. The nesting would overflow the
     /// stack of the thread that performs the scan and abort the process.
-    fn fetch_page(self: &Arc<Self>, page_id: PageId, read_ahead: bool) -> SonicResult<PageGuard> {
+    fn fetch_page(
+        self: &Arc<Self>,
+        page_id: PageId,
+        read_ahead: bool,
+    ) -> SonicResult<PageGuard<'_>> {
         loop {
             if let Some(guard) = self.fetch_resident(page_id) {
                 return Ok(guard);
@@ -309,15 +497,20 @@ impl BufferPool {
     /// A frame whose page is still being read in is waited for. When the load
     /// failed the frame no longer names the page, and the caller loads it
     /// again, which reports the failure to it as well.
-    fn fetch_resident(&self, page_id: PageId) -> Option<PageGuard> {
-        let frame = {
-            let state = self.state.lock();
-            let &frame_id = state.table.get(&page_id)?;
-            let frame = &self.frames[frame_id];
-            frame.pin();
-            frame.touch();
-            Arc::clone(frame)
-        };
+    fn fetch_resident(&self, page_id: PageId) -> Option<PageGuard<'_>> {
+        let frame_id = self.table.get(page_id)?;
+        let frame = &self.frames[frame_id];
+        if !frame.try_pin() {
+            return None;
+        }
+        // The table was read without the lock, so the frame may have been
+        // given to another page since. The pin keeps it from changing hands
+        // from here on.
+        if frame.page_id() != page_id {
+            frame.unpin();
+            return None;
+        }
+        frame.touch();
 
         if frame.loading.load(Ordering::Acquire) {
             // The loader holds the latch exclusively until the page is in
@@ -329,7 +522,7 @@ impl BufferPool {
             }
         }
 
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.hits.increment();
         Some(PageGuard { frame })
     }
 
@@ -351,13 +544,13 @@ impl BufferPool {
         self: &Arc<Self>,
         page_id: PageId,
         read_ahead: bool,
-    ) -> SonicResult<Option<PageGuard>> {
+    ) -> SonicResult<Option<PageGuard<'_>>> {
         let frame_id = self.acquire_frame()?;
-        let frame = Arc::clone(&self.frames[frame_id]);
+        let frame: &Frame = &self.frames[frame_id];
 
         let mut latch = {
-            let mut state = self.state.lock();
-            if state.table.contains_key(&page_id) {
+            let state = self.state.lock();
+            if self.table.contains(page_id) {
                 drop(state);
                 self.release_frame(frame_id);
                 return Ok(None);
@@ -370,7 +563,14 @@ impl BufferPool {
             frame.loading.store(true, Ordering::Release);
             frame.is_dirty.store(false, Ordering::Release);
             frame.page_id.store(page_id, Ordering::Release);
-            state.table.insert(page_id, frame_id);
+            if let Err(error) = self.table.insert(page_id, frame_id) {
+                frame.page_id.store(NO_PAGE, Ordering::Release);
+                frame.loading.store(false, Ordering::Release);
+                drop(latch);
+                drop(state);
+                self.release_frame(frame_id);
+                return Err(error);
+            }
             latch
         };
 
@@ -378,11 +578,11 @@ impl BufferPool {
             Some(page) => {
                 // The page was found in memory, so it is a hit even though it
                 // was not held by a frame of the pool.
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.hits.increment();
                 Ok(page)
             }
             None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.misses.increment();
                 self.read_written_page(page_id)
             }
         };
@@ -395,10 +595,8 @@ impl BufferPool {
             }
             Err(error) => {
                 {
-                    let mut state = self.state.lock();
-                    if state.table.get(&page_id) == Some(&frame_id) {
-                        state.table.remove(&page_id);
-                    }
+                    let _state = self.state.lock();
+                    self.table.remove(page_id, frame_id);
                     frame.page_id.store(NO_PAGE, Ordering::Release);
                     frame.loading.store(false, Ordering::Release);
                 }
@@ -448,7 +646,7 @@ impl BufferPool {
     }
 
     /// Allocate a new page and return a handle to it.
-    pub fn allocate_page(self: &Arc<Self>, page_type: PageType) -> SonicResult<PageGuard> {
+    pub fn allocate_page(self: &Arc<Self>, page_type: PageType) -> SonicResult<PageGuard<'_>> {
         let page_id = self.next_page_id()?;
         let required = (page_id as usize)
             .checked_add(1)
@@ -468,13 +666,18 @@ impl BufferPool {
         *frame.write() = Page::new(page_id, page_type);
         frame.page_id.store(page_id, Ordering::Release);
         frame.mark_dirty();
-        self.state.lock().table.insert(page_id, frame_id);
+        {
+            let _state = self.state.lock();
+            if let Err(error) = self.table.insert(page_id, frame_id) {
+                drop(_state);
+                self.release_frame(frame_id);
+                return Err(error);
+            }
+        }
 
         frame.touch();
 
-        Ok(PageGuard {
-            frame: Arc::clone(frame),
-        })
+        Ok(PageGuard { frame })
     }
 
     /// Write every modified page to the store, without metadata.
@@ -598,8 +801,9 @@ impl BufferPool {
     /// cannot be marked, and the caller has to learn about that instead of
     /// losing the modification silently.
     pub fn mark_dirty(&self, page_id: PageId) -> SonicResult<()> {
-        let state = self.state.lock();
-        let Some(&frame_id) = state.table.get(&page_id) else {
+        // The caller pins the page, so its frame cannot change hands, and the
+        // table can be read without the lock.
+        let Some(frame_id) = self.table.get(page_id) else {
             return Err(SonicError::Storage(StorageError::PageNotFound(page_id)));
         };
 
@@ -661,9 +865,9 @@ impl BufferPool {
     /// Snapshot of the pool counters.
     pub fn stats(&self) -> BufferPoolStats {
         BufferPoolStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            resident_pages: self.state.lock().table.len() as u64,
+            hits: self.hits.sum(),
+            misses: self.misses.sum(),
+            resident_pages: self.table.len() as u64,
             flushed_pages: self.flushed_pages.load(Ordering::Relaxed),
         }
     }
@@ -688,7 +892,7 @@ impl BufferPool {
             }
             let ready = {
                 let state = self.state.lock();
-                !state.free_frames.is_empty() && !state.table.contains_key(&target)
+                !state.free_frames.is_empty() && !self.table.contains(target)
             };
             if !ready {
                 continue;
@@ -756,12 +960,15 @@ impl BufferPool {
             let queued = {
                 let mut state = self.state.lock();
 
-                if frame.pin_count() > 0 {
+                if frame.usage_count.load(Ordering::Relaxed) > 0 {
+                    frame.usage_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
 
-                if frame.usage_count.load(Ordering::Relaxed) > 0 {
-                    frame.usage_count.fetch_sub(1, Ordering::Relaxed);
+                // The claim succeeds only on a frame that no thread pins, and
+                // it keeps out every reader that found the frame in the table
+                // without the lock and tries to pin it now.
+                if !frame.try_claim() {
                     continue;
                 }
 
@@ -783,7 +990,7 @@ impl BufferPool {
                 }
 
                 if victim != NO_PAGE {
-                    state.table.remove(&victim);
+                    self.table.remove(victim, index);
                 } else if let Some(position) =
                     state.free_frames.iter().position(|&free| free == index)
                 {
@@ -796,7 +1003,10 @@ impl BufferPool {
 
                 frame.page_id.store(NO_PAGE, Ordering::Release);
                 frame.is_dirty.store(false, Ordering::Release);
-                frame.pin();
+                // The frame no longer names a page and the table no longer
+                // leads to it, so a reader that pins it from here on sees that
+                // it holds another page and lets go.
+                frame.finish_claim();
 
                 dirty
             };
@@ -935,7 +1145,7 @@ mod tests {
 
         let guard = pool.allocate_page(PageType::Leaf).unwrap();
         let first_page_id = guard.page_id();
-        let frame = Arc::clone(guard.frame());
+        let frame = guard.frame();
         drop(guard);
 
         // The frame is handed to a different page while a write-back of the
@@ -950,7 +1160,7 @@ mod tests {
         }
         frame.mark_dirty();
 
-        clear_dirty_if_unchanged(&frame, first_page_id, 0);
+        clear_dirty_if_unchanged(frame, first_page_id, 0);
 
         assert!(
             frame.is_dirty(),

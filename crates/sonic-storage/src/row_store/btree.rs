@@ -602,7 +602,7 @@ impl BTree {
     ///
     /// The reused page continues the version of the released one, because the
     /// staging area and every write back keep the newest version of a page.
-    fn allocate(&self, page_type: PageType) -> SonicResult<PageGuard> {
+    fn allocate(&self, page_type: PageType) -> SonicResult<PageGuard<'_>> {
         let mut free_list = self.free_list.lock();
         if free_list.head == NO_FREE_PAGE {
             return self.pool.allocate_page(page_type);
@@ -677,7 +677,7 @@ impl BTree {
     ///
     /// The caller holds the structure guard, so that no page that the cursor
     /// walks is merged away or reused under it.
-    fn seek(&self, key: &[u8]) -> SonicResult<crate::row_store::cursor::Cursor> {
+    fn seek(&self, key: &[u8]) -> SonicResult<crate::row_store::cursor::Cursor<'_>> {
         let mut node_id = self.root_page_id();
 
         loop {
@@ -691,9 +691,7 @@ impl BTree {
             match page_type {
                 PageType::Leaf => {
                     return Ok(crate::row_store::cursor::Cursor::new(
-                        Arc::clone(&self.pool),
-                        guard,
-                        key,
+                        &self.pool, guard, key,
                     ));
                 }
                 PageType::Internal => {

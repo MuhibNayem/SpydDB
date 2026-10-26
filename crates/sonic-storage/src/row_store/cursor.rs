@@ -31,22 +31,22 @@ enum LowerBound {
 }
 
 /// A cursor that walks the leaf chain in key order.
-pub struct Cursor {
-    pool: Arc<BufferPool>,
-    leaf: Option<PageGuard>,
+pub struct Cursor<'pool> {
+    pool: &'pool Arc<BufferPool>,
+    leaf: Option<PageGuard<'pool>>,
     lower: LowerBound,
     copied: bool,
     entries: VecDeque<(Vec<u8>, Vec<u8>)>,
 }
 
-impl Cursor {
+impl<'pool> Cursor<'pool> {
     /// Create a cursor over the entries whose keys are not below `start`,
     /// beginning with `leaf`.
     ///
     /// The leaf may lie to the left of the entries, when a split moved them
     /// into a sibling after the leaf was found; the cursor follows the leaf
     /// chain to them.
-    pub fn new(pool: Arc<BufferPool>, leaf: PageGuard, start: &[u8]) -> Self {
+    pub fn new(pool: &'pool Arc<BufferPool>, leaf: PageGuard<'pool>, start: &[u8]) -> Self {
         Self {
             pool,
             leaf: Some(leaf),
@@ -87,7 +87,7 @@ impl Cursor {
 
 /// Copy the entries of the leaf that lie above the lower bound.
 fn copy_leaf(
-    guard: &PageGuard,
+    guard: &PageGuard<'_>,
     lower: &mut LowerBound,
     entries: &mut VecDeque<(Vec<u8>, Vec<u8>)>,
 ) -> SonicResult<()> {
@@ -117,7 +117,7 @@ fn copy_leaf(
     Ok(())
 }
 
-impl Iterator for Cursor {
+impl Iterator for Cursor<'_> {
     type Item = SonicResult<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
