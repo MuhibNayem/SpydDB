@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod catalog;
 pub mod diagnostic;
+pub mod expr;
 pub mod keys;
 pub mod lexer;
 pub mod parser;

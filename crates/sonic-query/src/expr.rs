@@ -1,0 +1,1702 @@
+//! Expressions after analysis, and their evaluation.
+//!
+//! The analyzer resolves every name to a position in the row, every operator
+//! to the kind of arithmetic it performs, and every function to its
+//! implementation, so evaluation never guesses: it reads values and applies
+//! what the analyzer decided. Null propagates as SonicQL defines it: an
+//! operator or a function of a null is null, `and` is false as soon as one
+//! side is false, `or` is true as soon as one side is true, and a filter keeps
+//! a row only when its condition is true.
+//!
+//! Nothing that a query computes panics: arithmetic is checked, a division by
+//! zero is an error, and `like` matches in time proportional to the text and
+//! the pattern, however the pattern is written.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use sonic_core::error::QueryError;
+use sonic_core::types::datum::{DataType, Value};
+use sonic_core::{SonicError, SonicResult};
+
+use crate::keys::rescale;
+use crate::types::{Number, coerce, compare, display, equals, format_decimal, to_json};
+
+/// What an expression needs besides the row: the values bound to the
+/// parameters, and the time at which the statement started, which every
+/// `now()` of the statement returns.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    pub parameters: &'a [Value],
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl CompareOp {
+    fn holds(self, order: Ordering) -> bool {
+        match self {
+            CompareOp::Equal => order == Ordering::Equal,
+            CompareOp::NotEqual => order != Ordering::Equal,
+            CompareOp::Less => order == Ordering::Less,
+            CompareOp::LessEqual => order != Ordering::Greater,
+            CompareOp::Greater => order == Ordering::Greater,
+            CompareOp::GreaterEqual => order != Ordering::Less,
+        }
+    }
+
+    /// The operator that holds when the operands are swapped.
+    pub fn flipped(self) -> CompareOp {
+        match self {
+            CompareOp::Less => CompareOp::Greater,
+            CompareOp::LessEqual => CompareOp::GreaterEqual,
+            CompareOp::Greater => CompareOp::Less,
+            CompareOp::GreaterEqual => CompareOp::LessEqual,
+            other => other,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CompareOp::Equal => "==",
+            CompareOp::NotEqual => "!=",
+            CompareOp::Less => "<",
+            CompareOp::LessEqual => "<=",
+            CompareOp::Greater => ">",
+            CompareOp::GreaterEqual => ">=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithmeticOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+impl ArithmeticOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ArithmeticOp::Add => "+",
+            ArithmeticOp::Subtract => "-",
+            ArithmeticOp::Multiply => "*",
+            ArithmeticOp::Divide => "/",
+            ArithmeticOp::Remainder => "%",
+        }
+    }
+}
+
+/// The arithmetic that an operator performs, decided by the analyzer from
+/// the types of its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// Signed integers, with an `i64` result.
+    Signed,
+    /// Unsigned integers, with a `u64` result.
+    Unsigned,
+    /// Floats, with an `f64` result.
+    Float,
+    /// Decimals, with a result of the given scale.
+    Decimal { scale: u8 },
+}
+
+/// The largest scale that the result of a decimal division takes.
+pub const DIVISION_SCALE: u8 = 12;
+
+/// A function that the analyzer resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Function {
+    Now,
+    Lower,
+    Upper,
+    Length,
+    Trim,
+    TrimStart,
+    TrimEnd,
+    Substring,
+    Left,
+    Right,
+    Concat,
+    Replace,
+    StartsWith,
+    EndsWith,
+    Contains,
+    Domain,
+    Abs,
+    Round,
+    Floor,
+    Ceil,
+    Sqrt,
+    Power,
+    Greatest,
+    Least,
+    Coalesce,
+    NullIf,
+    /// The start of the unit of time that holds the instant.
+    Truncate(TimeUnit),
+    /// A field of an instant, such as its hour of the day.
+    Extract(TimeField),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    DayOfWeek,
+    DayOfYear,
+    Epoch,
+}
+
+/// An analyzed expression.
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Literal(Value),
+    /// The value at a position of the input row.
+    Column(usize),
+    /// The value bound to a parameter, by its position among the parameters.
+    Parameter(usize),
+    Not(Box<Expr>),
+    Negate(Box<Expr>, Arithmetic),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Compare {
+        op: CompareOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Arithmetic {
+        op: ArithmeticOp,
+        kind: Arithmetic,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// An instant moved by an interval of microseconds.
+    Shift {
+        instant: Box<Expr>,
+        interval: Box<Expr>,
+        subtract: bool,
+        /// Whether the instant is a date, which stays a date.
+        date: bool,
+    },
+    /// The interval between two instants, in microseconds.
+    Between2Instants {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    IsNull {
+        operand: Box<Expr>,
+        negated: bool,
+    },
+    InList {
+        operand: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    Between {
+        operand: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
+    Like {
+        operand: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+        /// The pattern, compiled once when it is a constant.
+        compiled: Option<Arc<LikePattern>>,
+    },
+    Call {
+        function: Function,
+        arguments: Vec<Expr>,
+    },
+    Cast {
+        operand: Box<Expr>,
+        target: DataType,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        branches: Vec<(Expr, Expr)>,
+        otherwise: Option<Box<Expr>>,
+    },
+    Array(Vec<Expr>),
+    Object(Vec<(String, Expr)>),
+    /// A member or an element of a document.
+    Member {
+        operand: Box<Expr>,
+        member: Member,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Member {
+    Key(String),
+    Index(Box<Expr>),
+}
+
+fn error(message: impl Into<String>) -> SonicError {
+    QueryError::TypeError(message.into()).into()
+}
+
+fn overflow(op: &str) -> SonicError {
+    error(format!("the result of `{op}` is out of range"))
+}
+
+impl Expr {
+    /// Whether the expression reads neither the row nor a parameter, so
+    /// that it can be computed once.
+    pub fn is_constant(&self) -> bool {
+        let mut constant = true;
+        self.visit(&mut |expr| {
+            if matches!(expr, Expr::Column(_) | Expr::Parameter(_)) {
+                constant = false;
+            }
+        });
+        constant
+    }
+
+    /// Whether the expression reads the row.
+    pub fn reads_row(&self) -> bool {
+        let mut reads = false;
+        self.visit(&mut |expr| {
+            if matches!(expr, Expr::Column(_)) {
+                reads = true;
+            }
+        });
+        reads
+    }
+
+    /// The positions of the row that the expression reads.
+    pub fn columns(&self, out: &mut Vec<usize>) {
+        self.visit(&mut |expr| {
+            if let Expr::Column(position) = expr
+                && !out.contains(position)
+            {
+                out.push(*position);
+            }
+        });
+    }
+
+    /// Call `visit` on this expression and every expression inside it.
+    pub fn visit(&self, visit: &mut impl FnMut(&Expr)) {
+        visit(self);
+        match self {
+            Expr::Literal(_) | Expr::Column(_) | Expr::Parameter(_) => {}
+            Expr::Not(operand) | Expr::Negate(operand, _) => operand.visit(visit),
+            Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
+                operands.iter().for_each(|operand| operand.visit(visit));
+            }
+            Expr::Call { arguments, .. } => {
+                arguments.iter().for_each(|argument| argument.visit(visit))
+            }
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::Between2Instants { left, right } => {
+                left.visit(visit);
+                right.visit(visit);
+            }
+            Expr::Shift {
+                instant, interval, ..
+            } => {
+                instant.visit(visit);
+                interval.visit(visit);
+            }
+            Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit(visit),
+            Expr::InList { operand, list, .. } => {
+                operand.visit(visit);
+                list.iter().for_each(|item| item.visit(visit));
+            }
+            Expr::Between {
+                operand, low, high, ..
+            } => {
+                operand.visit(visit);
+                low.visit(visit);
+                high.visit(visit);
+            }
+            Expr::Like {
+                operand, pattern, ..
+            } => {
+                operand.visit(visit);
+                pattern.visit(visit);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                if let Some(operand) = operand {
+                    operand.visit(visit);
+                }
+                for (condition, result) in branches {
+                    condition.visit(visit);
+                    result.visit(visit);
+                }
+                if let Some(otherwise) = otherwise {
+                    otherwise.visit(visit);
+                }
+            }
+            Expr::Object(entries) => entries.iter().for_each(|(_, value)| value.visit(visit)),
+            Expr::Member { operand, member } => {
+                operand.visit(visit);
+                if let Member::Index(index) = member {
+                    index.visit(visit);
+                }
+            }
+        }
+    }
+
+    /// Replace every column position with the one that `map` gives for it.
+    pub fn remap_columns(&mut self, map: &impl Fn(usize) -> usize) {
+        self.visit_mut(&mut |expr| {
+            if let Expr::Column(position) = expr {
+                *position = map(*position);
+            }
+        });
+    }
+
+    fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
+        visit(self);
+        match self {
+            Expr::Literal(_) | Expr::Column(_) | Expr::Parameter(_) => {}
+            Expr::Not(operand) | Expr::Negate(operand, _) => operand.visit_mut(visit),
+            Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
+                operands
+                    .iter_mut()
+                    .for_each(|operand| operand.visit_mut(visit));
+            }
+            Expr::Call { arguments, .. } => {
+                arguments
+                    .iter_mut()
+                    .for_each(|argument| argument.visit_mut(visit));
+            }
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::Between2Instants { left, right } => {
+                left.visit_mut(visit);
+                right.visit_mut(visit);
+            }
+            Expr::Shift {
+                instant, interval, ..
+            } => {
+                instant.visit_mut(visit);
+                interval.visit_mut(visit);
+            }
+            Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit_mut(visit),
+            Expr::InList { operand, list, .. } => {
+                operand.visit_mut(visit);
+                list.iter_mut().for_each(|item| item.visit_mut(visit));
+            }
+            Expr::Between {
+                operand, low, high, ..
+            } => {
+                operand.visit_mut(visit);
+                low.visit_mut(visit);
+                high.visit_mut(visit);
+            }
+            Expr::Like {
+                operand, pattern, ..
+            } => {
+                operand.visit_mut(visit);
+                pattern.visit_mut(visit);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                if let Some(operand) = operand {
+                    operand.visit_mut(visit);
+                }
+                for (condition, result) in branches {
+                    condition.visit_mut(visit);
+                    result.visit_mut(visit);
+                }
+                if let Some(otherwise) = otherwise {
+                    otherwise.visit_mut(visit);
+                }
+            }
+            Expr::Object(entries) => entries
+                .iter_mut()
+                .for_each(|(_, value)| value.visit_mut(visit)),
+            Expr::Member { operand, member } => {
+                operand.visit_mut(visit);
+                if let Member::Index(index) = member {
+                    index.visit_mut(visit);
+                }
+            }
+        }
+    }
+
+    /// Whether the condition holds for `row`: true, and not false or null.
+    pub fn holds(&self, row: &[Value], context: &Context<'_>) -> SonicResult<bool> {
+        Ok(matches!(self.eval(row, context)?, Value::Bool(true)))
+    }
+
+    /// The value of the expression for `row`.
+    pub fn eval(&self, row: &[Value], context: &Context<'_>) -> SonicResult<Value> {
+        Ok(match self {
+            Expr::Literal(value) => value.clone(),
+            Expr::Column(position) => row
+                .get(*position)
+                .cloned()
+                .ok_or_else(|| SonicError::Internal(format!("the row has no column {position}")))?,
+            Expr::Parameter(index) => {
+                context.parameters.get(*index).cloned().ok_or_else(|| {
+                    SonicError::Internal(format!("parameter {index} is not bound"))
+                })?
+            }
+            Expr::Not(operand) => match operand.eval(row, context)? {
+                Value::Bool(value) => Value::Bool(!value),
+                Value::Null => Value::Null,
+                other => {
+                    return Err(error(format!(
+                        "`not` needs a bool, found {}",
+                        display(&other)
+                    )));
+                }
+            },
+            Expr::Negate(operand, kind) => negate(&operand.eval(row, context)?, *kind)?,
+            Expr::And(operands) => {
+                let mut unknown = false;
+                for operand in operands {
+                    match operand.eval(row, context)? {
+                        Value::Bool(false) => return Ok(Value::Bool(false)),
+                        Value::Bool(true) => {}
+                        _ => unknown = true,
+                    }
+                }
+                if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(true)
+                }
+            }
+            Expr::Or(operands) => {
+                let mut unknown = false;
+                for operand in operands {
+                    match operand.eval(row, context)? {
+                        Value::Bool(true) => return Ok(Value::Bool(true)),
+                        Value::Bool(false) => {}
+                        _ => unknown = true,
+                    }
+                }
+                if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            Expr::Compare { op, left, right } => {
+                let (left, right) = (left.eval(row, context)?, right.eval(row, context)?);
+                match compare(&left, &right) {
+                    Some(order) => Value::Bool(op.holds(order)),
+                    None => Value::Null,
+                }
+            }
+            Expr::Arithmetic {
+                op,
+                kind,
+                left,
+                right,
+            } => arithmetic(
+                *op,
+                *kind,
+                &left.eval(row, context)?,
+                &right.eval(row, context)?,
+            )?,
+            Expr::Shift {
+                instant,
+                interval,
+                subtract,
+                date,
+            } => {
+                let (instant, interval) =
+                    (instant.eval(row, context)?, interval.eval(row, context)?);
+                shift(&instant, &interval, *subtract, *date)?
+            }
+            Expr::Between2Instants { left, right } => {
+                match (
+                    instant_of(&left.eval(row, context)?),
+                    instant_of(&right.eval(row, context)?),
+                ) {
+                    (Some(a), Some(b)) => {
+                        Value::I64(a.checked_sub(b).ok_or_else(|| overflow("-"))?)
+                    }
+                    _ => Value::Null,
+                }
+            }
+            Expr::IsNull { operand, negated } => {
+                Value::Bool(matches!(operand.eval(row, context)?, Value::Null) != *negated)
+            }
+            Expr::InList {
+                operand,
+                list,
+                negated,
+            } => {
+                let value = operand.eval(row, context)?;
+                if let Value::Null = value {
+                    return Ok(Value::Null);
+                }
+                let mut unknown = false;
+                let mut found = false;
+                for item in list {
+                    match equals(&value, &item.eval(row, context)?) {
+                        Some(true) => {
+                            found = true;
+                            break;
+                        }
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                if found {
+                    Value::Bool(!negated)
+                } else if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                }
+            }
+            Expr::Between {
+                operand,
+                low,
+                high,
+                negated,
+            } => {
+                let value = operand.eval(row, context)?;
+                let low =
+                    compare(&value, &low.eval(row, context)?).map(|order| order != Ordering::Less);
+                let high = compare(&value, &high.eval(row, context)?)
+                    .map(|order| order != Ordering::Greater);
+                let inside = match (low, high) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                match inside {
+                    Some(inside) => Value::Bool(inside != *negated),
+                    None => Value::Null,
+                }
+            }
+            Expr::Like {
+                operand,
+                pattern,
+                negated,
+                compiled,
+            } => {
+                let text = operand.eval(row, context)?;
+                let Some(text) = text_of(&text) else {
+                    return Ok(Value::Null);
+                };
+                let matched = match compiled {
+                    Some(compiled) => compiled.matches(text),
+                    None => match pattern.eval(row, context)? {
+                        Value::Null => return Ok(Value::Null),
+                        pattern => {
+                            let pattern = text_of(&pattern)
+                                .ok_or_else(|| error("the pattern of `like` is a string"))?;
+                            LikePattern::compile(pattern).matches(text)
+                        }
+                    },
+                };
+                Value::Bool(matched != *negated)
+            }
+            Expr::Call {
+                function,
+                arguments,
+            } => {
+                let mut values = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    values.push(argument.eval(row, context)?);
+                }
+                call(*function, &values, context)?
+            }
+            Expr::Cast { operand, target } => cast(&operand.eval(row, context)?, target)?,
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                let subject = match operand {
+                    Some(operand) => Some(operand.eval(row, context)?),
+                    None => None,
+                };
+                for (condition, result) in branches {
+                    let chosen = match &subject {
+                        Some(subject) => {
+                            equals(subject, &condition.eval(row, context)?) == Some(true)
+                        }
+                        None => condition.holds(row, context)?,
+                    };
+                    if chosen {
+                        return result.eval(row, context);
+                    }
+                }
+                match otherwise {
+                    Some(otherwise) => otherwise.eval(row, context)?,
+                    None => Value::Null,
+                }
+            }
+            Expr::Array(items) => {
+                let mut array = Vec::with_capacity(items.len());
+                for item in items {
+                    array.push(to_json(&item.eval(row, context)?));
+                }
+                Value::Json(serde_json::Value::Array(array))
+            }
+            Expr::Object(entries) => {
+                let mut object = serde_json::Map::with_capacity(entries.len());
+                for (key, value) in entries {
+                    object.insert(key.clone(), to_json(&value.eval(row, context)?));
+                }
+                Value::Json(serde_json::Value::Object(object))
+            }
+            Expr::Member { operand, member } => {
+                let document = match operand.eval(row, context)? {
+                    Value::Json(document) => document,
+                    _ => return Ok(Value::Null),
+                };
+                let found = match member {
+                    Member::Key(key) => document.get(key),
+                    Member::Index(index) => match index.eval(row, context)? {
+                        Value::String(key) | Value::Text(key) => document.get(key.as_ref()),
+                        other => match Number::of(&other) {
+                            Some(Number::Integer(index)) if index >= 0 => usize::try_from(index)
+                                .ok()
+                                .and_then(|index| document.get(index)),
+                            _ => None,
+                        },
+                    },
+                };
+                match found {
+                    None | Some(serde_json::Value::Null) => Value::Null,
+                    Some(serde_json::Value::Bool(value)) => Value::Bool(*value),
+                    Some(serde_json::Value::String(text)) => Value::Text(Arc::from(text.as_str())),
+                    Some(serde_json::Value::Number(number)) => match number.as_i64() {
+                        Some(integer) => Value::I64(integer),
+                        None => number.as_f64().map_or(Value::Null, Value::F64),
+                    },
+                    Some(other) => Value::Json(other.clone()),
+                }
+            }
+        })
+    }
+}
+
+// ------------------------------------------------------------- arithmetic
+
+fn negate(value: &Value, kind: Arithmetic) -> SonicResult<Value> {
+    if let Value::Null = value {
+        return Ok(Value::Null);
+    }
+    arithmetic(ArithmeticOp::Subtract, kind, &Value::I64(0), value)
+}
+
+fn integer_of(number: Number) -> Option<i128> {
+    match number {
+        Number::Integer(integer) => Some(integer),
+        _ => None,
+    }
+}
+
+/// Apply `op` with the arithmetic `kind` that the analyzer chose.
+pub fn arithmetic(
+    op: ArithmeticOp,
+    kind: Arithmetic,
+    left: &Value,
+    right: &Value,
+) -> SonicResult<Value> {
+    let (Some(a), Some(b)) = (Number::of(left), Number::of(right)) else {
+        return Ok(Value::Null);
+    };
+    let symbol = op.symbol();
+    match kind {
+        Arithmetic::Signed | Arithmetic::Unsigned => {
+            let (a, b) = (
+                integer_of(a).ok_or_else(|| overflow(symbol))?,
+                integer_of(b).ok_or_else(|| overflow(symbol))?,
+            );
+            let result = match op {
+                ArithmeticOp::Add => a.checked_add(b),
+                ArithmeticOp::Subtract => a.checked_sub(b),
+                ArithmeticOp::Multiply => a.checked_mul(b),
+                ArithmeticOp::Divide | ArithmeticOp::Remainder if b == 0 => {
+                    return Err(error("division by zero"));
+                }
+                ArithmeticOp::Divide => a.checked_div(b),
+                ArithmeticOp::Remainder => a.checked_rem(b),
+            }
+            .ok_or_else(|| overflow(symbol))?;
+            if kind == Arithmetic::Unsigned {
+                u64::try_from(result)
+                    .map(Value::U64)
+                    .map_err(|_| overflow(symbol))
+            } else {
+                i64::try_from(result)
+                    .map(Value::I64)
+                    .map_err(|_| overflow(symbol))
+            }
+        }
+        Arithmetic::Float => {
+            let (a, b) = (a.to_f64(), b.to_f64());
+            let result = match op {
+                ArithmeticOp::Add => a + b,
+                ArithmeticOp::Subtract => a - b,
+                ArithmeticOp::Multiply => a * b,
+                ArithmeticOp::Divide | ArithmeticOp::Remainder if b == 0.0 => {
+                    return Err(error("division by zero"));
+                }
+                ArithmeticOp::Divide => a / b,
+                ArithmeticOp::Remainder => a % b,
+            };
+            Ok(Value::F64(result))
+        }
+        Arithmetic::Decimal { scale } => {
+            let (am, ascale) = decimal_parts(a).ok_or_else(|| overflow(symbol))?;
+            let (bm, bscale) = decimal_parts(b).ok_or_else(|| overflow(symbol))?;
+            let lift = |mantissa: i128, from: u8, to: u8| -> SonicResult<i128> {
+                if to >= from {
+                    10i128
+                        .checked_pow(u32::from(to - from))
+                        .and_then(|factor| mantissa.checked_mul(factor))
+                        .ok_or_else(|| overflow(symbol))
+                } else {
+                    Ok(round_division(mantissa, 10i128.pow(u32::from(from - to))))
+                }
+            };
+            let mantissa = match op {
+                ArithmeticOp::Add | ArithmeticOp::Subtract | ArithmeticOp::Remainder => {
+                    let (x, y) = (lift(am, ascale, scale)?, lift(bm, bscale, scale)?);
+                    match op {
+                        ArithmeticOp::Add => x.checked_add(y),
+                        ArithmeticOp::Subtract => x.checked_sub(y),
+                        _ if y == 0 => return Err(error("division by zero")),
+                        _ => x.checked_rem(y),
+                    }
+                    .ok_or_else(|| overflow(symbol))?
+                }
+                ArithmeticOp::Multiply => {
+                    let product = am.checked_mul(bm).ok_or_else(|| overflow(symbol))?;
+                    lift(product, ascale + bscale, scale)?
+                }
+                ArithmeticOp::Divide => {
+                    if bm == 0 {
+                        return Err(error("division by zero"));
+                    }
+                    // a / b at `scale` is a × 10^(scale + bscale - ascale) / b.
+                    let exponent = i32::from(scale) + i32::from(bscale) - i32::from(ascale);
+                    let numerator = if exponent >= 0 {
+                        10i128
+                            .checked_pow(exponent as u32)
+                            .and_then(|factor| am.checked_mul(factor))
+                            .ok_or_else(|| overflow(symbol))?
+                    } else {
+                        round_division(am, 10i128.pow((-exponent) as u32))
+                    };
+                    round_division(numerator, bm)
+                }
+            };
+            Ok(Value::Decimal { mantissa, scale })
+        }
+    }
+}
+
+fn decimal_parts(number: Number) -> Option<(i128, u8)> {
+    match number {
+        Number::Integer(integer) => Some((integer, 0)),
+        Number::Decimal { mantissa, scale } => Some((mantissa, scale)),
+        Number::Float(_) => None,
+    }
+}
+
+/// `a / b`, rounded half away from zero.
+fn round_division(a: i128, b: i128) -> i128 {
+    let quotient = a / b;
+    let remainder = a % b;
+    if remainder.unsigned_abs() * 2 >= b.unsigned_abs() {
+        if (a < 0) == (b < 0) {
+            quotient + 1
+        } else {
+            quotient - 1
+        }
+    } else {
+        quotient
+    }
+}
+
+// ------------------------------------------------------------------ time
+
+const MICROSECONDS_PER_DAY: i64 = 86_400_000_000;
+
+fn instant_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Timestamp(micros) => Some(*micros),
+        Value::Date(days) => Some(i64::from(*days) * MICROSECONDS_PER_DAY),
+        _ => None,
+    }
+}
+
+fn shift(instant: &Value, interval: &Value, subtract: bool, date: bool) -> SonicResult<Value> {
+    let (Some(at), Value::I64(micros)) = (instant_of(instant), interval) else {
+        return Ok(Value::Null);
+    };
+    let moved = if subtract {
+        at.checked_sub(*micros)
+    } else {
+        at.checked_add(*micros)
+    }
+    .ok_or_else(|| overflow(if subtract { "-" } else { "+" }))?;
+    if date {
+        i32::try_from(moved.div_euclid(MICROSECONDS_PER_DAY))
+            .map(Value::Date)
+            .map_err(|_| overflow("+"))
+    } else {
+        Ok(Value::Timestamp(moved))
+    }
+}
+
+fn datetime_of(micros: i64) -> SonicResult<DateTime<Utc>> {
+    DateTime::from_timestamp_micros(micros).ok_or_else(|| error("the timestamp is out of range"))
+}
+
+fn truncate(micros: i64, unit: TimeUnit) -> SonicResult<i64> {
+    let fixed = |step: i64| micros.div_euclid(step) * step;
+    Ok(match unit {
+        TimeUnit::Second => fixed(1_000_000),
+        TimeUnit::Minute => fixed(60_000_000),
+        TimeUnit::Hour => fixed(3_600_000_000),
+        TimeUnit::Day => fixed(MICROSECONDS_PER_DAY),
+        TimeUnit::Week => {
+            // Weeks start on Monday; the epoch was a Thursday.
+            let shifted = micros + 3 * MICROSECONDS_PER_DAY;
+            shifted.div_euclid(7 * MICROSECONDS_PER_DAY) * 7 * MICROSECONDS_PER_DAY
+                - 3 * MICROSECONDS_PER_DAY
+        }
+        TimeUnit::Month | TimeUnit::Year => {
+            let at = datetime_of(micros)?;
+            let month = if unit == TimeUnit::Month {
+                at.month()
+            } else {
+                1
+            };
+            Utc.with_ymd_and_hms(at.year(), month, 1, 0, 0, 0)
+                .single()
+                .ok_or_else(|| error("the timestamp is out of range"))?
+                .timestamp_micros()
+        }
+    })
+}
+
+fn extract(micros: i64, field: TimeField) -> SonicResult<Value> {
+    let at = datetime_of(micros)?;
+    Ok(Value::I64(match field {
+        TimeField::Year => i64::from(at.year()),
+        TimeField::Month => i64::from(at.month()),
+        TimeField::Day => i64::from(at.day()),
+        TimeField::Hour => i64::from(at.hour()),
+        TimeField::Minute => i64::from(at.minute()),
+        TimeField::Second => i64::from(at.second()),
+        TimeField::DayOfWeek => i64::from(at.weekday().number_from_monday()),
+        TimeField::DayOfYear => i64::from(at.ordinal()),
+        TimeField::Epoch => micros.div_euclid(1_000_000),
+    }))
+}
+
+// ------------------------------------------------------------- functions
+
+fn text_of(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) | Value::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn text(value: String) -> Value {
+    Value::Text(Arc::from(value))
+}
+
+/// The number of characters of `value` that `n` stands for, clamped to
+/// what a string can hold.
+fn count_of(value: &Value) -> Option<usize> {
+    match Number::of(value)? {
+        Number::Integer(integer) => Some(integer.clamp(0, i128::from(u32::MAX)) as usize),
+        _ => None,
+    }
+}
+
+fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicResult<Value> {
+    // Functions of several values that look past nulls.
+    match function {
+        Function::Now => return Ok(Value::Timestamp(context.now)),
+        Function::Coalesce => {
+            return Ok(values
+                .iter()
+                .find(|value| !matches!(value, Value::Null))
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+        Function::NullIf => {
+            return Ok(match equals(&values[0], &values[1]) {
+                Some(true) => Value::Null,
+                _ => values[0].clone(),
+            });
+        }
+        Function::Concat => {
+            let mut joined = String::new();
+            for value in values {
+                if !matches!(value, Value::Null) {
+                    joined.push_str(&display(value));
+                }
+            }
+            return Ok(text(joined));
+        }
+        _ => {}
+    }
+    if values.iter().any(|value| matches!(value, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let first = &values[0];
+    let string = || text_of(first).ok_or_else(|| error("the function needs a string"));
+    Ok(match function {
+        Function::Lower => text(string()?.to_lowercase()),
+        Function::Upper => text(string()?.to_uppercase()),
+        Function::Length => Value::I64(string()?.chars().count() as i64),
+        Function::Trim => text(string()?.trim().to_owned()),
+        Function::TrimStart => text(string()?.trim_start().to_owned()),
+        Function::TrimEnd => text(string()?.trim_end().to_owned()),
+        Function::Substring => {
+            // Positions count characters from one, as in SQL.
+            let start = Number::of(&values[1]).and_then(integer_of).unwrap_or(1);
+            let length = values.get(2).map(count_of);
+            let skip = (start - 1).clamp(0, i128::from(u32::MAX)) as usize;
+            let mut take = length.flatten().unwrap_or(usize::MAX);
+            if start < 1 {
+                // Characters before the first one are counted but empty.
+                take = take.saturating_sub((1 - start).clamp(0, i128::from(u32::MAX)) as usize);
+            }
+            text(string()?.chars().skip(skip).take(take).collect())
+        }
+        Function::Left => text(
+            string()?
+                .chars()
+                .take(count_of(&values[1]).unwrap_or(0))
+                .collect(),
+        ),
+        Function::Right => {
+            let characters: Vec<char> = string()?.chars().collect();
+            let n = count_of(&values[1]).unwrap_or(0).min(characters.len());
+            text(characters[characters.len() - n..].iter().collect())
+        }
+        Function::Replace => {
+            let (from, to) = (
+                text_of(&values[1]).ok_or_else(|| error("`replace` needs strings"))?,
+                text_of(&values[2]).ok_or_else(|| error("`replace` needs strings"))?,
+            );
+            if from.is_empty() {
+                first.clone()
+            } else {
+                text(string()?.replace(from, to))
+            }
+        }
+        Function::StartsWith | Function::EndsWith | Function::Contains => {
+            let needle = text_of(&values[1]).ok_or_else(|| error("the function needs strings"))?;
+            let haystack = string()?;
+            Value::Bool(match function {
+                Function::StartsWith => haystack.starts_with(needle),
+                Function::EndsWith => haystack.ends_with(needle),
+                _ => haystack.contains(needle),
+            })
+        }
+        Function::Domain => {
+            let address = string()?;
+            text(
+                address
+                    .rsplit_once('@')
+                    .map_or("", |(_, domain)| domain)
+                    .to_owned(),
+            )
+        }
+        Function::Abs => match Number::of(first) {
+            Some(Number::Integer(integer)) => {
+                integer_value(integer.checked_abs().ok_or_else(|| overflow("abs"))?, first)?
+            }
+            Some(Number::Float(float)) => Value::F64(float.abs()),
+            Some(Number::Decimal { mantissa, scale }) => Value::Decimal {
+                mantissa: mantissa.checked_abs().ok_or_else(|| overflow("abs"))?,
+                scale,
+            },
+            None => return Err(error("`abs` needs a number")),
+        },
+        Function::Round | Function::Floor | Function::Ceil => {
+            let digits = values
+                .get(1)
+                .and_then(|value| Number::of(value).and_then(integer_of))
+                .unwrap_or(0);
+            round(first, digits, function)?
+        }
+        Function::Sqrt => {
+            let value = Number::of(first)
+                .ok_or_else(|| error("`sqrt` needs a number"))?
+                .to_f64();
+            if value < 0.0 {
+                return Err(error("`sqrt` of a negative number"));
+            }
+            Value::F64(value.sqrt())
+        }
+        Function::Power => {
+            let base = Number::of(first)
+                .ok_or_else(|| error("`power` needs numbers"))?
+                .to_f64();
+            let exponent = Number::of(&values[1])
+                .ok_or_else(|| error("`power` needs numbers"))?
+                .to_f64();
+            Value::F64(base.powf(exponent))
+        }
+        Function::Greatest | Function::Least => {
+            let mut best = first.clone();
+            for value in &values[1..] {
+                let order =
+                    compare(value, &best).ok_or_else(|| error("the values cannot be compared"))?;
+                if (function == Function::Greatest && order == Ordering::Greater)
+                    || (function == Function::Least && order == Ordering::Less)
+                {
+                    best = value.clone();
+                }
+            }
+            best
+        }
+        Function::Truncate(unit) => {
+            let micros =
+                instant_of(first).ok_or_else(|| error("the function needs a timestamp"))?;
+            Value::Timestamp(truncate(micros, unit)?)
+        }
+        Function::Extract(field) => {
+            let micros =
+                instant_of(first).ok_or_else(|| error("the function needs a timestamp"))?;
+            extract(micros, field)?
+        }
+        Function::Now | Function::Coalesce | Function::NullIf | Function::Concat => {
+            unreachable!("handled above")
+        }
+    })
+}
+
+/// An integer as the type of `like`, signed or unsigned.
+fn integer_value(integer: i128, like: &Value) -> SonicResult<Value> {
+    if matches!(
+        like,
+        Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_)
+    ) {
+        u64::try_from(integer)
+            .map(Value::U64)
+            .map_err(|_| overflow("abs"))
+    } else {
+        i64::try_from(integer)
+            .map(Value::I64)
+            .map_err(|_| overflow("abs"))
+    }
+}
+
+fn round(value: &Value, digits: i128, function: Function) -> SonicResult<Value> {
+    let digits = digits.clamp(-38, 38) as i32;
+    match Number::of(value).ok_or_else(|| error("rounding needs a number"))? {
+        Number::Integer(_) if digits >= 0 => Ok(value.clone()),
+        Number::Float(float) => {
+            let factor = 10f64.powi(digits);
+            let scaled = float * factor;
+            let rounded = match function {
+                Function::Floor => scaled.floor(),
+                Function::Ceil => scaled.ceil(),
+                _ => scaled.round(),
+            };
+            Ok(Value::F64(rounded / factor))
+        }
+        number => {
+            let (mantissa, scale) = decimal_parts(number).expect("not a float");
+            let target = digits.max(0) as u8;
+            if i32::from(scale) <= digits {
+                return Ok(value.clone());
+            }
+            let factor = 10i128
+                .checked_pow(u32::try_from(i32::from(scale) - digits).unwrap_or(u32::MAX))
+                .ok_or_else(|| overflow("round"))?;
+            let quotient = mantissa.div_euclid(factor);
+            let remainder = mantissa.rem_euclid(factor);
+            let whole = match function {
+                Function::Floor => quotient,
+                Function::Ceil => quotient + i128::from(remainder != 0),
+                _ => round_division(mantissa, factor),
+            };
+            // A negative number of digits rounds to tens, hundreds, ...
+            let mantissa = if digits < 0 {
+                whole
+                    .checked_mul(10i128.pow(digits.unsigned_abs()))
+                    .ok_or_else(|| overflow("round"))?
+            } else {
+                whole
+            };
+            if matches!(number, Number::Integer(_)) {
+                integer_value(mantissa, value)
+            } else {
+                Ok(Value::Decimal {
+                    mantissa,
+                    scale: target,
+                })
+            }
+        }
+    }
+}
+
+/// Convert `value` to `target`, as `cast(value as target)` does.
+pub fn cast(value: &Value, target: &DataType) -> SonicResult<Value> {
+    match (value, target) {
+        (Value::Null, _) => Ok(Value::Null),
+        (_, DataType::String { .. } | DataType::Text) if text_of(value).is_none() => {
+            let shown = match value {
+                Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
+                other => display(other),
+            };
+            coerce(&text(shown), target)
+        }
+        (Value::String(source) | Value::Text(source), target)
+            if crate::types::is_numeric_type(target) =>
+        {
+            let trimmed = source.trim();
+            let number = if let Ok(integer) = trimmed.parse::<i128>() {
+                Value::Decimal {
+                    mantissa: integer,
+                    scale: 0,
+                }
+            } else if let Some(decimal) = parse_decimal(trimmed) {
+                decimal
+            } else if let Ok(float) = trimmed.parse::<f64>() {
+                Value::F64(float)
+            } else {
+                return Err(error(format!("\"{source}\" is not a number")));
+            };
+            // The number is cast in turn, so that it rounds as a cast does.
+            cast(&number, target)
+        }
+        (Value::String(source) | Value::Text(source), DataType::Bool) => {
+            match source.trim().to_ascii_lowercase().as_str() {
+                "true" => Ok(Value::Bool(true)),
+                "false" => Ok(Value::Bool(false)),
+                _ => Err(error(format!("\"{source}\" is not a bool"))),
+            }
+        }
+        (Value::String(source) | Value::Text(source), DataType::Json) => {
+            serde_json::from_str(source)
+                .map(Value::Json)
+                .map_err(|_| error("the string is not a JSON document"))
+        }
+        (Value::Bool(flag), target) if crate::types::is_integer_type(target) => {
+            coerce(&Value::I64(i64::from(*flag)), target)
+        }
+        (Value::Timestamp(micros), target) if crate::types::is_integer_type(target) => {
+            coerce(&Value::I64(*micros), target)
+        }
+        (_, target) if crate::types::is_integer_type(target) => match Number::of(value) {
+            // A cast to an integer rounds, where a write would refuse.
+            Some(Number::Float(float)) if float.is_finite() => {
+                coerce(&Value::F64(float.round()), target)
+            }
+            Some(Number::Decimal { mantissa, scale }) => {
+                let whole = round_division(mantissa, 10i128.pow(u32::from(scale)));
+                coerce(
+                    &Value::Decimal {
+                        mantissa: whole,
+                        scale: 0,
+                    },
+                    target,
+                )
+            }
+            _ => coerce(value, target),
+        },
+        (_, DataType::Decimal { precision, scale }) => match Number::of(value) {
+            Some(Number::Decimal {
+                mantissa,
+                scale: from,
+            }) if from > *scale => {
+                let rounded = round_division(mantissa, 10i128.pow(u32::from(from - scale)));
+                Ok(Value::Decimal {
+                    mantissa: rescale(rounded, *scale, *scale, *precision)?,
+                    scale: *scale,
+                })
+            }
+            _ => coerce(value, target),
+        },
+        _ => coerce(value, target),
+    }
+}
+
+/// A decimal written as digits with one point, such as `-12.50`.
+pub fn parse_decimal(text: &str) -> Option<Value> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (whole, fraction) = digits.split_once('.')?;
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+        || fraction.len() > 38
+    {
+        return None;
+    }
+    let mantissa: i128 = format!("{whole}{fraction}").parse().ok()?;
+    Some(Value::Decimal {
+        mantissa: if negative { -mantissa } else { mantissa },
+        scale: fraction.len() as u8,
+    })
+}
+
+// ------------------------------------------------------------------ like
+
+/// A compiled `like` pattern: `%` matches any run of characters, `_` one
+/// character, and `\` makes the next character literal.
+///
+/// The pattern is cut at its `%` signs into segments. The first segment has
+/// to match at the start and the last one at the end, and every segment in
+/// between is matched at its leftmost position after the one before it,
+/// which is correct for `%` and never backtracks, so a match takes time
+/// proportional to the text times the pattern at worst.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LikePattern {
+    segments: Vec<Vec<Option<char>>>,
+}
+
+impl LikePattern {
+    pub fn compile(pattern: &str) -> LikePattern {
+        let mut segments = vec![Vec::new()];
+        let mut characters = pattern.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '%' => segments.push(Vec::new()),
+                '_' => segments.last_mut().expect("a segment").push(None),
+                '\\' => {
+                    let literal = characters.next().unwrap_or('\\');
+                    segments.last_mut().expect("a segment").push(Some(literal));
+                }
+                other => segments.last_mut().expect("a segment").push(Some(other)),
+            }
+        }
+        LikePattern { segments }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().collect();
+        let fits = |segment: &[Option<char>], at: usize| {
+            at + segment.len() <= text.len()
+                && segment
+                    .iter()
+                    .zip(&text[at..])
+                    .all(|(expected, actual)| expected.is_none_or(|expected| expected == *actual))
+        };
+        if self.segments.len() == 1 {
+            return text.len() == self.segments[0].len() && fits(&self.segments[0], 0);
+        }
+        let first = &self.segments[0];
+        let last = self.segments.last().expect("a segment");
+        if !fits(first, 0) || first.len() + last.len() > text.len() {
+            return false;
+        }
+        let tail = text.len() - last.len();
+        if !fits(last, tail) {
+            return false;
+        }
+        let mut at = first.len();
+        for segment in &self.segments[1..self.segments.len() - 1] {
+            if segment.is_empty() {
+                continue;
+            }
+            let found = (at..=tail.saturating_sub(segment.len()))
+                .find(|&start| start + segment.len() <= tail && fits(segment, start));
+            match found {
+                Some(start) => at = start + segment.len(),
+                None => return false,
+            }
+        }
+        at <= tail
+    }
+
+    /// The text that every match starts with, for an index range.
+    pub fn literal_prefix(&self) -> Option<String> {
+        let prefix: String = self.segments[0]
+            .iter()
+            .map_while(|character| *character)
+            .collect();
+        (!prefix.is_empty()).then_some(prefix)
+    }
+}
+
+/// Microseconds in a duration written in nanoseconds, as the lexer reads
+/// `7d`; a duration finer than a microsecond is refused.
+pub fn micros_of_duration(nanoseconds: u64) -> SonicResult<i64> {
+    if !nanoseconds.is_multiple_of(1_000) {
+        return Err(error(
+            "a duration is counted in whole microseconds at the finest",
+        ));
+    }
+    i64::try_from(nanoseconds / 1_000).map_err(|_| error("the duration is too long"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTEXT: Context<'static> = Context {
+        parameters: &[],
+        now: 1_793_059_200_000_000,
+    };
+
+    fn literal(value: Value) -> Box<Expr> {
+        Box::new(Expr::Literal(value))
+    }
+
+    fn eval(expr: Expr) -> SonicResult<Value> {
+        expr.eval(&[], &CONTEXT)
+    }
+
+    #[test]
+    fn logic_has_three_values() {
+        let t = || Expr::Literal(Value::Bool(true));
+        let f = || Expr::Literal(Value::Bool(false));
+        let n = || Expr::Literal(Value::Null);
+        assert_eq!(eval(Expr::And(vec![t(), n()])).unwrap(), Value::Null);
+        assert_eq!(eval(Expr::And(vec![f(), n()])).unwrap(), Value::Bool(false));
+        assert_eq!(eval(Expr::Or(vec![t(), n()])).unwrap(), Value::Bool(true));
+        assert_eq!(eval(Expr::Or(vec![f(), n()])).unwrap(), Value::Null);
+        assert_eq!(eval(Expr::Not(Box::new(n()))).unwrap(), Value::Null);
+        let list = Expr::InList {
+            operand: literal(Value::I64(3)),
+            list: vec![Expr::Literal(Value::I64(1)), Expr::Literal(Value::Null)],
+            negated: true,
+        };
+        assert_eq!(eval(list).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn arithmetic_is_checked_and_exact() {
+        let op = |op, kind, a, b| arithmetic(op, kind, &a, &b);
+        assert!(
+            op(
+                ArithmeticOp::Add,
+                Arithmetic::Signed,
+                Value::I64(i64::MAX),
+                Value::I64(1)
+            )
+            .is_err()
+        );
+        assert!(
+            op(
+                ArithmeticOp::Divide,
+                Arithmetic::Signed,
+                Value::I64(i64::MIN),
+                Value::I64(-1)
+            )
+            .is_err()
+        );
+        assert!(
+            op(
+                ArithmeticOp::Remainder,
+                Arithmetic::Signed,
+                Value::I64(1),
+                Value::I64(0)
+            )
+            .is_err()
+        );
+        assert!(
+            op(
+                ArithmeticOp::Divide,
+                Arithmetic::Float,
+                Value::F64(1.0),
+                Value::F64(0.0)
+            )
+            .is_err()
+        );
+        assert!(
+            op(
+                ArithmeticOp::Subtract,
+                Arithmetic::Unsigned,
+                Value::U8(1),
+                Value::U8(2)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            op(
+                ArithmeticOp::Divide,
+                Arithmetic::Signed,
+                Value::I64(7),
+                Value::I64(-2)
+            )
+            .unwrap(),
+            Value::I64(-3)
+        );
+        assert_eq!(
+            op(
+                ArithmeticOp::Subtract,
+                Arithmetic::Decimal { scale: 2 },
+                Value::Decimal {
+                    mantissa: 10_000,
+                    scale: 2
+                },
+                Value::Decimal {
+                    mantissa: 10_000,
+                    scale: 2
+                },
+            )
+            .unwrap(),
+            Value::Decimal {
+                mantissa: 0,
+                scale: 2
+            }
+        );
+        assert_eq!(
+            op(
+                ArithmeticOp::Divide,
+                Arithmetic::Decimal { scale: 4 },
+                Value::Decimal {
+                    mantissa: 1,
+                    scale: 0
+                },
+                Value::Decimal {
+                    mantissa: 3,
+                    scale: 0
+                },
+            )
+            .unwrap(),
+            Value::Decimal {
+                mantissa: 3_333,
+                scale: 4
+            }
+        );
+        assert_eq!(
+            op(
+                ArithmeticOp::Add,
+                Arithmetic::Signed,
+                Value::Null,
+                Value::I64(1)
+            )
+            .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_duration_moves_a_timestamp_by_its_microseconds() {
+        // `now() - 7d`: the lexer counts the duration in nanoseconds, a
+        // timestamp counts microseconds.
+        let seven_days = micros_of_duration(7 * 86_400 * 1_000_000_000).unwrap();
+        let expr = Expr::Shift {
+            instant: Box::new(Expr::Call {
+                function: Function::Now,
+                arguments: vec![],
+            }),
+            interval: literal(Value::I64(seven_days)),
+            subtract: true,
+            date: false,
+        };
+        assert_eq!(
+            eval(expr).unwrap(),
+            Value::Timestamp(CONTEXT.now - 7 * MICROSECONDS_PER_DAY)
+        );
+        assert!(micros_of_duration(1).is_err());
+    }
+
+    #[test]
+    fn time_buckets_and_fields() {
+        // 2026-10-27T13:45:30Z, a Tuesday.
+        let at = CONTEXT.now + (13 * 3600 + 45 * 60 + 30) * 1_000_000;
+        let bucket = |unit| truncate(at, unit).unwrap();
+        assert_eq!(bucket(TimeUnit::Hour), CONTEXT.now + 13 * 3_600_000_000);
+        assert_eq!(bucket(TimeUnit::Day), CONTEXT.now);
+        assert_eq!(bucket(TimeUnit::Week), CONTEXT.now - MICROSECONDS_PER_DAY);
+        assert_eq!(
+            bucket(TimeUnit::Month),
+            CONTEXT.now - 26 * MICROSECONDS_PER_DAY
+        );
+        assert_eq!(extract(at, TimeField::DayOfWeek).unwrap(), Value::I64(2));
+        assert_eq!(extract(at, TimeField::Hour).unwrap(), Value::I64(13));
+        // An instant before the epoch truncates down, not toward zero.
+        assert_eq!(truncate(-1, TimeUnit::Day).unwrap(), -MICROSECONDS_PER_DAY);
+    }
+
+    #[test]
+    fn like_matches_without_backtracking_blowup() {
+        let cases = [
+            ("a%", "abc", true),
+            ("%c", "abc", true),
+            ("a_c", "abc", true),
+            ("a_c", "ac", false),
+            ("%b%", "abc", true),
+            ("%", "", true),
+            ("", "", true),
+            ("a", "ab", false),
+            ("%a%b%c%", "xaybzc", true),
+            ("%a%b%c%", "xcybza", false),
+            ("100\\%", "100%", true),
+            ("100\\%", "1000", false),
+            ("é_", "éa", true),
+            ("%aa", "aaa", true),
+            ("aa%aa", "aaa", false),
+        ];
+        for (pattern, text, expected) in cases {
+            assert_eq!(
+                LikePattern::compile(pattern).matches(text),
+                expected,
+                "{pattern} {text}"
+            );
+        }
+        let text = "a".repeat(20_000);
+        let pattern = format!("{}b", "%a".repeat(50));
+        let started = std::time::Instant::now();
+        assert!(!LikePattern::compile(&pattern).matches(&text));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            LikePattern::compile("ab%c").literal_prefix().as_deref(),
+            Some("ab")
+        );
+        assert_eq!(LikePattern::compile("%c").literal_prefix(), None);
+    }
+
+    #[test]
+    fn string_functions_count_characters() {
+        let s = |text: &str| Value::Text(Arc::from(text));
+        let call = |function, values: &[Value]| call(function, values, &CONTEXT).unwrap();
+        assert_eq!(call(Function::Length, &[s("héllo")]), Value::I64(5));
+        assert_eq!(
+            call(Function::Right, &[s("123-45-6789"), Value::I64(4)]),
+            s("6789")
+        );
+        assert_eq!(
+            call(
+                Function::Substring,
+                &[s("abcdef"), Value::I64(2), Value::I64(3)]
+            ),
+            s("bcd")
+        );
+        assert_eq!(
+            call(
+                Function::Substring,
+                &[s("abcdef"), Value::I64(0), Value::I64(2)]
+            ),
+            s("a")
+        );
+        assert_eq!(
+            call(Function::Domain, &[s("alice@example.com")]),
+            s("example.com")
+        );
+        assert_eq!(
+            call(Function::Concat, &[s("a"), Value::Null, Value::I64(1)]),
+            s("a1")
+        );
+        assert_eq!(
+            call(Function::Coalesce, &[Value::Null, Value::I64(2)]),
+            Value::I64(2)
+        );
+        assert_eq!(call(Function::Upper, &[Value::Null]), Value::Null);
+    }
+
+    #[test]
+    fn rounding_and_casts() {
+        let call = |function, values: &[Value]| call(function, values, &CONTEXT).unwrap();
+        assert_eq!(
+            call(
+                Function::Round,
+                &[
+                    Value::Decimal {
+                        mantissa: 12_345,
+                        scale: 3
+                    },
+                    Value::I64(2)
+                ]
+            ),
+            Value::Decimal {
+                mantissa: 1_235,
+                scale: 2
+            }
+        );
+        assert_eq!(
+            call(
+                Function::Floor,
+                &[Value::Decimal {
+                    mantissa: -15,
+                    scale: 1
+                }]
+            ),
+            Value::Decimal {
+                mantissa: -2,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            call(Function::Round, &[Value::I64(1_234), Value::I64(-2)]),
+            Value::I64(1_200)
+        );
+        assert_eq!(call(Function::Abs, &[Value::I64(-3)]), Value::I64(3));
+        assert!(super::call(Function::Abs, &[Value::I64(i64::MIN)], &CONTEXT).is_err());
+        assert_eq!(
+            cast(&Value::Text(Arc::from(" 42 ")), &DataType::I32).unwrap(),
+            Value::I32(42)
+        );
+        assert_eq!(
+            cast(&Value::F64(2.6), &DataType::I32).unwrap(),
+            Value::I32(3)
+        );
+        assert_eq!(
+            cast(
+                &Value::Decimal {
+                    mantissa: 1_234,
+                    scale: 2
+                },
+                &DataType::String { max_len: None }
+            )
+            .unwrap(),
+            Value::String(Arc::from("12.34"))
+        );
+        assert_eq!(
+            cast(
+                &Value::Text(Arc::from("1.005")),
+                &DataType::Decimal {
+                    precision: 5,
+                    scale: 2
+                }
+            )
+            .unwrap(),
+            Value::Decimal {
+                mantissa: 101,
+                scale: 2
+            }
+        );
+        assert!(cast(&Value::Text(Arc::from("abc")), &DataType::I32).is_err());
+    }
+}
