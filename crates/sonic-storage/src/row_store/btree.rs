@@ -28,8 +28,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::RwLock;
 use sonic_core::{LogSequenceNumber, PageId, SonicError, SonicResult};
 
-use crate::buffer_pool::BufferPool;
-use crate::page::{PAGE_CAPACITY, Page, PageType, SLOT_SIZE, SlotPosition, TUPLE_HEADER_SIZE};
+use crate::buffer_pool::{BufferPool, PageGuard};
+use crate::meta::NO_FREE_PAGE;
+use crate::page::{
+    NO_RIGHT_LINK, PAGE_CAPACITY, Page, PageType, SLOT_SIZE, SlotPosition, TUPLE_HEADER_SIZE,
+};
 
 /// Width of the child page identifier stored in an interior node entry.
 const CHILD_ID_WIDTH: usize = 8;
@@ -58,6 +61,45 @@ pub const MAX_KEY_SIZE: usize = (PAGE_CAPACITY - 2 * SLOT_SIZE - 2 * (4 + CHILD_
 /// halves of a page. Both sides of the cut therefore fit. This is the rule that
 /// keeps at least two entries in every page, which InnoDB applies as well.
 pub const MAX_ENTRY_PAYLOAD: usize = PAGE_CAPACITY / 2 - TUPLE_HEADER_SIZE - SLOT_SIZE;
+
+/// A leaf, or an interior node that is not the root, is merged with a sibling
+/// once its entries take less than this many bytes.
+const MERGE_TRIGGER: usize = PAGE_CAPACITY / 4;
+
+/// Two siblings are merged only when their entries take at most this many
+/// bytes together, so that the merged page keeps room for new entries and is
+/// not split again by the next few writes.
+const MERGE_LIMIT: usize = PAGE_CAPACITY * 3 / 4;
+
+/// Longest wait for the latch of a page that the free list names.
+const FREE_PAGE_LATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Deepest descent that a reader without the structure guard attempts.
+///
+/// A descent that does not hold the guard can pass through a page that was
+/// freed and reused while it walked, and the reused page can lead anywhere. A
+/// tree of 16 KiB pages is a handful of levels deep, so a descent that goes
+/// deeper than this is not reading a tree, and the reader looks again under
+/// the guard.
+const MAX_UNGUARDED_DEPTH: usize = 64;
+
+/// The pages that the tree released, chained through their right links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeList {
+    /// The first page of the list, or [`NO_FREE_PAGE`].
+    pub head: PageId,
+
+    /// Number of pages on the list.
+    pub count: u64,
+}
+
+impl FreeList {
+    /// A free list without a page.
+    pub const EMPTY: FreeList = FreeList {
+        head: NO_FREE_PAGE,
+        count: 0,
+    };
+}
 
 /// The route taken to reach a leaf, captured before any lock is held.
 struct Descent {
@@ -125,17 +167,42 @@ pub struct BTree {
     /// against a concurrent split of that parent, and publish the separator of
     /// its new sibling into a parent that no longer owns the sibling. The
     /// subtree below the new sibling would then be unreachable.
+    ///
+    /// A merge takes the guard in exclusive mode as well, and so does every
+    /// allocation, because it may reuse a page that the tree released. A scan
+    /// holds the guard in shared mode for its whole length, so that no page
+    /// it walks is merged away or reused under it.
     structure: RwLock<()>,
+
+    /// The pages that the tree released and that it reuses before it grows
+    /// the file. It changes only under the exclusive structure guard.
+    free_list: parking_lot::Mutex<FreeList>,
 }
 
 impl BTree {
-    /// Open the tree rooted at `root_page_id`.
+    /// Open the tree rooted at `root_page_id`, without released pages.
     pub fn open(pool: Arc<BufferPool>, root_page_id: PageId) -> Self {
+        Self::open_with_free_list(pool, root_page_id, FreeList::EMPTY)
+    }
+
+    /// Open the tree rooted at `root_page_id`, whose released pages form
+    /// `free_list`.
+    pub fn open_with_free_list(
+        pool: Arc<BufferPool>,
+        root_page_id: PageId,
+        free_list: FreeList,
+    ) -> Self {
         Self {
             pool,
             root_page_id: AtomicU64::new(root_page_id),
             structure: RwLock::new(()),
+            free_list: parking_lot::Mutex::new(free_list),
         }
+    }
+
+    /// The pages that the tree released.
+    pub fn free_list(&self) -> FreeList {
+        *self.free_list.lock()
     }
 
     /// Identifier of the current root page.
@@ -161,13 +228,20 @@ impl BTree {
     /// structure guard in shared mode. The guard keeps every split out, so the
     /// shape of the tree is stable for the whole descent, the leaf that is
     /// reached owns the key, and the answer is final.
+    ///
+    /// A descent without the guard can also pass through a page that a merge
+    /// released, or that was reused since. A released page is marked, and a
+    /// reused one holds current entries of the tree, so a value that the
+    /// first descent finds is current. Anything else that the first descent
+    /// meets, an error included, is decided again under the guard, where the
+    /// tree is stable and an error is real.
     pub fn get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
-        if let Some(value) = self.lookup(key)? {
+        if let Ok(Some(value)) = self.lookup(key, MAX_UNGUARDED_DEPTH) {
             return Ok(Some(value));
         }
 
         let _structure = self.structure.read();
-        self.lookup(key)
+        self.lookup(key, usize::MAX)
     }
 
     /// Walk from the root to the leaf that owns `key` and read the key from it.
@@ -177,12 +251,16 @@ impl BTree {
     /// the leaf that was reached did not hold the key. The key may still exist
     /// in a sibling that a split has created but not published, which is why a
     /// caller that did not find the key has to decide again under the guard.
-    fn lookup(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+    fn lookup(&self, key: &[u8], max_depth: usize) -> SonicResult<Option<Vec<u8>>> {
         let mut node_id = self.root_page_id();
 
-        loop {
+        for _ in 0..max_depth {
             let guard = self.pool.fetch(node_id)?;
             let page = guard.read();
+
+            if page.is_freed() {
+                return Ok(None);
+            }
 
             match page.page_type()? {
                 PageType::Leaf => {
@@ -201,6 +279,8 @@ impl BTree {
                 }
             }
         }
+
+        Ok(None)
     }
 
     /// Insert or replace the value stored under `key`.
@@ -298,14 +378,14 @@ impl BTree {
             leaf.key(split_at)?.to_vec()
         };
 
-        let right_guard = self.pool.allocate_page(PageType::Leaf)?;
+        let right_guard = self.allocate(PageType::Leaf)?;
         let right_page_id = right_guard.page_id();
 
         // Every page that the split needs is allocated before the leaf is
         // touched. A split that cannot get a page fails while the tree still
         // holds every entry that it held before.
         let (new_root_id, cascade) = if descent.ancestors.is_empty() {
-            let new_root = self.pool.allocate_page(PageType::Internal)?;
+            let new_root = self.allocate(PageType::Internal)?;
             (Some(new_root.page_id()), Vec::new())
         } else {
             (
@@ -331,6 +411,11 @@ impl BTree {
 
         {
             let mut installed = right_guard.write();
+            // The new page continues the version of the page it replaces. A
+            // page that the free list handed out carries the versions of its
+            // earlier lives, and a copy whose version went back would count as
+            // older than those and be discarded by the staging area.
+            right_page.set_version(installed.version().max(right_page.version()) + 1);
             *installed = right_page;
         }
         self.pool.mark_dirty(right_page_id)?;
@@ -356,27 +441,223 @@ impl BTree {
     ///
     /// The page that held the key records `lsn` as the log sequence number of
     /// the newest change that it holds.
+    ///
+    /// A leaf that the delete leaves less than a quarter full is merged with a
+    /// sibling, so that the space of deleted entries is released and reused.
     pub fn delete(&self, key: &[u8], lsn: LogSequenceNumber) -> SonicResult<bool> {
-        let _structure = self.structure.read();
+        let underfull = {
+            let _structure = self.structure.read();
 
-        let descent = self.descend(key)?;
-        let leaf_guard = self.pool.fetch(descent.leaf_id)?;
-        let mut leaf = leaf_guard.write();
+            let descent = self.descend(key)?;
+            let leaf_guard = self.pool.fetch(descent.leaf_id)?;
+            let mut leaf = leaf_guard.write();
 
-        let slot = match leaf.find_slot(key)? {
-            SlotPosition::Found(slot) => slot,
-            SlotPosition::Absent(_) => return Ok(false),
+            let slot = match leaf.find_slot(key)? {
+                SlotPosition::Found(slot) => slot,
+                SlotPosition::Absent(_) => return Ok(false),
+            };
+            leaf.remove(slot)?;
+            leaf.bump_version();
+            leaf.raise_lsn(lsn);
+            self.pool.mark_dirty(descent.leaf_id)?;
+
+            !descent.ancestors.is_empty() && leaf.used_space() < MERGE_TRIGGER
         };
-        leaf.remove(slot)?;
-        leaf.bump_version();
-        leaf.raise_lsn(lsn);
-        self.pool.mark_dirty(descent.leaf_id)?;
+
+        if underfull {
+            self.rebalance(key, lsn)?;
+        }
 
         Ok(true)
     }
 
+    /// Merge the underfull nodes on the path to `key` with their siblings.
+    ///
+    /// The entries of the right page of a pair move into the left page, the
+    /// left page takes over the right link of the right one, and the entry of
+    /// the right page leaves the parent. The left page keeps its own entry in
+    /// the parent, so the separator of the leftmost child of every level stays
+    /// the empty key, and the separators of the others stay lower bounds of
+    /// their children. Only siblings under the same parent are merged, so the
+    /// merge changes no page outside the pair and their parent.
+    ///
+    /// A parent that the merge leaves underfull is merged in turn, and a root
+    /// that is left with a single child gives way to that child.
+    ///
+    /// The exclusive structure guard is held for the whole merge, so no reader
+    /// that holds the guard sees it in flight. A reader without the guard can
+    /// reach the released page, which is marked as freed and sends the reader
+    /// back to look again under the guard.
+    fn rebalance(&self, key: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
+        let _structure = self.structure.write();
+        let descent = self.descend(key)?;
+
+        let mut child_id = descent.leaf_id;
+        let mut depth = descent.ancestors.len();
+
+        while depth > 0 {
+            let parent_id = descent.ancestors[depth - 1];
+            let parent_guard = self.pool.fetch(parent_id)?;
+            let mut parent = parent_guard.write();
+
+            let index = parent.find_child(key)?;
+            if read_child_id(&parent, index)? != child_id {
+                return Err(SonicError::Internal(format!(
+                    "page {parent_id} does not lead to its child {child_id}"
+                )));
+            }
+
+            let count = parent.slot_count();
+            let (left_index, right_index) = if index + 1 < count {
+                (index, index + 1)
+            } else if index > 0 {
+                (index - 1, index)
+            } else {
+                break;
+            };
+
+            let left_id = read_child_id(&parent, left_index)?;
+            let right_id = read_child_id(&parent, right_index)?;
+            let left_guard = self.pool.fetch(left_id)?;
+            let right_guard = self.pool.fetch(right_id)?;
+            let mut left = left_guard.write();
+            let mut right = right_guard.write();
+
+            if left.used_space() + right.used_space() > MERGE_LIMIT {
+                break;
+            }
+
+            for slot in 0..right.slot_count() {
+                let position = left.slot_count();
+                let (entry_key, payload) =
+                    (right.key(slot)?.to_vec(), right.payload(slot)?.to_vec());
+                left.insert(position, &entry_key, &payload)?;
+            }
+            if left.page_type()? == PageType::Leaf {
+                left.set_right_link(right.right_link());
+            }
+            left.bump_version();
+            left.raise_lsn(lsn);
+            self.pool.mark_dirty(left_id)?;
+
+            self.release(right_id, &mut right, lsn)?;
+            drop(right);
+            drop(left);
+
+            parent.remove(right_index)?;
+            parent.bump_version();
+            parent.raise_lsn(lsn);
+            self.pool.mark_dirty(parent_id)?;
+
+            depth -= 1;
+            if depth == 0 {
+                // The parent is the root. A root with a single child adds a
+                // level that leads nowhere else, so the child becomes the root.
+                if parent.slot_count() == 1 {
+                    let only_child = read_child_id(&parent, 0)?;
+                    self.root_page_id.store(only_child, Ordering::Release);
+                    self.release(parent_id, &mut parent, lsn)?;
+                }
+                break;
+            }
+
+            if parent.used_space() >= MERGE_TRIGGER {
+                break;
+            }
+            child_id = parent_id;
+        }
+
+        Ok(())
+    }
+
+    /// Put a page that the tree no longer reaches on the free list.
+    ///
+    /// The caller holds the exclusive structure guard and the latch of the
+    /// page. The page is wiped, so that its entries do not outlive it.
+    fn release(&self, page_id: PageId, page: &mut Page, lsn: LogSequenceNumber) -> SonicResult<()> {
+        let mut free_list = self.free_list.lock();
+        let next = if free_list.head == NO_FREE_PAGE {
+            NO_RIGHT_LINK
+        } else {
+            free_list.head
+        };
+
+        page.mark_freed(next);
+        page.bump_version();
+        page.raise_lsn(lsn);
+        self.pool.mark_dirty(page_id)?;
+
+        free_list.head = page_id;
+        free_list.count += 1;
+        Ok(())
+    }
+
+    /// Allocate a page, reusing a released one before the file grows.
+    ///
+    /// The caller holds the exclusive structure guard. A page that the free
+    /// list names has to be a released page: the list is read from the file,
+    /// and a list that names a page in use, or that runs in a circle back to a
+    /// page that was reused already, is reported as corruption instead of
+    /// handing out a page that the tree still holds.
+    ///
+    /// The reused page continues the version of the released one, because the
+    /// staging area and every write back keep the newest version of a page.
+    fn allocate(&self, page_type: PageType) -> SonicResult<PageGuard> {
+        let mut free_list = self.free_list.lock();
+        if free_list.head == NO_FREE_PAGE {
+            return self.pool.allocate_page(page_type);
+        }
+
+        let page_id = free_list.head;
+        if page_id >= self.pool.allocated_pages() {
+            return Err(SonicError::Corruption(format!(
+                "the free list names page {page_id}, which the store never allocated"
+            )));
+        }
+
+        let guard = self.pool.fetch(page_id)?;
+        let next = {
+            // A released page is latched by nobody but a reader that reached
+            // it through a stale link, and only for a moment. A page whose
+            // latch stays taken is in use, possibly by this very thread, and a
+            // free list that names it is damaged: waiting for the latch would
+            // never end.
+            let Some(mut page) = guard.try_write_for(FREE_PAGE_LATCH_TIMEOUT) else {
+                return Err(SonicError::Corruption(format!(
+                    "the free list names page {page_id}, which is in use"
+                )));
+            };
+            if !page.is_freed() {
+                return Err(SonicError::Corruption(format!(
+                    "the free list names page {page_id}, which is not a released page"
+                )));
+            }
+            let next = page.right_link();
+            let version = page.version().saturating_add(1);
+            *page = Page::new(page_id, page_type);
+            page.set_version(version);
+            next
+        };
+        self.pool.mark_dirty(page_id)?;
+
+        free_list.head = if next == NO_RIGHT_LINK {
+            NO_FREE_PAGE
+        } else {
+            next
+        };
+        free_list.count = free_list.count.saturating_sub(1);
+        Ok(guard)
+    }
+
     /// Iterate over the entries whose keys fall in `[start, end)`.
+    ///
+    /// The scan holds the structure guard in shared mode for its whole
+    /// length, so no page that it walks is split, merged away, or reused while
+    /// it walks it. Writers that change an entry in place still run alongside,
+    /// and the cursor positions itself by key so that they cannot make it
+    /// repeat or skip an entry.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> SonicResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let _structure = self.structure.read();
         let mut entries = Vec::new();
         let mut cursor = self.seek(start)?;
 
@@ -393,7 +674,10 @@ impl BTree {
     }
 
     /// Position a cursor at the first entry whose key is not less than `key`.
-    pub fn seek(&self, key: &[u8]) -> SonicResult<crate::row_store::cursor::Cursor> {
+    ///
+    /// The caller holds the structure guard, so that no page that the cursor
+    /// walks is merged away or reused under it.
+    fn seek(&self, key: &[u8]) -> SonicResult<crate::row_store::cursor::Cursor> {
         let mut node_id = self.root_page_id();
 
         loop {
@@ -445,6 +729,14 @@ impl BTree {
         loop {
             let guard = self.pool.fetch(node_id)?;
             let page = guard.read();
+
+            // Under the structure guard the tree is stable, so a released page
+            // on the path means that the tree itself is damaged.
+            if page.is_freed() {
+                return Err(SonicError::Corruption(format!(
+                    "page {node_id} is on the path of the tree although it was released"
+                )));
+            }
 
             match page.page_type()? {
                 PageType::Leaf => {
@@ -527,7 +819,7 @@ impl BTree {
             drop(node);
             drop(guard);
 
-            let new_page = self.pool.allocate_page(PageType::Internal)?;
+            let new_page = self.allocate(PageType::Internal)?;
             let new_page_id = new_page.page_id();
 
             steps.push(CascadeStep::Split {
@@ -549,7 +841,7 @@ impl BTree {
                 // that owns both halves of the old one. Handing the split to
                 // the caller would build a root with a single child and drop
                 // the subtree that the old root used to own.
-                let new_root = self.pool.allocate_page(PageType::Internal)?;
+                let new_root = self.allocate(PageType::Internal)?;
                 steps.push(CascadeStep::NewRoot {
                     left_id: node_id,
                     left_low_key: Vec::new(),
@@ -611,8 +903,10 @@ impl BTree {
                         node.insert(*position, separator, &child.to_le_bytes())?;
                     }
 
-                    right_page.bump_version();
                     right_page.raise_lsn(lsn);
+                    // See the leaf split: the version continues the page that
+                    // is replaced.
+                    right_page.set_version(installed.version().max(right_page.version()) + 1);
                     *installed = right_page;
 
                     node.bump_version();
@@ -824,6 +1118,99 @@ fn insert_into_page(page: &mut Page, key: &[u8], value: &[u8]) -> SonicResult<()
 }
 
 #[cfg(test)]
+/// Check the structure of the tree and return the number of its entries.
+///
+/// Every node holds its keys in ascending order, every key of a subtree
+/// lies within the range that the separators of its parent give it, the
+/// leftmost node of every level carries the empty separator, and the leaf
+/// chain visits the leaves in the order of the tree.
+pub(crate) fn check_invariants(tree: &BTree) -> usize {
+    fn walk(
+        tree: &BTree,
+        node_id: PageId,
+        low: &[u8],
+        high: Option<&[u8]>,
+        leaves: &mut Vec<PageId>,
+    ) -> usize {
+        let guard = tree.pool.fetch(node_id).unwrap();
+        let page = guard.read();
+        assert!(!page.is_freed(), "page {node_id} is reachable but released");
+        let count = page.slot_count();
+        for slot in 0..count {
+            let key = page.key(slot).unwrap();
+            assert!(
+                key >= low,
+                "page {node_id} slot {slot} lies below its range"
+            );
+            if let Some(high) = high {
+                assert!(
+                    key < high,
+                    "page {node_id} slot {slot} lies above its range"
+                );
+            }
+            if slot > 0 {
+                assert!(
+                    page.key(slot - 1).unwrap() < key,
+                    "page {node_id} is not in order at slot {slot}"
+                );
+            }
+        }
+        match page.page_type().unwrap() {
+            PageType::Leaf => {
+                leaves.push(node_id);
+                count as usize
+            }
+            PageType::Internal => {
+                assert!(count > 0, "interior page {node_id} has no child");
+                let mut entries = 0;
+                for slot in 0..count {
+                    let child_low = page.key(slot).unwrap().to_vec();
+                    let child_high = if slot + 1 < count {
+                        Some(page.key(slot + 1).unwrap().to_vec())
+                    } else {
+                        high.map(<[u8]>::to_vec)
+                    };
+                    let child = read_child_id(&page, slot).unwrap();
+                    entries += walk(tree, child, &child_low, child_high.as_deref(), leaves);
+                }
+                entries
+            }
+            PageType::Meta => panic!("page {node_id} is a metadata page inside the tree"),
+        }
+    }
+
+    let root = tree.root_page_id();
+    {
+        let guard = tree.pool.fetch(root).unwrap();
+        let page = guard.read();
+        if page.page_type().unwrap() == PageType::Internal {
+            assert!(
+                page.key(0).unwrap().is_empty(),
+                "the root does not lead with the empty separator"
+            );
+        }
+    }
+    let mut leaves = Vec::new();
+    let entries = walk(tree, root, b"", None, &mut leaves);
+    for pair in leaves.windows(2) {
+        let link = tree.pool.fetch(pair[0]).unwrap().read().right_link();
+        assert_eq!(
+            link, pair[1],
+            "leaf {} links to {link} instead of {}",
+            pair[0], pair[1]
+        );
+    }
+    let last = tree
+        .pool
+        .fetch(*leaves.last().unwrap())
+        .unwrap()
+        .read()
+        .right_link();
+    assert_eq!(last, NO_RIGHT_LINK, "the last leaf links onwards");
+    entries
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::meta::{META_PAGE_ID, MetaPage};
@@ -975,6 +1362,151 @@ mod tests {
     }
 
     #[test]
+    fn test_rounds_of_writes_and_deletes_keep_the_tree_intact() {
+        rounds_keep_the_tree_intact(64, false);
+    }
+
+    #[test]
+    fn test_rounds_of_writes_and_deletes_keep_the_tree_intact_under_eviction_and_checkpoints() {
+        rounds_keep_the_tree_intact(16, true);
+    }
+
+    fn rounds_keep_the_tree_intact(pool_size: usize, checkpoints: bool) {
+        let (dir, tree) = tree(pool_size);
+        if checkpoints {
+            let staging = Arc::new(
+                crate::double_write::DoubleWriteBuffer::open(&dir.path().join("doublewrite.db"))
+                    .unwrap(),
+            );
+            tree.pool.set_staging(staging).unwrap();
+        }
+        let keys = 4_000u64;
+        let mut lsn = 0u64;
+
+        for index in 0..keys * 6 {
+            lsn += 1;
+            let key = (index % keys)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .to_be_bytes();
+            if (index / keys) % 2 == 1 {
+                tree.delete(&key, lsn).unwrap();
+            } else {
+                tree.put(&key, &[0xAB; 200], lsn).unwrap();
+            }
+            if checkpoints && index % 1_000 == 999 {
+                tree.pool.flush_all().unwrap();
+            }
+            if index % 97 == 0 || index % keys == keys - 1 {
+                let entries = check_invariants(&tree);
+                let round_done = index % keys == keys - 1;
+                if round_done {
+                    let expected = if (index / keys) % 2 == 1 {
+                        0
+                    } else {
+                        keys as usize
+                    };
+                    assert_eq!(entries, expected, "after round {}", index / keys);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_deleting_every_entry_releases_the_pages_and_collapses_the_tree() {
+        let (_dir, tree) = tree(256);
+        let value = vec![b'x'; 200];
+        let count = 3_000u32;
+
+        for index in 0..count {
+            tree.put(&key_of(index), &value, u64::from(index) + 1)
+                .unwrap();
+        }
+        let grown = tree.pool.allocated_pages();
+        let root_before = tree.root_page_id();
+
+        for index in 0..count {
+            assert!(
+                tree.delete(&key_of(index), 10_000 + u64::from(index))
+                    .unwrap()
+            );
+        }
+
+        assert!(tree.free_list().count > 0, "no page was released");
+        let root = tree.pool.fetch(tree.root_page_id()).unwrap();
+        assert_eq!(
+            root.read().page_type().unwrap(),
+            PageType::Leaf,
+            "the tree did not collapse"
+        );
+        assert_ne!(tree.root_page_id(), root_before);
+        drop(root);
+        assert!(tree.scan(b"", None).unwrap().is_empty());
+
+        // The released pages are reused before the file grows.
+        for index in 0..count {
+            tree.put(&key_of(index), &value, 20_000 + u64::from(index))
+                .unwrap();
+        }
+        assert!(
+            tree.pool.allocated_pages() <= grown + 1,
+            "the tree grew from {grown} to {} pages although it had released pages",
+            tree.pool.allocated_pages()
+        );
+        for index in 0..count {
+            assert_eq!(tree.get(&key_of(index)).unwrap().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn test_deleting_most_entries_merges_the_leaves_that_remain() {
+        let (_dir, tree) = tree(256);
+        let value = vec![b'x'; 200];
+
+        for index in 0..3_000u32 {
+            tree.put(&key_of(index), &value, u64::from(index) + 1)
+                .unwrap();
+        }
+        // Every leaf keeps a few entries, which a policy that only released
+        // empty pages would never reclaim.
+        for index in (0..3_000u32).filter(|index| index % 10 != 0) {
+            tree.delete(&key_of(index), 10_000 + u64::from(index))
+                .unwrap();
+        }
+
+        assert!(
+            tree.free_list().count > 0,
+            "the sparse leaves were not merged"
+        );
+        let remaining = tree.scan(b"", None).unwrap();
+        assert_eq!(remaining.len(), 300);
+        for (position, (key, _)) in remaining.iter().enumerate() {
+            assert_eq!(key, &key_of(position as u32 * 10));
+        }
+    }
+
+    #[test]
+    fn test_a_free_list_that_names_a_page_in_use_is_reported() {
+        let (_dir, tree) = tree(64);
+        tree.put(b"key", b"value", 1).unwrap();
+
+        // A free list read from a damaged file that names the root.
+        let forged = BTree::open_with_free_list(
+            Arc::clone(&tree.pool),
+            tree.root_page_id(),
+            FreeList {
+                head: tree.root_page_id(),
+                count: 1,
+            },
+        );
+        let value = vec![b'x'; 2_000];
+        let outcome = (0..20u32).try_for_each(|index| forged.put(&key_of(index), &value, 2));
+        assert!(
+            matches!(outcome, Err(SonicError::Corruption(_))),
+            "a page in use was handed out of the free list: {outcome:?}"
+        );
+    }
+
+    #[test]
     fn test_scan_returns_entries_in_key_order() {
         let (_dir, tree) = tree(64);
         for index in (0..500u32).rev() {
@@ -1056,6 +1588,8 @@ mod tests {
             tree.flush().unwrap();
 
             let meta = MetaPage {
+                free_head: 0,
+                free_count: 0,
                 root_page_id: tree.root_page_id(),
                 page_count: pool.allocated_pages(),
                 last_lsn: 0,

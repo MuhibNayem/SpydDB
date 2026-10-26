@@ -68,6 +68,13 @@ pub const PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 /// Sentinel stored in the right-link field of the final leaf of a chain.
 pub const NO_RIGHT_LINK: u64 = u64::MAX;
 
+/// Flag of a page that the tree released and that waits on the free list.
+///
+/// A freed page holds no entries, and its right link names the next page of
+/// the free list. A reader that reaches one has followed a link that was
+/// valid before the page was released, and has to look again.
+pub const PAGE_FLAG_FREED: u8 = 0x01;
+
 const OFFSET_PAGE_ID: usize = 0;
 const OFFSET_PAGE_TYPE: usize = 8;
 const OFFSET_FLAGS: usize = 9;
@@ -625,10 +632,46 @@ impl Page {
             self.write_slot(index as u16, *offset as u16, *len);
         }
 
+        // The bytes behind the compacted tuples held the entries that were
+        // removed. They are wiped, so that a deleted value does not stay in
+        // the page, and with it in the store, until the space is reused.
+        let old_end = self.data_end() as usize;
+        let new_end = DATA_START + data_len;
+        if old_end > new_end {
+            self.bytes[new_end..old_end].fill(0);
+        }
+
         self.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
-            .copy_from_slice(&((DATA_START + data_len) as u16).to_le_bytes());
+            .copy_from_slice(&(new_end as u16).to_le_bytes());
 
         Ok(())
+    }
+
+    /// Number of bytes that the entries of the page take, with their slots.
+    pub fn used_space(&self) -> usize {
+        (self.data_end() as usize).saturating_sub(DATA_START)
+            + self.slot_count() as usize * SLOT_SIZE
+    }
+
+    /// Whether the tree released this page onto its free list.
+    pub fn is_freed(&self) -> bool {
+        self.flags() & PAGE_FLAG_FREED != 0
+    }
+
+    /// Release the page onto the free list, in front of `next`.
+    ///
+    /// Every entry is wiped, so that the data the page held does not outlive
+    /// it, and the right link names the next page of the free list. The
+    /// identifier, the type, and the version of the page are kept; the caller
+    /// raises the version, so that every copy of the freed page is newer than
+    /// every copy of the page in use.
+    pub fn mark_freed(&mut self, next: PageId) {
+        self.bytes[DATA_START..].fill(0);
+        self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2].copy_from_slice(&0u16.to_le_bytes());
+        self.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+            .copy_from_slice(&(DATA_START as u16).to_le_bytes());
+        self.set_flags(self.flags() | PAGE_FLAG_FREED);
+        self.set_right_link(next);
     }
 
     /// Split this page at `split_at`, keeping the leading slots and returning
@@ -722,6 +765,13 @@ impl Page {
 
         let slot_count = self.slot_count() as usize;
         let data_end = self.data_end() as usize;
+
+        if self.is_freed() && slot_count != 0 {
+            return Err(SonicError::Corruption(format!(
+                "page {} is marked as freed but still holds {slot_count} entries",
+                self.page_id()
+            )));
+        }
 
         if data_end < DATA_START {
             return Err(SonicError::Corruption(format!(

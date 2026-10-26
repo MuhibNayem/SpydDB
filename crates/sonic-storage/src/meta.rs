@@ -22,6 +22,15 @@ const VERSION_OFFSET: usize = MAGIC_OFFSET + 4;
 const ROOT_OFFSET: usize = VERSION_OFFSET + 4;
 const PAGE_COUNT_OFFSET: usize = ROOT_OFFSET + 8;
 const LSN_OFFSET: usize = PAGE_COUNT_OFFSET + 8;
+const FREE_HEAD_OFFSET: usize = LSN_OFFSET + 8;
+const FREE_COUNT_OFFSET: usize = FREE_HEAD_OFFSET + 8;
+
+/// The value of [`MetaPage::free_head`] when the free list is empty.
+///
+/// Page 0 is the metadata page, so it can never be on the free list, and a
+/// metadata page that was written before the store had a free list holds zero
+/// there.
+pub const NO_FREE_PAGE: PageId = 0;
 
 /// Persistent description of the row store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +43,16 @@ pub struct MetaPage {
 
     /// Highest log sequence number applied to the tree.
     pub last_lsn: u64,
+
+    /// The first page of the free list, or [`NO_FREE_PAGE`].
+    ///
+    /// Every page that the tree released is on the list, chained through its
+    /// right link, and the tree allocates from the list before it grows the
+    /// file.
+    pub free_head: PageId,
+
+    /// Number of pages on the free list.
+    pub free_count: u64,
 
     /// Monotonic version of the metadata page itself.
     ///
@@ -52,6 +71,8 @@ impl MetaPage {
             root_page_id,
             page_count: root_page_id + 1,
             last_lsn: 0,
+            free_head: NO_FREE_PAGE,
+            free_count: 0,
             version: 0,
         }
     }
@@ -72,6 +93,10 @@ impl MetaPage {
         bytes[PAGE_COUNT_OFFSET..PAGE_COUNT_OFFSET + 8]
             .copy_from_slice(&self.page_count.to_le_bytes());
         bytes[LSN_OFFSET..LSN_OFFSET + 8].copy_from_slice(&self.last_lsn.to_le_bytes());
+        bytes[FREE_HEAD_OFFSET..FREE_HEAD_OFFSET + 8]
+            .copy_from_slice(&self.free_head.to_le_bytes());
+        bytes[FREE_COUNT_OFFSET..FREE_COUNT_OFFSET + 8]
+            .copy_from_slice(&self.free_count.to_le_bytes());
 
         page.seal();
         page
@@ -117,6 +142,16 @@ impl MetaPage {
                     .unwrap(),
             ),
             last_lsn: u64::from_le_bytes(bytes[LSN_OFFSET..LSN_OFFSET + 8].try_into().unwrap()),
+            free_head: u64::from_le_bytes(
+                bytes[FREE_HEAD_OFFSET..FREE_HEAD_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            free_count: u64::from_le_bytes(
+                bytes[FREE_COUNT_OFFSET..FREE_COUNT_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
             version: page.version(),
         })
     }
@@ -153,6 +188,24 @@ impl MetaPage {
             )));
         }
 
+        if self.free_head != NO_FREE_PAGE
+            && (self.free_head >= self.page_count || self.free_head == self.root_page_id)
+        {
+            return Err(SonicError::Corruption(format!(
+                "the free list starts at page {}, which is not a page that the store can release",
+                self.free_head
+            )));
+        }
+
+        if self.free_count >= self.page_count
+            || (self.free_count == 0) != (self.free_head == NO_FREE_PAGE)
+        {
+            return Err(SonicError::Corruption(format!(
+                "the free list claims {} pages, which does not agree with its first page {}",
+                self.free_count, self.free_head
+            )));
+        }
+
         let required = self
             .page_count
             .checked_mul(PAGE_SIZE as u64)
@@ -181,6 +234,8 @@ mod tests {
     #[test]
     fn test_meta_roundtrip() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 42,
             page_count: 100,
             last_lsn: 987_654,
@@ -194,6 +249,8 @@ mod tests {
     #[test]
     fn test_the_metadata_page_carries_its_own_version() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 42,
             page_count: 100,
             last_lsn: 0,
@@ -219,6 +276,8 @@ mod tests {
     #[test]
     fn test_a_metadata_page_that_the_file_cannot_back_is_rejected() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 1,
             page_count: 100,
             last_lsn: 0,
@@ -232,6 +291,8 @@ mod tests {
     #[test]
     fn test_a_page_count_that_overflows_the_offset_is_rejected() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 1,
             page_count: 1u64 << 51,
             last_lsn: 0,
@@ -247,6 +308,8 @@ mod tests {
     #[test]
     fn test_a_root_beyond_the_page_count_is_rejected() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 100,
             page_count: 100,
             last_lsn: 0,
@@ -259,6 +322,8 @@ mod tests {
     #[test]
     fn test_a_store_without_a_single_page_is_rejected() {
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: 0,
             page_count: 0,
             last_lsn: 0,

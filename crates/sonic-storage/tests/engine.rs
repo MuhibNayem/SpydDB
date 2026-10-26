@@ -1124,6 +1124,8 @@ fn a_metadata_page_that_claims_more_pages_than_the_file_holds_is_refused() {
         let page = region.read_page(META_PAGE_ID).unwrap();
         let meta = MetaPage::decode(&page).unwrap();
         let forged = MetaPage {
+            free_head: 0,
+            free_count: 0,
             page_count: 1u64 << 51,
             ..meta
         };
@@ -1166,6 +1168,8 @@ fn a_metadata_page_whose_root_is_beyond_its_page_count_is_refused() {
         let page = region.read_page(META_PAGE_ID).unwrap();
         let meta = MetaPage::decode(&page).unwrap();
         let forged = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: meta.page_count + 10,
             ..meta
         };
@@ -1376,4 +1380,80 @@ fn settings_that_the_engine_cannot_honour_are_refused() {
             "a configuration with an unsupported {name} was accepted"
         );
     }
+}
+
+// ----------------------------------------------------- space reclamation
+
+#[test]
+fn the_space_of_deleted_entries_is_reused_and_survives_a_reopen() {
+    let directory = TempDir::new().unwrap();
+    let value = [0xABu8; 200];
+
+    let grown = {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for index in 0..20_000u32 {
+            engine.put(&key_of(index), &value).unwrap();
+        }
+        engine.flush().unwrap();
+        let grown = engine.stats().allocated_pages;
+
+        for index in 0..20_000u32 {
+            engine.delete(&key_of(index)).unwrap();
+        }
+        engine.flush().unwrap();
+        assert!(engine.stats().free_pages > 0, "no page was released");
+        engine.close().unwrap();
+        grown
+    };
+
+    let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert!(
+        engine.stats().free_pages > 0,
+        "the free list was lost on reopen"
+    );
+    assert_eq!(engine.count().unwrap(), 0);
+
+    for index in 0..20_000u32 {
+        engine.put(&key_of(index), &value).unwrap();
+    }
+    engine.flush().unwrap();
+    assert!(
+        engine.stats().allocated_pages <= grown + 2,
+        "the store grew from {grown} to {} pages although it had released pages",
+        engine.stats().allocated_pages
+    );
+    for index in 0..20_000u32 {
+        assert_eq!(engine.get(&key_of(index)).unwrap().unwrap(), value);
+    }
+    engine.close().unwrap();
+}
+
+#[test]
+fn a_deleted_value_does_not_remain_in_the_data_file() {
+    let directory = TempDir::new().unwrap();
+    let secret = b"a value that must not outlive its deletion".repeat(4);
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for index in 0..2_000u32 {
+            engine.put(&key_of(index), &[0x11; 150]).unwrap();
+        }
+        engine.put(b"secret", &secret).unwrap();
+        engine.flush().unwrap();
+        engine.delete(b"secret").unwrap();
+        // The neighbours go as well, so that the leaf is merged and released.
+        for index in 0..2_000u32 {
+            engine.delete(&key_of(index)).unwrap();
+        }
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    let bytes = std::fs::read(directory.path().join("data.db")).unwrap();
+    assert!(
+        !bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_slice()),
+        "the deleted value is still in the data file"
+    );
 }

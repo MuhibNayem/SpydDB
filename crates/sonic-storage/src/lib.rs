@@ -25,5 +25,5 @@ pub use page::{
     MAX_TUPLE_LEN, MAX_TUPLE_PAYLOAD, PAGE_CAPACITY, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType,
     SlotEntry, SlotPosition,
 };
-pub use row_store::{BTree, Cursor, MAX_ENTRY_PAYLOAD, MAX_KEY_SIZE};
+pub use row_store::{BTree, Cursor, FreeList, MAX_ENTRY_PAYLOAD, MAX_KEY_SIZE};
 pub use wal::{Record, RecordType, WalReader, WalWriter};

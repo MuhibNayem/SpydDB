@@ -76,7 +76,12 @@ split allocates every page that it needs before it moves the first entry, so a
 split that cannot get a page leaves the tree exactly as it was. A key and its
 value may take at most half of a page (8,152 bytes together), so that every
 page that overflows can be split in two: a store that accepted an entry it
-could not split would fail every flush and every recovery that followed.
+could not split would fail every flush and every recovery that followed. A leaf
+that deletes leave less than a quarter full is merged with its sibling, and the
+pages that merges release are wiped and kept on a free list in the metadata,
+which every checkpoint commits together with the tree. New pages come from
+that list before the file grows, so the space of deleted data is reused; the
+file itself does not shrink.
 
 **The buffer pool.** Pages are cached in frames that are managed by a CLOCK
 sweep. A frame is only reused after its page has been written back, and the

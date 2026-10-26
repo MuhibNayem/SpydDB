@@ -64,7 +64,7 @@ use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
 use crate::page::{PAGE_SIZE, PageType};
 use crate::row_store::btree::validate_entry;
-use crate::row_store::{BTree, MAX_ENTRY_PAYLOAD};
+use crate::row_store::{BTree, FreeList, MAX_ENTRY_PAYLOAD};
 use crate::security;
 use crate::wal::{LogRepair, Record, WalReader, WalWriter};
 
@@ -151,6 +151,10 @@ pub struct EngineStats {
 
     /// Number of pages allocated in the store file.
     pub allocated_pages: u64,
+
+    /// Number of allocated pages that the tree released and reuses before it
+    /// grows the file.
+    pub free_pages: u64,
 
     /// Number of bytes buffered across every memtable.
     pub memtable_bytes: usize,
@@ -274,6 +278,9 @@ impl EngineInner {
                 meta.last_lsn = meta.last_lsn.max(applied_lsn);
                 meta.root_page_id = self.tree.root_page_id();
                 meta.page_count = self.pool.allocated_pages().max(meta.page_count);
+                let free_list = self.tree.free_list();
+                meta.free_head = free_list.head;
+                meta.free_count = free_list.count;
                 meta.version = meta.version.saturating_add(1);
                 meta.encode()
             };
@@ -506,7 +513,14 @@ impl StorageEngine {
 
         let reader = WalReader::open(&wal_directory)?;
         let (mut meta, initialized) = load_or_create_meta(&region, &pool, reader.has_records())?;
-        let tree = Arc::new(BTree::open(Arc::clone(&pool), meta.root_page_id));
+        let tree = Arc::new(BTree::open_with_free_list(
+            Arc::clone(&pool),
+            meta.root_page_id,
+            FreeList {
+                head: meta.free_head,
+                count: meta.free_count,
+            },
+        ));
 
         let replay_from = meta.last_lsn.saturating_add(1);
         let mut mutations_replayed = 0u64;
@@ -536,6 +550,9 @@ impl StorageEngine {
             meta.last_lsn = meta.last_lsn.max(summary.last_lsn);
             meta.root_page_id = tree.root_page_id();
             meta.page_count = pool.allocated_pages().max(meta.page_count);
+            let free_list = tree.free_list();
+            meta.free_head = free_list.head;
+            meta.free_count = free_list.count;
             meta.version = meta.version.saturating_add(1);
 
             pool.checkpoint(&[meta.encode()])?;
@@ -772,6 +789,7 @@ impl StorageEngine {
             resident_pages: pool_stats.resident_pages,
             flushed_pages: pool_stats.flushed_pages,
             allocated_pages: self.inner.pool.allocated_pages(),
+            free_pages: self.inner.tree.free_list().count,
             memtable_bytes: self.inner.memtables.arena_bytes(),
             immutable_memtables: self.inner.memtables.immutable_count(),
             last_lsn: self.inner.wal.last_lsn(),
@@ -897,6 +915,109 @@ mod tests {
     use super::*;
     use sonic_core::config::WalDurability;
     use tempfile::TempDir;
+
+    #[test]
+    fn rounds_of_writes_and_deletes_keep_the_tree_intact_behind_the_engine() {
+        let directory = TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        config.buffer_pool.pool_size_pages = 16;
+        config.memtable.max_size_bytes = 256 * 1024;
+        let engine = StorageEngine::open(&config).unwrap();
+        let keys = 4_000u64;
+        let key = |index: u64| {
+            (index % keys)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .to_be_bytes()
+        };
+
+        for index in 0..keys * 6 {
+            if (index / keys) % 2 == 1 {
+                engine.delete(&key(index)).unwrap();
+            } else {
+                let mut value = index.to_le_bytes().to_vec();
+                value.resize(200, 0xAB);
+                engine.put(&key(index), &value).unwrap();
+            }
+            if index % keys == keys - 1 {
+                engine.flush().unwrap();
+                {
+                    let _flush = engine.inner.flush_lock.lock();
+                    crate::row_store::btree::check_invariants(&engine.inner.tree);
+                }
+                let deleting = (index / keys) % 2 == 1;
+                for slot in 0..keys {
+                    let stored = engine.get(&key(slot)).unwrap();
+                    if deleting {
+                        assert!(
+                            stored.is_none(),
+                            "round {}: key {slot} survived its delete",
+                            index / keys
+                        );
+                    } else {
+                        let newest = index - (index - slot) % keys;
+                        let stored = stored.unwrap_or_else(|| {
+                            panic!("round {}: key {slot} is missing", index / keys)
+                        });
+                        assert_eq!(u64::from_le_bytes(stored[..8].try_into().unwrap()), newest);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounds_that_the_background_flusher_drains_keep_every_value() {
+        let directory = TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        config.buffer_pool.pool_size_pages = 16;
+        config.memtable.max_size_bytes = 256 * 1024;
+        let engine = StorageEngine::open(&config).unwrap();
+        let keys = 4_000u64;
+        let key = |index: u64| {
+            (index % keys)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .to_be_bytes()
+        };
+        let operations = 20_000u64;
+
+        for index in 0..operations {
+            if (index / keys) % 2 == 1 {
+                engine.delete(&key(index)).unwrap();
+            } else {
+                let mut value = index.to_le_bytes().to_vec();
+                value.resize(200, 0xAB);
+                engine.put(&key(index), &value).unwrap();
+            }
+        }
+
+        let last = operations - 1;
+        let wrong = |engine: &StorageEngine| {
+            (0..keys)
+                .filter(|&slot| {
+                    let newest = last - (last - slot) % keys;
+                    let stored = engine
+                        .get(&key(slot))
+                        .unwrap()
+                        .map(|value| u64::from_le_bytes(value[..8].try_into().unwrap()));
+                    let expected = if (newest / keys) % 2 == 1 {
+                        None
+                    } else {
+                        Some(newest)
+                    };
+                    stored != expected
+                })
+                .count()
+        };
+        assert_eq!(wrong(&engine), 0, "wrong before the flush");
+        engine.flush().unwrap();
+        {
+            let _flush = engine.inner.flush_lock.lock();
+            crate::row_store::btree::check_invariants(&engine.inner.tree);
+        }
+        assert_eq!(wrong(&engine), 0, "wrong after the flush");
+    }
 
     #[test]
     fn a_write_that_the_log_could_not_make_durable_takes_the_engine_out_of_service() {

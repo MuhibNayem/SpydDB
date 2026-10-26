@@ -119,11 +119,18 @@ impl Staging {
             let version = sealed.version();
 
             let slot = match self.index.get(&page_id) {
-                // A copy that is older than the staged one must not replace
-                // it. The pool can hand over an older copy of a page while a
-                // newer one is already staged, when the older copy was waiting
-                // in its pending list.
-                Some(&(_, staged)) if version < staged => continue,
+                // Every copy of a page that reaches the staging area is at
+                // least as new as the one it holds: the pool writes a page
+                // back with its newest copy, and the version of a page only
+                // grows. A copy that is older would replace newer content with
+                // older content, and dropping it would lose the newer content
+                // of the caller instead, so either way a write is lost. It is
+                // reported as the defect that it is.
+                Some(&(_, staged)) if version < staged => {
+                    return Err(SonicError::Internal(format!(
+                        "page {page_id} was staged at version {version}, below the staged version {staged}"
+                    )));
+                }
                 Some(&(slot, _)) => slot,
                 None => self.slot_count(),
             };
@@ -665,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn test_staging_a_page_again_keeps_one_slot_with_the_newest_copy() {
+    fn test_staging_a_page_again_keeps_one_slot_and_refuses_an_older_copy() {
         let dir = TempDir::new().unwrap();
         let buffer = buffer_in(&dir);
 
@@ -676,8 +683,9 @@ mod tests {
 
         buffer.stage(&[older.clone()]).unwrap();
         buffer.stage(&[newer]).unwrap();
-        // A copy older than the staged one is ignored.
-        buffer.stage(&[older]).unwrap();
+        // A copy older than the staged one would lose a write either way, and
+        // it is refused.
+        assert!(buffer.stage(&[older]).is_err());
 
         assert_eq!(buffer.len().unwrap(), PAGE_SIZE as u64);
         let staged = buffer.read_page(1).unwrap().unwrap();

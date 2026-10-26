@@ -22,6 +22,9 @@ use sonic_storage::StorageEngine;
 /// Environment variable that turns the test binary into the writing child.
 const CHILD_DIRECTORY: &str = "SONIC_CRASH_CHILD_DIRECTORY";
 
+/// Environment variable that makes the child delete as well as write.
+const CHILD_DELETES: &str = "SONIC_CRASH_CHILD_DELETES";
+
 /// Prefix of the lines in which the child reports an acknowledged write.
 const ACKNOWLEDGED: &str = "acknowledged ";
 
@@ -58,13 +61,28 @@ fn value_of(index: u64) -> Vec<u8> {
     value
 }
 
-/// Write until killed, reporting every acknowledged write.
-fn run_child(directory: &Path) -> ! {
+/// Whether the operation with the given index deletes its key.
+///
+/// The child that deletes alternates whole rounds over the keys: one round
+/// writes every key, the next deletes every key. The deleting rounds empty
+/// the leaves, which merges them and releases their pages, and the writing
+/// rounds that follow reuse the released pages.
+fn deletes(index: u64) -> bool {
+    (index / KEY_COUNT) % 2 == 1
+}
+
+/// Write, and with `with_deletes` delete, until killed, reporting every
+/// acknowledged operation.
+fn run_child(directory: &Path, with_deletes: bool) -> ! {
     let engine = StorageEngine::open(&config(directory)).unwrap();
     let mut output = std::io::stdout().lock();
 
     for index in 0u64.. {
-        engine.put(&key_of(index), &value_of(index)).unwrap();
+        if with_deletes && deletes(index) {
+            engine.delete(&key_of(index)).unwrap();
+        } else {
+            engine.put(&key_of(index), &value_of(index)).unwrap();
+        }
         writeln!(output, "{ACKNOWLEDGED}{index}").unwrap();
         output.flush().unwrap();
     }
@@ -74,15 +92,20 @@ fn run_child(directory: &Path) -> ! {
 
 /// Start the child, kill it after `lifetime`, and return the index of the
 /// last write that it acknowledged.
-fn crash_after(directory: &Path, lifetime: Duration) -> Option<u64> {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "a_killed_process_keeps_every_acknowledged_write",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_DIRECTORY, directory)
+fn crash_after(
+    directory: &Path,
+    lifetime: Duration,
+    test: &str,
+    with_deletes: bool,
+) -> Option<u64> {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_DIRECTORY, directory);
+    if with_deletes {
+        command.env(CHILD_DELETES, "1");
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -122,14 +145,19 @@ fn crash_after(directory: &Path, lifetime: Duration) -> Option<u64> {
 #[test]
 fn a_killed_process_keeps_every_acknowledged_write() {
     if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
-        run_child(Path::new(&directory));
+        run_child(Path::new(&directory), false);
     }
 
     let lifetimes = [350u64, 600, 900, 1300, 1700, 2100];
 
     for (run, lifetime) in lifetimes.into_iter().enumerate() {
         let directory = tempfile::TempDir::new().unwrap();
-        let Some(last) = crash_after(directory.path(), Duration::from_millis(lifetime)) else {
+        let Some(last) = crash_after(
+            directory.path(),
+            Duration::from_millis(lifetime),
+            "a_killed_process_keeps_every_acknowledged_write",
+            false,
+        ) else {
             continue;
         };
 
@@ -156,6 +184,63 @@ fn a_killed_process_keeps_every_acknowledged_write() {
              for example (acknowledged, recovered) {:?}",
             lost.len(),
             &lost[..lost.len().min(8)]
+        );
+    }
+}
+
+#[test]
+fn a_killed_process_keeps_every_acknowledged_delete_and_reused_page() {
+    if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+        run_child(
+            Path::new(&directory),
+            std::env::var_os(CHILD_DELETES).is_some(),
+        );
+    }
+
+    let lifetimes = [400u64, 700, 1000, 1400, 1800, 2400];
+
+    for (run, lifetime) in lifetimes.into_iter().enumerate() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let Some(last) = crash_after(
+            directory.path(),
+            Duration::from_millis(lifetime),
+            "a_killed_process_keeps_every_acknowledged_delete_and_reused_page",
+            true,
+        ) else {
+            continue;
+        };
+
+        let engine = StorageEngine::open(&config(directory.path()))
+            .unwrap_or_else(|error| panic!("run {run}: the store cannot be opened: {error}"));
+
+        // The operation that the child had issued but not reported when it
+        // died may or may not have reached the log, so its key is checked
+        // against either outcome.
+        let in_flight = (last + 1) % KEY_COUNT;
+        let mut wrong = Vec::new();
+        for slot in 0..KEY_COUNT.min(last + 1) {
+            let newest = last - (last - slot) % KEY_COUNT;
+            let stored = engine
+                .get(&key_of(slot))
+                .unwrap()
+                .map(|value| u64::from_le_bytes(value[..8].try_into().unwrap()));
+            let expected = if deletes(newest) { None } else { Some(newest) };
+            let in_flight_outcome = if deletes(last + 1) {
+                None
+            } else {
+                Some(last + 1)
+            };
+            if stored != expected && !(slot == in_flight && stored == in_flight_outcome) {
+                wrong.push((slot, newest, stored));
+            }
+        }
+
+        assert!(
+            wrong.is_empty(),
+            "run {run}: {} keys disagree with their acknowledged operation after a crash at \
+             operation {last}, for example (key, operation, recovered) {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(8)]
         );
     }
 }

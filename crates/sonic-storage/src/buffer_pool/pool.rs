@@ -105,6 +105,14 @@ impl Frame {
         self.page.write()
     }
 
+    /// Acquire the page latch in exclusive mode, giving up after `timeout`.
+    pub fn try_write_for(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<RwLockWriteGuard<'_, Page>> {
+        self.page.try_write_for(timeout)
+    }
+
     fn pin(&self) {
         self.pin_count.fetch_add(1, Ordering::AcqRel);
     }

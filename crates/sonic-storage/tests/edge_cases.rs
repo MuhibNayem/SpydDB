@@ -1238,6 +1238,8 @@ fn a_meta_page_is_readable_after_a_flush() {
         tree.flush().unwrap();
 
         let meta = MetaPage {
+            free_head: 0,
+            free_count: 0,
             root_page_id: tree.root_page_id(),
             page_count: pool.allocated_pages(),
             last_lsn: 0,
