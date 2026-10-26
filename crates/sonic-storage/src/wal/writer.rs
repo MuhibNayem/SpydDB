@@ -272,6 +272,13 @@ impl WalWriter {
         self.wait_for_durable(target)
     }
 
+    /// Make the log fail as a failed write to the disk would.
+    #[cfg(test)]
+    pub(crate) fn inject_failure(&self, failure: &str) {
+        self.shared.state.lock().failure = Some(failure.to_owned());
+        self.shared.sync_signal.notify_all();
+    }
+
     /// Sequence number of the last record that is durable.
     pub fn durable_lsn(&self) -> LogSequenceNumber {
         self.shared.state.lock().durable_lsn

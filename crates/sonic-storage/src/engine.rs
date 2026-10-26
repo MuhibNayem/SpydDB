@@ -239,6 +239,14 @@ impl EngineInner {
 
             let applied_lsn = memtable.max_lsn();
 
+            // A write may only reach the store once the log holds it durably.
+            // A writer whose record the log failed to make durable has been
+            // told that its write failed, and a checkpoint that applied the
+            // write anyway would make it durable behind its back. The
+            // asynchronous mode acknowledges writes before they are durable by
+            // definition, and its store may run ahead of its log.
+            self.wal.wait_until_durable(applied_lsn)?;
+
             // The row store is updated in the order of the log. The skip list
             // that holds the memtable is ordered by key, so the entries are
             // collected and sorted by the log sequence number that they carry.
@@ -342,6 +350,51 @@ impl EngineInner {
         self.shutdown.store(true, Ordering::Release);
         self.flush_signal.notify_all();
         self.wake_stalled_writers();
+    }
+
+    /// Reject a read when the engine failed.
+    ///
+    /// An engine that failed may hold writes in its memtable that the log
+    /// never made durable, and whose writers were told that they failed. A
+    /// read must not report such a write, so the engine stops answering at all
+    /// and the next start recovers the state that is durable. A closed engine
+    /// still answers reads.
+    fn ensure_readable(&self) -> SonicResult<()> {
+        if self.failed.load(Ordering::Acquire) {
+            let reason = self.failure.lock().clone().unwrap_or_default();
+            return Err(SonicError::Internal(format!(
+                "the storage engine failed and must be restarted: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stage a record in the log and publish it to the memtable, and wait
+    /// until the log holds it at the configured durability point.
+    ///
+    /// A failure of the log takes the engine out of service. The record may
+    /// already be visible in the memtable, and the log can no longer promise
+    /// to make anything durable: the operating system may have dropped pages
+    /// that it failed to write, and retrying the synchronisation would report
+    /// success for data that is gone.
+    fn publish(
+        &self,
+        record: &Record,
+        apply: impl FnOnce(LogSequenceNumber) -> SonicResult<()>,
+    ) -> SonicResult<()> {
+        let lsn = {
+            let _guard = self.admit_write()?;
+            let lsn = self
+                .wal
+                .stage(record)
+                .inspect_err(|error| self.record_failure(error))?;
+            apply(lsn).inspect_err(|error| self.record_failure(error))?;
+            lsn
+        };
+
+        self.wal
+            .wait_until_durable(lsn)
+            .inspect_err(|error| self.record_failure(error))
     }
 
     /// Reject a write when the engine is no longer able to serve it.
@@ -548,14 +601,8 @@ impl StorageEngine {
             value: value.to_vec(),
         };
 
-        let lsn = {
-            let _guard = self.inner.admit_write()?;
-            let lsn = self.inner.wal.stage(&record)?;
-            self.inner.memtables.put(key, value, lsn)?;
-            lsn
-        };
-
-        self.inner.wal.wait_until_durable(lsn)?;
+        self.inner
+            .publish(&record, |lsn| self.inner.memtables.put(key, value, lsn))?;
 
         Ok(())
     }
@@ -572,14 +619,8 @@ impl StorageEngine {
 
         let record = Record::Delete { key: key.to_vec() };
 
-        let lsn = {
-            let _guard = self.inner.admit_write()?;
-            let lsn = self.inner.wal.stage(&record)?;
-            self.inner.memtables.delete(key, lsn)?;
-            lsn
-        };
-
-        self.inner.wal.wait_until_durable(lsn)?;
+        self.inner
+            .publish(&record, |lsn| self.inner.memtables.delete(key, lsn))?;
 
         Ok(existed)
     }
@@ -589,6 +630,7 @@ impl StorageEngine {
     /// The memtable is consulted before the row store, so a write that has
     /// not been flushed yet is still visible to its own reader.
     pub fn get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+        self.inner.ensure_readable()?;
         if let Some(value) = self.inner.memtables.get(key) {
             return Ok(payload_of(&value).map(|payload| payload.to_vec()));
         }
@@ -607,6 +649,7 @@ impl StorageEngine {
     /// written or deleted after the last flush is reported with its newest
     /// value rather than the one that is still on disk.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> SonicResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner.ensure_readable()?;
         let buffered = self.inner.memtables.range(start, end);
         let persisted = self.inner.tree.scan(start, end)?;
 
@@ -835,4 +878,45 @@ fn load_or_create_meta(
 /// The directory that holds the row store and the write-ahead log.
 pub fn data_directory(config: &SonicConfig) -> PathBuf {
     config.storage.data_dir.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonic_core::config::WalDurability;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_write_that_the_log_could_not_make_durable_takes_the_engine_out_of_service() {
+        let directory = TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        // A long group commit window keeps the write staged and visible in the
+        // memtable, but not yet durable, while the log fails.
+        config.wal.durability = WalDurability::Batch;
+        config.wal.group_commit_interval = Duration::from_secs(2);
+        let engine = Arc::new(StorageEngine::open(&config).unwrap());
+
+        let writer = {
+            let engine = Arc::clone(&engine);
+            thread::spawn(move || engine.put(b"key", b"value"))
+        };
+        thread::sleep(Duration::from_millis(200));
+        engine
+            .inner
+            .wal
+            .inject_failure("injected failure of the disk");
+
+        assert!(
+            writer.join().unwrap().is_err(),
+            "the write was acknowledged"
+        );
+        assert!(!engine.is_serviceable());
+
+        // The write is in the memtable, and the log never made it durable, so
+        // the engine must not report it.
+        assert!(engine.get(b"key").is_err(), "a failed write was readable");
+        assert!(engine.scan(b"", None).is_err());
+        assert!(engine.put(b"other", b"value").is_err());
+    }
 }
