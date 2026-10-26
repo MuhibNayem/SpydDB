@@ -1,10 +1,21 @@
 //! Write-ahead log reader and crash recovery.
 //!
-//! Recovery replays the log in sequence order. A segment is replayed up to
-//! the first record that fails its checksum, and the rest of that segment is
-//! left unreplayed. The segment that follows is replayed from its start, so a
-//! record is either replayed in full or not at all, and a crash during an
-//! append can never expose a partially applied mutation.
+//! Recovery replays the log in sequence order, and what it replays is always
+//! a prefix of the log: every record from the checkpoint onwards, without a
+//! gap, up to the first record that does not verify.
+//!
+//! Damage is only expected at the end of the last segment. A crash in the
+//! middle of an append leaves a record there that was never acknowledged, and
+//! a power loss can even let a later record of that last batch reach the disk
+//! while an earlier one did not. The replay stops at the damage, and the
+//! records that verify behind it are counted and reported, so that an
+//! operator can see them.
+//!
+//! Every other segment was made durable in full before the log moved on to
+//! the next one, so damage in it, or a gap between the sequence numbers of
+//! two records, means that the disk lost acknowledged records. The replay
+//! refuses to continue instead of applying the records behind the gap, which
+//! would leave a store that holds later writes without the earlier ones.
 //!
 //! The checksum of a record covers the fields of its header as well as its
 //! payload. The length, the type, and the sequence number decide how a record
@@ -30,7 +41,19 @@ pub struct ReplaySummary {
 
     /// Whether the log ended with a record that failed validation.
     pub truncated_tail: bool,
+
+    /// Number of records that verify but lie behind the damage at the end of
+    /// the log, and that were therefore not replayed.
+    ///
+    /// The records were part of the last batch that the log was writing when
+    /// it stopped, so they were never acknowledged. A power loss can make the
+    /// disk keep a later record of a batch and lose an earlier one.
+    pub records_after_damage: u64,
 }
+
+/// Largest distance from the last record that verified at which a record
+/// behind the damage is still recognised as one of the log.
+const RESYNC_LSN_WINDOW: u64 = 1 << 20;
 
 /// Sequential reader over the segments of a write-ahead log.
 pub struct WalReader {
@@ -87,9 +110,11 @@ impl WalReader {
 
     /// Replay every record with a sequence number at or above `from_lsn`.
     ///
-    /// The handler receives each decoded record in log order. A segment is
-    /// replayed up to the first record that fails validation, and the records
-    /// behind it are left unreplayed.
+    /// The handler receives each decoded record in log order. The replayed
+    /// records are contiguous and start at `from_lsn`, and the replay stops at
+    /// the first record of the last segment that does not verify. Damage in
+    /// any other segment, and a gap in the sequence numbers, are reported as
+    /// corruption.
     pub fn replay<F>(
         &self,
         from_lsn: LogSequenceNumber,
@@ -102,32 +127,68 @@ impl WalReader {
             records_replayed: 0,
             last_lsn: from_lsn.saturating_sub(1),
             truncated_tail: false,
+            records_after_damage: 0,
         };
+        let mut last_verified: Option<LogSequenceNumber> = None;
+        let last_segment = self.segments.len().saturating_sub(1);
 
-        for info in &self.segments {
+        for (position, info) in self.segments.iter().enumerate() {
             let mut reader = segment::SegmentReader::open(&info.path)?;
+            let mut offset = segment::SEGMENT_HEADER_SIZE as u64;
 
             loop {
                 let frame = match reader.read_record()? {
                     segment::SegmentRead::Record(frame) => frame,
                     segment::SegmentRead::EndOfSegment => break,
-                    segment::SegmentRead::TornTail => {
-                        summary.truncated_tail = true;
-                        break;
+                    segment::SegmentRead::TornTail => Vec::new(),
+                };
+
+                let decoded = if frame.is_empty() {
+                    Err(())
+                } else {
+                    match decode_frame(&frame) {
+                        Ok(decoded) => Ok(decoded),
+                        Err(SonicError::Storage(StorageError::WalChecksumMismatch { .. })) => {
+                            Err(())
+                        }
+                        Err(error) => return Err(error),
                     }
                 };
 
-                let decoded = match decode_frame(&frame) {
-                    Ok(decoded) => decoded,
-                    Err(SonicError::Storage(StorageError::WalChecksumMismatch { .. })) => {
-                        summary.truncated_tail = true;
-                        break;
+                let Ok(decoded) = decoded else {
+                    if position != last_segment {
+                        return Err(SonicError::Corruption(format!(
+                            "write-ahead log segment {} is damaged at byte {offset}, and the {} \
+                             segments behind it hold records that cannot be replayed without it",
+                            info.path.display(),
+                            last_segment - position
+                        )));
                     }
-                    Err(error) => return Err(error),
+                    summary.truncated_tail = true;
+                    summary.records_after_damage =
+                        count_records_after(&info.path, offset, last_verified)?;
+                    return Ok(summary);
                 };
+
+                offset += frame.len() as u64;
+                last_verified = Some(decoded.lsn);
 
                 if decoded.lsn < from_lsn {
                     continue;
+                }
+
+                let expected = if summary.records_replayed == 0 {
+                    from_lsn
+                } else {
+                    summary.last_lsn + 1
+                };
+                if decoded.lsn != expected {
+                    return Err(SonicError::Corruption(format!(
+                        "the write-ahead log jumps from sequence number {} to {}, so the \
+                         records in between are lost",
+                        expected.saturating_sub(1),
+                        decoded.lsn
+                    )));
                 }
 
                 handler(&decoded)?;
@@ -143,6 +204,44 @@ impl WalReader {
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+}
+
+/// Count the records that verify behind the damage at `damaged_at`.
+///
+/// A record is recognised by its header before its checksum is computed: its
+/// sequence number has to lie within a window behind the last record that
+/// verified, and its length has to fit into the segment. The search is
+/// therefore linear in the size of the damaged tail.
+fn count_records_after(
+    path: &Path,
+    damaged_at: u64,
+    last_verified: Option<LogSequenceNumber>,
+) -> SonicResult<u64> {
+    let bytes = std::fs::read(path)?;
+    let after = last_verified.unwrap_or(0);
+    let mut offset = damaged_at as usize + 1;
+    let mut found = 0u64;
+
+    while offset + super::record::RECORD_HEADER_SIZE <= bytes.len() {
+        let header = &bytes[offset..offset + super::record::RECORD_HEADER_SIZE];
+        let payload_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let end = offset + super::record::RECORD_HEADER_SIZE + payload_len;
+
+        if lsn > after
+            && lsn <= after.saturating_add(RESYNC_LSN_WINDOW)
+            && payload_len <= super::record::MAX_PAYLOAD_SIZE as usize
+            && end <= bytes.len()
+            && decode_frame(&bytes[offset..end]).is_ok()
+        {
+            found += 1;
+            offset = end;
+        } else {
+            offset += 1;
+        }
+    }
+
+    Ok(found)
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ use sonic_storage::mmap::MmapRegion;
 use sonic_storage::page::{DATA_START, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotPosition};
 use sonic_storage::row_store::BTree;
 use sonic_storage::wal::{
-    RECORD_HEADER_SIZE, Record, SegmentRead, WalReader, WalWriter, decode_frame,
+    RECORD_HEADER_SIZE, Record, SEGMENT_HEADER_SIZE, SegmentRead, WalReader, WalWriter,
+    decode_frame, framed_size,
 };
 use tempfile::TempDir;
 
@@ -1414,4 +1415,102 @@ fn a_key_that_a_concurrent_writer_inserted_while_the_page_was_full_is_written() 
         scanned.len(),
         expected.len()
     );
+}
+
+// ---------------------------------------------------------- replay prefixes
+
+fn insert_record(index: u8) -> Record {
+    Record::Insert {
+        key: vec![index],
+        value: b"v".to_vec(),
+    }
+}
+
+fn segments_of(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut segments: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect();
+    segments.sort();
+    segments
+}
+
+#[test]
+fn damage_in_a_segment_that_is_followed_by_another_refuses_the_replay() {
+    let dir = TempDir::new().unwrap();
+    let mut config = wal_config(WalDurability::Sync);
+    config.segment_size = 4096;
+    let writer = WalWriter::open(dir.path(), &config).unwrap();
+    for index in 0..250u8 {
+        writer.append(&insert_record(index)).unwrap();
+    }
+    writer.close().unwrap();
+
+    let segments = segments_of(dir.path());
+    assert!(segments.len() >= 3, "the test needs several segments");
+    // A byte inside the third record of the first segment.
+    let mut bytes = std::fs::read(&segments[0]).unwrap();
+    bytes[SEGMENT_HEADER_SIZE + 2 * framed_size(10) + 30] ^= 0xFF;
+    std::fs::write(&segments[0], &bytes).unwrap();
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let error = reader.replay(1, |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(error, sonic_core::SonicError::Corruption(_)),
+        "damage in the middle of the log was not reported: {error}"
+    );
+}
+
+#[test]
+fn a_gap_in_the_sequence_numbers_refuses_the_replay() {
+    let dir = TempDir::new().unwrap();
+    let config = wal_config(WalDurability::Sync);
+    {
+        let writer = WalWriter::open(dir.path(), &config).unwrap();
+        for index in 0..5u8 {
+            writer.append(&insert_record(index)).unwrap();
+        }
+        writer.close().unwrap();
+    }
+    {
+        // A log that was reopened behind a store that had moved ahead of it
+        // continues at the position of the store.
+        let writer = WalWriter::open_with_minimum_lsn(dir.path(), &config, 10).unwrap();
+        writer.append(&insert_record(5)).unwrap();
+        writer.close().unwrap();
+    }
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    assert!(matches!(
+        reader.replay(1, |_| Ok(())),
+        Err(sonic_core::SonicError::Corruption(_))
+    ));
+
+    // A store that holds everything up to the gap replays from behind it.
+    let summary = reader.replay(11, |_| Ok(())).unwrap();
+    assert_eq!(summary.records_replayed, 1);
+    assert_eq!(summary.last_lsn, 11);
+}
+
+#[test]
+fn damage_in_the_last_segment_stops_the_replay_and_counts_the_records_behind_it() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    for index in 0..10u8 {
+        writer.append(&insert_record(index)).unwrap();
+    }
+    writer.close().unwrap();
+
+    let segment = segments_of(dir.path()).remove(0);
+    let record_size = framed_size(10);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[SEGMENT_HEADER_SIZE + 4 * record_size + 30] ^= 0xFF;
+    std::fs::write(&segment, &bytes).unwrap();
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let summary = reader.replay(1, |_| Ok(())).unwrap();
+    assert_eq!(summary.records_replayed, 4);
+    assert!(summary.truncated_tail);
+    assert_eq!(summary.records_after_damage, 5);
 }

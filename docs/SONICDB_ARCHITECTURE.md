@@ -1026,10 +1026,16 @@ Tuple Version Chain:
 
 **Recovery time target**: < 2 seconds for 1GB WAL
 
-**Implemented (Phase 1)**: steps two and three. The log is replayed from the
-sequence number that the metadata page records, and the replay stops at the
-first record that fails its checksum. Steps one, four, five, and six belong to
-the transaction manager of Phase 5.
+**Implemented (Phase 1)**: steps one, two and three. The log is replayed from
+the sequence number that the metadata page records, and what it replays is
+always a contiguous prefix of the log. Damage at the end of the last segment is
+the remains of an append that a crash interrupted: the replay stops there, and
+the records that verify behind the damage are counted in the recovery report,
+because a power loss can keep a later record of the last, unacknowledged batch
+and lose an earlier one. Damage in any other segment, or a gap between the
+sequence numbers of two records, means that acknowledged records were lost,
+and the store refuses to open instead of applying the records behind the
+gap. Steps four, five, and six belong to the transaction manager of Phase 5.
 
 **The repair of the log is reported.** Before the replay begins, the last
 segment of the log is truncated to the end of its last record that verifies, so

@@ -108,6 +108,15 @@ pub struct RecoveryReport {
     /// and is not an error.
     pub truncated_tail: bool,
 
+    /// Number of log records that verify but lay behind the damage at the end
+    /// of the log, and that were not replayed.
+    ///
+    /// They belong to the last batch that the log was writing, which was never
+    /// acknowledged: a power loss can keep a later record of a batch and lose
+    /// an earlier one. Damage anywhere else in the log refuses the open
+    /// instead, because it would lose records that were acknowledged.
+    pub log_records_after_damage: u64,
+
     /// What had to be repaired in the log when the store was opened.
     ///
     /// The repair is reported because it discarded bytes of the log. The
@@ -503,6 +512,7 @@ impl StorageEngine {
                 mutations_replayed,
                 last_replayed_lsn: summary.last_lsn,
                 truncated_tail: summary.truncated_tail,
+                log_records_after_damage: summary.records_after_damage,
                 log_repair,
                 staging,
             },
