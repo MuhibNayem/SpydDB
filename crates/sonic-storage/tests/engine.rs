@@ -1181,3 +1181,60 @@ fn a_metadata_page_whose_root_is_beyond_its_page_count_is_refused() {
         "unexpected error: {error}"
     );
 }
+
+// ------------------------------------------------------------ back-pressure
+
+#[test]
+fn writers_wait_for_the_flusher_instead_of_growing_the_memtables_without_bound() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.memtable.max_size_bytes = 64 * 1024;
+    configuration.memtable.max_immutable_count = 1;
+    configuration.buffer_pool.pool_size_pages = 16;
+    let engine = std::sync::Arc::new(StorageEngine::open(&configuration).unwrap());
+
+    let writers: Vec<_> = (0..4u32)
+        .map(|writer| {
+            let engine = std::sync::Arc::clone(&engine);
+            std::thread::spawn(move || {
+                for index in 0..3_000u32 {
+                    let key = [writer.to_be_bytes(), index.to_be_bytes()].concat();
+                    engine.put(&key, &[0xAB; 200]).unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let mut most_waiting = 0;
+    let mut most_bytes = 0;
+    while writers.iter().any(|writer| !writer.is_finished()) {
+        let stats = engine.stats();
+        most_waiting = most_waiting.max(stats.immutable_memtables);
+        most_bytes = most_bytes.max(stats.memtable_bytes);
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+
+    assert!(
+        most_waiting <= 1,
+        "{most_waiting} frozen memtables waited although the bound is one"
+    );
+    // One frozen and one mutable memtable of 64 KiB each, plus the arena chunk
+    // that each of them may have started.
+    let bound = 4 * 64 * 1024;
+    assert!(
+        most_bytes <= bound,
+        "the memtables held {most_bytes} bytes against a bound of {bound}"
+    );
+    for writer in 0..4u32 {
+        for index in 0..3_000u32 {
+            let key = [writer.to_be_bytes(), index.to_be_bytes()].concat();
+            assert!(
+                engine.get(&key).unwrap().is_some(),
+                "missing {writer}/{index}"
+            );
+        }
+    }
+}

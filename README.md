@@ -36,7 +36,11 @@ to the memtable. Both steps happen under one lock, so the order of records in
 the log is exactly the order in which they become visible. The engine waits for
 the log to become durable *after* the lock is released, which keeps the group
 commit of the log effective: concurrent writers share a single `fsync` instead
-of each paying for their own.
+of each paying for their own. A writer that fills the memtable freezes it and
+hands it to the flusher, and when `max_immutable_count` frozen memtables are
+already waiting, the writer waits for the flusher. The memory of the engine,
+and the length of the log that a recovery replays, are therefore bounded
+however fast the writers are.
 
 **The flush path.** The background flusher freezes the memtable while holding
 the write lock. Every record that reached the log before the freeze is inside

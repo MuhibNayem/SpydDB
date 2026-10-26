@@ -77,6 +77,10 @@ const WAL_DIRECTORY_NAME: &str = "wal";
 /// Interval at which the background flusher re-checks the memtable budget.
 const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Interval at which a writer that waits for the flusher re-checks whether the
+/// engine is still in service.
+const STALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Largest key-plus-value payload that the store accepts.
 ///
 /// An entry may take at most half of a page, so that every page that
@@ -169,14 +173,26 @@ struct EngineInner {
     /// Serialises a flush against any other flush.
     flush_lock: Mutex<()>,
 
-    /// Set when a writer observes that the memtable has outgrown its budget.
-    flush_requested: AtomicBool,
-
-    /// Signals the background flusher that work is waiting.
+    /// Signals the background flusher that a memtable waits to be flushed.
     flush_signal: Condvar,
 
     /// Guards the wait of the background flusher.
     flush_gate: Mutex<()>,
+
+    /// Number of frozen memtables that may wait for the flusher before a
+    /// writer has to wait as well.
+    ///
+    /// The bound is what keeps the memory of the engine, and the length of the
+    /// log that a recovery has to replay, from growing without limit when the
+    /// writers are faster than the flusher.
+    max_immutable: usize,
+
+    /// Signals the writers that wait for the flusher that a memtable was
+    /// released.
+    stall_signal: Condvar,
+
+    /// Guards the wait of a writer for the flusher.
+    stall_gate: Mutex<()>,
 
     /// Set when the engine must stop accepting new work.
     shutdown: AtomicBool,
@@ -190,11 +206,12 @@ struct EngineInner {
 }
 
 impl EngineInner {
-    /// Move every buffered write into the row store.
-    fn flush_once(&self) -> SonicResult<()> {
+    /// Move the frozen memtables into the row store, and with `everything` the
+    /// mutable memtable as well.
+    fn flush_once(&self, everything: bool) -> SonicResult<()> {
         let _flush_guard = self.flush_lock.lock();
 
-        {
+        if everything {
             // Freezing under the write lock guarantees that every record that
             // reached the log before the freeze is inside the memtable that is
             // about to be drained.
@@ -203,6 +220,14 @@ impl EngineInner {
         }
 
         while let Some(memtable) = self.memtables.oldest() {
+            // A memtable that holds nothing changes nothing, so it is released
+            // without a checkpoint and without the synchronisations that a
+            // checkpoint costs.
+            if memtable.is_empty() {
+                self.release_oldest();
+                continue;
+            }
+
             let applied_lsn = memtable.max_lsn();
 
             // The row store is updated in the order of the log. The skip list
@@ -247,10 +272,56 @@ impl EngineInner {
             // it still holds are applied by a later flush instead of being
             // dropped. Releasing it earlier would also hide a key from the
             // readers for as long as the row store does not hold it.
-            self.memtables.release_oldest();
+            self.release_oldest();
         }
 
         Ok(())
+    }
+
+    /// Release the oldest frozen memtable and wake the writers that wait for
+    /// room.
+    fn release_oldest(&self) {
+        self.memtables.release_oldest();
+        self.wake_stalled_writers();
+    }
+
+    fn wake_stalled_writers(&self) {
+        // The signal is sent while the gate is held, so a writer that checked
+        // the queue under the gate and is about to wait cannot miss it.
+        let _gate = self.stall_gate.lock();
+        self.stall_signal.notify_all();
+    }
+
+    /// Take the write lock for a new write, waiting while the flusher is
+    /// behind.
+    ///
+    /// A writer that finds the mutable memtable full freezes it and hands it
+    /// to the flusher. When as many frozen memtables as the configuration
+    /// allows are already waiting, the writer waits for the flusher to release
+    /// one, without holding the write lock, so that reads, the flusher, and
+    /// the writers that are already publishing are not held up.
+    fn admit_write(&self) -> SonicResult<parking_lot::MutexGuard<'_, ()>> {
+        loop {
+            self.ensure_serviceable()?;
+
+            let guard = self.write_lock.lock();
+            if !self.memtables.should_freeze() {
+                return Ok(guard);
+            }
+            if self.memtables.immutable_count() < self.max_immutable {
+                self.memtables.freeze();
+                self.flush_signal.notify_one();
+                return Ok(guard);
+            }
+            drop(guard);
+
+            let mut gate = self.stall_gate.lock();
+            if self.memtables.immutable_count() >= self.max_immutable
+                && !self.shutdown.load(Ordering::Acquire)
+            {
+                self.stall_signal.wait_for(&mut gate, STALL_POLL_INTERVAL);
+            }
+        }
     }
 
     /// Record a background failure and take the engine out of service.
@@ -261,6 +332,7 @@ impl EngineInner {
         *self.failure.lock() = Some(error.to_string());
         self.shutdown.store(true, Ordering::Release);
         self.flush_signal.notify_all();
+        self.wake_stalled_writers();
     }
 
     /// Reject a write when the engine is no longer able to serve it.
@@ -408,9 +480,11 @@ impl StorageEngine {
             meta: Mutex::new(meta),
             write_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
-            flush_requested: AtomicBool::new(false),
             flush_signal: Condvar::new(),
             flush_gate: Mutex::new(()),
+            max_immutable: config.memtable.max_immutable_count.max(1),
+            stall_signal: Condvar::new(),
+            stall_gate: Mutex::new(()),
             shutdown: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -450,14 +524,13 @@ impl StorageEngine {
         };
 
         let lsn = {
-            let _guard = self.inner.write_lock.lock();
+            let _guard = self.inner.admit_write()?;
             let lsn = self.inner.wal.stage(&record)?;
             self.inner.memtables.put(key, value, lsn)?;
             lsn
         };
 
         self.inner.wal.wait_until_durable(lsn)?;
-        self.request_flush_if_needed();
 
         Ok(())
     }
@@ -475,14 +548,13 @@ impl StorageEngine {
         let record = Record::Delete { key: key.to_vec() };
 
         let lsn = {
-            let _guard = self.inner.write_lock.lock();
+            let _guard = self.inner.admit_write()?;
             let lsn = self.inner.wal.stage(&record)?;
             self.inner.memtables.delete(key, lsn)?;
             lsn
         };
 
         self.inner.wal.wait_until_durable(lsn)?;
-        self.request_flush_if_needed();
 
         Ok(existed)
     }
@@ -567,8 +639,11 @@ impl StorageEngine {
     /// failure of the background flusher. The log and the row store can no
     /// longer be shown to agree, and accepting further writes would
     /// acknowledge work that no flush may ever be able to apply.
+    ///
+    /// A flush of an engine that is closed or out of service is refused.
     pub fn flush(&self) -> SonicResult<()> {
-        self.inner.flush_once().inspect_err(|error| {
+        self.inner.ensure_serviceable()?;
+        self.inner.flush_once(true).inspect_err(|error| {
             self.inner.record_failure(error);
         })
     }
@@ -595,6 +670,7 @@ impl StorageEngine {
 
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.flush_signal.notify_all();
+        self.inner.wake_stalled_writers();
 
         if let Some(flusher) = self.flusher.take() {
             flusher.join().map_err(|_| {
@@ -602,7 +678,7 @@ impl StorageEngine {
             })?;
         }
 
-        self.inner.flush_once()?;
+        self.inner.flush_once(true)?;
         self.inner.wal.close()
     }
 
@@ -637,13 +713,6 @@ impl StorageEngine {
     pub fn is_serviceable(&self) -> bool {
         !self.inner.failed.load(Ordering::Acquire)
     }
-
-    fn request_flush_if_needed(&self) {
-        if self.inner.memtables.should_freeze() {
-            self.inner.flush_requested.store(true, Ordering::Release);
-            self.inner.flush_signal.notify_one();
-        }
-    }
 }
 
 impl Drop for StorageEngine {
@@ -664,12 +733,15 @@ fn flusher_loop(inner: Arc<EngineInner>) {
             break;
         }
 
-        let requested = inner.flush_requested.swap(false, Ordering::AcqRel);
-        if !requested && !inner.memtables.should_freeze() {
+        // The writers freeze a memtable that outgrew its budget, so the
+        // flusher only drains the memtables that are frozen already. A
+        // memtable that filled up while no writer came along is frozen here.
+        let freeze_full = inner.memtables.should_freeze();
+        if inner.memtables.immutable_count() == 0 && !freeze_full {
             continue;
         }
 
-        if let Err(error) = inner.flush_once() {
+        if let Err(error) = inner.flush_once(freeze_full) {
             inner.record_failure(&error);
             break;
         }
