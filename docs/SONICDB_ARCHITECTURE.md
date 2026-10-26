@@ -508,6 +508,35 @@ page rather than an empty one. Without them, a page that was never written is
 indistinguishable from an empty page, and an extended or truncated file is
 read as valid storage instead of being reported as damage.
 
+**The slot directory of a page.** Every slot points at a tuple by its offset
+and its length, and the two numbers come out of the page itself. Three things
+therefore have to hold for a page to mean what it says, and all three are
+checked when a page is read:
+
+- Every slot points at a tuple that lies inside the tuple region of the page.
+  A slot that points into the page header or past the end of the page is
+  refused, so a damaged page can never expose header bytes as the key of an
+  entry, and never drives an access outside the page.
+- The keys of the slots are in ascending order. The row store searches a page
+  with a binary search, which is only correct while the keys are ordered. An
+  insert that would break the order is refused, so a page that the store
+  would refuse to read back cannot be built in the first place.
+- The tuples fill the tuple region exactly, so that every byte of the region
+  belongs to exactly one entry and no two entries claim the same bytes.
+
+A page that breaks one of these rules contradicts itself, and it is refused
+instead of being interpreted. The reason is not the crash that a broken slot
+directory could cause, which the bounds check removes on its own, but the
+wrong answer: a page whose slots are out of order can make a binary search
+return an entry that does not hold the key that was asked for, and no later
+write can repair an answer that was already given.
+
+The tuple region of a healthy page is filled exactly. An insert appends its
+tuple and shifts the slots, so no tuple is ever orphaned, and a removal
+compacts the region, so no space is ever left behind. A page whose tuples do
+not fill the region is a page whose slot directory claims a tuple that the
+region does not hold, and it is refused.
+
 **The log sequence number of a page.** The number is the position in the log of
 the newest mutation whose effect the page holds, and it never moves backwards:
 a change that carries an older number leaves the page as it is, because the
@@ -1366,6 +1395,9 @@ local attacker who has write access to the data directory.
 | Metadata against the file | The metadata states how many pages the store has, and the file is the ground truth for that number. A metadata page that claims more pages than the file holds, or a root beyond its page count, is refused when the store is opened rather than acted upon | **Implemented (Phase 1)** |
 | Bounded page identifiers | The identifier of a page is multiplied by the size of a page to reach the offset of the page in the file, and the multiplication is checked. A counter that would wrap is refused, so the identifier of the metadata page is never handed out twice and no write ever lands at a wrapped offset | **Implemented (Phase 1)** |
 | Bounded staging read | A staged page that names a slot beyond the end of the store can never be restored, so it is skipped while the staging area is read rather than after it has been held in memory. A staging area that was replaced with a file that the store cannot justify therefore costs nothing | **Implemented (Phase 1)** |
+| Validated slot directory | The offset and the length of every tuple come out of the page itself, so a page is checked when it is read: every slot has to point inside the tuple region, the keys of the slots have to be in ascending order, and the tuples have to fill the tuple region exactly. A page that contradicts itself is refused instead of being interpreted, because a page whose slots are out of order can answer a read with an entry that does not hold the key that was asked for | **Implemented (Phase 1)** |
+| Bounded compaction | The compaction of a page resolves every slot through the same bounds check that the readers of a slot use, and refuses to write a tuple region that does not fit. A page whose slot directory is damaged is therefore reported instead of being copied out of bounds | **Implemented (Phase 1)** |
+| A total payload reader | A value that is shorter than the header of a memtable value cannot describe a live value, so it carries no payload. The reader of a payload never panics on a value whose length it does not know | **Implemented (Phase 1)** |
 
 ### 7.11 Penetration Testing
 
@@ -1387,6 +1419,10 @@ it already held.**
 | A staging area full of pages that name slots beyond the store | The pages are ignored while the area is read, and the store opens |
 | A staging area whose length is not a multiple of a page | The store opens |
 | A key or a value of any size, including the sizes at the limits | The write is accepted or refused with a reported error, and the engine keeps answering |
+| A slot of a page that points past the end of the page | The page is refused with a reported error. The write that would have compacted it fails instead of reading outside the page |
+| A slot of a page that points into the header of the page | The same. The header bytes are never exposed as the key of an entry |
+| Two slots of a page that claim the same tuple | The same. The page contradicts itself and is refused |
+| Two slots of a page that hold their keys out of order | The same. A search of the page is a binary search, so a page whose keys are not ordered cannot be answered with |
 
 The tests catch a panic rather than merely reporting one, and they give every
 operation a budget, so a deadlock is a failure of the same kind as a crash.
@@ -1395,6 +1431,17 @@ key that it held before it. A page that does not identify itself, or that
 fails its checksum, is reported, and reporting it is the correct answer: the
 damage is refused, not served. A key that comes back with a different value,
 or that is not there any more, is a loss, and the tests fail on it.
+
+The tests forge a page the way an adversary with write access to the data
+directory would: the slot directory is rewritten and the checksum is computed
+again, so the page passes every check that the read path makes. A checksum is
+not a signature, and a page that verifies is not therefore a page that is
+true. The engine therefore checks the page against itself as well — every slot
+has to point inside the tuple region, the keys have to be in ascending order,
+and the tuples must not overlap — because a page that contradicts itself can
+answer a read with an entry that does not hold the key that was asked for.
+A forgery that is internally consistent cannot be told apart from a page that
+the engine wrote, and the engine does not claim that it can.
 
 The one input that a penetration test found was a metadata page that claimed
 more pages than the file holds. The page count is the identifier that the
@@ -1406,6 +1453,16 @@ there: the store destroyed its own data while it was running, and reported
 nothing. In a build with the overflow checks enabled the same input panicked
 instead. The metadata is now checked against the size of the file, the
 multiplication is checked, and the counter is not allowed to wrap.
+
+The second input that a penetration test found was a slot directory that
+points outside the page that holds it. The compaction of a page copied the
+tuples that its slots named without checking that they lay inside the page,
+so a slot that named an offset past the end of the page read outside it and
+panicked. The panic happened in the thread that flushes the memtable, so the
+engine did not crash: it stopped making progress, and every write that it had
+already acknowledged was never applied. The slot directory is now resolved
+through the same bounds check that the readers of a slot use, and the page is
+refused instead of being read out of bounds.
 
 ---
 
@@ -1881,13 +1938,19 @@ cost nothing: the flush of the pre-security revision took 6.13s, 6.35s and
 6.57s, and the flush of the revision with the controls took 5.81s, 6.60s and
 6.81s, and the two distributions of the ninety-ninth percentile overlap.
 
-The flush is slower than it was before the double write buffer, and that is
-the price of the guarantee: every page is written twice, once into the
-staging area and once into the store, and the staging area is made durable
-before the store is. The pages that the buffer pool evicts while the flush
-runs are staged as well, so the staging area holds more than the pages of
-the flush alone. The alternative is a store that a power loss can leave
-unopenable, which is not a trade worth making.
+The slot directory of a page is verified when the page is read (§4.1), which
+costs 3.8µs for a page of six hundred entries. The engine was measured
+against the revision without that verification, on the same host, alternating
+between the two binaries so that both saw the same load: the flush of the
+revision without the verification took 7.14s, 8.07s, 10.09s and 7.27s, and
+the flush of the revision with the verification took 6.71s, 10.66s, 7.46s and
+6.70s. The two distributions overlap, and the fastest run of the revision with
+the verification was faster than the fastest run of the revision without it,
+so the verification costs nothing that a measurement can see. The host ran
+under a load average above twenty for the whole of that comparison, which is
+why the spread of both distributions is so wide and why the ninety-ninth
+percentile of that comparison is not quoted: it moved by more than the
+difference between the two revisions.
 
 The flush is slower than it was before the double write buffer, and that is
 the price of the guarantee: every page is written twice, once into the

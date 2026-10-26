@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sonic_core::config::{SonicConfig, WalDurability};
-use sonic_storage::{META_PAGE_ID, MetaPage, MmapRegion, StorageEngine};
+use sonic_storage::page::SLOT_SIZE;
+use sonic_storage::{META_PAGE_ID, MetaPage, MmapRegion, PAGE_SIZE, Page, StorageEngine};
 use tempfile::TempDir;
 
 use common::with_timeout;
@@ -495,4 +496,235 @@ fn a_key_that_holds_every_byte_value_round_trips() {
     assert_eq!(engine.get(&key).unwrap(), Some(b"value".to_vec()));
 
     engine.close().unwrap();
+}
+
+// ------------------------------------------------------- the slot directory
+
+/// Build a store that holds `count` keys, and return the directory and the
+/// path of the data file.
+///
+/// The keys are named `k0`, `k1` and so on, so that they land in one leaf in
+/// the order that they were written.
+fn store_with_keys(count: u32) -> (TempDir, PathBuf) {
+    let directory = TempDir::new().unwrap();
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for index in 0..count {
+            engine
+                .put(format!("k{index}").as_bytes(), b"value")
+                .unwrap();
+        }
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    let data_file = directory.path().join("data.db");
+    (directory, data_file)
+}
+
+/// The byte range that the slot at `index` occupies inside a page.
+///
+/// The slot array grows downward from the end of the page, so the slot at
+/// index zero sits at the very end of it.
+fn slot_range(index: u16) -> std::ops::Range<usize> {
+    let start = PAGE_SIZE - ((index as usize + 1) * SLOT_SIZE);
+    start..start + SLOT_SIZE
+}
+
+/// Rewrite a slot of a page so that it points at an arbitrary range.
+///
+/// The page is sealed again afterwards, so its checksum stays valid and the
+/// page passes every check that the read path makes. A checksum is not a
+/// signature: an adversary who can write the file can forge a page that
+/// verifies, and the storage engine has to survive what such a page claims.
+fn forge_slot(path: &Path, page_id: usize, index: u16, offset: u16, len: u16) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let start = page_id * PAGE_SIZE;
+    let mut page = Page::from_bytes(&bytes[start..start + PAGE_SIZE]).unwrap();
+
+    let raw = ((offset as u32) << 16) | (len as u32);
+    let range = slot_range(index);
+    page.as_bytes_mut()[range].copy_from_slice(&raw.to_le_bytes());
+    page.seal();
+
+    bytes[start..start + PAGE_SIZE].copy_from_slice(page.as_bytes());
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// Swap two slots of a page so that the keys of the page are out of order.
+///
+/// The page is sealed again afterwards, so its checksum stays valid and the
+/// page passes every check that the read path makes.
+fn swap_slots(path: &Path, page_id: usize, first: u16, second: u16) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let start = page_id * PAGE_SIZE;
+    let mut page = Page::from_bytes(&bytes[start..start + PAGE_SIZE]).unwrap();
+
+    let first_range = slot_range(first);
+    let second_range = slot_range(second);
+    let first_slot: [u8; SLOT_SIZE] = page.as_bytes()[first_range.clone()].try_into().unwrap();
+    let second_slot: [u8; SLOT_SIZE] = page.as_bytes()[second_range.clone()].try_into().unwrap();
+
+    page.as_bytes_mut()[first_range].copy_from_slice(&second_slot);
+    page.as_bytes_mut()[second_range].copy_from_slice(&first_slot);
+    page.seal();
+
+    bytes[start..start + PAGE_SIZE].copy_from_slice(page.as_bytes());
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// Replace the value of a key in a store whose leaf holds a forged slot.
+///
+/// The key that is replaced is the one that the binary search of the leaf
+/// finds first, so the read path never looks at the forged slot. The write
+/// path has to, because a replacement compacts the leaf.
+fn replace_through_a_forged_leaf(directory: &Path) -> Outcome {
+    let directory = directory.to_path_buf();
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        with_timeout(OPEN_BUDGET, move || {
+            let mut engine = match StorageEngine::open(&config(&directory)) {
+                Ok(engine) => engine,
+                Err(error) => return Outcome::Refused(error.to_string()),
+            };
+
+            let read = engine.get(b"k0");
+            let write = engine.put(b"k0", b"replacement");
+            let flush = engine.flush();
+            let close = engine.close();
+
+            match read {
+                Ok(Some(value)) if value == b"value" => {}
+                Ok(Some(value)) => {
+                    return Outcome::LostData(format!(
+                        "the value of the key came back as {value:?}"
+                    ));
+                }
+                Ok(None) => {
+                    return Outcome::LostData("the key was not there any more".to_owned());
+                }
+                Err(error) => {
+                    return Outcome::Refused(format!("the key could not be read: {error}"));
+                }
+            }
+
+            match (write, flush, close) {
+                (Ok(_), Ok(_), Ok(_)) => Outcome::Opened,
+                (write, flush, close) => {
+                    Outcome::Refused(format!("write={write:?} flush={flush:?} close={close:?}"))
+                }
+            }
+        })
+    }));
+
+    match result {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let message = describe_panic(payload);
+            if message.contains(TIMEOUT_MARKER) {
+                Outcome::Hung
+            } else {
+                Outcome::Crashed(message)
+            }
+        }
+    }
+}
+
+#[test]
+fn a_slot_that_points_outside_the_page_is_reported_instead_of_read() {
+    let (directory, data_file) = store_with_keys(8);
+
+    // The leaf that holds the keys is the root of the tree, which is the
+    // second page of the file. The last slot is forged to point past the end
+    // of the page, which no tuple of the page can reach.
+    forge_slot(&data_file, 1, 7, u16::MAX, u16::MAX);
+
+    let outcome = replace_through_a_forged_leaf(directory.path());
+    assert!(
+        !outcome.is_failure(),
+        "a slot that points outside the page crashed the engine: {outcome:?}"
+    );
+    assert!(
+        !outcome.lost_data(),
+        "a slot that points outside the page lost the data of the store: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_slot_that_points_into_the_header_is_reported_instead_of_read() {
+    let (directory, data_file) = store_with_keys(8);
+
+    // The header of the page holds the identifiers and the counters of the
+    // page. A slot that points into it would expose those bytes as the key
+    // of an entry.
+    forge_slot(&data_file, 1, 7, 0, 64);
+
+    let outcome = replace_through_a_forged_leaf(directory.path());
+    assert!(
+        !outcome.is_failure(),
+        "a slot that points into the header crashed the engine: {outcome:?}"
+    );
+    assert!(
+        !outcome.lost_data(),
+        "a slot that points into the header lost the data of the store: {outcome:?}"
+    );
+}
+
+#[test]
+fn slots_that_claim_the_same_tuple_are_reported_instead_of_read() {
+    let (directory, data_file) = store_with_keys(8);
+
+    // Two slots that point at the same tuple claim more space than the tuple
+    // region of the page holds, so the page cannot be compacted into a region
+    // that fits.
+    let mut bytes = std::fs::read(&data_file).unwrap();
+    let start = PAGE_SIZE;
+    let mut page = Page::from_bytes(&bytes[start..start + PAGE_SIZE]).unwrap();
+
+    let first_slot = slot_range(0);
+    let raw = u32::from_le_bytes(page.as_bytes()[first_slot].try_into().unwrap());
+    let offset = (raw >> 16) as u16;
+    let len = (raw & 0xFFFF) as u16;
+
+    for index in [6u16, 7u16] {
+        let range = slot_range(index);
+        let forged = ((offset as u32) << 16) | (len as u32);
+        page.as_bytes_mut()[range].copy_from_slice(&forged.to_le_bytes());
+    }
+    page.seal();
+
+    bytes[start..start + PAGE_SIZE].copy_from_slice(page.as_bytes());
+    std::fs::write(&data_file, &bytes).unwrap();
+
+    let outcome = replace_through_a_forged_leaf(directory.path());
+    assert!(
+        !outcome.is_failure(),
+        "two slots that claim the same tuple crashed the engine: {outcome:?}"
+    );
+    assert!(
+        !outcome.lost_data(),
+        "two slots that claim the same tuple lost the data of the store: {outcome:?}"
+    );
+}
+
+#[test]
+fn slots_that_hold_their_keys_out_of_order_are_reported_instead_of_read() {
+    let (directory, data_file) = store_with_keys(8);
+
+    // Two slots are swapped, so the page holds the greater key before the
+    // smaller one. A search of the page is a binary search, which is only
+    // correct while the keys are ordered, so the page cannot be answered
+    // with.
+    swap_slots(&data_file, 1, 2, 5);
+
+    let outcome = replace_through_a_forged_leaf(directory.path());
+    assert!(
+        !outcome.is_failure(),
+        "slots that hold their keys out of order crashed the engine: {outcome:?}"
+    );
+    assert!(
+        !outcome.lost_data(),
+        "slots that hold their keys out of order lost the data of the store: {outcome:?}"
+    );
 }

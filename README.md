@@ -160,6 +160,16 @@ that holds it, the identifier of a page is multiplied by the size of a page
 with a checked multiplication, and the identifier counter is not allowed to
 wrap.
 
+A page is checked against itself as well, because a checksum is not a
+signature: the slot directory of a page is verified when the page is read, so
+every slot has to point inside the tuple region, the keys of the slots have to
+be in ascending order, and the tuples must not overlap. A page that
+contradicts itself is refused instead of being interpreted.
+
+`crates/sonic-storage/tests/security.rs` holds the penetration suite. Every
+hostile input in it has to end in a reported error, and none of them may crash
+the engine, hang it, or lose the data that the store already held.
+
 `docs/SONICDB_ARCHITECTURE.md` holds the full security model, including the
 threat model, the planned column encryption scheme, and the row-level security
 design.
