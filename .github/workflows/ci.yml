@@ -35,6 +35,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+      - name: Micro benchmarks run once
+        run: cargo bench -p sonic-bench --bench micro --locked -- --test
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked
         env:

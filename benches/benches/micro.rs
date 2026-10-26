@@ -49,7 +49,12 @@ fn slotted_page(c: &mut Criterion) {
             let mut page = Page::new(1, PageType::Leaf);
             for index in (0..PAGE_ENTRIES).rev() {
                 let key = (index.wrapping_mul(2_654_435_761) % PAGE_ENTRIES).to_be_bytes();
-                page.insert(0, &key, &value(index)).unwrap();
+                // A page keeps its keys in order, so a random key goes to the
+                // position that the search finds for it.
+                let position = match page.find_slot(&key).unwrap() {
+                    SlotPosition::Found(slot) | SlotPosition::Absent(slot) => slot,
+                };
+                page.insert(position, &key, &value(index)).unwrap();
             }
             black_box(page)
         })
