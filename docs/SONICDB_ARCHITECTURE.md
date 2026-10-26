@@ -784,34 +784,32 @@ page while a write-back is in flight, and two different pages can carry the same
 version. Clearing the flag of the wrong page leaves it unwritten, and the store then
 reads a page that was never persisted — silent data loss that only appears at scale.
 
-**Every page that reaches the store is staged.** The pool does not write a page to
-the store on its own: it hands the page to a staging hook that the engine installs,
-and the hook copies the page into the double write buffer and makes that copy
-durable before the page is written to the store (§4.5). The eviction path uses the
-same hook as the flush path. A pool that wrote an evicted page straight to the
-store would put a page that a power loss can tear into the file without leaving a
-complete copy behind, and the page would then be unreadable.
+**The pool never writes a page to the store on its own.** A page that it evicts
+goes into the staging area (§4.5), and the store only changes when a checkpoint
+commits. The evicted pages are written to the staging area in batches and
+without a synchronisation, because only the commit has to be durable; the batch
+keeps the locks of the write back from being taken for every single eviction.
 
-**The pages that the pool evicts are written back in batches.** A synchronisation
-costs a few milliseconds, and a pool that synchronised once for every page it
-evicted would spend most of a flush waiting for the disk: a flush of a million
-records evicts thousands of pages, and the difference is the difference between a
-flush that takes seconds and one that takes a minute. The pages are therefore
-staged together and the staging area is made durable once for the whole batch.
+**An evicted page is never out of reach.** A dirty page is handed to the pending
+list in the same critical section that removes it from the page table, so a
+reader that misses the page in the table always finds it in the pending list,
+and never reads the older copy that the store still holds, or a slot that was
+never written. Removing the page first and handing it over later, after a wait
+for the lock of the write back, left a window in which a reader found the page
+in neither place: the reader saw a page that was rolled back, the next change
+to it lost every change since, or the read failed with a corruption error on a
+healthy store.
 
-An evicted page leaves the pool before it reaches the store, because the frame
-that held it is needed for another page. Its content is therefore kept in the pool
-until the batch that carries it has been written, and a read of that page in the
-meantime is served from that content. A read that went to the store instead would
-hand out the older copy of the page that the store still holds, and the reader
-would see a value that the pool had already replaced.
+**A page is loaded exactly once.** A page that is read in is registered to its
+frame before it is read, and the latch of the frame is held until the content
+is in place. A second reader finds the frame and waits for the latch instead of
+reading a second copy, which could otherwise overwrite a newer one that a
+writer installed in the meantime.
 
-**The write-back of a page holds the latch of that page.** The content that
-reaches the store is therefore the content that the page holds at the moment of the
-write. A write-back that ran earlier and that is still in flight cannot put an
-older copy of the page into the store after this one, so the version of a page
-never moves backwards. The eviction path takes the latch of the page and not the
-lock of the pool, so a write-back never holds the pool wide lock while it waits.
+**A write back keeps the newest copy of every page.** A page can have a copy in
+the pending list and a newer one in a frame, when it was read back and changed
+after its eviction. Every page is written once, with its newest copy, so the
+order of the writes cannot decide which copy the store keeps.
 
 **Read ahead never reads ahead.** The prefetcher recognises a forward scan and
 reads the pages that follow into the pool. A prefetched page does not trigger a
@@ -827,76 +825,74 @@ memtable is released. A single arena that every memtable shared would keep the
 memory of every memtable that was ever flushed, and the store would grow without
 bound under a workload that writes steadily.
 
-### 4.5 Double Write Buffer — Torn Page Recovery
+### 4.5 Staging Area — Atomic Checkpoints and Torn Page Recovery
 
-A page reaches the store with a single write of sixteen kilobytes. A power
-loss during that write leaves a page whose checksum does not match its
-contents, and such a page cannot be interpreted at all: the tree cannot
-descend past it, so the store cannot be opened. The write-ahead log does not
-help either, because it holds the records and not the pages, and the pages
-that were flushed earlier are no longer in the log.
+The store file changes only through a committed checkpoint. A change to the
+tree can touch several pages at once: a split rewrites the leaf, fills a new
+sibling, and adds a separator to the parent, and a merge empties a page and
+removes its entry from the parent. The log records the key that was written,
+not the pages that changed, so recovery can only redo the records behind the
+last checkpoint. A store that received some pages of a split but not the
+others would lose the keys that the split moved, because those keys came from
+before the checkpoint and no record behind it brings them back. Between two
+checkpoints the store therefore holds exactly the last one.
 
-Every page that is about to be written is therefore copied into a staging area
-first, and the staging area is made durable before the page reaches the
-store. A page that a power loss tore is still available in its complete form,
-and the next start of the engine restores it before the log is replayed. This
-is the double write buffer of InnoDB, and it is why an InnoDB database
-survives a power loss in the middle of a flush.
+A page that the buffer pool evicts goes into the staging area
+(`doublewrite.db`) and not into the store, and it is read back from there.
+Every page has one slot in the staging area, and a slot is only ever replaced
+by a newer version of its page. The evicted pages are written without a
+synchronisation, because only the commit has to be durable.
 
 ```
-Flush order:
+Checkpoint order:
 
-  1. copy the pages into the staging area        (doublewrite.db)
-  2. make the staging area durable                (fsync)
-  3. write the pages into the store file
-  4. write the metadata page into the store file
-  5. make the store durable                       (fsync)
-  6. empty the staging area                       (truncate and fsync)
+  1. stage every changed page and the metadata page   (doublewrite.db)
+  2. append the commit footer, which carries a digest
+     of the checksum of every staged page
+  3. make the staging area durable                    (one fsync)
+  4. copy the staged pages into the store file
+  5. make the store durable                           (fsync)
+  6. empty the staging area                           (truncate)
   7. record the checkpoint in the log
   8. release the log segments that it covers
 ```
 
-The order carries the argument. The staged copies are durable before step
-three, so a crash from step three onwards always leaves a complete copy
-behind. A crash between steps one and two leaves the store untouched, so
-there is nothing to restore. A crash after step six leaves an empty staging
-area, so there is nothing to restore either. The staged copies are dropped at
-step six rather than at step seven, because they protect the write of the
-pages and not the log: a failure of the log must not leave them behind.
+The footer only verifies when every staged page reached the disk with the
+content that the digest describes, so a single synchronisation suffices for
+the commit: a crash that lets the footer reach the disk before a page leaves a
+digest that does not match, and the checkpoint counts as never committed. That
+is safe, because the store is not touched before step three returns. The
+truncation of step six needs no synchronisation of its own: the store is
+durable by then, and a crash that loses the truncation leaves either the
+committed checkpoint, which recovery copies into the store again without
+changing it, or a commit whose pages were overwritten by later evictions,
+which no longer verifies and is discarded.
 
-**The staging area is append only.** Staging a page appends it to the staging
-area; it never empties it. The area is emptied by the truncation of step six,
-and that truncation happens only after the store holds the pages durably. An
-append only area matters because the staging area is shared by two writers: the
-flush stages a batch of pages, and the buffer pool stages the pages that it
-evicts, and the two overlap. A staging that emptied the area would let the
-eviction of a single page destroy the staged batch of the flush, and the flush
-would then write pages into the store whose complete copy no longer exists.
-A page that is staged more than once is harmless: the newest version of a
-page is the one that is restored, and the older copies are discarded.
+**Recovery.** A staging area with a commit footer whose digest matches every
+staged page holds a whole checkpoint, and recovery copies it into the store
+again. That repairs a store page that a power loss tore while the checkpoint
+was being copied, which is the purpose of the double write buffer of InnoDB,
+and it is harmless when the copy had completed. A staged page is copied only
+when the store does not hold an intact copy that is at least as new, so a
+staging area cannot roll the store back. A staging area without a valid
+footer holds a checkpoint that never committed, or pages that were evicted
+since the last one; the store never saw them, so they are discarded and the
+log is replayed from the checkpoint that the store holds.
 
-**Restoring a staged page.** A staged page is restored when the store holds
-no readable copy of it, or when the stored copy is older. The version that
-every page carries orders the two copies, and the metadata page carries a
-version of its own so that it can be ordered as well. A staged page that is
-not newer than the stored one is discarded, so a staging area that was left
-behind by an earlier flush can never roll the store back to an older state.
+**Versions only grow.** Every copy of a page that reaches the staging area is
+at least as new as the one it holds, because the pool writes a page back with
+its newest copy and the version of a page only grows. A page that the tree
+reuses from its free list, and the pages that a split installs over it,
+continue the version of the page they replace. Staging a copy that is older
+than the staged one is refused as the defect that it is, instead of being
+dropped: either way a write would be lost.
 
-The order of the two conditions matters. A page that the store holds and that
-is readable is never replaced by an older copy, but a page that the store
-holds and that is *unreadable* is replaced, because there is nothing better
-to offer. That is exactly why the staging area has to be empty after a
-completed flush: a leftover copy would otherwise be able to mask a
-corruption that the store has to report.
-
-**An evicted page is staged as well.** A page that the buffer pool writes back
-because it needs the frame for another page goes through the same staging
-area, and the staged copy is made durable before the page reaches the store.
-The flush path is not the only path that writes a page into the store, and the
-protection is a property of the page rather than of the path that writes it.
-Without it, an eviction could put a page that a power loss tears into the
-store without leaving a complete copy behind, and the tree cannot descend
-past a page that it cannot read, so the store would not open at all.
+**Space reclamation.** A leaf that deletes leave less than a quarter full is
+merged with its sibling under the same parent, the released page is wiped and
+put on a free list that the metadata page records, and every checkpoint
+commits the list together with the tree. New pages come from the list before
+the file grows. A page that the list names has to be a released page, so a
+damaged or forged list is reported instead of handing out a page in use.
 
 ### 4.6 Hot/Cold Data Migration
 

@@ -42,28 +42,35 @@ already waiting, the writer waits for the flusher. The memory of the engine,
 and the length of the log that a recovery replays, are therefore bounded
 however fast the writers are.
 
-**The flush path.** The background flusher freezes the memtable while holding
-the write lock. Every record that reached the log before the freeze is inside
+**The flush path.** A writer that fills the memtable freezes it while it holds
+the write lock and hands it to the background flusher. Every record that reached the log before the freeze is inside
 the memtable that is being frozen, which makes the flush boundary exact: the
 highest sequence number of the frozen memtable is also the highest sequence
 number that is safely applied to the row store. The frozen memtable is applied
 to the tree in the order of the log, so the sequence number that a page
 records is the newest change that the page holds.
 
-**Durability.** The row store pages are written and flushed before the metadata
-page that claims they exist, and the metadata page is written before the log
-segments it covers are released. A crash at any point leaves the store
-recoverable, and a write is only acknowledged after the log record that
-describes it is durable. Page-cache writeback is never made durable on its own,
-because the log can rebuild it.
+**Durability.** A write is only acknowledged after the log record that
+describes it is durable, and the store file changes only through a committed
+checkpoint. A split of the tree changes several pages at once, and a store
+that received some of them but not the others would lose the keys that the
+split moved. Between two checkpoints the store therefore holds exactly the
+last one, and the pages that the buffer pool evicts go into a staging area
+instead, from where they are read back. A checkpoint writes every changed page
+and the metadata into the staging area, appends a commit footer that carries a
+digest of every page, makes the staging area durable with one synchronisation,
+and only then copies the pages into the store. The log segments that a
+checkpoint covers are released after it completed. A failure of the log takes
+the engine out of service, because it can no longer promise what it
+acknowledged.
 
-**Torn pages.** A page reaches the store with a single sixteen kilobyte write,
-and a power loss during that write leaves a page that cannot be interpreted.
-Every page is therefore copied into a double write buffer first, and that
-buffer is made durable before the page reaches the store. The next start of
-the engine restores a torn page from the buffer before it reads the metadata,
-so a crash in the middle of a flush cannot leave a store that cannot be
-opened.
+**Recovery.** A committed checkpoint that a crash interrupted is copied into
+the store again, which also repairs a page that a power loss tore during the
+copy, and pages that no checkpoint committed are discarded. The log is then
+replayed from the checkpoint, and what it replays is always a contiguous
+prefix: damage anywhere but at the end of the last segment refuses the open
+instead of replaying around a hole. A blank metadata page in a store that
+holds data is reported rather than taken for a new store.
 
 **The row store.** The B+ tree uses 16 KiB slotted pages with CRC32C page
 checksums. Writers take the leaf latch exclusively and publish a split upward
@@ -71,7 +78,10 @@ under an exclusive structure guard, which keeps the ancestor chain valid while
 a separator travels to the root. A reader descends without holding a latch and
 answers as soon as it reaches the leaf that owns the key; a reader that does
 not find the key descends a second time while the structure guard is held in
-shared mode, so that no split can move the key while the answer is decided. A
+shared mode, so that no split or merge can move the key while the answer is
+decided. A scan holds the guard in shared mode for its whole length and
+positions itself by key, so its keys ascend strictly and no entry is repeated
+or skipped. A
 split allocates every page that it needs before it moves the first entry, so a
 split that cannot get a page leaves the tree exactly as it was. A key and its
 value may take at most half of a page (8,152 bytes together), so that every
@@ -84,12 +94,12 @@ that list before the file grows, so the space of deleted data is reused; the
 file itself does not shrink.
 
 **The buffer pool.** Pages are cached in frames that are managed by a CLOCK
-sweep. A frame is only reused after its page has been written back, and the
-dirty flag of a frame is only cleared when the frame still holds the page that
-was written. The pages that the pool evicts are written back in batches, and
-the staging area is made durable once for a whole batch: a synchronisation
-costs a few milliseconds, and a pool that synchronised once per evicted page
-would spend most of a flush waiting for the disk.
+sweep. A dirty page that is evicted is handed to a pending list in the same
+step that removes it from the page table, so a reader always finds the newest
+copy of a page, and a page that is read in is registered to its frame before
+it is read, so it is loaded exactly once. The evicted pages are written to the
+staging area in batches and without a synchronisation, because only the commit
+of a checkpoint has to be durable.
 
 ## Performance
 
@@ -100,7 +110,7 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 | Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
 | --- | --- | --- | --- | --- | --- |
-| Hot, fully cached | 3.71 µs | 164.08 µs | 1.11 ms | 8192 frames | 85.7% |
+| Hot, pool of 8192 frames | 3.71 µs | 164.08 µs | 1.11 ms | 8192 frames | 85.7% |
 | Warm, read through the memory mapped region | 15.88 µs | 119.92 µs | 481.00 µs | 3480 frames | 74.7% |
 
 The table gives the worst value that was observed for every measurement across
@@ -108,11 +118,27 @@ every run of the harness, and it was taken while the host was busy with work
 that had nothing to do with the engine, so it is an upper bound and not a
 typical run. On an idle host the worst p99 of a run was between 10.62 µs and
 63.50 µs, and the flush into the row store took between 3.78s and 5.85s. The
-flush writes every page twice, once into the double write buffer and once into
-the store, which is the price of the torn page guarantee, and the pages that
-the buffer pool evicts during the flush are staged as well. Every run of the
+flush writes every page twice, once into the staging area and once into the
+store, which is the price of the atomic checkpoint, and the pages that the
+buffer pool evicts during the flush go into the staging area as well. Every run of the
 criterion passed, and the margin against the budget never fell below three
 times.
+
+The hot scenario reads through a pool that holds most of the store, not all of
+it, which is why its hit rate is 85.7% and not 100%.
+
+Measured on an idle 22-core Linux host with the same harness, the worst value
+of every measurement across three runs:
+
+| Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
+| --- | --- | --- | --- | --- | --- |
+| Hot, pool of 8192 frames | 2.53 µs | 14.25 µs | 19.57 µs | 8192 frames | 85.7% |
+| Warm, read through the memory mapped region | 7.57 µs | 15.20 µs | 21.75 µs | 3480 frames | 74.7% |
+
+The write phase took between 1.32s and 1.42s and the flush between 2.59s and
+2.82s. A flush commits every changed page to the staging area with one
+synchronisation and then copies it into the store, which is the price of a
+checkpoint that a crash can never leave half applied.
 
 Run the acceptance harness with:
 
