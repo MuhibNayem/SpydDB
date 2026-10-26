@@ -10,7 +10,8 @@ rust-version.workspace = true
 [dependencies]
 sonic-core = { path = "../sonic-core" }
 sonic-storage = { path = "../sonic-storage" }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

@@ -7,11 +7,14 @@
 //! runs the plan against the storage engine.
 
 pub mod ast;
+pub mod catalog;
+pub mod diagnostic;
 pub mod keys;
 pub mod lexer;
 pub mod parser;
+pub mod row;
 pub mod token;
 
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
-pub use parser::{MAX_NESTING, parse, parse_statement};
+pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};

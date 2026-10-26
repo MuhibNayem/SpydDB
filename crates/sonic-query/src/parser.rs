@@ -36,6 +36,23 @@ pub fn parse(source: &str) -> SonicResult<Script> {
     parser.script()
 }
 
+/// Parse `source`, which has to hold exactly one expression, such as the
+/// default of a field that the catalog stores as text.
+pub fn parse_expression(source: &str) -> SonicResult<Expression> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser {
+        source,
+        tokens,
+        position: 0,
+        depth: 0,
+    };
+    let expression = parser.expression()?;
+    if !parser.at(&TokenKind::End) {
+        return parser.unexpected("the end of the expression");
+    }
+    Ok(expression)
+}
+
 /// Parse `source`, which has to hold exactly one statement.
 pub fn parse_statement(source: &str) -> SonicResult<Statement> {
     let mut script = parse(source)?;
