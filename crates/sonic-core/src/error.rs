@@ -52,14 +52,6 @@ pub enum SonicError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// Resource limit exceeded (memory, connections, tenant quota, etc.).
-    #[error("resource limit exceeded: {0}")]
-    ResourceExhausted(String),
-
-    /// Feature not yet implemented.
-    #[error("not implemented: {0}")]
-    NotImplemented(String),
-
     /// Internal invariant violation (should never happen; indicates a bug).
     #[error("internal error: {0}")]
     Internal(String),

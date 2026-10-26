@@ -12,9 +12,9 @@ the storage foundation that every later phase builds on.
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
 | 2 | SonicQL parser, analyzer, planner, and optimizer | Planned |
-| 3 | Columnar store, compression, vectorised execution | Planned |
-| 4 | Column encryption, key management, storage integrity | Planned |
-| 5 | Row-level security, role-based access control, audit log, transactions | Planned |
+| 3 | Columnar segments, compression, vectorised execution | Planned |
+| 4 | Role-based access control, row-level security, column encryption, audit log, authentication | Planned |
+| 5 | Transactions, isolation levels, multi-version concurrency control | Planned |
 | 6 | SonicWire protocol, gRPC server, command line interface | Planned |
 | 7 | Hot and cold data migration | Planned |
 | 8 | OpenTelemetry, built-in diagnostics | Planned |
@@ -141,8 +141,9 @@ concurrent flushes, and permission failures on the store directory.
 feeds the engine the bytes that it did not write itself — a flipped bit in
 every byte of a page header, a file that was cut short, a metadata page that
 describes a store the file cannot be, a staging area full of pages that name
-slots beyond the store — and it requires the same answer every time: the
-engine reports an error, and it never crashes, hangs, or loses the data it
+slots beyond the store, a slot directory that is forged and sealed again so
+that it passes every checksum — and it requires the same answer every time:
+the engine reports an error, and it never crashes, hangs, or loses the data it
 already held.
 
 ## Security
