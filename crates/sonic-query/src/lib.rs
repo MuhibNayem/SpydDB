@@ -6,8 +6,11 @@
 //! the planner and the optimizer turn the tree into a plan, and the executor
 //! runs the plan against the storage engine.
 
+pub mod ast;
 pub mod lexer;
+pub mod parser;
 pub mod token;
 
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
+pub use parser::{MAX_NESTING, parse, parse_statement};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
