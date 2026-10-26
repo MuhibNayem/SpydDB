@@ -361,8 +361,13 @@ impl BufferPool {
 
     /// Allocate a new page and return a handle to it.
     pub fn allocate_page(self: &Arc<Self>, page_type: PageType) -> SonicResult<PageGuard> {
-        let page_id = self.next_page_id.fetch_add(1, Ordering::SeqCst);
-        let required = (page_id as usize + 1) * PAGE_SIZE;
+        let page_id = self.next_page_id()?;
+        let required = (page_id as usize)
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(PAGE_SIZE))
+            .ok_or(SonicError::Storage(StorageError::PageIdExhausted {
+                page_id,
+            }))?;
 
         if required > self.region.size_bytes() {
             let target = required.max(self.region.size_bytes() + FILE_GROWTH_CHUNK);
@@ -522,12 +527,45 @@ impl BufferPool {
         self.next_page_id.load(Ordering::Acquire)
     }
 
+    /// Take the next page identifier.
+    ///
+    /// The counter cannot be allowed to wrap. A wrapped counter hands out the
+    /// identifier of the metadata page again, and the write that carried it
+    /// would destroy the metadata of the store and with it the description of
+    /// every page that the store holds.
+    fn next_page_id(&self) -> SonicResult<PageId> {
+        self.next_page_id
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|current| {
+                SonicError::Storage(StorageError::PageIdExhausted { page_id: current })
+            })
+    }
+
     /// Restore the page identifier counter when a store is reopened.
     ///
     /// The counter only ever moves forward, so a stale or lower value can never
     /// make the engine hand out an identifier that the file already uses.
-    pub fn restore_page_id_counter(&self, next_page_id: PageId) {
+    ///
+    /// The counter names the identifier that the engine hands out next, and
+    /// that identifier is multiplied by the size of a page to reach the offset
+    /// of the page in the file. A counter that the file cannot back is
+    /// therefore refused: the file is the ground truth for how many pages the
+    /// store has, and a counter beyond it would place the pages that follow
+    /// at an offset that no page can represent.
+    pub fn restore_page_id_counter(&self, next_page_id: PageId) -> SonicResult<()> {
+        let pages = self.region.size_bytes() / PAGE_SIZE;
+        let capacity = u64::try_from(pages).unwrap_or(u64::MAX);
+
+        if next_page_id > capacity {
+            return Err(SonicError::Corruption(format!(
+                "the metadata names the page identifier {next_page_id}, but the file holds only {capacity} pages"
+            )));
+        }
+
         self.next_page_id.fetch_max(next_page_id, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The memory-mapped region that backs this pool.
@@ -790,6 +828,34 @@ mod tests {
         assert_eq!(fetched.page_id(), page_id);
         assert_eq!(pool.stats().hits, 1);
         assert_eq!(pool.stats().misses, 0);
+    }
+
+    #[test]
+    fn test_the_page_identifier_counter_refuses_a_value_the_file_cannot_back() {
+        let (_dir, pool) = pool_with(16);
+
+        let capacity = (pool.region().size_bytes() / PAGE_SIZE) as u64;
+
+        assert!(pool.restore_page_id_counter(capacity).is_ok());
+        assert!(pool.restore_page_id_counter(capacity + 1).is_err());
+        assert!(pool.restore_page_id_counter(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn test_the_page_identifier_counter_does_not_wrap() {
+        let (_dir, pool) = pool_with(16);
+
+        pool.next_page_id.store(u64::MAX, Ordering::SeqCst);
+
+        let error = pool.next_page_id().unwrap_err();
+        assert!(matches!(
+            error,
+            SonicError::Storage(StorageError::PageIdExhausted { .. })
+        ));
+
+        // The counter is left where it was, so the identifier of the metadata
+        // page is never handed out a second time.
+        assert_eq!(pool.next_page_id.load(Ordering::SeqCst), u64::MAX);
     }
 
     #[test]

@@ -747,14 +747,15 @@ fn load_or_create_meta(
 
         let meta = MetaPage::new(root_page_id);
         write_meta(region, &meta)?;
-        pool.restore_page_id_counter(meta.page_count);
+        pool.restore_page_id_counter(meta.page_count)?;
 
         return Ok((meta, true));
     }
 
     let page = region.read_page(META_PAGE_ID)?;
     let meta = MetaPage::decode(&page)?;
-    pool.restore_page_id_counter(meta.page_count);
+    meta.validate(region.size_bytes() as u64)?;
+    pool.restore_page_id_counter(meta.page_count)?;
 
     Ok((meta, false))
 }

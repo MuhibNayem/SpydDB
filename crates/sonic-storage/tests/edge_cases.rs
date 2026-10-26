@@ -779,7 +779,7 @@ fn a_forward_walk_over_consecutive_pages_does_not_nest_the_read_ahead() {
 
     // The read ahead only reaches the pages that the store allocated, so the
     // counter has to know about them.
-    pool.restore_page_id_counter(5000);
+    pool.restore_page_id_counter(5000).unwrap();
 
     let walker = std::thread::Builder::new()
         .stack_size(1024 * 1024)

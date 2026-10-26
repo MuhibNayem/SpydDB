@@ -147,7 +147,14 @@ impl MmapRegion {
         let mut file = self.file.lock();
 
         for page in pages {
-            let offset = page.page_id() * PAGE_SIZE as u64;
+            let offset = page
+                .page_id()
+                .checked_mul(PAGE_SIZE as u64)
+                .ok_or_else(|| {
+                    SonicError::Storage(sonic_core::error::StorageError::PageIdExhausted {
+                        page_id: page.page_id(),
+                    })
+                })?;
             let mut sealed = page.clone();
             sealed.seal();
             file.seek(SeekFrom::Start(offset))?;

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sonic_core::config::{Environment, SonicConfig, WalDurability};
-use sonic_storage::{MAX_TUPLE_SIZE, StorageEngine};
+use sonic_storage::{MAX_TUPLE_SIZE, META_PAGE_ID, MetaPage, MmapRegion, StorageEngine};
 use tempfile::TempDir;
 
 // ------------------------------------------------------------------ helpers
@@ -1021,4 +1021,91 @@ fn a_key_that_cannot_live_in_an_interior_node_is_rejected() {
 
     assert!(matches!(error, sonic_core::SonicError::InvalidArgument(_)));
     assert!(engine.get(&vec![0xABu8; 9000]).unwrap().is_none());
+}
+
+// ------------------------------------------------- a metadata page that lies
+
+#[test]
+fn a_metadata_page_that_claims_more_pages_than_the_file_holds_is_refused() {
+    // The page count in the metadata is the identifier that the engine hands
+    // out next, and the identifier of a page is multiplied by the size of a
+    // page to reach the offset of the page in the file. A count that the file
+    // cannot back therefore places the pages that follow at an offset that no
+    // page can represent, and the write lands on top of the pages that live
+    // there.
+    //
+    // The checksum of a page is not a key, so a metadata page that says
+    // something the file cannot be is written deliberately as easily as it is
+    // reached by a damaged byte. The store has to refuse it.
+    let directory = TempDir::new().unwrap();
+    let data_file = directory.path().join("data.db");
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        engine.put(b"key", b"value").unwrap();
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    {
+        let region = MmapRegion::open(&data_file).unwrap();
+        let page = region.read_page(META_PAGE_ID).unwrap();
+        let meta = MetaPage::decode(&page).unwrap();
+        let forged = MetaPage {
+            page_count: 1u64 << 51,
+            ..meta
+        };
+        region.write_pages(&[forged.encode()]).unwrap();
+    }
+
+    let error = match StorageEngine::open(&config(directory.path())) {
+        Ok(_) => panic!("the store opened a metadata page that the file cannot back"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, sonic_core::SonicError::Corruption(_)),
+        "unexpected error: {error}"
+    );
+
+    // The store that the forged page describes is refused, and the store that
+    // was there before the forgery is untouched.
+    let region = MmapRegion::open(&data_file).unwrap();
+    let page = region.read_page(META_PAGE_ID).unwrap();
+    let meta = MetaPage::decode(&page).unwrap();
+    assert_eq!(meta.page_count, 1u64 << 51);
+    assert_eq!(meta.root_page_id, 1);
+    assert_eq!(meta.last_lsn, 1);
+}
+
+#[test]
+fn a_metadata_page_whose_root_is_beyond_its_page_count_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let data_file = directory.path().join("data.db");
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        engine.put(b"key", b"value").unwrap();
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    {
+        let region = MmapRegion::open(&data_file).unwrap();
+        let page = region.read_page(META_PAGE_ID).unwrap();
+        let meta = MetaPage::decode(&page).unwrap();
+        let forged = MetaPage {
+            root_page_id: meta.page_count + 10,
+            ..meta
+        };
+        region.write_pages(&[forged.encode()]).unwrap();
+    }
+
+    let error = match StorageEngine::open(&config(directory.path())) {
+        Ok(_) => panic!("the store opened a metadata page that the file cannot back"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, sonic_core::SonicError::Corruption(_)),
+        "unexpected error: {error}"
+    );
 }

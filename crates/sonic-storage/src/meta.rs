@@ -6,7 +6,7 @@
 
 use sonic_core::{PageId, SonicError, SonicResult};
 
-use crate::page::{PAGE_HEADER_SIZE, Page, PageType};
+use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
 
 /// Identifier of the metadata page, which always occupies the first file slot.
 pub const META_PAGE_ID: PageId = 0;
@@ -120,6 +120,58 @@ impl MetaPage {
             version: page.version(),
         })
     }
+
+    /// Check the metadata against the size of the file that holds it.
+    ///
+    /// The metadata states how many pages the store has, and the file is the
+    /// ground truth for that number: a store cannot hold more pages than its
+    /// file has room for. The page count is the identifier that the engine
+    /// hands out next, so a count that the file cannot back would make the
+    /// engine write pages at an offset that no page can represent. The
+    /// identifier is multiplied by the size of a page to reach that offset,
+    /// and a count that is large enough to overflow that multiplication wraps
+    /// it around to a small offset, where the write destroys the pages that
+    /// live there instead of adding a new one.
+    ///
+    /// A metadata page that was forged passes this check only when the file
+    /// really is that large, so the check is not a defence against an
+    /// attacker with write access to the file. It is a defence against a
+    /// metadata page that says something the file cannot be: a store that
+    /// claims more pages than it has is corrupt, and the engine has to say so
+    /// rather than write over its own data.
+    pub fn validate(&self, file_len: u64) -> SonicResult<()> {
+        if self.page_count == 0 {
+            return Err(SonicError::Corruption(
+                "the metadata claims a store without a single page".to_owned(),
+            ));
+        }
+
+        if self.root_page_id >= self.page_count {
+            return Err(SonicError::Corruption(format!(
+                "the root page {} is not below the page count {}",
+                self.root_page_id, self.page_count
+            )));
+        }
+
+        let required = self
+            .page_count
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| {
+                SonicError::Corruption(format!(
+                    "the page count {} does not fit into the address space of a file",
+                    self.page_count
+                ))
+            })?;
+
+        if required > file_len {
+            return Err(SonicError::Corruption(format!(
+                "the metadata describes {} pages, which need {required} bytes, but the file holds {file_len}",
+                self.page_count
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -162,5 +214,57 @@ mod tests {
     fn test_meta_rejects_non_meta_page() {
         let page = Page::new(1, PageType::Leaf);
         assert!(MetaPage::decode(&page).is_err());
+    }
+
+    #[test]
+    fn test_a_metadata_page_that_the_file_cannot_back_is_rejected() {
+        let meta = MetaPage {
+            root_page_id: 1,
+            page_count: 100,
+            last_lsn: 0,
+            version: 0,
+        };
+
+        assert!(meta.validate(100 * PAGE_SIZE as u64).is_ok());
+        assert!(meta.validate(99 * PAGE_SIZE as u64).is_err());
+    }
+
+    #[test]
+    fn test_a_page_count_that_overflows_the_offset_is_rejected() {
+        let meta = MetaPage {
+            root_page_id: 1,
+            page_count: 1u64 << 51,
+            last_lsn: 0,
+            version: 0,
+        };
+
+        // The count is large enough that the identifier of a page multiplied
+        // by the size of a page wraps around, so the store would write at an
+        // offset that no page can represent.
+        assert!(meta.validate(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn test_a_root_beyond_the_page_count_is_rejected() {
+        let meta = MetaPage {
+            root_page_id: 100,
+            page_count: 100,
+            last_lsn: 0,
+            version: 0,
+        };
+
+        assert!(meta.validate(100 * PAGE_SIZE as u64).is_err());
+    }
+
+    #[test]
+    fn test_a_store_without_a_single_page_is_rejected() {
+        let meta = MetaPage {
+            root_page_id: 0,
+            page_count: 0,
+            last_lsn: 0,
+            version: 0,
+        };
+
+        assert!(meta.validate(0).is_err());
     }
 }

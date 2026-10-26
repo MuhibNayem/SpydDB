@@ -112,6 +112,14 @@ pub enum StorageError {
     /// Requested page was not found in the buffer pool or on disk.
     PageNotFound(crate::PageId),
 
+    /// The store has no page identifier left to hand out.
+    ///
+    /// The identifier of a page is multiplied by the size of a page to reach
+    /// the offset of the page in the file, so the counter cannot be allowed to
+    /// wrap: a wrapped counter would hand out the identifier of the metadata
+    /// page again.
+    PageIdExhausted { page_id: crate::PageId },
+
     /// Buffer pool is at capacity and all pages are pinned.
     BufferPoolExhausted { pool_size: usize },
 
@@ -149,6 +157,9 @@ impl fmt::Display for StorageError {
                 "WAL checksum mismatch at LSN {lsn}: expected 0x{expected:08X}, got 0x{actual:08X}"
             ),
             StorageError::PageNotFound(id) => write!(f, "page {id} not found"),
+            StorageError::PageIdExhausted { page_id } => {
+                write!(f, "no page identifier left to hand out after {page_id}")
+            }
             StorageError::BufferPoolExhausted { pool_size } => {
                 write!(f, "buffer pool exhausted ({pool_size} pages, all pinned)")
             }

@@ -140,7 +140,7 @@ impl DoubleWriteBuffer {
     /// discarded as well: the store never allocated that slot, so the staged
     /// page cannot belong to it.
     pub fn repair(&self, region: &MmapRegion) -> SonicResult<usize> {
-        let staged = self.read_staged_pages()?;
+        let staged = self.read_staged_pages(region.page_count() as u64)?;
 
         if staged.is_empty() {
             return Ok(0);
@@ -172,7 +172,14 @@ impl DoubleWriteBuffer {
     /// A block that does not describe a page, or whose checksum does not match
     /// its contents, is skipped: it is a copy that the staging write itself
     /// tore, and it cannot be restored.
-    fn read_staged_pages(&self) -> SonicResult<Vec<Page>> {
+    ///
+    /// A page that names a slot beyond the end of the store is skipped as
+    /// well, because the store never allocated that slot and the page can
+    /// therefore never be restored. The skip happens while the file is read
+    /// rather than afterwards, so that a staging area that was replaced with
+    /// a file of a size that the store cannot justify does not have to be held
+    /// in memory before it is discarded.
+    fn read_staged_pages(&self, page_limit: u64) -> SonicResult<Vec<Page>> {
         let mut file = self.file.lock();
         let length = file.metadata()?.len();
 
@@ -191,6 +198,7 @@ impl DoubleWriteBuffer {
 
             if let Ok(page) = Page::from_bytes(&buffer)
                 && page.verify_checksum().is_ok()
+                && page.page_id() < page_limit
             {
                 let replace = staged
                     .get(&page.page_id())
