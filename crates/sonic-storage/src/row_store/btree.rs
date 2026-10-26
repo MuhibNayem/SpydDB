@@ -597,6 +597,7 @@ mod tests {
                 root_page_id: tree.root_page_id(),
                 page_count: pool.allocated_pages(),
                 last_lsn: 0,
+                version: 0,
             };
             pool.region().write_pages(&[meta.encode()]).unwrap();
             pool.region().sync().unwrap();

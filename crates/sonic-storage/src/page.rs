@@ -237,6 +237,15 @@ impl Page {
         version
     }
 
+    /// Overwrite the version of the page contents.
+    ///
+    /// The version orders two copies of the same page, which is what lets a
+    /// recovery decide whether a staged copy is newer than the copy that the
+    /// store already holds.
+    pub fn set_version(&mut self, version: u64) {
+        self.bytes[OFFSET_VERSION..OFFSET_VERSION + 8].copy_from_slice(&version.to_le_bytes());
+    }
+
     /// Number of slots currently stored in this page.
     pub fn slot_count(&self) -> u16 {
         u16::from_le_bytes(

@@ -1031,6 +1031,7 @@ fn a_meta_page_is_readable_after_a_flush() {
             root_page_id: tree.root_page_id(),
             page_count: pool.allocated_pages(),
             last_lsn: 0,
+            version: 0,
         };
         pool.region().write_pages(&[meta.encode()]).unwrap();
     }

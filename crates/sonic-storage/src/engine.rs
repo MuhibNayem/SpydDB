@@ -29,6 +29,12 @@
 //!
 //! # Durability rules
 //!
+//! Every page that is about to be written is copied into a staging area, and
+//! the staging area is made durable before the page reaches the store. A page
+//! that a power loss tears while it is written is therefore still available in
+//! its complete form, and the next start of the engine restores it before the
+//! log is replayed. This is the double write buffer of InnoDB.
+//!
 //! The row store pages are written and flushed before the metadata page that
 //! claims they exist, and the metadata page is written before the log
 //! segments that it covers are released. A crash at any point leaves the
@@ -46,10 +52,11 @@ use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
+use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer};
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
-use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, PageType, SLOT_SIZE};
+use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SLOT_SIZE};
 use crate::row_store::BTree;
 use crate::security;
 use crate::wal::{Record, WalReader, WalWriter};
@@ -131,6 +138,7 @@ struct EngineInner {
     wal: Arc<WalWriter>,
     memtables: Arc<MemTables>,
     meta: Mutex<MetaPage>,
+    double_write: DoubleWriteBuffer,
 
     /// Serialises the position in the log with the publication of a write.
     ///
@@ -188,23 +196,29 @@ impl EngineInner {
                 }
             }
 
-            // The pages must reach the disk before the metadata claims that
-            // they hold the records.
-            self.tree.flush()?;
-
-            {
+            let meta_page = {
                 let mut meta = self.meta.lock();
                 meta.last_lsn = meta.last_lsn.max(applied_lsn);
                 meta.root_page_id = self.tree.root_page_id();
                 meta.page_count = self.pool.allocated_pages().max(meta.page_count);
-                write_meta(&self.region, &meta)?;
-            }
+                meta.version = meta.version.saturating_add(1);
+                meta.encode()
+            };
 
-            // A single flush makes the pages and the metadata durable. The
-            // log segments that the metadata covers may only be released
-            // after this point, because until then neither the pages nor the
+            self.write_pages_and_meta(&meta_page)?;
+
+            // The store is made durable before the log records the checkpoint.
+            // The log segments that the checkpoint covers may only be released
+            // after that point, because until then neither the pages nor the
             // log can be trusted.
             self.region.sync()?;
+
+            // The store holds the pages durably now, so the staged copies are
+            // no longer needed. They are dropped before the log records the
+            // checkpoint, because a failure of the log must not leave the
+            // staged copies behind: a later recovery would then be tempted to
+            // restore them over a page that the store already holds.
+            self.double_write.clear()?;
 
             self.wal.append(&Record::Checkpoint {
                 checkpoint_lsn: applied_lsn,
@@ -212,6 +226,24 @@ impl EngineInner {
             self.wal.prune_flushed(applied_lsn)?;
         }
 
+        Ok(())
+    }
+
+    /// Write the dirty pages and the metadata to the store.
+    ///
+    /// The pages and the metadata are copied into the staging area and made
+    /// durable before they reach the store. A page that a power loss tears
+    /// while it is written is then still available in its complete form, and
+    /// the next start of the engine restores it before the log is replayed.
+    fn write_pages_and_meta(&self, meta_page: &Page) -> SonicResult<()> {
+        self.pool.flush_all_staged(|pages| {
+            let mut staged = pages.to_vec();
+            staged.push(meta_page.clone());
+            self.double_write.stage(&staged)?;
+            self.double_write.sync()
+        })?;
+
+        self.region.write_pages(std::slice::from_ref(meta_page))?;
         Ok(())
     }
 
@@ -246,6 +278,15 @@ pub struct StorageEngine {
     inner: Arc<EngineInner>,
     flusher: Option<JoinHandle<()>>,
     recovery: RecoveryReport,
+
+    /// Whether the engine has already been closed.
+    ///
+    /// Closing an engine twice has to be harmless: the drop of the engine
+    /// closes it again, and a second flush would try to append to a log that
+    /// is closed already. Such a flush would fail in the middle and leave the
+    /// staging area populated with a copy of the metadata page, which a later
+    /// recovery would then restore over the store.
+    closed: bool,
 }
 
 impl StorageEngine {
@@ -277,6 +318,17 @@ impl StorageEngine {
             config.buffer_pool.pool_size_pages,
         ));
 
+        // A page that a power loss tore while it was written to the store is
+        // restored from the staging area before the metadata is read. The
+        // metadata may itself have been torn, and the tree cannot be opened at
+        // all while a page of it is unreadable.
+        let double_write = DoubleWriteBuffer::open(&data_directory.join(DOUBLE_WRITE_FILE_NAME))?;
+        let repaired = double_write.repair(&region)?;
+        if repaired > 0 {
+            region.sync()?;
+            double_write.clear()?;
+        }
+
         let (mut meta, initialized) = load_or_create_meta(&region, &pool)?;
         let tree = Arc::new(BTree::open(Arc::clone(&pool), meta.root_page_id));
 
@@ -306,11 +358,21 @@ impl StorageEngine {
         })?;
 
         if summary.records_replayed > 0 {
-            tree.flush()?;
             meta.last_lsn = meta.last_lsn.max(summary.last_lsn);
             meta.root_page_id = tree.root_page_id();
             meta.page_count = pool.allocated_pages().max(meta.page_count);
-            write_meta(&region, &meta)?;
+            meta.version = meta.version.saturating_add(1);
+
+            let meta_page = meta.encode();
+            pool.flush_all_staged(|pages| {
+                let mut staged = pages.to_vec();
+                staged.push(meta_page.clone());
+                double_write.stage(&staged)?;
+                double_write.sync()
+            })?;
+            region.write_pages(&[meta_page])?;
+            region.sync()?;
+            double_write.clear()?;
         }
 
         let wal = Arc::new(WalWriter::open(&wal_directory, &config.wal)?);
@@ -337,6 +399,7 @@ impl StorageEngine {
             wal,
             memtables,
             meta: Mutex::new(meta),
+            double_write,
             write_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             flush_requested: AtomicBool::new(false),
@@ -361,6 +424,7 @@ impl StorageEngine {
                 last_replayed_lsn: summary.last_lsn,
                 truncated_tail: summary.truncated_tail,
             },
+            closed: false,
         })
     }
 
@@ -497,13 +561,29 @@ impl StorageEngine {
     /// Wait until every write accepted so far is durable in the log.
     pub fn sync(&self) -> SonicResult<()> {
         self.inner.wal.sync()?;
-        self.inner.pool.flush_all()?;
-        self.inner.region.sync()
+        self.inner.pool.flush_all_staged(|pages| {
+            self.inner.double_write.stage(pages)?;
+            self.inner.double_write.sync()
+        })?;
+        self.inner.region.sync()?;
+
+        // The store holds the pages durably, so the staged copies are no
+        // longer needed.
+        self.inner.double_write.clear()
     }
 
     /// Flush every buffered write, stop the background flusher, and close the
     /// log.
+    ///
+    /// Closing an engine that is closed already does nothing. The method is
+    /// idempotent because the drop of the engine closes it a second time, and
+    /// a second flush would fail against a log that is closed already.
     pub fn close(&mut self) -> SonicResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.flush_signal.notify_all();
 

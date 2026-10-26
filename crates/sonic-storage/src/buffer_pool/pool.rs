@@ -300,6 +300,21 @@ impl BufferPool {
     /// write-ahead log holds every mutation that the page contains and can
     /// rebuild it during recovery.
     pub fn flush_all(&self) -> SonicResult<()> {
+        self.flush_all_staged(|_| Ok(()))
+    }
+
+    /// Write every dirty page back to the store, staging the pages first.
+    ///
+    /// The staging callback receives the pages that are about to be written
+    /// and runs before they reach the store. It can copy them into a staging
+    /// area and make that area durable, so that a page that a power loss
+    /// tears while it is written can be restored from the staging area. The
+    /// callback runs even when no page is dirty, so that the caller can stage
+    /// a page of its own.
+    pub fn flush_all_staged(
+        &self,
+        stage: impl FnOnce(&[Page]) -> SonicResult<()>,
+    ) -> SonicResult<()> {
         let mut captured = Vec::new();
 
         for frame in &self.frames {
@@ -315,14 +330,19 @@ impl BufferPool {
             ));
         }
 
-        if captured.is_empty() {
-            return Ok(());
-        }
-
         let pages = captured
             .iter()
             .map(|(_, _, _, page)| page.clone())
             .collect::<Vec<_>>();
+
+        // The staging callback runs even when no page is dirty, because the
+        // caller may stage a page of its own, such as the metadata.
+        stage(&pages)?;
+
+        if pages.is_empty() {
+            return Ok(());
+        }
+
         self.region.write_pages(&pages)?;
         self.flushed_pages
             .fetch_add(captured.len() as u64, Ordering::Relaxed);

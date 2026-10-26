@@ -6,6 +6,7 @@
 //! memory-mapped region that avoids a syscall per page access.
 
 pub mod buffer_pool;
+pub mod double_write;
 pub mod engine;
 pub mod memtable;
 pub mod meta;

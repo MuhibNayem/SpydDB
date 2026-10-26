@@ -642,3 +642,213 @@ fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others
         "a production store started with a directory that other users can enter"
     );
 }
+
+// ------------------------------------------------------- power loss recovery
+
+/// Stage the pages of the store and tear some of them.
+///
+/// This is the state a power loss in the middle of a flush leaves behind: the
+/// staging area holds the complete pages, and one page in the store was torn
+/// by the power that went away.
+///
+/// The pages are staged before the tearing, because a page that is already
+/// torn can no longer be read and would therefore be missing from the staged
+/// set.
+fn tear_pages(directory: &Path, page_ids: &[u64]) {
+    let store = directory.join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+
+    let mut staged = Vec::new();
+    for candidate in 0..16 {
+        if let Ok(page) = region.read_page(candidate) {
+            staged.push(page);
+        }
+    }
+
+    let buffer =
+        sonic_storage::double_write::DoubleWriteBuffer::open(&directory.join("doublewrite.db"))
+            .unwrap();
+    buffer.stage(&staged).unwrap();
+    buffer.sync().unwrap();
+
+    let mut bytes = std::fs::read(&store).unwrap();
+    for page_id in page_ids {
+        let offset = *page_id as usize * sonic_storage::page::PAGE_SIZE + 100;
+        bytes[offset] ^= 0xFF;
+    }
+    std::fs::write(&store, &bytes).unwrap();
+}
+
+/// Stage the pages of the store and tear one of them.
+fn tear_a_page(directory: &Path, page_id: u64) {
+    tear_pages(directory, &[page_id]);
+}
+
+#[test]
+fn a_page_that_a_power_loss_tore_is_restored_from_the_staging_area() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    tear_a_page(directory.path(), 1);
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn a_torn_page_without_a_staging_copy_is_reported_instead_of_read() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let store = directory.path().join("data.db");
+    let mut bytes = std::fs::read(&store).unwrap();
+    bytes[sonic_storage::page::PAGE_SIZE + 100] ^= 0xFF;
+    std::fs::write(&store, &bytes).unwrap();
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert!(
+        engine.get(b"key").is_err(),
+        "a torn page was read as if it were intact"
+    );
+}
+
+#[test]
+fn the_staging_area_is_empty_after_a_completed_flush() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let staged = directory.path().join("doublewrite.db");
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        0,
+        "the staging area still holds pages after a completed flush"
+    );
+}
+
+#[test]
+fn the_staging_area_is_empty_after_the_engine_was_closed() {
+    let directory = TempDir::new().unwrap();
+    let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.close().unwrap();
+
+    let staged = directory.path().join("doublewrite.db");
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        0,
+        "the staging area still holds pages after the engine was closed"
+    );
+}
+
+#[test]
+fn a_flush_that_fails_after_the_pages_are_written_leaves_the_staging_area_empty() {
+    let directory = TempDir::new().unwrap();
+    let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.close().unwrap();
+
+    // The log is closed, so the flush cannot record its checkpoint any more.
+    // The pages themselves are durable at that point, which means that the
+    // staged copies of those pages are no longer needed and have to be gone.
+    assert!(engine.flush().is_err());
+
+    let staged = directory.path().join("doublewrite.db");
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        0,
+        "a failed flush left pages in the staging area"
+    );
+}
+
+#[test]
+fn closing_an_engine_twice_is_harmless() {
+    let directory = TempDir::new().unwrap();
+    let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+
+    engine.close().unwrap();
+    engine.close().unwrap();
+
+    // The engine is dropped a third time, and the drop closes it again.
+    drop(engine);
+
+    let staged = directory.path().join("doublewrite.db");
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        0,
+        "a repeated close left pages in the staging area"
+    );
+}
+
+#[test]
+fn a_torn_metadata_page_is_restored_from_the_staging_area() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    tear_a_page(directory.path(), 0);
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn a_metadata_page_that_was_torn_together_with_a_data_page_is_restored() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    tear_pages(directory.path(), &[0, 1]);
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn a_stale_staged_page_does_not_replace_a_newer_page_in_the_store() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"old").unwrap();
+    engine.flush().unwrap();
+    engine.put(b"key", b"new").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    // Stage a copy of the root that carries an older value for the same key,
+    // which is what a staging area that was left behind by an earlier flush
+    // looks like.
+    let store = directory.path().join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+    let root = region.read_page(1).unwrap();
+
+    let mut stale = sonic_storage::page::Page::new(root.page_id(), root.page_type().unwrap());
+    stale.insert(0, b"key", b"old").unwrap();
+    stale.set_version(root.version().saturating_sub(1));
+
+    let buffer = sonic_storage::double_write::DoubleWriteBuffer::open(
+        &directory.path().join("doublewrite.db"),
+    )
+    .unwrap();
+    buffer.stage(&[stale]).unwrap();
+    buffer.sync().unwrap();
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(
+        engine.get(b"key").unwrap().unwrap(),
+        b"new",
+        "a stale staged copy replaced the newer page in the store"
+    );
+}

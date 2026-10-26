@@ -34,6 +34,15 @@ pub struct MetaPage {
 
     /// Highest log sequence number applied to the tree.
     pub last_lsn: u64,
+
+    /// Monotonic version of the metadata page itself.
+    ///
+    /// The version orders two copies of the metadata page. A recovery uses it
+    /// to decide whether a copy that the staging area holds is newer than the
+    /// copy that the store file holds, and restores the staged copy only when
+    /// it is. Without it a stale copy could roll the metadata back and hide
+    /// pages that the store already contains.
+    pub version: u64,
 }
 
 impl MetaPage {
@@ -43,12 +52,14 @@ impl MetaPage {
             root_page_id,
             page_count: root_page_id + 1,
             last_lsn: 0,
+            version: 0,
         }
     }
 
     /// Encode this metadata into an on-disk page.
     pub fn encode(&self) -> Page {
         let mut page = Page::new(META_PAGE_ID, PageType::Meta);
+        page.set_version(self.version);
         let bytes = page.as_bytes_mut();
 
         bytes[MAGIC_OFFSET..MAGIC_OFFSET + 4].copy_from_slice(&FILE_MAGIC);
@@ -102,6 +113,7 @@ impl MetaPage {
                     .unwrap(),
             ),
             last_lsn: u64::from_le_bytes(bytes[LSN_OFFSET..LSN_OFFSET + 8].try_into().unwrap()),
+            version: page.version(),
         })
     }
 }
@@ -116,10 +128,23 @@ mod tests {
             root_page_id: 42,
             page_count: 100,
             last_lsn: 987_654,
+            version: 7,
         };
         let page = meta.encode();
         page.verify_checksum().unwrap();
         assert_eq!(MetaPage::decode(&page).unwrap(), meta);
+    }
+
+    #[test]
+    fn test_the_metadata_page_carries_its_own_version() {
+        let meta = MetaPage {
+            root_page_id: 42,
+            page_count: 100,
+            last_lsn: 0,
+            version: 9,
+        };
+
+        assert_eq!(meta.encode().version(), 9);
     }
 
     #[test]
