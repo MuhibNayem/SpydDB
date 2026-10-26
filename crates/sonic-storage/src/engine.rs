@@ -67,7 +67,7 @@ use crate::page::{PAGE_SIZE, PageType};
 use crate::row_store::btree::validate_entry;
 use crate::row_store::{BTree, FreeList, MAX_ENTRY_PAYLOAD};
 use crate::security;
-use crate::wal::{LogRepair, Record, WalReader, WalWriter};
+use crate::wal::{BatchOperation, LogRepair, MAX_PAYLOAD_SIZE, Record, WalReader, WalWriter};
 
 /// Name of the row store file inside the data directory.
 const DATA_FILE_NAME: &str = "data.db";
@@ -87,6 +87,10 @@ const STALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// An entry may take at most half of a page, so that every page that
 /// overflows can be split in two. See [`MAX_ENTRY_PAYLOAD`].
 pub const MAX_TUPLE_SIZE: usize = MAX_ENTRY_PAYLOAD;
+
+/// Largest payload of the log record of a batch, in bytes: the four-byte
+/// count, and for every operation a tag, the lengths, the key, and the value.
+pub const MAX_BATCH_PAYLOAD: usize = MAX_PAYLOAD_SIZE as usize;
 
 /// Outcome of the recovery pass that runs when a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,6 +551,19 @@ impl StorageEngine {
                     tree.delete(key, frame.lsn)?;
                     mutations_replayed += 1;
                 }
+                Record::Batch { operations } => {
+                    for operation in operations {
+                        match operation {
+                            BatchOperation::Put { key, value } => {
+                                tree.put(key, value, frame.lsn)?
+                            }
+                            BatchOperation::Delete { key } => {
+                                tree.delete(key, frame.lsn)?;
+                            }
+                        }
+                        mutations_replayed += 1;
+                    }
+                }
                 Record::Checkpoint { .. }
                 | Record::TransactionBegin { .. }
                 | Record::TransactionCommit { .. }
@@ -662,6 +679,53 @@ impl StorageEngine {
             .publish(&record, |lsn| self.inner.memtables.delete(key, lsn))?;
 
         Ok(existed)
+    }
+
+    /// Apply every operation of `operations` as one write.
+    ///
+    /// The operations share one log record, so a crash keeps either all of
+    /// them or none, and the write is acknowledged once that record is
+    /// durable. Readers see the operations take effect one at a time, in the
+    /// order given, and never out of it; a caller that keeps several keys in
+    /// step, such as a row and its index entries, orders the operations so
+    /// that every state between them is one that its readers accept.
+    ///
+    /// An operation on a key that an earlier operation of the batch wrote
+    /// replaces it. A batch whose log record would exceed
+    /// [`MAX_BATCH_PAYLOAD`] bytes is refused whole, and so is one that holds
+    /// an invalid entry. An empty batch does nothing.
+    pub fn write_batch(&self, operations: &[BatchOperation]) -> SonicResult<()> {
+        self.inner.ensure_serviceable()?;
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let mut payload = 4usize;
+        for operation in operations {
+            validate_entry(operation.key(), operation.value().unwrap_or(&[]))?;
+            payload = payload.saturating_add(operation.encoded_len());
+        }
+        if payload > MAX_BATCH_PAYLOAD {
+            return Err(SonicError::InvalidArgument(format!(
+                "a batch of {} operations takes {payload} bytes, which exceeds the \
+                 {MAX_BATCH_PAYLOAD} byte limit of a batch; split it into smaller batches",
+                operations.len()
+            )));
+        }
+
+        let record = Record::Batch {
+            operations: operations.to_vec(),
+        };
+        self.inner.publish(&record, |lsn| {
+            for operation in operations {
+                match operation {
+                    BatchOperation::Put { key, value } => {
+                        self.inner.memtables.put(key, value, lsn)?;
+                    }
+                    BatchOperation::Delete { key } => self.inner.memtables.delete(key, lsn)?,
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Look up the value stored under `key`.

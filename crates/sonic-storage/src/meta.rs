@@ -21,7 +21,15 @@ pub const FILE_MAGIC: [u8; 4] = *b"SNDB";
 /// level, and the limit of an entry to half a page. A store of version 1 may
 /// carry a separator that routes keys away from the leaf that holds them, so
 /// it is refused rather than read.
-pub const FORMAT_VERSION: u16 = 2;
+///
+/// Version 3 brought the batch record into the log. A store of version 2 is
+/// read as it is, since nothing of it changed, and the first checkpoint
+/// writes it as version 3; a build of version 2 then refuses it, where it
+/// would otherwise stop at the first batch in the log.
+pub const FORMAT_VERSION: u16 = 3;
+
+/// Oldest format version that this build reads.
+pub const OLDEST_READABLE_FORMAT_VERSION: u16 = 2;
 
 const MAGIC_OFFSET: usize = PAGE_HEADER_SIZE;
 const VERSION_OFFSET: usize = MAGIC_OFFSET + 4;
@@ -132,9 +140,10 @@ impl MetaPage {
                 .try_into()
                 .unwrap(),
         );
-        if version != FORMAT_VERSION {
+        if !(OLDEST_READABLE_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(SonicError::Corruption(format!(
-                "unsupported format version {version}, expected {FORMAT_VERSION}"
+                "unsupported format version {version}, this build reads versions \
+                 {OLDEST_READABLE_FORMAT_VERSION} to {FORMAT_VERSION}"
             )));
         }
 
@@ -248,6 +257,25 @@ mod tests {
             error.to_string().contains("unsupported format version 1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_a_store_of_a_later_format_is_refused_and_one_of_version_2_is_read() {
+        for (version, readable) in [
+            (2u16, true),
+            (FORMAT_VERSION, true),
+            (FORMAT_VERSION + 1, false),
+        ] {
+            let mut page = MetaPage::new(1).encode();
+            page.as_bytes_mut()[VERSION_OFFSET..VERSION_OFFSET + 2]
+                .copy_from_slice(&version.to_le_bytes());
+            page.seal();
+            assert_eq!(
+                MetaPage::decode(&page).is_ok(),
+                readable,
+                "version {version}"
+            );
+        }
     }
 
     #[test]

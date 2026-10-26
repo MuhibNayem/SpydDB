@@ -47,6 +47,8 @@ pub enum RecordType {
     Delete = 0x03,
     /// Insert or replace the value stored under a key.
     Put = 0x04,
+    /// Apply several writes as one: all of them, or, after a crash, none.
+    Batch = 0x05,
     /// Begin a transaction.
     TransactionBegin = 0x10,
     /// Commit a transaction.
@@ -67,6 +69,7 @@ impl RecordType {
             0x02 => Ok(RecordType::Update),
             0x03 => Ok(RecordType::Delete),
             0x04 => Ok(RecordType::Put),
+            0x05 => Ok(RecordType::Batch),
             0x10 => Ok(RecordType::TransactionBegin),
             0x11 => Ok(RecordType::TransactionCommit),
             0x12 => Ok(RecordType::TransactionAbort),
@@ -108,6 +111,14 @@ pub enum Record {
         /// Value being written.
         value: Vec<u8>,
     },
+    /// Apply several writes as one.
+    ///
+    /// The writes share one record and therefore one checksum, so recovery
+    /// replays either all of them or, when the crash tore the record, none.
+    Batch {
+        /// The writes, in the order in which they are applied.
+        operations: Vec<BatchOperation>,
+    },
     /// Begin a transaction.
     TransactionBegin {
         /// Identifier of the transaction.
@@ -145,6 +156,7 @@ impl Record {
             Record::Update { .. } => RecordType::Update,
             Record::Delete { .. } => RecordType::Delete,
             Record::Put { .. } => RecordType::Put,
+            Record::Batch { .. } => RecordType::Batch,
             Record::TransactionBegin { .. } => RecordType::TransactionBegin,
             Record::TransactionCommit { .. } => RecordType::TransactionCommit,
             Record::TransactionAbort { .. } => RecordType::TransactionAbort,
@@ -210,6 +222,31 @@ impl Record {
                 payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
                 payload.extend_from_slice(key);
             }
+            Record::Batch { operations } => {
+                payload.reserve(
+                    4 + operations
+                        .iter()
+                        .map(BatchOperation::encoded_len)
+                        .sum::<usize>(),
+                );
+                payload.extend_from_slice(&(operations.len() as u32).to_le_bytes());
+                for operation in operations {
+                    match operation {
+                        BatchOperation::Put { key, value } => {
+                            payload.push(BATCH_PUT);
+                            payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                            payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                            payload.extend_from_slice(key);
+                            payload.extend_from_slice(value);
+                        }
+                        BatchOperation::Delete { key } => {
+                            payload.push(BATCH_DELETE);
+                            payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                            payload.extend_from_slice(key);
+                        }
+                    }
+                }
+            }
             Record::TransactionBegin { transaction_id }
             | Record::TransactionCommit { transaction_id }
             | Record::TransactionAbort { transaction_id } => {
@@ -260,6 +297,7 @@ impl Record {
                 let key = payload[4..expected_len].to_vec();
                 Ok(Record::Delete { key })
             }
+            RecordType::Batch => decode_batch(payload),
             RecordType::TransactionBegin => {
                 if payload.len() != 8 {
                     return Err(SonicError::Corruption(
@@ -327,6 +365,106 @@ impl Record {
             }
         }
     }
+}
+
+const BATCH_PUT: u8 = 1;
+const BATCH_DELETE: u8 = 2;
+
+/// One write of a [`Record::Batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchOperation {
+    /// Store `value` under `key`, replacing any previous value.
+    Put {
+        /// Key being written.
+        key: Vec<u8>,
+        /// Value being written.
+        value: Vec<u8>,
+    },
+    /// Remove `key`.
+    Delete {
+        /// Key being removed.
+        key: Vec<u8>,
+    },
+}
+
+impl BatchOperation {
+    /// The key that the operation writes.
+    pub fn key(&self) -> &[u8] {
+        match self {
+            BatchOperation::Put { key, .. } | BatchOperation::Delete { key } => key,
+        }
+    }
+
+    /// The value that the operation stores, or `None` for a delete.
+    pub fn value(&self) -> Option<&[u8]> {
+        match self {
+            BatchOperation::Put { value, .. } => Some(value),
+            BatchOperation::Delete { .. } => None,
+        }
+    }
+
+    /// Number of bytes that the operation takes in the payload of a batch.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            BatchOperation::Put { key, value } => 9 + key.len() + value.len(),
+            BatchOperation::Delete { key } => 5 + key.len(),
+        }
+    }
+}
+
+/// Decode the payload of a batch, which has to account for every byte.
+fn decode_batch(payload: &[u8]) -> SonicResult<Record> {
+    let corrupt = |what: &str| SonicError::Corruption(format!("WAL batch payload: {what}"));
+    let count = read_u32(payload, 0).map_err(|_| corrupt("truncated count"))? as usize;
+    if count == 0 {
+        return Err(corrupt("a batch holds no operation"));
+    }
+    // Every operation takes at least five bytes, so a count that the payload
+    // cannot hold is refused before anything is allocated for it.
+    if count > (payload.len() - 4) / 5 {
+        return Err(corrupt("the count exceeds what the payload can hold"));
+    }
+
+    let mut operations = Vec::with_capacity(count);
+    let mut offset = 4usize;
+    let take = |length: usize, offset: &mut usize| -> SonicResult<Vec<u8>> {
+        let end = offset
+            .checked_add(length)
+            .filter(|&end| end <= payload.len())
+            .ok_or_else(|| corrupt("an operation runs past the end"))?;
+        let bytes = payload[*offset..end].to_vec();
+        *offset = end;
+        Ok(bytes)
+    };
+    for _ in 0..count {
+        let tag = *payload
+            .get(offset)
+            .ok_or_else(|| corrupt("an operation runs past the end"))?;
+        offset += 1;
+        let key_len =
+            read_u32(payload, offset).map_err(|_| corrupt("truncated key length"))? as usize;
+        offset += 4;
+        let operation = match tag {
+            BATCH_PUT => {
+                let value_len = read_u32(payload, offset)
+                    .map_err(|_| corrupt("truncated value length"))?
+                    as usize;
+                offset += 4;
+                let key = take(key_len, &mut offset)?;
+                let value = take(value_len, &mut offset)?;
+                BatchOperation::Put { key, value }
+            }
+            BATCH_DELETE => BatchOperation::Delete {
+                key: take(key_len, &mut offset)?,
+            },
+            other => return Err(corrupt(&format!("unknown operation 0x{other:02X}"))),
+        };
+        operations.push(operation);
+    }
+    if offset != payload.len() {
+        return Err(corrupt("bytes follow the last operation"));
+    }
+    Ok(Record::Batch { operations })
 }
 
 /// A framed record read back from the log.
@@ -469,7 +607,57 @@ mod tests {
                 schema_id: 3,
                 definition: b"schema bytes".to_vec(),
             },
+            sample_batch(),
         ]
+    }
+
+    fn sample_batch() -> Record {
+        Record::Batch {
+            operations: vec![
+                BatchOperation::Put {
+                    key: b"row".to_vec(),
+                    value: b"value".to_vec(),
+                },
+                BatchOperation::Delete {
+                    key: b"old".to_vec(),
+                },
+                BatchOperation::Put {
+                    key: b"empty".to_vec(),
+                    value: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_a_damaged_batch_payload_is_refused_and_never_panics() {
+        let payload = sample_batch().encode_payload().unwrap();
+        assert!(Record::decode(RecordType::Batch, &payload).is_ok());
+
+        // Every truncation, and every extension, accounts for the bytes wrongly.
+        for length in 0..payload.len() {
+            assert!(Record::decode(RecordType::Batch, &payload[..length]).is_err());
+        }
+        let mut longer = payload.clone();
+        longer.push(0);
+        assert!(Record::decode(RecordType::Batch, &longer).is_err());
+
+        // Every flipped byte either decodes to a well-formed batch or is
+        // refused; none panics or allocates what the payload cannot hold.
+        for index in 0..payload.len() {
+            for flip in [0x01u8, 0x80, 0xFF] {
+                let mut damaged = payload.clone();
+                damaged[index] ^= flip;
+                let _ = Record::decode(RecordType::Batch, &damaged);
+            }
+        }
+
+        // A count that claims more operations than the payload holds, and an
+        // empty batch, are refused.
+        let mut huge = payload.clone();
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Record::decode(RecordType::Batch, &huge).is_err());
+        assert!(Record::decode(RecordType::Batch, &0u32.to_le_bytes()).is_err());
     }
 
     #[test]

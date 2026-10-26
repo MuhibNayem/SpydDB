@@ -17,13 +17,16 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sonic_core::config::SonicConfig;
-use sonic_storage::StorageEngine;
+use sonic_storage::{BatchOperation, StorageEngine};
 
 /// Environment variable that turns the test binary into the writing child.
 const CHILD_DIRECTORY: &str = "SONIC_CRASH_CHILD_DIRECTORY";
 
 /// Environment variable that makes the child delete as well as write.
 const CHILD_DELETES: &str = "SONIC_CRASH_CHILD_DELETES";
+
+/// Number of writes in every batch of the child that writes batches.
+const BATCH_SIZE: u64 = 64;
 
 /// Prefix of the lines in which the child reports an acknowledged write.
 const ACKNOWLEDGED: &str = "acknowledged ";
@@ -90,6 +93,36 @@ fn run_child(directory: &Path, with_deletes: bool) -> ! {
     unreachable!("the child writes until it is killed")
 }
 
+/// Write batches until killed, reporting every acknowledged batch.
+///
+/// Batch `b` writes the keys `b ++ 0` to `b ++ 63`, so that a crash can be
+/// checked batch by batch: each one is in the store completely, or not at
+/// all.
+fn run_batch_child(directory: &Path) -> ! {
+    let engine = StorageEngine::open(&config(directory)).unwrap();
+    let mut output = std::io::stdout().lock();
+
+    for batch in 0u64.. {
+        let operations: Vec<_> = (0..BATCH_SIZE)
+            .map(|index| BatchOperation::Put {
+                key: batch_key(batch, index),
+                value: vec![index as u8; 120],
+            })
+            .collect();
+        engine.write_batch(&operations).unwrap();
+        writeln!(output, "{ACKNOWLEDGED}{batch}").unwrap();
+        output.flush().unwrap();
+    }
+
+    unreachable!("the child writes until it is killed")
+}
+
+fn batch_key(batch: u64, index: u64) -> Vec<u8> {
+    let mut key = batch.to_be_bytes().to_vec();
+    key.push(index as u8);
+    key
+}
+
 /// Start the child, kill it after `lifetime`, and return the index of the
 /// last write that it acknowledged.
 fn crash_after(
@@ -105,6 +138,7 @@ fn crash_after(
     if with_deletes {
         command.env(CHILD_DELETES, "1");
     }
+
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -243,4 +277,56 @@ fn a_killed_process_keeps_every_acknowledged_delete_and_reused_page() {
             &wrong[..wrong.len().min(8)]
         );
     }
+}
+
+#[test]
+fn a_killed_process_keeps_every_batch_whole_or_not_at_all() {
+    if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+        run_batch_child(Path::new(&directory));
+    }
+
+    let lifetimes = [300u64, 650, 1000, 1500, 2000];
+    let mut crashes = 0;
+
+    for (run, lifetime) in lifetimes.into_iter().enumerate() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let Some(last) = crash_after(
+            directory.path(),
+            Duration::from_millis(lifetime),
+            "a_killed_process_keeps_every_batch_whole_or_not_at_all",
+            false,
+        ) else {
+            continue;
+        };
+
+        crashes += 1;
+        let engine = StorageEngine::open(&config(directory.path()))
+            .unwrap_or_else(|error| panic!("run {run}: the store cannot be opened: {error}"));
+
+        let mut written = std::collections::BTreeMap::<u64, u64>::new();
+        for (key, _) in engine.scan(&[], None).unwrap() {
+            let batch = u64::from_be_bytes(key[..8].try_into().unwrap());
+            *written.entry(batch).or_default() += 1;
+        }
+
+        // Every acknowledged batch is whole, the one in flight is whole or
+        // absent, and nothing else exists.
+        for batch in 0..=last {
+            assert_eq!(
+                written.get(&batch).copied(),
+                Some(BATCH_SIZE),
+                "run {run}: acknowledged batch {batch} of {last} is not whole"
+            );
+        }
+        for (&batch, &count) in written.range(last + 1..) {
+            assert!(
+                batch == last + 1 && count == BATCH_SIZE,
+                "run {run}: batch {batch} after the last acknowledged {last} holds {count} writes"
+            );
+        }
+    }
+    assert!(
+        crashes > 0,
+        "no child lived long enough to acknowledge a batch"
+    );
 }

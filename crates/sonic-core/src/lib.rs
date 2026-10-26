@@ -43,7 +43,7 @@ pub const PAGE_HEADER_SIZE: usize = 64;
 pub const SONIC_MAGIC: [u8; 4] = *b"SNDB";
 
 /// Current on-disk format version.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 /// Unique identifier for an on-disk page.
 pub type PageId = u64;

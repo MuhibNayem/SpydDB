@@ -21,7 +21,10 @@ pub mod segment;
 pub mod writer;
 
 pub use reader::{ReplaySummary, WalReader};
-pub use record::{RECORD_HEADER_SIZE, Record, RecordFrame, RecordType, decode_frame, framed_size};
+pub use record::{
+    BatchOperation, MAX_PAYLOAD_SIZE, RECORD_HEADER_SIZE, Record, RecordFrame, RecordType,
+    decode_frame, framed_size,
+};
 pub use segment::{
     HeaderTrust, SEGMENT_FORMAT_VERSION, SEGMENT_HEADER_SIZE, SegmentHeader, SegmentInfo,
     SegmentRead,
