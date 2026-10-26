@@ -70,6 +70,28 @@ pub fn open_private_file(path: &Path) -> SonicResult<File> {
     Ok(options.open(path)?)
 }
 
+/// Name of the file whose lock marks a store as open.
+pub const LOCK_FILE_NAME: &str = "LOCK";
+
+/// Take the exclusive lock of the store in `directory`.
+///
+/// The lock belongs to the open file that is returned and is released when the
+/// file is closed, including when the process dies, so a crash never leaves a
+/// store locked. A second engine on the same store, in this process or in
+/// another one, is refused instead of writing the same files as the first.
+pub fn lock_store(directory: &Path) -> SonicResult<File> {
+    let path = directory.join(LOCK_FILE_NAME);
+    let file = open_private_file(&path)?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(SonicError::Storage(
+            sonic_core::error::StorageError::StoreLocked(directory.display().to_string()),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// Refuse to use a directory that the group or other users can reach.
 pub fn ensure_private_directory(path: &Path) -> SonicResult<()> {
     let metadata = std::fs::metadata(path)?;

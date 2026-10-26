@@ -126,6 +126,12 @@ pub enum StorageError {
 
     /// MemTable is at capacity and needs flushing.
     MemTableFull { size_bytes: usize },
+
+    /// The store is open in another engine, in this process or another one.
+    ///
+    /// Two engines on one store would write the same files independently of
+    /// each other, and each would destroy what the other wrote.
+    StoreLocked(String),
 }
 
 impl fmt::Display for StorageError {
@@ -162,6 +168,9 @@ impl fmt::Display for StorageError {
             StorageError::DuplicateKey(key) => write!(f, "duplicate key: {key}"),
             StorageError::MemTableFull { size_bytes } => {
                 write!(f, "memtable full ({size_bytes} bytes)")
+            }
+            StorageError::StoreLocked(path) => {
+                write!(f, "the store at {path} is already open in another engine")
             }
         }
     }

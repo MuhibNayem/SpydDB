@@ -374,6 +374,12 @@ pub struct StorageEngine {
     /// staging area populated with a copy of the metadata page, which a later
     /// recovery would then restore over the store.
     closed: bool,
+
+    /// The exclusive lock of the store, released when the engine is dropped.
+    ///
+    /// The field is declared last so that it is dropped last, after the drop
+    /// of the engine has closed the log and flushed the store.
+    _lock: std::fs::File,
 }
 
 impl StorageEngine {
@@ -393,11 +399,32 @@ impl StorageEngine {
         security::create_private_directory(&wal_directory)?;
 
         let data_file = data_directory.join(DATA_FILE_NAME);
+        let staging_file = data_directory.join(DOUBLE_WRITE_FILE_NAME);
+        let lock_file = data_directory.join(security::LOCK_FILE_NAME);
 
+        // A production store refuses every file that the group or other users
+        // can reach before it reads or writes any of them. A file that the
+        // engine creates is private from the start, so the files that exist
+        // already are the only ones that have to be checked.
         if config.environment == Environment::Production {
             security::ensure_private_directory(&data_directory)?;
             security::ensure_private_directory(&wal_directory)?;
+            for path in [&data_file, &staging_file, &lock_file] {
+                if path.exists() {
+                    security::ensure_private_file(path)?;
+                }
+            }
+            for entry in std::fs::read_dir(&wal_directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    security::ensure_private_file(&entry.path())?;
+                }
+            }
         }
+
+        // The lock is taken before any file of the store is opened, and it is
+        // held for as long as the engine lives.
+        let lock = security::lock_store(&data_directory)?;
 
         let region = Arc::new(MmapRegion::open(&data_file)?);
         let pool = Arc::new(BufferPool::new(
@@ -410,9 +437,7 @@ impl StorageEngine {
         // checkpoint was being copied, and pages that no checkpoint committed
         // are discarded. That happens before the metadata is read, because
         // the metadata is part of every checkpoint.
-        let double_write = Arc::new(DoubleWriteBuffer::open(
-            &data_directory.join(DOUBLE_WRITE_FILE_NAME),
-        )?);
+        let double_write = Arc::new(DoubleWriteBuffer::open(&staging_file)?);
         let staging = double_write.repair(&region)?;
 
         // The pool never writes a page to the store on its own. The pages it
@@ -468,17 +493,6 @@ impl StorageEngine {
             wal.prune_flushed(meta.last_lsn)?;
         }
 
-        if config.environment == Environment::Production {
-            security::ensure_private_file(&data_file)?;
-            security::ensure_private_file(double_write.path())?;
-            for entry in std::fs::read_dir(&wal_directory)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    security::ensure_private_file(&entry.path())?;
-                }
-            }
-        }
-
         let memtables = Arc::new(MemTables::new(config.memtable.max_size_bytes));
 
         let inner = Arc::new(EngineInner {
@@ -517,6 +531,7 @@ impl StorageEngine {
                 staging,
             },
             closed: false,
+            _lock: lock,
         })
     }
 

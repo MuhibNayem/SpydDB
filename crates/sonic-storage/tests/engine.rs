@@ -1238,3 +1238,31 @@ fn writers_wait_for_the_flusher_instead_of_growing_the_memtables_without_bound()
         }
     }
 }
+
+// ---------------------------------------------------------------- the lock
+
+#[test]
+fn a_store_that_is_open_cannot_be_opened_a_second_time() {
+    let directory = TempDir::new().unwrap();
+    let first = StorageEngine::open(&config(directory.path())).unwrap();
+    first.put(b"key", b"value").unwrap();
+
+    let error = match StorageEngine::open(&config(directory.path())) {
+        Ok(_) => panic!("a second engine opened a store that was open already"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            error,
+            sonic_core::SonicError::Storage(sonic_core::error::StorageError::StoreLocked(_))
+        ),
+        "the second open failed for another reason: {error}"
+    );
+
+    // The first engine is unaffected, and the store opens again once it is
+    // gone.
+    assert_eq!(first.get(b"key").unwrap().unwrap(), b"value");
+    drop(first);
+    let reopened = StorageEngine::open(&config(directory.path())).unwrap();
+    assert_eq!(reopened.get(b"key").unwrap().unwrap(), b"value");
+}
