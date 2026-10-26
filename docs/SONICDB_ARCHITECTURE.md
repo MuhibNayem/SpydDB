@@ -1622,8 +1622,10 @@ target, so `cargo bench` reports the outcome of the exit criterion.
 
 The write phase took 0.98s and the flush of the row store took 2.55s. The
 worst p99 across both scenarios is **12.33µs against a budget of 500µs**, a
-margin of roughly forty times. The figures move by a few microseconds
-between runs; the margin does not.
+margin of roughly forty times. The write and flush times are stable to within
+a few percent, the p99 of the hot scenario moves by a microsecond or two
+between runs, and the p99 of the warm scenario has been observed between
+12µs and 19µs on an otherwise idle host. The margin does not move.
 
 The flush is slower than it was before the double write buffer, and that is
 the price of the guarantee: every page is written twice, once into the

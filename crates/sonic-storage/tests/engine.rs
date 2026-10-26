@@ -615,6 +615,46 @@ fn the_store_creates_its_files_for_the_owner_only() {
 }
 
 #[test]
+fn a_production_store_refuses_to_start_when_its_staging_area_is_readable_by_others() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.environment = Environment::Production;
+    configuration.security.rls_enabled = true;
+    configuration.security.audit_enabled = true;
+    configuration.security.rbac_enabled = true;
+    configuration.security.master_key_path = Some("/nonexistent/master.key".to_owned());
+    configuration.network.tls_enabled = true;
+    configuration.network.tls_cert_path = Some("/nonexistent/cert.pem".to_owned());
+    configuration.network.tls_key_path = Some("/nonexistent/key.pem".to_owned());
+    configuration.network.mtls_enabled = true;
+    configuration.network.mtls_ca_path = Some("/nonexistent/ca.pem".to_owned());
+    configuration.storage.sync_writes = true;
+    configuration.wal.durability = WalDurability::Sync;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // The staging area holds complete copies of the pages, so it has to be as
+    // private as the store file itself.
+    let staging = directory.path().join("doublewrite.db");
+    std::fs::write(&staging, b"").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    assert!(
+        StorageEngine::open(&configuration).is_err(),
+        "a production store started with a staging area that other users can read"
+    );
+}
+
+#[test]
 fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others() {
     let directory = TempDir::new().unwrap();
     let mut configuration = config(directory.path());

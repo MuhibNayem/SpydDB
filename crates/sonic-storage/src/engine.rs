@@ -393,6 +393,7 @@ impl StorageEngine {
 
         if config.environment == Environment::Production {
             security::ensure_private_file(&data_file)?;
+            security::ensure_private_file(double_write.path())?;
             for entry in std::fs::read_dir(&wal_directory)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
