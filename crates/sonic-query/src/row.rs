@@ -5,6 +5,12 @@
 //! bytes, in the order of the identifiers, and a null is not written at all,
 //! so a sparse row costs only the fields it has.
 //!
+//! A field that was added to a collection that held rows, with a default,
+//! reads as that default in the rows written before it. A row written after
+//! it that holds null there says so with a marker, so that the two are never
+//! confused; the marker costs one byte, and only fields with such a default
+//! carry it.
+//!
 //! Field identifiers are never reused. A field that is added later is simply
 //! absent from the rows written before it, and a field that is dropped stays
 //! known to the catalog with its type, so that its bytes in an old row can
@@ -27,17 +33,18 @@ pub trait FieldTypes {
     fn type_of(&self, id: u16) -> Option<&DataType>;
 }
 
-/// Encode the fields of a row, given as identifiers and values, into `out`.
+/// Encode the fields of a row into `out`: for each its identifier, its type,
+/// its value, and whether a null has to be written rather than left out.
 ///
 /// The fields have to be sorted by identifier, without repeats, and every
 /// value has to be of the type of its field or null.
 pub fn encode_row<'a>(
     out: &mut Vec<u8>,
-    fields: impl IntoIterator<Item = (u16, &'a DataType, &'a Value)>,
+    fields: impl IntoIterator<Item = (u16, &'a DataType, &'a Value, bool)>,
 ) -> SonicResult<()> {
     out.push(ROW_FORMAT);
     let mut previous: Option<u16> = None;
-    for (id, data_type, value) in fields {
+    for (id, data_type, value, keep_null) in fields {
         if previous.is_some_and(|previous| previous >= id) {
             return Err(SonicError::Internal(format!(
                 "the fields of a row are not in the order of their identifiers at field {id}"
@@ -45,16 +52,20 @@ pub fn encode_row<'a>(
         }
         previous = Some(id);
         if let Value::Null = value {
+            if keep_null {
+                write_varint(out, (u64::from(id) << 1) | 1);
+            }
             continue;
         }
-        write_varint(out, u64::from(id));
+        write_varint(out, u64::from(id) << 1);
         encode_field(out, value, data_type)?;
     }
     Ok(())
 }
 
 /// Decode a stored row into its identifiers and values, in the order of the
-/// identifiers. Nulls are absent.
+/// identifiers. A null that was left out is absent; one that was written is
+/// there as a null.
 pub fn decode_row(bytes: &[u8], types: &impl FieldTypes) -> SonicResult<Vec<(u16, Value)>> {
     let (&format, mut input) = bytes
         .split_first()
@@ -67,8 +78,9 @@ pub fn decode_row(bytes: &[u8], types: &impl FieldTypes) -> SonicResult<Vec<(u16
     let mut fields = Vec::new();
     let mut previous: Option<u16> = None;
     while !input.is_empty() {
-        let id = u16::try_from(read_varint(&mut input)?)
-            .map_err(|_| corrupt("a field identifier is out of range"))?;
+        let tag = read_varint(&mut input)?;
+        let id =
+            u16::try_from(tag >> 1).map_err(|_| corrupt("a field identifier is out of range"))?;
         if previous.is_some_and(|previous| previous >= id) {
             return Err(corrupt("the fields are out of order"));
         }
@@ -78,7 +90,12 @@ pub fn decode_row(bytes: &[u8], types: &impl FieldTypes) -> SonicResult<Vec<(u16
                 "the row holds field {id}, which the catalog never had"
             ))
         })?;
-        fields.push((id, decode_field(&mut input, data_type)?));
+        let value = if tag & 1 == 1 {
+            Value::Null
+        } else {
+            decode_field(&mut input, data_type)?
+        };
+        fields.push((id, value));
     }
     Ok(fields)
 }
@@ -368,7 +385,7 @@ mod tests {
             &mut out,
             fields
                 .iter()
-                .map(|(id, data_type, value)| (*id, data_type, value)),
+                .map(|(id, data_type, value)| (*id, data_type, value, false)),
         )
         .unwrap();
         let decoded = decode_row(&out, &types).unwrap();
@@ -378,6 +395,32 @@ mod tests {
             .map(|(id, _, value)| (id, value))
             .collect();
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn a_null_that_is_kept_reads_back_as_null() {
+        let types = Types(
+            [(1, DataType::I64), (2, DataType::I64)]
+                .into_iter()
+                .collect(),
+        );
+        let mut out = Vec::new();
+        let (null, one) = (Value::Null, Value::I64(1));
+        encode_row(
+            &mut out,
+            [
+                (1, &DataType::I64, &null, true),
+                (2, &DataType::I64, &one, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            decode_row(&out, &types).unwrap(),
+            vec![(1, Value::Null), (2, Value::I64(1))]
+        );
+        out.clear();
+        encode_row(&mut out, [(1, &DataType::I64, &null, false)]).unwrap();
+        assert!(decode_row(&out, &types).unwrap().is_empty());
     }
 
     #[test]
@@ -392,9 +435,18 @@ mod tests {
     fn fields_out_of_order_or_of_the_wrong_type_are_refused() {
         let mut out = Vec::new();
         let (a, b) = (Value::I64(1), Value::I64(2));
-        assert!(encode_row(&mut out, [(2, &DataType::I64, &a), (1, &DataType::I64, &b)]).is_err());
+        assert!(
+            encode_row(
+                &mut out,
+                [
+                    (2, &DataType::I64, &a, false),
+                    (1, &DataType::I64, &b, false)
+                ]
+            )
+            .is_err()
+        );
         out.clear();
-        assert!(encode_row(&mut out, [(1, &DataType::I32, &a)]).is_err());
+        assert!(encode_row(&mut out, [(1, &DataType::I32, &a, false)]).is_err());
         out.clear();
         assert!(
             encode_row(
@@ -402,7 +454,8 @@ mod tests {
                 [(
                     1,
                     &DataType::Vector { dimensions: 2 },
-                    &Value::Vector(Arc::from(&[1.0f32][..]))
+                    &Value::Vector(Arc::from(&[1.0f32][..])),
+                    false
                 )]
             )
             .is_err()
@@ -417,7 +470,7 @@ mod tests {
             &mut out,
             fields
                 .iter()
-                .map(|(id, data_type, value)| (*id, data_type, value)),
+                .map(|(id, data_type, value)| (*id, data_type, value, false)),
         )
         .unwrap();
         for length in 0..out.len() {
@@ -432,7 +485,7 @@ mod tests {
         }
         assert!(decode_row(&[2], &types).is_err());
         // A field that the catalog never had cannot be stepped over.
-        assert!(decode_row(&[ROW_FORMAT, 99, 0], &types).is_err());
+        assert!(decode_row(&[ROW_FORMAT, 99 << 1, 0], &types).is_err());
     }
 
     #[test]

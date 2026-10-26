@@ -75,6 +75,10 @@ pub struct FieldSchema {
     /// A dropped field stays known, so that its bytes in a row written before
     /// the drop can be stepped over.
     pub dropped: bool,
+    /// The value that the rows written before the field was added hold in
+    /// it: its default, computed when it was added.
+    #[serde(default)]
+    pub missing: Option<sonic_core::types::datum::Value>,
 }
 
 /// Where a field prefers to be stored.
@@ -323,6 +327,7 @@ impl CollectionSchema {
                     auto_increment: true,
                     layout: Layout::Row,
                     dropped: false,
+                    missing: None,
                 },
             );
             self.primary_key.push(id);
@@ -476,6 +481,151 @@ impl CollectionSchema {
         Ok(())
     }
 
+    /// Add the field of `definition` to a collection that may hold rows.
+    ///
+    /// The rows that exist hold no value for the field, so the field has to
+    /// accept null or have a default; the caller computes the default and
+    /// stores it as the value of those rows.
+    pub fn add_field(&mut self, definition: &FieldDefinition, source: &str) -> SonicResult<()> {
+        let (field, primary, unique) = field_from_definition(definition, source)?;
+        let span = definition.name.span;
+        if primary || field.auto_increment {
+            return Err(semantic_error(
+                source,
+                span,
+                "the primary key of a collection is fixed when it is created",
+            ));
+        }
+        if unique {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "add `{}` first, then give it a unique index with `create unique index`",
+                    field.name
+                ),
+            ));
+        }
+        if self.field(&field.name).is_some() {
+            return Err(semantic_error(
+                source,
+                span,
+                format!("`{}` has a field `{}` already", self.name, field.name),
+            ));
+        }
+        if !field.nullable && field.default.is_none() {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "`{}` cannot be null, so it needs a default for the rows that exist",
+                    field.name
+                ),
+            ));
+        }
+        if self.fields.len() >= MAX_FIELDS {
+            return Err(semantic_error(
+                source,
+                span,
+                format!("a collection may have at most {MAX_FIELDS} fields"),
+            ));
+        }
+        let id = self.next_field_id;
+        self.next_field_id = id.checked_add(1).ok_or_else(|| {
+            semantic_error(
+                source,
+                span,
+                "the collection has used every field identifier",
+            )
+        })?;
+        self.fields.push(FieldSchema { id, ..field });
+        Ok(())
+    }
+
+    /// Drop the field called `name`, which no key and no index may hold.
+    pub fn drop_field(&mut self, name: &Name, source: &str) -> SonicResult<()> {
+        let field = self.field(&name.value).ok_or_else(|| {
+            semantic_error(
+                source,
+                name.span,
+                format!("`{}` has no field `{}`", self.name, name.value),
+            )
+        })?;
+        let id = field.id;
+        if self.is_key_field(id) {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("`{}` is part of the primary key", name.value),
+            ));
+        }
+        if let Some(index) = self.indexes.iter().find(|index| index.fields.contains(&id)) {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the index `{}` holds `{}`; drop the index first",
+                    index.name, name.value
+                ),
+            ));
+        }
+        if self.live_fields().count() == 1 {
+            return Err(semantic_error(
+                source,
+                name.span,
+                "a collection keeps at least one field",
+            ));
+        }
+        let field = self
+            .fields
+            .iter_mut()
+            .find(|field| field.id == id)
+            .expect("the field exists");
+        field.dropped = true;
+        Ok(())
+    }
+
+    /// Rename the field called `from` to `to`.
+    pub fn rename_field(&mut self, from: &Name, to: &Name, source: &str) -> SonicResult<()> {
+        if self.field(&to.value).is_some() {
+            return Err(semantic_error(
+                source,
+                to.span,
+                format!("`{}` has a field `{}` already", self.name, to.value),
+            ));
+        }
+        let field = self
+            .fields
+            .iter_mut()
+            .find(|field| !field.dropped && field.name == from.value)
+            .ok_or_else(|| {
+                semantic_error(
+                    source,
+                    from.span,
+                    format!("there is no field `{}`", from.value),
+                )
+            })?;
+        field.name = to.value.clone();
+        Ok(())
+    }
+
+    /// Drop the index called `name`.
+    pub fn drop_index(&mut self, name: &Name, source: &str) -> SonicResult<()> {
+        let position = self
+            .indexes
+            .iter()
+            .position(|index| index.name == name.value)
+            .ok_or_else(|| {
+                semantic_error(
+                    source,
+                    name.span,
+                    format!("`{}` has no index `{}`", self.name, name.value),
+                )
+            })?;
+        self.indexes.remove(position);
+        Ok(())
+    }
+
     fn header(&self) -> CollectionHeader {
         CollectionHeader {
             name: self.name.clone(),
@@ -544,6 +694,7 @@ fn field_from_definition(
         auto_increment: false,
         layout: Layout::Row,
         dropped: false,
+        missing: None,
     };
     let (mut primary, mut unique, mut not_null, mut nullable) = (false, false, false, false);
     for constraint in &definition.constraints {

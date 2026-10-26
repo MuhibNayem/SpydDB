@@ -196,6 +196,9 @@ pub struct RowCodec {
     position_of: HashMap<u16, usize>,
     /// The positions of the fields of the primary key, in key order.
     pub key: Vec<usize>,
+    /// For every position, the value that a row written before the field was
+    /// added holds there.
+    missing: Vec<Value>,
 }
 
 impl RowCodec {
@@ -214,11 +217,16 @@ impl RowCodec {
             .iter()
             .map(|id| position_of[id])
             .collect();
+        let missing = collection
+            .live_fields()
+            .map(|field| field.missing.clone().unwrap_or(Value::Null))
+            .collect();
         RowCodec {
             collection,
             fields,
             position_of,
             key,
+            missing,
         }
     }
 
@@ -253,14 +261,23 @@ impl RowCodec {
 
     /// The value that stores the fields of `row` outside its primary key.
     pub fn row_value(&self, row: &[Value]) -> SonicResult<Vec<u8>> {
-        let mut fields: Vec<(u16, &DataType, &Value)> = self
+        // A null is written out only where leaving it out would read as the
+        // value of rows older than the field.
+        let mut fields: Vec<(u16, &DataType, &Value, bool)> = self
             .fields
             .iter()
             .enumerate()
             .filter(|(position, _)| !self.key.contains(position))
-            .map(|(position, (id, data_type))| (*id, data_type, &row[position]))
+            .map(|(position, (id, data_type))| {
+                (
+                    *id,
+                    data_type,
+                    &row[position],
+                    !matches!(self.missing[position], Value::Null),
+                )
+            })
             .collect();
-        fields.sort_unstable_by_key(|(id, _, _)| *id);
+        fields.sort_unstable_by_key(|(id, _, _, _)| *id);
         let mut out = Vec::new();
         encode_row(&mut out, fields)?;
         Ok(out)
@@ -300,7 +317,7 @@ impl RowCodec {
 
     /// The row stored under `key` with `value`.
     pub fn decode(&self, key: &[u8], value: &[u8]) -> SonicResult<Row> {
-        let mut row = vec![Value::Null; self.fields.len()];
+        let mut row = self.missing.clone();
         let mut rest = key
             .get(7..)
             .ok_or_else(|| SonicError::Corruption("a row key is truncated".to_owned()))?;

@@ -26,7 +26,7 @@ use sonic_storage::{
     BatchOperation, MAX_BATCH_PAYLOAD, MAX_ENTRY_PAYLOAD, MAX_KEY_SIZE, StorageEngine,
 };
 
-use crate::analyzer::{Delete, Insert, Returning, Update, default_expression};
+use crate::analyzer::{Delete, Insert, Returning, RowSource, Update, default_expression};
 use crate::catalog::{Catalog, CollectionSchema, IndexSchema, prefix_end, sequence_key};
 use crate::exec::{Row, RowCodec, Runtime, collect};
 use crate::expr::Expr;
@@ -138,22 +138,16 @@ impl<'a> Writer<'a> {
         let mut writes: Vec<RowWrites> = Vec::with_capacity(insert.rows.len());
         let mut written: Vec<Row> = Vec::with_capacity(insert.rows.len());
 
-        for values in &insert.rows {
-            let mut row = Vec::with_capacity(values.len());
-            for value in values {
-                row.push(match value {
-                    Some(expr) => expr.eval(&[], &self.runtime.context)?,
-                    None => Value::Null,
-                });
-            }
+        for (row, provided) in self.input_rows(&codec, &insert.rows)? {
+            let mut row = row;
 
             // An upsert first looks for the row that holds its key.
             if let Some(key) = &insert.upsert
-                && let Some(existing) = self.find(&codec, key, &row, values)?
+                && let Some(existing) = self.find(&codec, key, &row, &provided)?
             {
                 let mut merged = existing.clone();
-                for (position, value) in values.iter().enumerate() {
-                    if value.is_some() {
+                for (position, given) in provided.iter().enumerate() {
+                    if *given {
                         merged[position] = row[position].clone();
                     }
                 }
@@ -166,10 +160,8 @@ impl<'a> Writer<'a> {
                 continue;
             }
 
-            for (position, value) in values.iter().enumerate() {
-                if value.is_none()
-                    && let Some(default) = &defaults[position]
-                {
+            for (position, given) in provided.iter().enumerate() {
+                if !*given && let Some(default) = &defaults[position] {
                     row[position] = default.eval(&[], &self.runtime.context)?;
                 }
             }
@@ -223,10 +215,10 @@ impl<'a> Writer<'a> {
         codec: &RowCodec,
         key: &[usize],
         row: &[Value],
-        provided: &[Option<Expr>],
+        provided: &[bool],
     ) -> SonicResult<Option<Row>> {
         for &position in key {
-            if provided[position].is_none() {
+            if !provided[position] {
                 let name = &codec
                     .collection
                     .field_by_id(codec.fields[position].0)
@@ -267,6 +259,68 @@ impl<'a> Writer<'a> {
             })
             .expect("the analyzer found the unique index");
         self.holder(codec, index, &row, None)
+    }
+
+    /// The rows of an insert, each with the fields that it gives.
+    fn input_rows(
+        &self,
+        codec: &RowCodec,
+        sources: &[RowSource],
+    ) -> SonicResult<Vec<(Row, Vec<bool>)>> {
+        let mut rows = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                RowSource::Fields(values) => {
+                    let mut row = Vec::with_capacity(values.len());
+                    for value in values {
+                        row.push(match value {
+                            Some(expr) => expr.eval(&[], &self.runtime.context)?,
+                            None => Value::Null,
+                        });
+                    }
+                    rows.push((row, values.iter().map(Option::is_some).collect()));
+                }
+                RowSource::Parameter(index) => {
+                    let value = self
+                        .runtime
+                        .context
+                        .parameters
+                        .get(*index)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let documents = match value {
+                        Value::Json(serde_json::Value::Array(items)) => items,
+                        Value::Json(document @ serde_json::Value::Object(_)) => vec![document],
+                        _ => {
+                            return Err(refuse(format!(
+                                "parameter ${} is bound to rows: a document {{\"field\": value}}, or an array of them",
+                                index + 1
+                            )));
+                        }
+                    };
+                    for document in documents {
+                        let serde_json::Value::Object(entries) = document else {
+                            return Err(refuse("a row is a document of fields and values"));
+                        };
+                        let mut row = vec![Value::Null; codec.fields.len()];
+                        let mut provided = vec![false; codec.fields.len()];
+                        for (name, value) in entries {
+                            let field = codec.collection.field(&name).ok_or_else(|| {
+                                refuse(format!("`{}` has no field `{name}`", codec.collection.name))
+                            })?;
+                            let position = codec.position(field.id);
+                            row[position] = from_json(value);
+                            provided[position] = true;
+                        }
+                        rows.push((row, provided));
+                    }
+                }
+            }
+            if rows.len() > self.max_rows {
+                return Err(self.too_many(rows.len()));
+            }
+        }
+        Ok(rows)
     }
 
     // ------------------------------------------------------------ update
@@ -616,6 +670,26 @@ impl<'a> Writer<'a> {
             out.push(values);
         }
         Ok(Some(out))
+    }
+}
+
+/// The value that a JSON value of a bound row stands for; the field's type
+/// takes it from there.
+fn from_json(value: serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(flag) => Value::Bool(flag),
+        serde_json::Value::String(text) => Value::Text(Arc::from(text)),
+        serde_json::Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Value::I64(integer)
+            } else if let Some(integer) = number.as_u64() {
+                Value::U64(integer)
+            } else {
+                number.as_f64().map_or(Value::Null, Value::F64)
+            }
+        }
+        other => Value::Json(other),
     }
 }
 

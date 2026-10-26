@@ -513,6 +513,7 @@ fn every_documented_example_runs_or_names_its_phase() {
             create collection events { id: u64 primary auto_increment, type: string, ts: timestamp }
             create collection sales { id: u64 primary auto_increment, region: string, revenue: f64 }"#;
     let script_of = |block: &str| sonic_query::parse(block).unwrap();
+    let mut outcomes = Vec::new();
     for block in &blocks {
         for name in [
             "users", "orders", "products", "accounts", "events", "sales", "metrics",
@@ -533,12 +534,57 @@ fn every_documented_example_runs_or_names_its_phase() {
                     ))
                     .unwrap();
             }
-            if let Err(error) = database.execute(source) {
-                let message = error.to_string();
-                assert!(message.contains("phase"), "{message}\nin: {source}");
-            }
+            let outcome = match database.execute(source) {
+                Ok(_) => "runs".to_owned(),
+                Err(error) => {
+                    let message = error.to_string();
+                    match message.split("phase ").nth(1) {
+                        Some(rest) => format!(
+                            "phase {}",
+                            rest.chars()
+                                .take_while(char::is_ascii_digit)
+                                .collect::<String>()
+                        ),
+                        None => panic!("{message}\nin: {source}"),
+                    }
+                }
+            };
+            outcomes.push(outcome);
         }
     }
+    // What every documented statement does in this build, in the order of
+    // the document: it runs, or it names the phase of the roadmap that
+    // brings what it needs.
+    let expected = [
+        "runs",    // users | get id=42
+        "runs",    // filtered scan
+        "phase 3", // aggregation
+        "phase 3", // joins
+        "phase 3", // window functions
+        "runs",    // insert
+        "runs",    // bulk insert
+        "runs",    // update
+        "runs",    // upsert
+        "runs",    // delete
+        "phase 4", // create collection with encrypted columns
+        "phase 4", // row-level security policy
+        "phase 4", // attribute policy
+        "phase 4", // audit
+        "phase 5", // serializable
+        "phase 3", // snapshot report, which groups
+        "phase 3", // eventual analytics, which aggregates
+        "phase 4", // read-your-writes on session.user_id
+        "phase 7", // time-series retention and downsampling
+        "phase 7", // continuous aggregate
+        "phase 4", // role
+        "phase 4", // rule policy
+        "runs",    // explain analyze
+        "runs",    // system | stats buffer_pool
+        "runs",    // system | stats wal
+        "runs",    // system | queries active
+        "runs",    // system | stats collection users
+    ];
+    assert_eq!(outcomes, expected);
 }
 
 fn ids(database: &Database, source: &str) -> Vec<Value> {
@@ -805,5 +851,131 @@ fn a_bound_with_more_digits_than_a_float_holds_reads_every_row() {
         )
         .rows[0][0],
         Value::U64(1)
+    );
+}
+
+#[test]
+fn a_collection_changes_shape_without_rewriting_its_rows() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    run(
+        &database,
+        r#"alter collection users { add tier: string not_null default "free", add score: i32 }"#,
+    );
+    // The rows that existed read the default; a later row may hold null.
+    assert_eq!(
+        strings(&run(&database, "users | get id=1 | pick tier"), "tier"),
+        ["free"]
+    );
+    run(
+        &database,
+        r#"users | insert { name: "New", email: "new@example.com", tier: "pro", score: 7 }"#,
+    );
+    run(
+        &database,
+        r#"alter collection users { add note: string default "none" }"#,
+    );
+    run(
+        &database,
+        r#"users | insert { name: "Nil", email: "nil@example.com", note: null }"#,
+    );
+    let notes = run(&database, "users | sort id | pick note");
+    assert_eq!(notes.column("note").unwrap().last(), Some(&Value::Null));
+    assert_eq!(
+        notes.column("note").unwrap()[0],
+        Value::String(Arc::from("none"))
+    );
+
+    // A field dropped and added again does not bring the old values back.
+    run(&database, "alter collection users { drop score }");
+    assert!(error(&database, "users | pick score").contains("no field `score`"));
+    run(&database, "alter collection users { add score: i32 }");
+    assert_eq!(
+        run(&database, "users | where score is not null | count").rows[0][0],
+        Value::U64(0)
+    );
+
+    run(
+        &database,
+        "alter collection users { rename tier to plan, add index by_plan on plan }",
+    );
+    let plan = run(&database, r#"explain users | where plan == "pro""#);
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("by_plan"))
+    );
+    assert_eq!(
+        strings(
+            &run(&database, r#"users | where plan == "pro" | pick name"#),
+            "name"
+        ),
+        ["New"]
+    );
+    run(&database, "drop index by_plan on users");
+    run(&database, "drop index if exists by_plan on users");
+    assert!(
+        error(&database, "alter collection users { drop age }").contains("drop the index first")
+    );
+    assert!(error(&database, "alter collection users { drop id }").contains("primary key"));
+    assert!(
+        error(
+            &database,
+            "alter collection users { add must: u8 not_null }"
+        )
+        .contains("needs a default")
+    );
+
+    // Everything holds after a restart.
+    drop(database);
+    let database = open(directory.path());
+    assert_eq!(
+        strings(&run(&database, "users | get id=2 | pick plan"), "plan"),
+        ["free"]
+    );
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(8));
+}
+
+#[test]
+fn rows_may_be_bound_as_documents() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(&database, USERS);
+    let one = serde_json::json!({ "name": "Ann", "email": "ann@example.com", "age": 33, "status": "banned" });
+    database
+        .execute_with("users | insert $1", &[Value::Json(one)])
+        .unwrap();
+    let many = serde_json::json!([
+        { "name": "Ben", "email": "ben@example.com" },
+        { "name": "Cy", "email": "cy@example.com", "age": 20 }
+    ]);
+    let inserted = database
+        .execute_with(
+            "users | insert $1 | returning id, name",
+            &[Value::Json(many)],
+        )
+        .unwrap();
+    assert_eq!(inserted.affected, 2);
+    assert_eq!(
+        strings(&run(&database, "users | sort id | pick name"), "name"),
+        ["Ann", "Ben", "Cy"]
+    );
+    assert_eq!(
+        run(&database, "users | get id=1 | pick status").rows[0][0],
+        Value::Enum(2)
+    );
+    let wrong = serde_json::json!({ "nmae": "x" });
+    assert!(
+        database
+            .execute_with("users | insert $1", &[Value::Json(wrong)])
+            .unwrap_err()
+            .to_string()
+            .contains("no field `nmae`")
+    );
+    assert!(
+        database
+            .execute_with("users | insert $1", &[Value::I64(1)])
+            .is_err()
     );
 }

@@ -322,6 +322,12 @@ impl Database {
             Bound::CreateIndex { collection, index } => {
                 self.create_index(collection, index, source)
             }
+            Bound::DropIndex {
+                name,
+                collection,
+                if_exists,
+            } => self.drop_index(name, collection, *if_exists, source),
+            Bound::AlterCollection(alter) => self.alter(alter, source),
             _ => self.execute_bound(&bound, &catalog, &values),
         }
     }
@@ -406,7 +412,9 @@ impl Database {
             Bound::CreateCollection(_)
             | Bound::DropCollection { .. }
             | Bound::TruncateCollection { .. }
-            | Bound::CreateIndex { .. } => Err(SonicError::Internal(
+            | Bound::CreateIndex { .. }
+            | Bound::DropIndex { .. }
+            | Bound::AlterCollection(_) => Err(SonicError::Internal(
                 "a change of the catalog reached the executor".to_owned(),
             )),
         }
@@ -524,17 +532,39 @@ impl Database {
         source: &str,
     ) -> SonicResult<QueryResult> {
         let _catalog = self.catalog_lock.lock();
-        let catalog = self.catalog.load_full();
-        let Some(collection) = catalog.collection(&collection_name.value).cloned() else {
-            return Err(semantic_error(
-                source,
-                collection_name.span,
-                format!("there is no collection `{}`", collection_name.value),
-            ));
-        };
+        let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
+        self.build_index(collection_name, definition, source)?;
+        Ok(QueryResult::of_message(format!(
+            "created index {} on {}",
+            definition.name.value, collection_name.value
+        )))
+    }
 
+    /// The collection called `name`, or the error that it does not exist.
+    fn existing(&self, name: &Name, source: &str) -> SonicResult<Arc<CollectionSchema>> {
+        self.catalog
+            .load()
+            .collection(&name.value)
+            .cloned()
+            .ok_or_else(|| {
+                semantic_error(
+                    source,
+                    name.span,
+                    format!("there is no collection `{}`", name.value),
+                )
+            })
+    }
+
+    /// Build an index on a collection whose locks the caller holds.
+    fn build_index(
+        &self,
+        collection_name: &Name,
+        definition: &crate::ast::IndexDefinition,
+        source: &str,
+    ) -> SonicResult<()> {
+        let collection = self.existing(collection_name, source)?;
         let mut building = CollectionSchema::clone(&collection);
         building.add_index(definition, source)?;
         building.version += 1;
@@ -545,7 +575,7 @@ impl Database {
         };
         // The index and its identifier are stored, and installed, before
         // any entry is written; readers never use an index that is building.
-        let staged = catalog.replace_collection(building.clone())?;
+        let staged = self.catalog.load().replace_collection(building.clone())?;
         self.apply(staged)?;
 
         if let Err(error) = self.fill_index(&collection, &index, &building) {
@@ -574,10 +604,85 @@ impl Database {
         }
         ready.version += 1;
         let change = self.catalog.load().replace_collection(ready)?;
+        self.apply(change)
+    }
+
+    fn drop_index(
+        &self,
+        name: &Name,
+        collection_name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<QueryResult> {
+        let _catalog = self.catalog_lock.lock();
+        let collection = self.existing(collection_name, source)?;
+        let lock = self.lock_of(collection.id);
+        let _collection = lock.lock();
+        if collection.index(&name.value).is_none() && if_exists {
+            return Ok(QueryResult::of_message(format!(
+                "index {} does not exist",
+                name.value
+            )));
+        }
+        let mut changed = CollectionSchema::clone(&collection);
+        changed.drop_index(name, source)?;
+        changed.version += 1;
+        let change = self.catalog.load().replace_collection(changed)?;
         self.apply(change)?;
         Ok(QueryResult::of_message(format!(
-            "created index {} on {}",
-            definition.name.value, collection_name.value
+            "dropped index {} on {}",
+            name.value, collection_name.value
+        )))
+    }
+
+    /// Change a collection. The changes apply in order, and each one is
+    /// stored before the next, so an index added after a field can hold it.
+    fn alter(&self, alter: &crate::ast::AlterCollection, source: &str) -> SonicResult<QueryResult> {
+        use crate::ast::CollectionChange;
+        let _catalog = self.catalog_lock.lock();
+        let collection = self.existing(&alter.name, source)?;
+        let lock = self.lock_of(collection.id);
+        let _collection = lock.lock();
+        for change in &alter.changes {
+            if let CollectionChange::AddIndex(index) = change {
+                self.build_index(&alter.name, index, source)?;
+                continue;
+            }
+            let mut changed = CollectionSchema::clone(&*self.existing(&alter.name, source)?);
+            match change {
+                CollectionChange::AddField(field) => {
+                    changed.add_field(field, source)?;
+                    let added = changed.fields.last_mut().expect("the field was added");
+                    // The rows that exist hold the default, computed now.
+                    if let Some(text) = added.default.clone() {
+                        let expr = crate::analyzer::default_expression(
+                            &text,
+                            &added.data_type,
+                            &self.catalog.load(),
+                        )?;
+                        let context = Context {
+                            parameters: &[],
+                            now: Database::now(),
+                        };
+                        let value =
+                            crate::types::coerce(&expr.eval(&[], &context)?, &added.data_type)?;
+                        added.missing = (!matches!(value, Value::Null)).then_some(value);
+                    }
+                }
+                CollectionChange::DropField(name) => changed.drop_field(name, source)?,
+                CollectionChange::RenameField { from, to } => {
+                    changed.rename_field(from, to, source)?;
+                }
+                CollectionChange::DropIndex(name) => changed.drop_index(name, source)?,
+                CollectionChange::AddIndex(_) => unreachable!("handled above"),
+            }
+            changed.version += 1;
+            let change = self.catalog.load().replace_collection(changed)?;
+            self.apply(change)?;
+        }
+        Ok(QueryResult::of_message(format!(
+            "altered collection {}",
+            alter.name.value
         )))
     }
 

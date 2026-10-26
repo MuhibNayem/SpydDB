@@ -75,6 +75,12 @@ pub enum Bound {
     },
     /// A report on the database itself.
     System(SystemReport),
+    AlterCollection(crate::ast::AlterCollection),
+    DropIndex {
+        name: Name,
+        collection: Name,
+        if_exists: bool,
+    },
 }
 
 /// What `system | ...` reports on.
@@ -100,12 +106,21 @@ pub struct Returning {
 #[derive(Debug, Clone)]
 pub struct Insert {
     pub collection: Arc<CollectionSchema>,
-    /// For every row, a value for every live field, in the order of the
-    /// collection: `None` where the row leaves the field to its default.
-    pub rows: Vec<Vec<Option<Expr>>>,
+    pub rows: Vec<RowSource>,
     /// For an upsert, the positions of the fields that identify the row.
     pub upsert: Option<Vec<usize>>,
     pub returning: Option<Returning>,
+}
+
+/// Where the rows of an insert come from.
+#[derive(Debug, Clone)]
+pub enum RowSource {
+    /// A value for every live field, in the order of the collection: `None`
+    /// where the row leaves the field to its default.
+    Fields(Vec<Option<Expr>>),
+    /// A parameter, bound to a document that holds one row, or to an array
+    /// of such documents.
+    Parameter(usize),
 }
 
 /// An update of the rows that a plan reads.
@@ -186,15 +201,16 @@ impl<'a> Analyzer<'a> {
                 collection: collection.clone(),
                 index: index.clone(),
             }),
-            StatementKind::AlterCollection(alter) => Err(not_available(
-                self.source,
-                alter.name.span,
-                "alter collection",
-                2,
-            )),
-            StatementKind::DropIndex { name, .. } => {
-                Err(not_available(self.source, name.span, "drop index", 2))
-            }
+            StatementKind::AlterCollection(alter) => Ok(Bound::AlterCollection(alter.clone())),
+            StatementKind::DropIndex {
+                name,
+                collection,
+                if_exists,
+            } => Ok(Bound::DropIndex {
+                name: name.clone(),
+                collection: collection.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::CreateContinuousAggregate(aggregate) => Err(not_available(
                 self.source,
                 aggregate.name.span,
@@ -891,7 +907,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         collection: &CollectionSchema,
         rows: &[Expression],
-    ) -> SonicResult<Vec<Vec<Option<Expr>>>> {
+    ) -> SonicResult<Vec<RowSource>> {
         let fields: Vec<_> = collection.live_fields().collect();
         let mut bound = Vec::with_capacity(rows.len());
         for row in rows {
@@ -924,17 +940,14 @@ impl<'a> Analyzer<'a> {
                         )?);
                     }
                 }
-                ExpressionKind::Parameter(_) => {
-                    return Err(not_available(
-                        self.source,
-                        row.span,
-                        "a row bound to one parameter",
-                        2,
-                    ));
+                ExpressionKind::Parameter(parameter) => {
+                    let index = self.parameter(parameter, row.span)?;
+                    bound.push(RowSource::Parameter(index));
+                    continue;
                 }
                 _ => return Err(self.error(row.span, "a row is written as { field: value, ... }")),
             }
-            bound.push(values);
+            bound.push(RowSource::Fields(values));
         }
         Ok(bound)
     }
