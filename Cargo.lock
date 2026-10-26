@@ -710,19 +710,12 @@ dependencies = [
 name = "sonic-storage"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "crc32c",
- "crossbeam-epoch",
  "crossbeam-skiplist",
- "crossbeam-utils",
  "memmap2",
  "parking_lot",
- "serde",
- "serde_json",
  "sonic-core",
  "tempfile",
- "thiserror",
- "xxhash-rust",
  "zeroize",
 ]
 

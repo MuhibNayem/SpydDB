@@ -26,8 +26,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Concurrency
 parking_lot = "0.12"
-crossbeam-utils = "0.8"
-crossbeam-epoch = "0.9"
 crossbeam-skiplist = "0.1"
 
 # Memory mapping
