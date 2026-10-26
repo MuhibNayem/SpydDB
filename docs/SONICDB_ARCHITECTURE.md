@@ -1663,7 +1663,8 @@ sonicdb/
 │           ├── common/mod.rs           # Deterministic generator, timeouts
 │           ├── edge_cases.rs
 │           ├── properties.rs
-│           └── engine.rs
+│           ├── engine.rs
+│           └── security.rs              # Penetration tests, hostile input
 │
 ├── benches/                            # Benchmark and acceptance harness
 │   ├── Cargo.toml
@@ -1752,6 +1753,13 @@ defect that the plan did not anticipate:
 | A staging of every page that reaches the store | The eviction path wrote a page into the store without a staged copy, so a page that a power loss tore while it was evicted could not be interpreted |
 | A memtable that is released only after the flush succeeded | A flush that failed dropped the memtable, and the next checkpoint stepped over the entries that it held |
 | A memtable that stays visible until it is released | A flush made the committed writes invisible, because the reader stopped looking at the memtable as soon as the flush began |
+| The metadata checked against the file | A metadata page that claimed more pages than the file holds made the identifier of the next page wrap around, so the pages that followed were written over the pages that lived there. The store destroyed its own data while it was running and reported nothing |
+| A counter of page identifiers that cannot wrap | The identifier of the metadata page was handed out a second time when the counter wrapped, so a page overwrote the metadata of the store |
+| A bounded read of the staging area | A staged page that named a slot beyond the end of the store was held in memory before it was skipped, so a staging area that was replaced with a file the store cannot justify cost the store its memory |
+| A replacement that splits | A write that found its key in a leaf that it never looked at was refused, because a concurrent writer had inserted the key between the two descents of the write |
+| A slot directory that is verified | The compaction of a page copied the tuples that its slots named without checking that they lay inside the page, so a slot that named an offset past the end of the page read out of bounds. The panic happened in the thread that flushes the memtable, so the engine stopped making progress instead of crashing, and the writes that it had acknowledged were never applied |
+| An insert that keeps the keys of a page in order | A page could be built whose keys were out of order, which the binary search of the row store cannot answer with, and which the store refused to read back |
+| A payload reader that cannot slice past the end | A value that was shorter than the header of a memtable value panicked the reader of the payload, because the tag byte alone was taken as proof that the value carried a header |
 
 ---
 
