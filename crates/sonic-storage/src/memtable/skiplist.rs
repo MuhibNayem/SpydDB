@@ -189,6 +189,29 @@ impl MemTable {
         entries
     }
 
+    /// Collect at most `limit` entries whose keys fall in `[start, end)` in
+    /// key order, and whether the range holds more after them.
+    pub fn range_limited(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> (Vec<(Vec<u8>, MemValue)>, bool) {
+        let bounds = match end {
+            Some(end) => (Bound::Included(start), Bound::Excluded(end)),
+            None => (Bound::Included(start), Bound::Unbounded),
+        };
+
+        let mut range = self.entries.range::<[u8], _>(bounds);
+        let entries: Vec<_> = range
+            .by_ref()
+            .take(limit)
+            .map(|entry| (entry.key().to_vec(), entry.value().clone()))
+            .collect();
+        let more = entries.len() == limit && range.next().is_some();
+        (entries, more)
+    }
+
     /// Collect the entries whose keys fall in `[start, end)` in key order.
     ///
     /// An absent upper bound means that the scan continues to the end of the

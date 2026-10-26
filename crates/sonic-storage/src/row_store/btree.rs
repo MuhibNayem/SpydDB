@@ -62,6 +62,9 @@ pub const MAX_KEY_SIZE: usize = (PAGE_CAPACITY - 2 * SLOT_SIZE - 2 * (4 + CHILD_
 /// keeps at least two entries in every page, which InnoDB applies as well.
 pub const MAX_ENTRY_PAYLOAD: usize = PAGE_CAPACITY / 2 - TUPLE_HEADER_SIZE - SLOT_SIZE;
 
+/// A key and its value.
+pub type Entry = (Vec<u8>, Vec<u8>);
+
 /// A leaf, or an interior node that is not the root, is merged with a sibling
 /// once its entries take less than this many bytes.
 const MERGE_TRIGGER: usize = PAGE_CAPACITY / 4;
@@ -893,6 +896,36 @@ impl BTree {
         }
 
         Ok(entries)
+    }
+
+    /// Return at most `limit` entries whose keys fall in `[start, end)`, in
+    /// key order, and whether the range holds more after them.
+    ///
+    /// The structure guard is held for the call only, so a long scan made of
+    /// many calls never holds up a flush for longer than one call.
+    pub fn scan_limited(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SonicResult<(Vec<Entry>, bool)> {
+        let _structure = self.structure.read();
+        let mut entries = Vec::with_capacity(limit.min(1024));
+        let mut cursor = self.seek(start)?;
+
+        while let Some((key, value)) = cursor.next_entry()? {
+            if let Some(end) = end
+                && key.as_slice() >= end
+            {
+                return Ok((entries, false));
+            }
+            if entries.len() == limit {
+                return Ok((entries, true));
+            }
+            entries.push((key, value));
+        }
+
+        Ok((entries, false))
     }
 
     /// Position a cursor at the first entry whose key is not less than `key`.

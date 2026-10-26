@@ -796,6 +796,108 @@ impl StorageEngine {
         Ok(merged)
     }
 
+    /// Return at most `limit` entries whose keys fall in `[start, end)`, in
+    /// key order, and where the next batch of the range starts.
+    ///
+    /// The memory of a call is bounded by its limit, whatever the size of the
+    /// range, and no lock is held between calls, so a scan of any length
+    /// neither grows with its result nor holds up writers and flushes. The
+    /// next batch starts at the returned key, which lies after every key of
+    /// this one; `None` means the range is exhausted. A batch may hold fewer
+    /// entries than the limit, even none, while the range goes on: deleted
+    /// keys that the batch stepped over still count against it.
+    ///
+    /// Every batch reads the store as it is when the batch runs. Keys come
+    /// back in increasing order across batches, each at most once.
+    pub fn scan_batch(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SonicResult<ScanBatch> {
+        self.inner.ensure_readable()?;
+        let limit = limit.max(1);
+        if end.is_some_and(|end| end <= start) {
+            return Ok(ScanBatch::default());
+        }
+
+        let (buffered, buffered_frontier) = self.inner.memtables.range_limited(start, end, limit);
+        let (persisted, persisted_more) = self.inner.tree.scan_limited(start, end, limit)?;
+        let persisted_frontier = if persisted_more {
+            persisted.last().map(|(key, _)| key.clone())
+        } else {
+            None
+        };
+
+        // Both sources are complete up to their frontiers, so the merge is
+        // exact up to the smaller one and stops there.
+        let frontier = match (buffered_frontier, persisted_frontier) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let within = |key: &Vec<u8>| frontier.as_ref().is_none_or(|frontier| key <= frontier);
+
+        let mut entries = Vec::with_capacity(limit.min(1024));
+        let mut buffered = buffered
+            .into_iter()
+            .filter(|(key, _)| within(key))
+            .peekable();
+        let mut persisted = persisted
+            .into_iter()
+            .filter(|(key, _)| within(key))
+            .peekable();
+        loop {
+            let order = match (buffered.peek(), persisted.peek()) {
+                (None, None) => break,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some((a, _)), Some((b, _))) => a.cmp(b),
+            };
+            // The memtable holds the newer version of a key that both hold.
+            if order == std::cmp::Ordering::Equal {
+                persisted.next();
+            }
+            let take_buffered = order != std::cmp::Ordering::Greater;
+            let (key, value) = if take_buffered {
+                let (key, value) = buffered.next().expect("peeked entry must exist");
+                match value {
+                    Some(value) => (key, value),
+                    None => continue,
+                }
+            } else {
+                persisted.next().expect("peeked entry must exist")
+            };
+            entries.push((key, value));
+            if entries.len() == limit {
+                let resume = successor(&entries[limit - 1].0);
+                return Ok(ScanBatch {
+                    entries,
+                    resume: Some(resume),
+                });
+            }
+        }
+
+        Ok(ScanBatch {
+            entries,
+            resume: frontier.map(|frontier| successor(&frontier)),
+        })
+    }
+
+    /// Iterate over the entries in `[start, end)` in key order, reading the
+    /// store in batches of `batch_size` entries.
+    ///
+    /// The iterator holds one batch at a time, so its memory is bounded by
+    /// the batch size, and it reads nothing before it is advanced.
+    pub fn range(&self, start: &[u8], end: Option<&[u8]>, batch_size: usize) -> RangeIter<'_> {
+        RangeIter {
+            engine: self,
+            next: Some(start.to_vec()),
+            end: end.map(<[u8]>::to_vec),
+            batch_size: batch_size.max(1),
+            buffered: std::collections::VecDeque::new(),
+        }
+    }
+
     /// Number of entries visible to a reader.
     ///
     /// The count requires a full traversal of the store and is therefore
@@ -890,6 +992,55 @@ impl StorageEngine {
 impl Drop for StorageEngine {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+/// One batch of a bounded scan, see [`StorageEngine::scan_batch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanBatch {
+    /// The entries of the batch, in key order.
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where the next batch starts, or `None` when the range is exhausted.
+    pub resume: Option<Vec<u8>>,
+}
+
+/// The smallest key that sorts after `key`.
+fn successor(key: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(key.len() + 1);
+    next.extend_from_slice(key);
+    next.push(0);
+    next
+}
+
+/// An iterator over a range of the store, see [`StorageEngine::range`].
+pub struct RangeIter<'engine> {
+    engine: &'engine StorageEngine,
+    next: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    batch_size: usize,
+    buffered: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Iterator for RangeIter<'_> {
+    type Item = SonicResult<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(entry) = self.buffered.pop_front() {
+                return Some(Ok(entry));
+            }
+            let start = self.next.take()?;
+            match self
+                .engine
+                .scan_batch(&start, self.end.as_deref(), self.batch_size)
+            {
+                Ok(batch) => {
+                    self.next = batch.resume;
+                    self.buffered.extend(batch.entries);
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
     }
 }
 

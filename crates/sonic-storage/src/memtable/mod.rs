@@ -49,6 +49,9 @@ pub struct MemTables {
     max_size_bytes: usize,
 }
 
+/// A key and its newest value in the memtables, `None` for a tombstone.
+pub type BufferedEntry = (Vec<u8>, Option<Vec<u8>>);
+
 impl MemTables {
     /// Create a memtable set that freezes the mutable memtable once it grows
     /// past `max_size_bytes`.
@@ -176,6 +179,48 @@ impl MemTables {
         }
 
         merged.into_iter().collect()
+    }
+
+    /// Collect the newest version of the keys in `[start, end)`, reading at
+    /// most `limit` entries of every memtable.
+    ///
+    /// The result is complete up to the returned frontier: every key up to
+    /// and including it that any memtable holds is in the result, and keys
+    /// beyond it may be missing. A frontier of `None` means that the result
+    /// holds the whole range. Tombstones are reported as `None` values.
+    pub fn range_limited(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> (Vec<BufferedEntry>, Option<Vec<u8>>) {
+        let state = self.state.load();
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut frontier: Option<Vec<u8>> = None;
+
+        for memtable in std::iter::once(&state.mutable).chain(state.immutable.iter().rev()) {
+            let (entries, more) = memtable.range_limited(start, end, limit);
+            if more
+                && let Some((last, _)) = entries.last()
+                && frontier.as_ref().is_none_or(|frontier| last < frontier)
+            {
+                frontier = Some(last.clone());
+            }
+            for (key, value) in entries {
+                merged
+                    .entry(key)
+                    .or_insert_with(|| payload_of(&value).map(|payload| payload.to_vec()));
+            }
+        }
+
+        let entries = match &frontier {
+            Some(frontier) => merged
+                .into_iter()
+                .take_while(|(key, _)| key <= frontier)
+                .collect(),
+            None => merged.into_iter().collect(),
+        };
+        (entries, frontier)
     }
 
     /// Approximate number of bytes buffered across every memtable.

@@ -17,7 +17,10 @@ pub mod security;
 pub mod wal;
 
 pub use buffer_pool::{Arena, BufferPool, PageGuard};
-pub use engine::{EngineStats, MAX_BATCH_PAYLOAD, MAX_TUPLE_SIZE, RecoveryReport, StorageEngine};
+pub use engine::{
+    EngineStats, MAX_BATCH_PAYLOAD, MAX_TUPLE_SIZE, RangeIter, RecoveryReport, ScanBatch,
+    StorageEngine,
+};
 pub use memtable::{MemTable, MemTables};
 pub use meta::{FILE_MAGIC, FORMAT_VERSION, META_PAGE_ID, MetaPage};
 pub use mmap::MmapRegion;
