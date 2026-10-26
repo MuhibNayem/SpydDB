@@ -540,3 +540,270 @@ fn every_documented_example_runs_or_names_its_phase() {
         }
     }
 }
+
+fn ids(database: &Database, source: &str) -> Vec<Value> {
+    run(database, source).column("id").unwrap()
+}
+
+#[test]
+fn a_primary_key_that_shifts_onto_its_neighbours_keeps_every_row() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection t { id: i64 primary, tag: u8, index by_tag on tag }",
+    );
+    run(
+        &database,
+        "t | insert [{id: 1, tag: 0}, {id: 2, tag: 0}, {id: 3, tag: 1}, {id: 4, tag: 0}, {id: 5, tag: 1}]",
+    );
+    assert_eq!(run(&database, "t | set { id: id + 1 }").affected, 5);
+    assert_eq!(
+        ids(&database, "t | sort id | pick id"),
+        (2..=6).map(Value::I64).collect::<Vec<_>>()
+    );
+    assert_eq!(run(&database, "t | set { id: id - 1 }").affected, 5);
+    assert_eq!(
+        ids(&database, "t | sort id | pick id"),
+        (1..=5).map(Value::I64).collect::<Vec<_>>()
+    );
+    // Two rows swap their keys.
+    run(
+        &database,
+        "t | where id <= 2 | set { id: case when id == 1 then 2 else 1 end, tag: 9 - tag }",
+    );
+    assert_eq!(
+        ids(&database, "t | sort id | pick id"),
+        (1..=5).map(Value::I64).collect::<Vec<_>>()
+    );
+    // The index of the low-cardinality field holds exactly one entry a row.
+    assert_eq!(
+        ids(&database, "t | where tag == 9 | sort id | pick id"),
+        vec![Value::I64(1), Value::I64(2)]
+    );
+    assert_eq!(
+        ids(&database, "t | where tag == 1 | sort id | pick id"),
+        vec![Value::I64(3), Value::I64(5)]
+    );
+    assert_eq!(
+        run(&database, "t | where tag >= 0 | count").rows[0][0],
+        Value::U64(5)
+    );
+}
+
+#[test]
+fn parameters_meet_enums_and_timestamps() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let inactive = database
+        .execute_with(
+            "users | where status == $1 | pick name",
+            &[text("inactive")],
+        )
+        .unwrap();
+    assert_eq!(strings(&inactive, "name"), ["Dave"]);
+    let since = database
+        .execute_with("users | where created > $1 | count", &[text("2000-01-01")])
+        .unwrap();
+    assert_eq!(since.rows[0][0], Value::U64(6));
+    let message = database
+        .execute_with("users | where status == $1 | count", &[text("gone")])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("parameter $1") && message.contains("not one of the variants"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_failed_index_build_leaves_its_identifier_behind() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    run(
+        &database,
+        r#"users | where name == "Bob" | set { age: 30 }"#,
+    );
+    assert!(error(&database, "create unique index by_age on users (age)").contains("twice"));
+    // A new index under a new identifier holds only its own entries.
+    run(&database, "create index by_age on users (name)");
+    let found = run(
+        &database,
+        r#"users | where name >= "C" | sort name | pick name"#,
+    );
+    assert_eq!(strings(&found, "name"), ["Carol", "Dave", "Eve", "Frank"]);
+    let catalog = database.catalog();
+    let users = catalog.collection("users").unwrap();
+    assert_eq!(users.index("by_age").unwrap().id, users.next_index_id - 1);
+    assert!(users.indexes.iter().all(|index| !index.building));
+}
+
+#[test]
+fn of_writers_racing_for_one_unique_value_exactly_one_wins() {
+    let directory = TempDir::new().unwrap();
+    let database = Arc::new(open(directory.path()));
+    people(&database);
+    let winners: usize = (0..8)
+        .map(|writer| {
+            let database = Arc::clone(&database);
+            std::thread::spawn(move || {
+                database
+                    .execute(&format!(
+                        r#"users | insert {{ name: "racer{writer}", email: "race@example.com" }}"#
+                    ))
+                    .is_ok()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| usize::from(handle.join().unwrap()))
+        .sum();
+    assert_eq!(winners, 1);
+    assert_eq!(
+        run(
+            &database,
+            r#"users | where email == "race@example.com" | count"#
+        )
+        .rows[0][0],
+        Value::U64(1)
+    );
+}
+
+#[test]
+fn an_insert_acknowledged_after_a_truncate_is_kept() {
+    let directory = TempDir::new().unwrap();
+    let database = Arc::new(open(directory.path()));
+    run(
+        &database,
+        "create collection log { id: u64 primary auto_increment, writer: u8, n: u32 }",
+    );
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let truncated_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writers: Vec<_> = (0..4u8)
+        .map(|writer| {
+            let database = Arc::clone(&database);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut acknowledged = Vec::new();
+                let mut n = 0u32;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    database
+                        .execute(&format!("log | insert {{ writer: {writer}, n: {n} }}"))
+                        .unwrap();
+                    acknowledged.push((n, std::time::Instant::now()));
+                    n += 1;
+                }
+                (writer, acknowledged)
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    run(&database, "truncate collection log");
+    let after = std::time::Instant::now();
+    truncated_at.store(1, std::sync::atomic::Ordering::Release);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for handle in writers {
+        let (writer, acknowledged) = handle.join().unwrap();
+        for (n, at) in acknowledged {
+            if at > after {
+                let found = run(
+                    &database,
+                    &format!("log | where writer == {writer} and n == {n} | count"),
+                );
+                assert_eq!(
+                    found.rows[0][0],
+                    Value::U64(1),
+                    "writer {writer} lost insert {n}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn writes_through_indexes_and_full_scans_agree() {
+    let statements = [
+        "create collection t { id: i64 primary, a: i32, b: string, c: decimal(10, 2), index by_a on a, index by_b on b, unique index by_c on c }",
+        "t | insert [{id: 1, a: 5, b: \"x\", c: 1.00}, {id: 2, a: 5, b: \"y\", c: 2.00}, {id: 3, a: 7, b: \"x\", c: 3.50}, {id: 4, a: 9, b: \"z\", c: 4.25}, {id: 5, a: 1, b: \"y\"}]",
+        "t | where a == 5 | set { a: a + 2 }",
+        "t | where a >= 7 | set { id: id + 1 }",
+        "t | where b == \"x\" | set { b: \"w\", c: c + 10 }",
+        "t | where c > 3.5 and c < 100 | delete",
+        "t | where id > 9007199254740993.5 | delete",
+        "t | upsert on c { id: 50, a: 0, b: \"u\", c: 2.00 }",
+        "t | where a < 3 | sort -id | take 1 | delete",
+    ];
+    let (one, two) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let indexed = open(one.path());
+    let plain = open(two.path()).without_access_paths();
+    for statement in statements {
+        let (a, b) = (indexed.execute(statement), plain.execute(statement));
+        assert_eq!(a.is_ok(), b.is_ok(), "{statement}: {a:?} {b:?}");
+        if let (Ok(a), Ok(b)) = (a, b) {
+            assert_eq!(a.affected, b.affected, "{statement}");
+        }
+        let dump = "t | sort id";
+        assert_eq!(
+            run(&indexed, dump).rows,
+            run(&plain, dump).rows,
+            "after {statement}"
+        );
+    }
+    // The indexes of the one agree with the full scans of the other.
+    for query in [
+        "t | where a == 7 | pick id",
+        "t | where b == \"w\" | pick id",
+        "t | where c >= 2 | pick id",
+    ] {
+        assert_eq!(
+            run(&indexed, query).rows,
+            run(&plain, query).rows,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn a_bound_with_more_digits_than_a_float_holds_reads_every_row() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection big { id: u64 primary, n: decimal(30, 2), index by_n on n }",
+    );
+    run(
+        &database,
+        "big | insert [{ id: 9007199254740994, n: 1234567890123456789012345.67 }]",
+    );
+    assert_eq!(
+        run(&database, "big | where id > 9007199254740993.5 | count").rows[0][0],
+        Value::U64(1)
+    );
+    assert_eq!(
+        run(
+            &database,
+            "big | where n >= 1234567890123456789012345.67 | count"
+        )
+        .rows[0][0],
+        Value::U64(1)
+    );
+    assert_eq!(
+        run(
+            &database,
+            "big | where n > 1234567890123456789012345.665 | count"
+        )
+        .rows[0][0],
+        Value::U64(1)
+    );
+    assert_eq!(
+        run(
+            &database,
+            "big | where n < 1234567890123456789012345.675 | count"
+        )
+        .rows[0][0],
+        Value::U64(1)
+    );
+}

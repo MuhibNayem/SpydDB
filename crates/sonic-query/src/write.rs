@@ -89,6 +89,8 @@ pub struct Writer<'a> {
     pub sequence: &'a mut Sequence,
     /// Most rows that one write may change.
     pub max_rows: usize,
+    /// Whether the rows to change may be found through an index.
+    pub access_paths: bool,
 }
 
 fn refuse(message: impl Into<String>) -> SonicError {
@@ -271,7 +273,7 @@ impl<'a> Writer<'a> {
 
     pub fn update(&mut self, update: &Update) -> SonicResult<Written> {
         let codec = RowCodec::new(Arc::clone(&update.collection));
-        let plan = update.target.clone().optimize();
+        let plan = self.plan(update.target.clone());
         let targets =
             collect(&plan, self.runtime, self.max_rows).map_err(|error| self.limit_error(error))?;
         let increment = update
@@ -337,7 +339,7 @@ impl<'a> Writer<'a> {
 
     pub fn delete(&mut self, delete: &Delete) -> SonicResult<Written> {
         let codec = RowCodec::new(Arc::clone(&delete.collection));
-        let plan = delete.target.clone().optimize();
+        let plan = self.plan(delete.target.clone());
         let targets =
             collect(&plan, self.runtime, self.max_rows).map_err(|error| self.limit_error(error))?;
         let mut writes = Vec::with_capacity(targets.len());
@@ -358,6 +360,14 @@ impl<'a> Writer<'a> {
             affected: targets.len() as u64,
             returned: self.returning(delete.returning.as_ref(), &targets)?,
         })
+    }
+
+    fn plan(&self, target: crate::plan::Plan) -> crate::plan::Plan {
+        if self.access_paths {
+            target.optimize()
+        } else {
+            target.optimize_without_access_paths()
+        }
     }
 
     // ------------------------------------------------------------ checks
@@ -634,11 +644,36 @@ fn check_entry(key: &[u8], value: &[u8], what: &str) -> SonicResult<()> {
 }
 
 /// Write the planned rows in batches that never split a row.
+///
+/// A key that one row leaves and another takes, as in `set { id: id + 1 }`,
+/// is put by the second row and deleted by the first. The operations of a
+/// batch apply in order, so the delete of a row that comes later would
+/// remove the key that an earlier row just took; a delete of a key that the
+/// write puts anywhere is therefore dropped, across every batch of the write.
 fn write(
     engine: &StorageEngine,
     head: Vec<BatchOperation>,
     rows: Vec<RowWrites>,
 ) -> SonicResult<()> {
+    let taken: HashSet<Vec<u8>> = rows
+        .iter()
+        .flatten()
+        .filter_map(|operation| match operation {
+            BatchOperation::Put { key, .. } => Some(key.clone()),
+            BatchOperation::Delete { .. } => None,
+        })
+        .collect();
+    let rows: Vec<RowWrites> = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .filter(|operation| match operation {
+                    BatchOperation::Delete { key } => !taken.contains(key),
+                    BatchOperation::Put { .. } => true,
+                })
+                .collect()
+        })
+        .collect();
     let size = |operations: &[BatchOperation]| {
         operations
             .iter()

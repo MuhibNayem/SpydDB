@@ -410,50 +410,114 @@ fn bound_of(value: &Value, data_type: &DataType, side: Side) -> Bound {
             _ => Bound::Open,
         };
     };
-    if is_integer_type(data_type) {
-        let (low, high) = integer_range(data_type);
-        let float = number.to_f64();
-        let rounded = match (number, side) {
-            (_, Side::Equal) => return Bound::Empty,
-            (Number::Integer(integer), _) => integer,
-            (_, Side::Low) => float.floor().clamp(-1.7e38, 1.7e38) as i128,
-            (_, Side::High) => float.ceil().clamp(-1.7e38, 1.7e38) as i128,
-        };
-        return match side {
-            Side::Low if rounded < low => Bound::Open,
-            Side::Low if rounded > high => Bound::Empty,
-            Side::High if rounded > high => Bound::Open,
-            Side::High if rounded < low => Bound::Empty,
-            _ => coerce(
-                &Value::Decimal {
-                    mantissa: rounded,
-                    scale: 0,
-                },
-                data_type,
-            )
-            .map_or(Bound::Open, Bound::Value),
-        };
-    }
-    if let DataType::Decimal { precision, scale } = data_type {
-        let scaled = number.to_f64() * 10f64.powi(i32::from(*scale));
-        let limit = 10f64.powi(i32::from(*precision));
-        let rounded = match side {
-            Side::Equal => return Bound::Open,
-            Side::Low => scaled.floor(),
-            Side::High => scaled.ceil(),
-        };
-        return match side {
-            Side::Low if rounded <= -limit => Bound::Open,
-            Side::Low if rounded >= limit => Bound::Empty,
-            Side::High if rounded >= limit => Bound::Open,
-            Side::High if rounded <= -limit => Bound::Empty,
-            _ => Bound::Value(Value::Decimal {
-                mantissa: rounded as i128,
-                scale: *scale,
-            }),
+    let (scale, low, high) = match data_type {
+        DataType::Decimal { precision, scale } => {
+            let limit = 10i128.pow(u32::from(*precision));
+            (*scale, -(limit - 1), limit - 1)
+        }
+        _ if is_integer_type(data_type) => {
+            let (low, high) = integer_range(data_type);
+            (0, low, high)
+        }
+        _ => return Bound::Open,
+    };
+    if side == Side::Equal {
+        // The value converts to no value of the field: a fraction that an
+        // integer cannot hold, or a value out of the field's range, equals
+        // none; only a float that a decimal cannot hold exactly might.
+        return if matches!(number, Number::Float(_))
+            && matches!(data_type, DataType::Decimal { .. })
+        {
+            Bound::Open
+        } else {
+            Bound::Empty
         };
     }
-    Bound::Open
+    let rounded = match scaled_bound(number, scale, side) {
+        Ok(rounded) => rounded,
+        Err(std::cmp::Ordering::Greater) => i128::MAX,
+        Err(_) => i128::MIN,
+    };
+    let in_range = match side {
+        Side::Low if rounded < low => return Bound::Open,
+        Side::Low if rounded > high => return Bound::Empty,
+        Side::High if rounded > high => return Bound::Open,
+        Side::High if rounded < low => return Bound::Empty,
+        _ => rounded,
+    };
+    match data_type {
+        DataType::Decimal { scale, .. } => Bound::Value(Value::Decimal {
+            mantissa: in_range,
+            scale: *scale,
+        }),
+        _ => coerce(
+            &Value::Decimal {
+                mantissa: in_range,
+                scale: 0,
+            },
+            data_type,
+        )
+        .map_or(Bound::Open, Bound::Value),
+    }
+}
+
+/// `number × 10^scale`, rounded down for a low bound and up for a high one:
+/// exact for an integer or a decimal, and for a float scaled by a power of
+/// ten, whose product may round either way, one unit wider. `Err` gives the sign of a result too large
+/// to hold.
+fn scaled_bound(number: Number, scale: u8, side: Side) -> Result<i128, std::cmp::Ordering> {
+    let sign = |negative: bool| {
+        if negative {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    };
+    match number {
+        Number::Integer(integer) => 10i128
+            .checked_pow(u32::from(scale))
+            .and_then(|factor| integer.checked_mul(factor))
+            .ok_or(sign(integer < 0)),
+        Number::Decimal {
+            mantissa,
+            scale: from,
+        } => {
+            if scale >= from {
+                10i128
+                    .checked_pow(u32::from(scale - from))
+                    .and_then(|factor| mantissa.checked_mul(factor))
+                    .ok_or(sign(mantissa < 0))
+            } else {
+                let factor = 10i128.pow(u32::from(from - scale));
+                let floor = mantissa.div_euclid(factor);
+                let exact = mantissa.rem_euclid(factor) == 0;
+                Ok(match side {
+                    Side::High if !exact => floor + 1,
+                    _ => floor,
+                })
+            }
+        }
+        Number::Float(float) => {
+            if float.is_nan() {
+                return Err(sign(false));
+            }
+            // The floor and the ceiling of a float are exact; only the
+            // product with a power of ten may round.
+            let scaled = float * 10f64.powi(i32::from(scale));
+            let slack = if scale == 0 { 0.0 } else { 1.0 };
+            let widened = match side {
+                Side::High => scaled.ceil() + slack,
+                _ => scaled.floor() - slack,
+            };
+            if widened >= 1.7e38 {
+                Err(sign(false))
+            } else if widened <= -1.7e38 {
+                Err(sign(true))
+            } else {
+                Ok(widened as i128)
+            }
+        }
+    }
 }
 
 fn integer_range(data_type: &DataType) -> (i128, i128) {

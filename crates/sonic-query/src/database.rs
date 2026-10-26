@@ -12,7 +12,7 @@
 //! change of the catalog takes the lock of the catalog and the lock of the
 //! collection it changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -436,6 +436,7 @@ impl Database {
             catalog,
             sequence: &mut sequence,
             max_rows: self.limits.max_write_rows,
+            access_paths: self.access_paths,
         };
         let written = run(&mut writer)?;
         self.sequences.lock().insert(collection, sequence);
@@ -542,8 +543,10 @@ impl Database {
             index.building = true;
             index.clone()
         };
+        // The index and its identifier are stored, and installed, before
+        // any entry is written; readers never use an index that is building.
         let staged = catalog.replace_collection(building.clone())?;
-        self.engine.write_batch(&staged.operations)?;
+        self.apply(staged)?;
 
         if let Err(error) = self.fill_index(&collection, &index, &building) {
             // The index is removed again; its entries are left under an
@@ -551,8 +554,8 @@ impl Database {
             let mut removed = building.clone();
             removed.indexes.retain(|existing| existing.id != index.id);
             removed.version += 1;
-            let change = catalog.replace_collection(removed)?;
-            self.engine.write_batch(&change.operations)?;
+            let change = self.catalog.load().replace_collection(removed)?;
+            self.apply(change)?;
             return Err(match error {
                 SonicError::Query(QueryError::TypeError(message)) => {
                     semantic_error(source, definition.name.span, message)
@@ -562,11 +565,15 @@ impl Database {
         }
 
         let mut ready = building;
-        if let Some(index) = ready.indexes.last_mut() {
+        if let Some(index) = ready
+            .indexes
+            .iter_mut()
+            .find(|existing| existing.id == index.id)
+        {
             index.building = false;
         }
         ready.version += 1;
-        let change = catalog.replace_collection(ready)?;
+        let change = self.catalog.load().replace_collection(ready)?;
         self.apply(change)?;
         Ok(QueryResult::of_message(format!(
             "created index {} on {}",
@@ -585,6 +592,9 @@ impl Database {
         let end = prefix_end(&prefix);
         let mut batch: Vec<BatchOperation> = Vec::new();
         let mut used = 0usize;
+        // The unique values of the entries that the batch holds; earlier
+        // batches are in the store, where the check finds them.
+        let mut pending: HashSet<Vec<u8>> = HashSet::new();
         // A unique value is checked against the entries written so far,
         // those still in the batch and those already in the store.
         for entry in self.engine.range(&prefix, end.as_deref(), 512) {
@@ -607,11 +617,9 @@ impl Database {
             {
                 let values = codec.index_values_prefix(index, &row)?;
                 let values_end = prefix_end(&values);
-                let pending = batch
-                    .iter()
-                    .any(|operation| operation.key().starts_with(&values));
+                let repeated = !pending.insert(values.clone());
                 let stored = self.engine.scan_batch(&values, values_end.as_deref(), 1)?;
-                if pending || !stored.entries.is_empty() {
+                if repeated || !stored.entries.is_empty() {
                     return Err(QueryError::TypeError(format!(
                         "the rows of `{}` hold a value twice, so the unique index `{}` cannot be built",
                         collection.name, index.name
@@ -627,6 +635,7 @@ impl Database {
             if used > sonic_storage::MAX_BATCH_PAYLOAD / 2 {
                 self.engine.write_batch(&batch)?;
                 batch.clear();
+                pending.clear();
                 used = 0;
             }
         }

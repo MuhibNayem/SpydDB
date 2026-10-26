@@ -36,6 +36,11 @@ pub struct Parameters {
     pub named: Vec<String>,
     /// The highest positional parameter, `$1` being 1.
     pub positional: usize,
+    /// The type that a parameter meets, by position, when it is compared
+    /// with a field whose values a text does not compare with: an enum, a
+    /// timestamp, or a date. A value bound to it is converted, so that
+    /// `status == $1` finds the rows of the variant named by `$1`.
+    pub types: Vec<Option<DataType>>,
 }
 
 impl Parameters {
@@ -1480,7 +1485,19 @@ impl<'a> Analyzer<'a> {
 
     /// Make `other` meet `subject` in a comparison: a string literal becomes
     /// a value of the enum, timestamp, or date that it is compared with.
-    fn meet(&self, subject: &Typed, other: Typed, span: Span) -> SonicResult<(Typed, Typed)> {
+    fn meet(&mut self, subject: &Typed, other: Typed, span: Span) -> SonicResult<(Typed, Typed)> {
+        if let (
+            Expr::Parameter(index),
+            Type::Data(data_type @ (DataType::Enum { .. } | DataType::Timestamp | DataType::Date)),
+        ) = (&other.expr, &subject.ty)
+        {
+            if self.parameters.types.len() <= *index {
+                self.parameters.types.resize(*index + 1, None);
+            }
+            self.parameters.types[*index].get_or_insert_with(|| data_type.clone());
+            let other = Typed::new(other.expr, subject.ty.clone());
+            return Ok((Typed::new(subject.expr.clone(), subject.ty.clone()), other));
+        }
         let converted = |typed: &Typed, target: &Type| -> SonicResult<Option<Typed>> {
             let (Expr::Literal(value @ (Value::Text(_) | Value::String(_))), Type::Data(data_type)) =
                 (&typed.expr, target)
@@ -1512,7 +1529,7 @@ impl<'a> Analyzer<'a> {
     }
 
     fn comparison(
-        &self,
+        &mut self,
         op: CompareOp,
         left: Typed,
         right: Typed,
@@ -2271,7 +2288,7 @@ pub fn bind(
         if let Some(extra) = named.keys().find(|name| !parameters.named.contains(name)) {
             return Err(error(format!("the statement has no parameter ${extra}")));
         }
-        return Ok(values);
+        return convert_parameters(parameters, values);
     }
     if !named.is_empty() {
         return Err(error("the statement takes numbered parameters".to_owned()));
@@ -2283,5 +2300,23 @@ pub fn bind(
             positional.len()
         )));
     }
-    Ok(positional.to_vec())
+    convert_parameters(parameters, positional.to_vec())
+}
+
+/// Convert the values of the parameters that meet a typed field.
+fn convert_parameters(parameters: &Parameters, mut values: Vec<Value>) -> SonicResult<Vec<Value>> {
+    for (index, data_type) in parameters.types.iter().enumerate() {
+        let (Some(data_type), Some(value)) = (data_type, values.get_mut(index)) else {
+            continue;
+        };
+        let name = match parameters.named.get(index) {
+            Some(name) => format!("${name}"),
+            None => format!("${}", index + 1),
+        };
+        *value = coerce(value, data_type).map_err(|error| -> sonic_core::SonicError {
+            sonic_core::error::QueryError::TypeError(format!("parameter {name}: {}", plain(&error)))
+                .into()
+        })?;
+    }
+    Ok(values)
 }

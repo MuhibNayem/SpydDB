@@ -1796,6 +1796,9 @@ defect that the plan did not anticipate:
 | 3.8 | Sort operator | pdqsort + external sort |
 | 3.9 | Window functions | rank, row_number, sum-over |
 | 3.10 | Pipeline scheduler | Morsel-driven parallelism |
+| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation |
+| 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking |
+| 3.13 | Geospatial types | `geo_polygon`, containment and distance predicates, R-tree index |
 
 **Exit criteria**: TPC-H Q1 on 10GB dataset completes in < 2 seconds.
 
@@ -1869,6 +1872,7 @@ of the foundation rather than of the shield.
 | 7.3 | Policy engine | Time-based + access-based triggers |
 | 7.4 | Background scheduler | Non-blocking async migration |
 | 7.5 | Time-series features | Retention policies, downsampling |
+| 7.6 | Continuous aggregates | `create continuous agg`, incremental refresh on a schedule |
 
 ---
 
