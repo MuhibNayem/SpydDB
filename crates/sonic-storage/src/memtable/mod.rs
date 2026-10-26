@@ -11,7 +11,8 @@ pub mod skiplist;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use sonic_core::{LogSequenceNumber, SonicResult};
 
 use crate::buffer_pool::arena::{Arena, DEFAULT_CHUNK_SIZE};
@@ -24,14 +25,26 @@ pub use skiplist::{MemTable, MemValue, payload_of};
 /// budget of the memtable would hold more memory than the memtable needs.
 const MIN_ARENA_CHUNK_SIZE: usize = 64 * 1024;
 
+#[derive(Clone)]
 struct MemTableState {
     mutable: Arc<MemTable>,
     immutable: Vec<Arc<MemTable>>,
 }
 
 /// The set of memtables that buffer writes before they reach the row store.
+///
+/// Readers load the current set of memtables as a snapshot without taking a
+/// lock, so concurrent reads do not write to memory that they share. A change
+/// of the set, a freeze or a release, builds a new snapshot and swaps it in.
+/// The engine freezes the mutable memtable under the same lock under which it
+/// publishes writes, so a write that has returned is in every snapshot that a
+/// reader loads after it, and a snapshot that a reader still holds can only
+/// carry a released memtable whose entries the row store holds already.
 pub struct MemTables {
-    state: RwLock<MemTableState>,
+    state: ArcSwap<MemTableState>,
+
+    /// Serialises the changes of the set of memtables against each other.
+    changes: Mutex<()>,
     chunk_size: usize,
     max_size_bytes: usize,
 }
@@ -51,10 +64,11 @@ impl MemTables {
         let mutable = Arc::new(MemTable::new(Arc::new(Arena::new(chunk_size))));
 
         Self {
-            state: RwLock::new(MemTableState {
+            state: ArcSwap::from_pointee(MemTableState {
                 mutable,
                 immutable: Vec::new(),
             }),
+            changes: Mutex::new(()),
             chunk_size,
             max_size_bytes,
         }
@@ -62,12 +76,12 @@ impl MemTables {
 
     /// Insert or replace the value stored under `key`.
     pub fn put(&self, key: &[u8], value: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
-        self.state.read().mutable.put(key, value, lsn)
+        self.state.load().mutable.put(key, value, lsn)
     }
 
     /// Remove `key` by writing a tombstone over it.
     pub fn delete(&self, key: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
-        self.state.read().mutable.delete(key, lsn)
+        self.state.load().mutable.delete(key, lsn)
     }
 
     /// Look up the newest value stored under `key`.
@@ -76,7 +90,7 @@ impl MemTables {
     /// value that carries no payload; use [`payload_of`] to tell a tombstone
     /// from a live value that happens to be empty.
     pub fn get(&self, key: &[u8]) -> Option<MemValue> {
-        let state = self.state.read();
+        let state = self.state.load();
 
         if let Some(value) = state.mutable.get(key) {
             return Some(value);
@@ -93,7 +107,7 @@ impl MemTables {
 
     /// Whether the mutable memtable has outgrown its budget.
     pub fn should_freeze(&self) -> bool {
-        let state = self.state.read();
+        let state = self.state.load();
         state.mutable.is_full(self.max_size_bytes)
     }
 
@@ -101,12 +115,14 @@ impl MemTables {
     ///
     /// Returns the memtable that was frozen.
     pub fn freeze(&self) -> Arc<MemTable> {
-        let mut state = self.state.write();
+        let _changes = self.changes.lock();
+        let mut state = MemTableState::clone(&self.state.load());
         let frozen = std::mem::replace(
             &mut state.mutable,
             Arc::new(MemTable::new(Arc::new(Arena::new(self.chunk_size)))),
         );
         state.immutable.push(Arc::clone(&frozen));
+        self.state.store(Arc::new(state));
         frozen
     }
 
@@ -117,7 +133,7 @@ impl MemTables {
     /// row store holds the entries that it carries, and a key is never missing
     /// from the memtable and from the row store at the same time.
     pub fn oldest(&self) -> Option<Arc<MemTable>> {
-        self.state.read().immutable.first().cloned()
+        self.state.load().immutable.first().cloned()
     }
 
     /// Release the oldest immutable memtable.
@@ -126,16 +142,19 @@ impl MemTables {
     /// durably. A flush that failed keeps the memtable, so that the entries
     /// that it still holds are applied by a later flush instead of being lost.
     pub fn release_oldest(&self) -> Option<Arc<MemTable>> {
-        let mut state = self.state.write();
+        let _changes = self.changes.lock();
+        let mut state = MemTableState::clone(&self.state.load());
         if state.immutable.is_empty() {
             return None;
         }
-        Some(state.immutable.remove(0))
+        let released = state.immutable.remove(0);
+        self.state.store(Arc::new(state));
+        Some(released)
     }
 
     /// Number of immutable memtables waiting to be flushed.
     pub fn immutable_count(&self) -> usize {
-        self.state.read().immutable.len()
+        self.state.load().immutable.len()
     }
 
     /// Collect the newest version of every key in `[start, end)`.
@@ -145,7 +164,7 @@ impl MemTables {
     /// Memtables are probed newest first, so a key that was written again
     /// after being frozen keeps its newest value.
     pub fn range(&self, start: &[u8], end: Option<&[u8]>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        let state = self.state.read();
+        let state = self.state.load();
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
 
         for memtable in std::iter::once(&state.mutable).chain(state.immutable.iter().rev()) {
@@ -161,7 +180,7 @@ impl MemTables {
 
     /// Approximate number of bytes buffered across every memtable.
     pub fn size_bytes(&self) -> usize {
-        let state = self.state.read();
+        let state = self.state.load();
         let mut total = state.mutable.size_bytes();
         for memtable in &state.immutable {
             total += memtable.size_bytes();
@@ -175,7 +194,7 @@ impl MemTables {
     /// and the arena of the mutable memtable. The arena of a memtable that was
     /// flushed is released together with that memtable.
     pub fn arena_bytes(&self) -> usize {
-        let state = self.state.read();
+        let state = self.state.load();
         let mut total = state.mutable.arena_bytes();
         for memtable in &state.immutable {
             total += memtable.arena_bytes();

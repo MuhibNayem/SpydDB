@@ -31,6 +31,9 @@ crossbeam-skiplist = "0.1"
 # Memory mapping
 memmap2 = "0.9"
 
+# Lock-free snapshots
+arc-swap = "1"
+
 # Secret scrubbing
 zeroize = "1"
 

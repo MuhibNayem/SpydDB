@@ -13,6 +13,7 @@ crc32c.workspace = true
 parking_lot.workspace = true
 crossbeam-skiplist.workspace = true
 memmap2.workspace = true
+arc-swap.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
