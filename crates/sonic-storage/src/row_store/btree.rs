@@ -212,25 +212,54 @@ impl BTree {
         let leaf_guard = self.pool.fetch(descent.leaf_id)?;
         let mut leaf = leaf_guard.write();
 
-        let position = match leaf.find_slot(key)? {
-            SlotPosition::Found(_) => {
-                // A value that replaces an entry that is already there always
-                // fits, because the space that the entry occupies is freed
-                // before the new one is written. A tuple that does not fit
-                // even then is larger than a page, which the tree refuses
-                // before the entry reaches it.
-                return Err(SonicError::InvalidArgument(format!(
-                    "a key of {} bytes and a value of {} bytes do not fit into a page",
-                    key.len(),
-                    value.len()
-                )));
+        let (position, replaced_cost) = match leaf.find_slot(key)? {
+            SlotPosition::Found(slot) => {
+                // The value that replaces the entry fits in this page after
+                // all, because the space that the entry occupies is freed
+                // before the new one is written. The page does not have to be
+                // split for it.
+                if leaf.can_fit_replacing(slot, key.len(), value.len()) {
+                    insert_into_page(&mut leaf, key, value)?;
+                    leaf.bump_version();
+                    leaf.raise_lsn(lsn);
+                    self.pool.mark_dirty(descent.leaf_id)?;
+                    return Ok(());
+                }
+
+                // The replacement is larger than the entry it replaces, so the
+                // page has to be split for it. The cost of the entry that is
+                // replaced is not part of the cost of the page any more, and
+                // the split has to be chosen with that in mind.
+                let replaced = leaf.tuple_len_at(slot)? + SLOT_SIZE;
+                (slot, Some(replaced))
             }
-            SlotPosition::Absent(position) => position,
+            SlotPosition::Absent(position) => {
+                // The leaf that the first descent reached may have changed
+                // while this write waited for the structure guard, so the
+                // decision is taken again here.
+                if leaf.can_fit(key.len(), value.len()) {
+                    insert_into_page(&mut leaf, key, value)?;
+                    leaf.bump_version();
+                    leaf.raise_lsn(lsn);
+                    self.pool.mark_dirty(descent.leaf_id)?;
+                    return Ok(());
+                }
+
+                (position, None)
+            }
         };
 
         let entry_cost = Page::tuple_len(key.len(), value.len()) + SLOT_SIZE;
-        let split = choose_split_point(&leaf, position, entry_cost)?;
-        let (split_at, entry_goes_right) = split_boundary(split, position);
+        let split = choose_split_point(&leaf, position, entry_cost, replaced_cost)?;
+        let (split_at, entry_goes_right) = match replaced_cost {
+            // A replacement does not add an entry to the page, so the split
+            // point counts the entries of the page directly. The entry that is
+            // replaced and the entry that replaces it always end up in the
+            // same half, and the half that receives it is the one that holds
+            // the entry it replaces.
+            Some(_) => (split as u16, split <= position as usize),
+            None => split_boundary(split, position),
+        };
 
         // The separator that the split publishes is the lowest key of the new
         // page. It is read before the leaf is touched, because the pages of
@@ -260,7 +289,7 @@ impl BTree {
         let mut right_page = leaf.split(right_page_id, split_at)?;
 
         if entry_goes_right {
-            right_page.insert((position as usize - split_at as usize) as u16, key, value)?;
+            insert_into_page(&mut right_page, key, value)?;
         } else {
             insert_into_page(&mut leaf, key, value)?;
         }
@@ -462,7 +491,7 @@ impl BTree {
             }
 
             let entry_cost = Page::tuple_len(separator.len(), CHILD_ID_WIDTH) + SLOT_SIZE;
-            let split = choose_split_point(&node, position, entry_cost)?;
+            let split = choose_split_point(&node, position, entry_cost, None)?;
             let (split_at, entry_goes_right) = split_boundary(split, position);
 
             // The lowest key of the new page is the separator itself when the
@@ -661,7 +690,19 @@ fn fits_in_page(page: &Page, key: &[u8], value: &[u8]) -> SonicResult<bool> {
 ///
 /// The result is the number of entries that the left half holds, counted over
 /// the entries of the page together with the entry that is being written.
-fn choose_split_point(page: &Page, position: u16, entry_cost: usize) -> SonicResult<usize> {
+///
+/// `replaced_cost` is the cost of the entry that the write replaces, and it
+/// is `None` when the write adds an entry. A replacement does not add an
+/// entry to the page: the entry that is replaced leaves it, and the entry
+/// that replaces it takes its place. The cost of the page is therefore the
+/// cost of the entries that remain plus the cost of the new entry, and the
+/// old cost is not counted twice.
+fn choose_split_point(
+    page: &Page,
+    position: u16,
+    entry_cost: usize,
+    replaced_cost: Option<usize>,
+) -> SonicResult<usize> {
     let count = page.slot_count() as usize;
 
     let mut costs = Vec::with_capacity(count + 1);
@@ -672,13 +713,38 @@ fn choose_split_point(page: &Page, position: u16, entry_cost: usize) -> SonicRes
         costs.push(running);
     }
 
-    let mut combined = Vec::with_capacity(count + 2);
-    for index in 0..=count + 1 {
-        if index <= position as usize {
-            combined.push(costs[index]);
-        } else {
-            combined.push(costs[index - 1] + entry_cost);
-        }
+    // The number of entries that the page holds after the write. A
+    // replacement leaves the count of the page unchanged, and an insert adds
+    // one entry to it.
+    let sequence_len = if replaced_cost.is_some() {
+        count
+    } else {
+        count + 1
+    };
+
+    let mut combined = Vec::with_capacity(sequence_len + 1);
+    for index in 0..=sequence_len {
+        let cost = match replaced_cost {
+            // A replacement: the entry that is replaced leaves the page and
+            // the new entry takes its place, so the cost of the entries that
+            // follow it carries the difference between the two.
+            Some(replaced) => {
+                if index <= position as usize {
+                    costs[index]
+                } else {
+                    costs[index].saturating_sub(replaced) + entry_cost
+                }
+            }
+            // An insert: the new entry joins the sequence at the position.
+            None => {
+                if index <= position as usize {
+                    costs[index]
+                } else {
+                    costs[index - 1] + entry_cost
+                }
+            }
+        };
+        combined.push(cost);
     }
 
     let total = combined.len() - 1;

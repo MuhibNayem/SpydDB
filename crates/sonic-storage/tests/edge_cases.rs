@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::with_timeout;
+use common::{Rng, with_timeout};
 use sonic_core::config::{WalConfig, WalDurability};
 use sonic_storage::buffer_pool::BufferPool;
 use sonic_storage::memtable::{MemTables, payload_of};
@@ -1291,4 +1291,131 @@ fn a_segment_with_no_records_reports_end_of_segment() {
         reader.read_record().unwrap(),
         SegmentRead::EndOfSegment
     ));
+}
+
+#[test]
+fn a_value_that_replaces_a_larger_value_in_a_full_leaf_is_written() {
+    // A leaf that is full cannot take another entry, so a write that replaces
+    // an entry with a larger one has to split the leaf. The entry that is
+    // replaced leaves the page and the entry that replaces it takes its
+    // place, and the split has to be chosen so that the half which receives
+    // the new entry has room for it.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 256);
+    let tree = Arc::new(tree);
+
+    let mut keys = Vec::new();
+    for index in 0..2000u32 {
+        let key = index.to_be_bytes().to_vec();
+        tree.put(&key, b"small", 1).unwrap();
+        keys.push(key);
+    }
+
+    let target = keys[10].clone();
+    let large = vec![0x5Au8; 8000];
+    tree.put(&target, &large, 2).unwrap();
+
+    assert_eq!(tree.get(&target).unwrap(), Some(large));
+
+    for key in &keys {
+        if key == &target {
+            continue;
+        }
+        assert!(
+            tree.get(key).unwrap().is_some(),
+            "the key {key:?} was lost by the split"
+        );
+    }
+}
+
+#[test]
+fn a_value_that_replaces_a_larger_value_survives_a_flush_and_a_reopen() {
+    // The same replacement, followed by a flush and a reopen, so that the
+    // page that holds the replacement is written out and read back.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 256);
+    let tree = Arc::new(tree);
+
+    let mut keys = Vec::new();
+    for index in 0..2000u32 {
+        let key = index.to_be_bytes().to_vec();
+        tree.put(&key, b"small", 1).unwrap();
+        keys.push(key);
+    }
+
+    let target = keys[10].clone();
+    let large = vec![0xC3u8; 8000];
+    tree.put(&target, &large, 2).unwrap();
+    tree.flush().unwrap();
+
+    assert_eq!(tree.get(&target).unwrap(), Some(large));
+
+    let scanned = tree.scan(&[], None).unwrap();
+    assert_eq!(
+        scanned.len(),
+        keys.len(),
+        "the scan disagrees with the tree"
+    );
+}
+
+#[test]
+fn a_key_that_a_concurrent_writer_inserted_while_the_page_was_full_is_written() {
+    // A write that does not fit decides to split the leaf, and it releases the
+    // structure guard to do so. A writer that is waiting for the guard can
+    // insert the key in the meantime, and the write that comes back then
+    // finds the key in a leaf that it never saw. The write has to replace the
+    // value that the other writer left, and it has to do it in a leaf that
+    // cannot take another entry, so the leaf has to be split for it.
+    //
+    // The race is made likely by a small key space, so that the same keys are
+    // written over and over, and by a small pool, so that the pages of the
+    // tree are written back and fetched again while the writers are running.
+    const WORKERS: usize = 8;
+    const WRITES_PER_WORKER: usize = 2_000;
+    const KEY_SPACE: u32 = 4_000;
+
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 64);
+    let tree = Arc::new(tree);
+
+    let mut handles = Vec::new();
+
+    for worker in 0..WORKERS {
+        let tree = Arc::clone(&tree);
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Rng::new(0xC0FFEE + worker as u64);
+            let mut written = Vec::new();
+
+            for _ in 0..WRITES_PER_WORKER {
+                let key = rng.below(KEY_SPACE as usize) as u32;
+                tree.put(&key.to_be_bytes(), &key.to_le_bytes(), 1).unwrap();
+                written.push(key);
+            }
+
+            written
+        }));
+    }
+
+    let mut expected = std::collections::BTreeSet::new();
+    for handle in handles {
+        for key in handle.join().unwrap() {
+            expected.insert(key);
+        }
+    }
+
+    for key in &expected {
+        assert!(
+            tree.get(&key.to_be_bytes()).unwrap().is_some(),
+            "the key {key} is missing from the tree"
+        );
+    }
+
+    let scanned = tree.scan(&[], None).unwrap();
+    assert_eq!(
+        scanned.len(),
+        expected.len(),
+        "the tree holds {} entries but {} were written",
+        scanned.len(),
+        expected.len()
+    );
 }
