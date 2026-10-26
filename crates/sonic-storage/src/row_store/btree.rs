@@ -394,17 +394,10 @@ impl BTree {
 
             match page_type {
                 PageType::Leaf => {
-                    let slot = {
-                        let page = guard.read();
-                        match page.find_slot(key)? {
-                            SlotPosition::Found(slot) => slot,
-                            SlotPosition::Absent(slot) => slot,
-                        }
-                    };
                     return Ok(crate::row_store::cursor::Cursor::new(
                         Arc::clone(&self.pool),
                         guard,
-                        slot,
+                        key,
                     ));
                 }
                 PageType::Internal => {
@@ -1044,6 +1037,57 @@ mod tests {
                 index.to_le_bytes(),
                 "missing key {index} after reopen"
             );
+        }
+    }
+
+    #[test]
+    fn test_a_scan_that_races_with_splits_neither_repeats_nor_skips_an_entry() {
+        let (_dir, tree) = tree(256);
+        let tree = Arc::new(tree);
+
+        // The even keys exist for the whole test, so every scan has to return
+        // each of them exactly once. The odd keys are written while the scans
+        // run, which splits the leaves that the scans are walking.
+        for index in (0..4_000u32).step_by(2) {
+            tree.put(&key_of(index), &[0xAB; 48], u64::from(index) + 1)
+                .unwrap();
+        }
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..2u32)
+            .map(|writer| {
+                let (tree, stop) = (Arc::clone(&tree), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut index = 1 + 2 * writer;
+                    while !stop.load(Ordering::Relaxed) && index < 4_000 {
+                        tree.put(&key_of(index), &[0xCD; 48], 10_000 + u64::from(index))
+                            .unwrap();
+                        index += 4;
+                    }
+                })
+            })
+            .collect();
+
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(2) {
+            let entries = tree.scan(b"", None).unwrap();
+            assert!(
+                entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "a scan returned its keys out of order or twice"
+            );
+            let even = entries
+                .iter()
+                .filter(|(key, _)| u32::from_be_bytes(key[..4].try_into().unwrap()) % 2 == 0)
+                .count();
+            assert_eq!(
+                even, 2_000,
+                "a scan skipped an entry that existed throughout"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
         }
     }
 
