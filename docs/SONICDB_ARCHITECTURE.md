@@ -573,6 +573,21 @@ unreachable page that still held them. The pages that the cascade needs are
 computed by a plan that walks the ancestor chain and reads it, and the plan is
 then applied exactly as it was computed, so the two can never disagree.
 
+**A write that replaces a value splits the leaf for the replacement.** The
+first descent of a write decides whether the leaf can take the entry, and it
+makes that decision under a shared structure guard, because the shape of the
+tree may still change. A writer that is waiting for the exclusive guard can
+insert the key in the meantime, and the write that comes back then finds a
+key that it never saw, in a leaf that it never looked at. A write that finds
+the key where it is not expecting it is a replacement, and the replacement has
+to be carried out: the entry that is replaced leaves the page, the entry that
+replaces it takes its place, and the split has to be chosen so that the half
+which receives the new entry has room for it. The cost of the entry that is
+replaced is therefore not part of the cost of the page any more, and the
+split point is computed with that in mind. A write that treated the key as
+absent would have left the tree with two entries under one key, and a write
+that refused it would have failed a write that the store was able to carry.
+
 **The key that the tree can route.** A key is copied into the interior nodes
 of the tree whenever a node splits, and an interior node holds at least two
 keys, because a node with a single child carries no separator. Two keys
@@ -1347,6 +1362,50 @@ local attacker who has write access to the data directory.
 | Monotonic page version | The version of a page orders the copy in the store against the copy in the staging area, so a leftover staging area cannot roll the store back to an older state | **Implemented (Phase 1)** |
 | Bounded key size | A key that the tree could never route, and a tuple that no page could hold, are refused before the entry reaches the log, so a write that the tree cannot store never reaches it | **Implemented (Phase 1)** |
 | Atomic split | Every page that a split needs is allocated before the first entry moves, so a split that fails leaves the tree exactly as it was instead of stranding entries in a page that the tree cannot reach | **Implemented (Phase 1)** |
+| A replacement that splits | A write that finds its key in a leaf that it cannot take another entry in carries out the replacement: the entry that is replaced leaves the page, the entry that replaces it takes its place, and the split is chosen with the cost of the page in mind | **Implemented (Phase 1)** |
+| Metadata against the file | The metadata states how many pages the store has, and the file is the ground truth for that number. A metadata page that claims more pages than the file holds, or a root beyond its page count, is refused when the store is opened rather than acted upon | **Implemented (Phase 1)** |
+| Bounded page identifiers | The identifier of a page is multiplied by the size of a page to reach the offset of the page in the file, and the multiplication is checked. A counter that would wrap is refused, so the identifier of the metadata page is never handed out twice and no write ever lands at a wrapped offset | **Implemented (Phase 1)** |
+| Bounded staging read | A staged page that names a slot beyond the end of the store can never be restored, so it is skipped while the staging area is read rather than after it has been held in memory. A staging area that was replaced with a file that the store cannot justify therefore costs nothing | **Implemented (Phase 1)** |
+
+### 7.11 Penetration Testing
+
+A control that is never exercised is a claim, not a control. The hostile
+inputs are therefore tested directly, in `crates/sonic-storage/tests/security.rs`,
+and the property that every one of them has to satisfy is the same: **the
+engine reports an error, and it never crashes, hangs, or loses the data that
+it already held.**
+
+| Hostile input | Expected behaviour |
+|---|---|
+| A single flipped bit in every byte of the metadata page header | The store opens and answers, or refuses to open with a reported error. Never a crash |
+| A single flipped bit in the header of the page that holds the root of the tree | The same. A damaged page is reported, not interpreted |
+| A single flipped bit in the log | The replay stops at the record that fails its checksum and keeps the records before it |
+| A data file that was cut short at a page boundary and inside a page | The store refuses to open with a reported error |
+| A log that was cut short | The torn tail is truncated and the store opens |
+| A metadata page that claims a page count the file cannot back | The store refuses to open, and the store that was there before the forgery is untouched |
+| A metadata page whose root is beyond its own page count | The store refuses to open |
+| A staging area full of pages that name slots beyond the store | The pages are ignored while the area is read, and the store opens |
+| A staging area whose length is not a multiple of a page | The store opens |
+| A key or a value of any size, including the sizes at the limits | The write is accepted or refused with a reported error, and the engine keeps answering |
+
+The tests catch a panic rather than merely reporting one, and they give every
+operation a budget, so a deadlock is a failure of the same kind as a crash.
+They also require that a store which opens after the damage still holds the
+key that it held before it. A page that does not identify itself, or that
+fails its checksum, is reported, and reporting it is the correct answer: the
+damage is refused, not served. A key that comes back with a different value,
+or that is not there any more, is a loss, and the tests fail on it.
+
+The one input that a penetration test found was a metadata page that claimed
+more pages than the file holds. The page count is the identifier that the
+engine hands out next, and the identifier of a page is multiplied by the size
+of a page to reach the offset of the page in the file. A count that was large
+enough to overflow that multiplication wrapped the offset around to a small
+one, and the pages that followed were written on top of the pages that lived
+there: the store destroyed its own data while it was running, and reported
+nothing. In a build with the overflow checks enabled the same input panicked
+instead. The metadata is now checked against the size of the file, the
+multiplication is checked, and the counter is not allowed to wrap.
 
 ---
 
@@ -1602,8 +1661,9 @@ crates/
 **Exit criteria**: `cargo bench` shows p99 point-read latency < 500μs on 1M records.
 
 **Measured**: 1,000,000 records, 200,000 point reads. The worst p99 that was
-observed across repeated runs is **63.50µs**, against a budget of 500µs, and
-every run passed with a margin of at least seven times the budget. The full
+observed across repeated runs is **164.08µs**, against a budget of 500µs, and
+every run passed with a margin of at least three times the budget. On an
+idle host the worst p99 of a run was between 10.62µs and 63.50µs. The full
 table is in §14.
 
 **What Phase 1 adds beyond the original plan**, because each of these was a
@@ -1797,17 +1857,37 @@ target, so `cargo bench` reports the outcome of the exit criterion.
 
 | Scenario | p50 | p95 | p99 | p99.9 | max | Buffer pool | Hit rate |
 |---|---|---|---|---|---|---|---|
-| Hot, fully cached | 2.54µs | 14.04µs | 46.29µs | 262.17µs | 6.87ms | 8192 frames | 85.7% |
-| Warm, read through the mapping | 11.38µs | 15.62µs | 63.50µs | 219.08µs | 4.28ms | 3480 frames | 74.7% |
+| Hot, fully cached | 3.71µs | 25.46µs | 164.08µs | 1.11ms | 45.84ms | 8192 frames | 85.7% |
+| Warm, read through the mapping | 15.88µs | 25.88µs | 119.92µs | 481.00µs | 8.87ms | 3480 frames | 74.7% |
 
 The table gives the worst value that was observed for every measurement
-across seven runs of the harness, so it is an upper bound and not a typical
-run. The write phase took between 0.96s and 1.78s and the flush of the row
-store took between 3.78s and 5.85s on an idle host. A host that was busy with
-the test suite at the same time pushed the flush to 40.95s and the worst p99
-to 63.50µs, and the criterion still passed. The worst p99 of a single run
-ranged between 10.62µs and 63.50µs across the runs, and the margin against
-the budget never fell below seven times.
+across every run of the harness, so it is an upper bound and not a typical
+run, and it was taken while the host was busy with work that had nothing to
+do with the engine. The write phase took between 0.96s and 2.78s and the
+flush of the row store took between 3.78s and 40.95s.
+
+The three conditions that were measured are worth separating, because they
+differ by more than an order of magnitude. On an idle host the worst p99 of a
+run was between 10.62µs and 63.50µs, and the flush took between 3.78s and
+5.85s. A host that was running the test suite at the same time pushed the
+flush to 40.95s and the worst p99 to 63.50µs. A host that was busy with
+unrelated work, with a load average above thirteen, pushed the worst p99 to
+164.08µs and the flush to 12.61s. Every run of the criterion passed, and the
+margin against the budget never fell below three times the budget.
+
+The engine was measured against the revision before the security controls of
+§7.11, on the same host and under the same load, to show that the controls
+cost nothing: the flush of the pre-security revision took 6.13s, 6.35s and
+6.57s, and the flush of the revision with the controls took 5.81s, 6.60s and
+6.81s, and the two distributions of the ninety-ninth percentile overlap.
+
+The flush is slower than it was before the double write buffer, and that is
+the price of the guarantee: every page is written twice, once into the
+staging area and once into the store, and the staging area is made durable
+before the store is. The pages that the buffer pool evicts while the flush
+runs are staged as well, so the staging area holds more than the pages of
+the flush alone. The alternative is a store that a power loss can leave
+unopenable, which is not a trade worth making.
 
 The flush is slower than it was before the double write buffer, and that is
 the price of the guarantee: every page is written twice, once into the

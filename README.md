@@ -88,18 +88,18 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 | Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
 | --- | --- | --- | --- | --- | --- |
-| Hot, fully cached | 2.54 µs | 46.29 µs | 262.17 µs | 8192 frames | 85.7% |
-| Warm, read through the memory mapped region | 11.38 µs | 63.50 µs | 219.08 µs | 3480 frames | 74.7% |
+| Hot, fully cached | 3.71 µs | 164.08 µs | 1.11 ms | 8192 frames | 85.7% |
+| Warm, read through the memory mapped region | 15.88 µs | 119.92 µs | 481.00 µs | 3480 frames | 74.7% |
 
 The table gives the worst value that was observed for every measurement across
-seven runs of the harness, so it is an upper bound and not a typical run. The
-write phase took between 0.96s and 1.78s and the flush into the row store took
-between 3.78s and 5.85s on an idle host. The flush writes every page twice,
-once into the double write buffer and once into the store, which is the price
-of the torn page guarantee, and the pages that the buffer pool evicts during
-the flush are staged as well. A host that was busy with the test suite at the
-same time pushed the flush to 40.95s and the worst p99 to 63.50µs, and the
-criterion still passed. The margin against the budget never fell below seven
+every run of the harness, and it was taken while the host was busy with work
+that had nothing to do with the engine, so it is an upper bound and not a
+typical run. On an idle host the worst p99 of a run was between 10.62 µs and
+63.50 µs, and the flush into the row store took between 3.78s and 5.85s. The
+flush writes every page twice, once into the double write buffer and once into
+the store, which is the price of the torn page guarantee, and the pages that
+the buffer pool evicts during the flush are staged as well. Every run of the
+criterion passed, and the margin against the budget never fell below three
 times.
 
 Run the acceptance harness with:
@@ -137,6 +137,14 @@ crashes between the log and the row store, pages torn by a power loss during
 a flush, corrupt pages, oversized values, concurrent writers against
 concurrent flushes, and permission failures on the store directory.
 
+`crates/sonic-storage/tests/security.rs` is the hostile half of the suite. It
+feeds the engine the bytes that it did not write itself — a flipped bit in
+every byte of a page header, a file that was cut short, a metadata page that
+describes a store the file cannot be, a staging area full of pages that name
+slots beyond the store — and it requires the same answer every time: the
+engine reports an error, and it never crashes, hangs, or loses the data it
+already held.
+
 ## Security
 
 The engine refuses to start a production deployment that is missing a security
@@ -145,6 +153,12 @@ master key, TLS, mutual TLS, synchronous log writes, and synchronous log
 durability. The store creates its directories and files with owner-only
 permissions and refuses to run in production when an existing path is reachable
 by other users.
+
+Every number that the store reads out of a file is treated as an attacker
+supplied number. The metadata page is checked against the size of the file
+that holds it, the identifier of a page is multiplied by the size of a page
+with a checked multiplication, and the identifier counter is not allowed to
+wrap.
 
 `docs/SONICDB_ARCHITECTURE.md` holds the full security model, including the
 threat model, the planned column encryption scheme, and the row-level security
