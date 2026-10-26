@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod parser;
 pub mod row;
 pub mod token;
+pub mod types;
 
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
 pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
