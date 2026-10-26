@@ -42,8 +42,16 @@ const VALUE_LSN_OFFSET: usize = 1;
 
 /// Extract the payload of a stored value.
 ///
-/// Returns `None` when the value is a tombstone.
+/// Returns `None` when the value is a tombstone, and also when the value does
+/// not carry a complete header. A value that is shorter than the header cannot
+/// describe a live value, so it carries no payload. The function never panics,
+/// because the value is a caller-supplied buffer whose length is not known to
+/// be a multiple of anything.
 pub fn payload_of(value: &MemValue) -> Option<&[u8]> {
+    if value.len() < VALUE_HEADER_SIZE {
+        return None;
+    }
+
     match value.first() {
         Some(&LIVE_VALUE_TAG) => Some(&value[VALUE_HEADER_SIZE..]),
         _ => None,
@@ -247,6 +255,30 @@ mod tests {
         let value = table.get(b"key").unwrap();
         assert_eq!(lsn_of(&value), 17);
         assert_eq!(payload_of(&value).unwrap(), b"value");
+    }
+
+    #[test]
+    fn test_a_value_that_carries_no_complete_header_has_no_payload() {
+        let arena = Arena::new(64 * 1024);
+
+        // A value that is shorter than the header cannot describe a live
+        // value. The tag alone does not make it one, so the value carries no
+        // payload and the readers of it do not panic.
+        for length in 1..VALUE_HEADER_SIZE {
+            let mut bytes = vec![LIVE_VALUE_TAG; length];
+            bytes[0] = LIVE_VALUE_TAG;
+
+            let value = arena.copy_from(&bytes).unwrap();
+            assert!(payload_of(&value).is_none());
+            assert_eq!(lsn_of(&value), 0);
+        }
+
+        // A value that carries the header and nothing else is a live value
+        // with an empty payload.
+        let mut bytes = vec![LIVE_VALUE_TAG; VALUE_HEADER_SIZE];
+        bytes[0] = LIVE_VALUE_TAG;
+        let value = arena.copy_from(&bytes).unwrap();
+        assert_eq!(payload_of(&value).unwrap(), b"");
     }
 
     #[test]
