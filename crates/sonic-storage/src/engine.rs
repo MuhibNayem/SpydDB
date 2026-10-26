@@ -1020,6 +1020,102 @@ mod tests {
     }
 
     #[test]
+    fn scans_never_miss_an_entry_while_merges_release_and_reuse_pages() {
+        let directory = TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        config.buffer_pool.pool_size_pages = 16;
+        config.memtable.max_size_bytes = 64 * 1024;
+        let engine = Arc::new(StorageEngine::open(&config).unwrap());
+
+        // Every tenth key is written once and never again, the others are
+        // written and deleted in rounds, which splits, merges, releases, and
+        // reuses the leaves that hold the permanent keys while scans walk them.
+        let keys = 20_000u64;
+        for slot in (0..keys).step_by(10) {
+            engine.put(&slot.to_be_bytes(), &[0x5A; 120]).unwrap();
+        }
+        engine.flush().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+            thread::spawn(move || {
+                let mut round = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for slot in (0..keys).filter(|slot| !slot.is_multiple_of(10)) {
+                        if round.is_multiple_of(2) {
+                            engine.put(&slot.to_be_bytes(), &[0xC3; 200]).unwrap();
+                        } else {
+                            engine.delete(&slot.to_be_bytes()).unwrap();
+                        }
+                    }
+                    round += 1;
+                }
+            })
+        };
+
+        // Several scanners keep the pool loading and evicting pages while the
+        // flusher checkpoints, which is where a stale copy would surface.
+        let failure = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let scanners: Vec<_> = (0..3)
+            .map(|_| {
+                let (engine, stop, failure) =
+                    (Arc::clone(&engine), Arc::clone(&stop), Arc::clone(&failure));
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if !engine.is_serviceable() {
+                            *failure.lock() =
+                                Some(format!("the engine failed: {:?}", engine.failure()));
+                            break;
+                        }
+                        if engine
+                            .inner
+                            .tree
+                            .debug_leaf_chain()
+                            .iter()
+                            .any(|step| step.3)
+                        {
+                            *failure.lock() =
+                                Some("the leaf chain reached a released page".to_owned());
+                            break;
+                        }
+                        let permanent = engine
+                            .scan(b"", None)
+                            .unwrap()
+                            .iter()
+                            .filter(|(key, _)| {
+                                u64::from_be_bytes(key[..8].try_into().unwrap()).is_multiple_of(10)
+                            })
+                            .count();
+                        if permanent != 2_000 {
+                            *failure.lock() =
+                                Some(format!("a scan saw {permanent} of the 2000 permanent keys"));
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(SCAN_STRESS_SECONDS)
+            && failure.lock().is_none()
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for scanner in scanners {
+            scanner.join().unwrap();
+        }
+        writer.join().unwrap();
+        let failure = failure.lock().take();
+        assert!(failure.is_none(), "{}", failure.unwrap());
+    }
+
+    const SCAN_STRESS_SECONDS: u64 = 5;
+
+    #[test]
     fn a_write_that_the_log_could_not_make_durable_takes_the_engine_out_of_service() {
         let directory = TempDir::new().unwrap();
         let mut config = SonicConfig::default();

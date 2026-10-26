@@ -559,11 +559,11 @@ impl BufferPool {
         self.flushed_pages
             .fetch_add(written as u64, Ordering::Relaxed);
 
-        for (frame, page_id, version, _) in captured {
-            clear_dirty_if_unchanged(&frame, page_id, version);
-        }
-
-        // Only the copies that were written leave the list.
+        // The copies that were written leave the pending list before any
+        // frame is marked clean. A frame that is clean can be evicted without
+        // a write back, and a read of its page then looks in the pending list
+        // first: an older copy that was still waiting there would be handed
+        // out instead of the newest copy, which the store holds now.
         {
             let mut pending = self.pending.lock();
             pending.retain(|(_, queued)| {
@@ -571,6 +571,22 @@ impl BufferPool {
                     .iter()
                     .any(|(_, written)| Arc::ptr_eq(written, queued))
             });
+        }
+
+        debug_assert!(
+            {
+                let pending = self.pending.lock();
+                captured.iter().all(|(_, page_id, version, _)| {
+                    pending
+                        .iter()
+                        .all(|(queued, page)| queued != page_id || page.version() >= *version)
+                })
+            },
+            "a frame is about to be marked clean while an older copy of its page waits in the pending list"
+        );
+
+        for (frame, page_id, version, _) in captured {
+            clear_dirty_if_unchanged(&frame, page_id, version);
         }
 
         Ok(())
@@ -692,12 +708,19 @@ impl BufferPool {
         self.evict_one()
     }
 
+    /// Give a frame that the caller owns back to the free list.
+    ///
+    /// The frame joins the free list before the pin of the caller is dropped,
+    /// in one critical section with the sweep. A frame that was unpinned first
+    /// would hold no page and no pin for a moment, the sweep could claim it,
+    /// and the free list would then hand the same frame to a second owner.
     fn release_frame(&self, frame_id: FrameId) {
         let frame = &self.frames[frame_id];
-        frame.unpin();
+        let mut state = self.state.lock();
         frame.page_id.store(NO_PAGE, Ordering::Release);
         frame.is_dirty.store(false, Ordering::Release);
-        self.state.lock().free_frames.push(frame_id);
+        state.free_frames.push(frame_id);
+        frame.unpin();
     }
 
     fn evict_one(&self) -> SonicResult<FrameId> {
@@ -761,6 +784,14 @@ impl BufferPool {
 
                 if victim != NO_PAGE {
                     state.table.remove(&victim);
+                } else if let Some(position) =
+                    state.free_frames.iter().position(|&free| free == index)
+                {
+                    // A frame without a page may be on the free list, and a
+                    // frame that the sweep claims has to leave it: otherwise
+                    // the next thread that takes a free frame gets the same
+                    // frame, and two pages share it.
+                    state.free_frames.swap_remove(position);
                 }
 
                 frame.page_id.store(NO_PAGE, Ordering::Release);
@@ -1107,6 +1138,60 @@ mod tests {
             b"new"
         );
         assert!(pool.pending.lock().is_empty());
+    }
+
+    #[test]
+    fn test_a_frame_that_the_sweep_claims_is_never_handed_out_from_the_free_list_as_well() {
+        let (_dir, pool) = pool_with(2);
+
+        // Every frame is free, so the sweep finds frames that hold no page. A
+        // frame that it claims must leave the free list, or the next thread
+        // that takes a free frame gets the same frame, and two pages share it.
+        let claimed = pool.evict_one().unwrap();
+        let taken = pool.acquire_frame().unwrap();
+        assert_ne!(claimed, taken, "one frame was handed to two owners");
+    }
+
+    #[test]
+    fn test_a_checkpoint_retires_an_older_pending_copy_before_it_marks_the_frame_clean() {
+        let (_dir, pool, _staging) = pool_with_staging(2);
+
+        let guard = pool.allocate_page(PageType::Leaf).unwrap();
+        let page_id = guard.page_id();
+        {
+            let mut page = guard.write();
+            page.insert(0, b"key", b"old").unwrap();
+            page.bump_version();
+        }
+        pool.mark_dirty(page_id).unwrap();
+        drop(guard);
+
+        // The page is evicted into the pending list, read back from it, and
+        // changed again, so the pending list holds an older copy of a page
+        // whose newest copy is in a frame.
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        let guard = pool.fetch(page_id).unwrap();
+        {
+            let mut page = guard.write();
+            page.remove(0).unwrap();
+            page.insert(0, b"key", b"new").unwrap();
+            page.bump_version();
+        }
+        pool.mark_dirty(page_id).unwrap();
+        drop(guard);
+
+        // The checkpoint asserts that the older copy is gone before the frame
+        // is marked clean: a clean frame can be evicted without a write back,
+        // and a read would then find the older copy first.
+        pool.flush_all().unwrap();
+
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        assert_eq!(
+            pool.fetch(page_id).unwrap().read().payload(0).unwrap(),
+            b"new"
+        );
     }
 
     #[test]

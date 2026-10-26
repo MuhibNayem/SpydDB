@@ -712,6 +712,39 @@ impl BTree {
         }
     }
 
+    /// Walk the leaf chain under the structure guard and describe every step
+    /// as (page, version, right link, freed, slots).
+    #[cfg(test)]
+    pub(crate) fn debug_leaf_chain(&self) -> Vec<(PageId, u64, u64, bool, u16)> {
+        let _structure = self.structure.read();
+        let mut node_id = self.root_page_id();
+        loop {
+            let guard = self.pool.fetch(node_id).unwrap();
+            let page = guard.read();
+            if page.page_type().unwrap() == PageType::Leaf {
+                break;
+            }
+            node_id = read_child_id(&page, 0).unwrap();
+        }
+        let mut steps = Vec::new();
+        while node_id != NO_RIGHT_LINK && steps.len() < 100_000 {
+            let guard = self.pool.fetch(node_id).unwrap();
+            let page = guard.read();
+            steps.push((
+                node_id,
+                page.version(),
+                page.right_link(),
+                page.is_freed(),
+                page.slot_count(),
+            ));
+            if page.is_freed() {
+                break;
+            }
+            node_id = page.right_link();
+        }
+        steps
+    }
+
     /// Write every modified page back to the store.
     pub fn flush(&self) -> SonicResult<()> {
         self.pool.flush_all()
