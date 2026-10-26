@@ -152,6 +152,7 @@ pub fn analyze(
         catalog,
         source,
         parameters: Parameters::default(),
+        prefer_left: None,
     };
     let bound = analyzer.statement(statement)?;
     Ok((bound, analyzer.parameters))
@@ -161,6 +162,9 @@ struct Analyzer<'a> {
     catalog: &'a Catalog,
     source: &'a str,
     parameters: Parameters,
+    /// While the condition of a join is analyzed, the number of columns of
+    /// its left side: a name that both sides have means the left one.
+    prefer_left: Option<usize>,
 }
 
 /// An expression with its type.
@@ -335,6 +339,112 @@ impl<'a> Analyzer<'a> {
             plan = self.operation(plan, operation)?;
         }
         Ok(plan)
+    }
+
+    fn join(
+        &mut self,
+        left: Plan,
+        kind: crate::ast::JoinKind,
+        source: &Source,
+        alias: Option<&Name>,
+        condition: Option<&Expression>,
+        span: Span,
+    ) -> SonicResult<Plan> {
+        use crate::ast::JoinKind;
+        let right = self.source_plan(source)?;
+        let mut right_columns = right.columns().to_vec();
+        if let Some(alias) = alias {
+            for column in &mut right_columns {
+                column.qualifier = Some(alias.value.clone());
+            }
+        }
+        let width = left.columns().len();
+        let qualifiers = |columns: &[Column]| -> Vec<String> {
+            let mut names: Vec<String> = columns
+                .iter()
+                .filter_map(|column| column.qualifier.clone())
+                .collect();
+            names.dedup();
+            names
+        };
+        let (left_names, right_names) = (qualifiers(left.columns()), qualifiers(&right_columns));
+        if let Some(shared) = right_names.iter().find(|name| left_names.contains(name)) {
+            return Err(self.error(
+                span,
+                format!("both sides of the join are `{shared}`; name the joined side with `as`"),
+            ));
+        }
+        let mut combined = left.columns().to_vec();
+        combined.extend(right_columns.iter().cloned());
+        let right = match right {
+            // The alias renames the qualifier of the right side's fields.
+            plan if alias.is_some() => Plan::Project {
+                expressions: (0..right_columns.len()).map(Expr::Column).collect(),
+                input: Box::new(plan),
+                columns: right_columns,
+            },
+            plan => plan,
+        };
+
+        let condition = match (kind, condition) {
+            (JoinKind::Cross, _) | (_, None) => None,
+            (_, Some(condition)) => {
+                self.prefer_left = Some(width);
+                let bound = self.condition(condition, &combined);
+                self.prefer_left = None;
+                Some(bound?)
+            }
+        };
+        let mut equal = Vec::new();
+        if let Some(condition) = &condition {
+            let conjuncts: Vec<&Expr> = match condition {
+                Expr::And(operands) => operands.iter().collect(),
+                other => vec![other],
+            };
+            for conjunct in conjuncts {
+                let Expr::Compare {
+                    op: CompareOp::Equal,
+                    left: a,
+                    right: b,
+                } = conjunct
+                else {
+                    continue;
+                };
+                let side = |expr: &Expr| {
+                    let mut read = Vec::new();
+                    expr.columns(&mut read);
+                    if read.is_empty() {
+                        None
+                    } else if read.iter().all(|&position| position < width) {
+                        Some(true)
+                    } else if read.iter().all(|&position| position >= width) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                };
+                let (on_left, on_right) = match (side(a), side(b)) {
+                    (Some(true), Some(false)) => (a.as_ref().clone(), b.as_ref().clone()),
+                    (Some(false), Some(true)) => (b.as_ref().clone(), a.as_ref().clone()),
+                    _ => continue,
+                };
+                let mut on_right = on_right;
+                on_right.remap_columns(&|position| position - width);
+                equal.push((on_left, on_right));
+            }
+        }
+        let columns = match kind {
+            JoinKind::Semi | JoinKind::Anti => left.columns().to_vec(),
+            _ => combined,
+        };
+        Ok(Plan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind,
+            condition,
+            equal,
+            columns,
+        })
     }
 
     /// Group the rows by `keys` and compute `aggregates` for every group.
@@ -814,11 +924,50 @@ impl<'a> Analyzer<'a> {
             OperationKind::Aggregate { aggregates, by } => {
                 self.aggregate(plan, by, aggregates, span)?
             }
-            OperationKind::Join { .. } => {
-                return Err(not_available(self.source, span, "a join", 3));
-            }
-            OperationKind::SetOperation { .. } => {
-                return Err(not_available(self.source, span, "a set operation", 3));
+            OperationKind::Join {
+                kind,
+                source,
+                alias,
+                condition,
+            } => self.join(
+                plan,
+                *kind,
+                source,
+                alias.as_ref(),
+                condition.as_ref(),
+                span,
+            )?,
+            OperationKind::SetOperation { operator, source } => {
+                let right = self.source_plan(source)?;
+                let (left_columns, right_columns) = (plan.columns(), right.columns());
+                if left_columns.len() != right_columns.len() {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "the two sides have {} and {} fields; pick the same fields on both",
+                            left_columns.len(),
+                            right_columns.len()
+                        ),
+                    ));
+                }
+                for (a, b) in left_columns.iter().zip(right_columns) {
+                    if !comparable(&a.ty, &b.ty) {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "`{}` is {} on one side and {} on the other",
+                                a.name,
+                                a.ty.name(),
+                                b.ty.name()
+                            ),
+                        ));
+                    }
+                }
+                Plan::SetOperation {
+                    left: Box::new(plan),
+                    right: Box::new(right),
+                    operator: *operator,
+                }
             }
             OperationKind::Window(_) => {
                 return Err(not_available(self.source, span, "a window function", 3));
@@ -1285,6 +1434,17 @@ impl<'a> Analyzer<'a> {
             })
             .map(|(position, _)| position)
             .collect();
+        let preferred: Vec<usize> = match self.prefer_left {
+            Some(width) if matches.len() > 1 => matches
+                .iter()
+                .copied()
+                .filter(|&position| position < width)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let [position] = preferred.as_slice() {
+            return Ok(*position);
+        }
         match matches.as_slice() {
             [position] => Ok(*position),
             [] => Err(self.error(
@@ -2513,6 +2673,7 @@ pub fn default_expression(
         catalog,
         source: text,
         parameters: Parameters::default(),
+        prefer_left: None,
     };
     let typed = analyzer.expression(&expression, &[])?;
     if analyzer.parameters.count() > 0 {

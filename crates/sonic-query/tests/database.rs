@@ -373,7 +373,7 @@ fn errors_point_at_the_mistake() {
     assert!(error(&database, "users | pick name, name").contains("two fields are named"));
     assert!(error(&database, "users | get name=\"x\"").contains("whole primary key"));
     assert!(error(&database, "users | pick name | delete").contains("may only choose rows"));
-    assert!(error(&database, "users | join users as u on id == u.id").contains("phase 3"));
+    assert!(error(&database, "users | window rank() over (sort by id) as r").contains("phase 3"));
     assert!(
         error(
             &database,
@@ -559,7 +559,7 @@ fn every_documented_example_runs_or_names_its_phase() {
         "runs",    // users | get id=42
         "runs",    // filtered scan
         "runs",    // aggregation
-        "phase 3", // joins
+        "runs",    // joins
         "phase 3", // window functions
         "runs",    // insert
         "runs",    // bulk insert
@@ -1092,4 +1092,160 @@ fn aggregates_group_rows_exactly() {
     assert!(error(&database, "orders | group by customer | agg qty").contains("one of the keys"));
     assert!(error(&database, "orders | agg sum(count())").contains("cannot hold another"));
     assert!(error(&database, "orders | agg sum(customer)").contains("adds numbers"));
+}
+
+fn shop(database: &Database) {
+    database
+        .execute_script(
+            r#"create collection users { id: u64 primary, name: string, region: string }
+            create collection orders { id: u64 primary, user_id: u64, product_id: u64, total: decimal(10, 2) }
+            create collection products { id: u64 primary, category: string }"#,
+        )
+        .unwrap();
+    run(
+        database,
+        r#"users | insert [{id: 1, name: "Ann", region: "north"}, {id: 2, name: "Ben", region: "south"}, {id: 3, name: "Cy", region: "north"}, {id: 4, name: "Di", region: "east"}]"#,
+    );
+    run(
+        database,
+        r#"products | insert [{id: 10, category: "electronics"}, {id: 11, category: "books"}]"#,
+    );
+    run(
+        database,
+        r#"orders | insert [{id: 100, user_id: 1, product_id: 10, total: 50.00}, {id: 101, user_id: 1, product_id: 11, total: 5.00}, {id: 102, user_id: 2, product_id: 10, total: 70.00}, {id: 103, user_id: 3, product_id: 10, total: 30.00}, {id: 104, user_id: 9, product_id: 11, total: 1.00}]"#,
+    );
+}
+
+#[test]
+fn joins_match_rows_of_every_kind() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    shop(&database);
+    // The documented query.
+    let revenue = run(
+        &database,
+        r#"users
+  | join orders on id == orders.user_id
+  | join products on orders.product_id == products.id
+  | where products.category == "electronics"
+  | group by users.region
+  | agg
+      count(distinct users.id) as unique_customers,
+      sum(orders.total) as total_revenue,
+      avg(orders.total) as avg_order_value
+  | sort -total_revenue"#,
+    );
+    assert_eq!(strings(&revenue, "region"), ["north", "south"]);
+    assert_eq!(
+        revenue.column("unique_customers").unwrap(),
+        vec![Value::U64(2), Value::U64(1)]
+    );
+    assert_eq!(
+        revenue.rows[0][2],
+        Value::Decimal {
+            mantissa: 8_000,
+            scale: 2
+        }
+    );
+
+    let count = |query: &str| match run(&database, query).rows[0][0] {
+        Value::U64(count) => count,
+        ref other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        count("users | join orders on id == orders.user_id | count"),
+        4
+    );
+    assert_eq!(
+        count("users | left_join orders on id == orders.user_id | count"),
+        5
+    );
+    assert_eq!(
+        count("users | right_join orders on id == orders.user_id | count"),
+        5
+    );
+    assert_eq!(
+        count("users | full_join orders on id == orders.user_id | count"),
+        6
+    );
+    assert_eq!(
+        count("users | semi_join orders on id == orders.user_id | count"),
+        3
+    );
+    assert_eq!(
+        count("users | anti_join orders on id == orders.user_id | count"),
+        1
+    );
+    assert_eq!(count("users | cross_join products | count"), 8);
+    // A condition that is not an equality matches through a nested loop.
+    assert_eq!(
+        count("users | join orders as o on o.total > 40 and id != o.user_id | count"),
+        6
+    );
+
+    // A filter on the null-extended side stays above the join.
+    let lonely = run(
+        &database,
+        "users | left_join orders on id == orders.user_id | where orders.id is null | pick name",
+    );
+    assert_eq!(strings(&lonely, "name"), ["Di"]);
+    let plan = run(
+        &database,
+        "explain users | join orders on id == orders.user_id | where name == \"Ann\" and orders.total > 1",
+    );
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("hash")),
+        "{plan:?}"
+    );
+    assert_eq!(
+        count(
+            r#"users | join orders on id == orders.user_id | where name == "Ann" and orders.total > 1 | count"#
+        ),
+        2
+    );
+
+    assert!(error(&database, "users | join users on id == id").contains("name the joined side"));
+    assert!(
+        error(
+            &database,
+            "users | join orders on id == orders.user_id | pick id"
+        )
+        .contains("ambiguous")
+    );
+}
+
+#[test]
+fn set_operations_combine_rows() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    shop(&database);
+    let both = run(
+        &database,
+        "(users | pick id) | union (orders | pick user_id as id) | sort id",
+    );
+    assert_eq!(
+        both.column("id").unwrap(),
+        [1, 2, 3, 4, 9].map(Value::U64).to_vec()
+    );
+    let all = run(
+        &database,
+        "(users | pick id) | union all (orders | pick user_id as id) | count",
+    );
+    assert_eq!(all.rows[0][0], Value::U64(9));
+    let shared = run(
+        &database,
+        "(users | pick id) | intersect (orders | pick user_id) | sort id",
+    );
+    assert_eq!(
+        shared.column("id").unwrap(),
+        [1, 2, 3].map(Value::U64).to_vec()
+    );
+    let missing = run(
+        &database,
+        "(users | pick id) | except (orders | pick user_id)",
+    );
+    assert_eq!(missing.column("id").unwrap(), vec![Value::U64(4)]);
+    assert!(error(&database, "users | union orders").contains("fields"));
 }

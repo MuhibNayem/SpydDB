@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use sonic_core::types::datum::Value;
 
+pub use crate::ast::{JoinKind, SetOperator};
 use crate::catalog::{CollectionSchema, IndexSchema};
 use crate::expr::{CompareOp, Expr};
 use crate::types::Type;
@@ -160,6 +161,26 @@ pub enum Plan {
         aggregates: Vec<Aggregate>,
         columns: Vec<Column>,
     },
+    /// The rows of two inputs, matched by a condition over a row of the left
+    /// followed by a row of the right.
+    Join {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        kind: JoinKind,
+        condition: Option<Expr>,
+        /// Pairs of a value of the left row and one of the right row that
+        /// the condition requires to be equal, by which rows are matched
+        /// through a hash table. The right one reads the right row alone.
+        equal: Vec<(Expr, Expr)>,
+        columns: Vec<Column>,
+    },
+    /// The rows of both inputs, or those that both hold, or those of the
+    /// left that the right does not hold.
+    SetOperation {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        operator: SetOperator,
+    },
 }
 
 impl Plan {
@@ -169,7 +190,9 @@ impl Plan {
             Plan::Scan(scan) => &scan.columns,
             Plan::Values { columns, .. }
             | Plan::Project { columns, .. }
-            | Plan::Aggregate { columns, .. } => columns,
+            | Plan::Aggregate { columns, .. }
+            | Plan::Join { columns, .. } => columns,
+            Plan::SetOperation { left, .. } => left.columns(),
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
@@ -249,10 +272,83 @@ fn push_filter_into(input: Plan, condition: Expr) -> Plan {
                 columns,
             }
         }
+        Plan::Join {
+            left,
+            right,
+            kind,
+            condition: on,
+            equal,
+            columns,
+        } => {
+            // A condition on one side moves into that side when the join
+            // never fills the side with nulls: the left of an inner, a left,
+            // a semi, or an anti join, and the right of an inner join.
+            let width = left.columns().len();
+            let (mut to_left, mut to_right, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+            for conjunct in split_conjuncts(condition) {
+                let mut read = Vec::new();
+                conjunct.columns(&mut read);
+                let left_only = read.iter().all(|&position| position < width);
+                let right_only = !read.is_empty() && read.iter().all(|&position| position >= width);
+                if left_only
+                    && matches!(
+                        kind,
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+                    )
+                    && !read.is_empty()
+                {
+                    to_left.push(conjunct);
+                } else if right_only && kind == JoinKind::Inner {
+                    let mut shifted = conjunct;
+                    shifted.remap_columns(&|position| position - width);
+                    to_right.push(shifted);
+                } else {
+                    kept.push(conjunct);
+                }
+            }
+            let left = match join_conjuncts(to_left) {
+                Some(pushed) => push_filter_into(*left, pushed),
+                None => *left,
+            };
+            let right = match join_conjuncts(to_right) {
+                Some(pushed) => push_filter_into(*right, pushed),
+                None => *right,
+            };
+            let join = Plan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                kind,
+                condition: on,
+                equal,
+                columns,
+            };
+            match join_conjuncts(kept) {
+                Some(rest) => Plan::Filter {
+                    input: Box::new(join),
+                    condition: rest,
+                },
+                None => join,
+            }
+        }
         other => Plan::Filter {
             input: Box::new(other),
             condition,
         },
+    }
+}
+
+fn split_conjuncts(condition: Expr) -> Vec<Expr> {
+    match condition {
+        Expr::And(operands) => operands,
+        other => vec![other],
+    }
+}
+
+fn join_conjuncts(mut conjuncts: Vec<Expr>) -> Option<Expr> {
+    match conjuncts.len() {
+        0 => None,
+        1 => conjuncts.pop(),
+        _ => Some(Expr::And(conjuncts)),
     }
 }
 
@@ -319,6 +415,30 @@ fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
             group,
             aggregates,
             columns,
+        },
+        Plan::Join {
+            left,
+            right,
+            kind,
+            condition,
+            equal,
+            columns,
+        } => Plan::Join {
+            left: Box::new(rewrite(*left)),
+            right: Box::new(rewrite(*right)),
+            kind,
+            condition,
+            equal,
+            columns,
+        },
+        Plan::SetOperation {
+            left,
+            right,
+            operator,
+        } => Plan::SetOperation {
+            left: Box::new(rewrite(*left)),
+            right: Box::new(rewrite(*right)),
+            operator,
         },
     }
 }
@@ -615,6 +735,43 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
         }
         // A count reads no column, only the number of rows.
         Plan::Count { input, .. } => mark_needed(input, Vec::new()),
+        Plan::Join {
+            left,
+            right,
+            condition,
+            equal,
+            ..
+        } => {
+            let width = left.columns().len();
+            let mut read = used;
+            if let Some(condition) = condition {
+                condition.columns(&mut read);
+            }
+            let (mut on_left, mut on_right): (Vec<usize>, Vec<usize>) =
+                read.into_iter().partition(|&position| position < width);
+            for (a, b) in equal.iter() {
+                a.columns(&mut on_left);
+                b.columns(&mut on_right);
+            }
+            on_right = on_right
+                .into_iter()
+                .map(|position| {
+                    if position >= width {
+                        position - width
+                    } else {
+                        position
+                    }
+                })
+                .collect();
+            mark_needed(left, on_left);
+            mark_needed(right, on_right);
+        }
+        // A set operation compares whole rows.
+        Plan::SetOperation { left, right, .. } => {
+            let width = left.columns().len();
+            mark_needed(left, (0..width).collect());
+            mark_needed(right, (0..width).collect());
+        }
         Plan::Aggregate {
             input,
             group,
@@ -720,6 +877,35 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
         Plan::Count { input, .. } => {
             let _ = writeln!(out, "{indent}count");
             describe(input, depth + 1, out);
+        }
+        Plan::Join {
+            left,
+            right,
+            kind,
+            equal,
+            ..
+        } => {
+            let how = if equal.is_empty() {
+                "nested loop"
+            } else {
+                "hash"
+            };
+            let _ = writeln!(
+                out,
+                "{indent}{} join by {how}",
+                format!("{kind:?}").to_lowercase()
+            );
+            describe(left, depth + 1, out);
+            describe(right, depth + 1, out);
+        }
+        Plan::SetOperation {
+            left,
+            right,
+            operator,
+        } => {
+            let _ = writeln!(out, "{indent}{}", format!("{operator:?}").to_lowercase());
+            describe(left, depth + 1, out);
+            describe(right, depth + 1, out);
         }
         Plan::Aggregate {
             input,

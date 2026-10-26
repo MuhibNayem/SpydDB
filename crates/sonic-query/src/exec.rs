@@ -24,7 +24,9 @@ use sonic_storage::StorageEngine;
 use crate::catalog::{CollectionSchema, IndexSchema, PRIMARY_INDEX, index_prefix, prefix_end};
 use crate::expr::{Context, Expr};
 use crate::keys::{Direction, decode_value, encode_value};
-use crate::plan::{Access, Aggregate, AggregateFunction, KeyRange, Plan, Scan, SortKey};
+use crate::plan::{
+    Access, Aggregate, AggregateFunction, JoinKind, KeyRange, Plan, Scan, SetOperator, SortKey,
+};
 use crate::row::{decode_row, encode_row};
 use crate::types::{Number, coerce, group_key, is_integer_type, sort_order};
 
@@ -165,6 +167,43 @@ pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn
             aggregates,
             runtime,
             output: VecDeque::new(),
+            held: 0,
+        }),
+        Plan::Join {
+            left,
+            right,
+            kind,
+            condition,
+            equal,
+            ..
+        } => Box::new(JoinOperator {
+            left: open(left, runtime)?,
+            right: Some(open(right, runtime)?),
+            left_width: left.columns().len(),
+            right_width: right.columns().len(),
+            kind: *kind,
+            condition: condition.as_ref(),
+            equal,
+            runtime,
+            built: Vec::new(),
+            table: HashMap::new(),
+            matched: Vec::new(),
+            pending: VecDeque::new(),
+            unmatched: None,
+            held: 0,
+        }),
+        Plan::SetOperation {
+            left,
+            right,
+            operator,
+        } => Box::new(SetOperationOperator {
+            left: open(left, runtime)?,
+            right: Some(open(right, runtime)?),
+            operator: *operator,
+            runtime,
+            seen: HashSet::new(),
+            other: HashSet::new(),
+            on_right: false,
             held: 0,
         }),
     })
@@ -1212,6 +1251,237 @@ impl Operator for AggregateOperator<'_> {
 }
 
 impl Drop for AggregateOperator<'_> {
+    fn drop(&mut self) {
+        self.runtime.budget.give_back(self.held);
+    }
+}
+
+// ------------------------------------------------------------------ joins
+
+struct JoinOperator<'a> {
+    left: Box<dyn Operator + 'a>,
+    /// The right input, until it is read into the table.
+    right: Option<Box<dyn Operator + 'a>>,
+    left_width: usize,
+    right_width: usize,
+    kind: JoinKind,
+    condition: Option<&'a Expr>,
+    equal: &'a [(Expr, Expr)],
+    runtime: &'a Runtime<'a>,
+    /// Every row of the right input.
+    built: Vec<Row>,
+    /// The rows of the right input by the key of their equal values.
+    table: HashMap<Vec<u8>, Vec<usize>>,
+    /// Which rows of the right input found a match, for right and full joins.
+    matched: Vec<bool>,
+    pending: VecDeque<Row>,
+    /// The position of the next right row to report unmatched, once the left
+    /// input is done.
+    unmatched: Option<usize>,
+    held: usize,
+}
+
+impl JoinOperator<'_> {
+    /// Read the right input into memory and index it by its equal values.
+    fn build(&mut self) -> SonicResult<()> {
+        let Some(mut right) = self.right.take() else {
+            return Ok(());
+        };
+        while let Some(row) = right.next()? {
+            let size = row_size(&row);
+            self.runtime.budget.take(size)?;
+            self.held += size;
+            if !self.equal.is_empty()
+                && let Some(key) = self.key(&row, false)?
+            {
+                self.table.entry(key).or_default().push(self.built.len());
+            }
+            self.built.push(row);
+        }
+        self.matched = vec![false; self.built.len()];
+        Ok(())
+    }
+
+    /// The key of the equal values of a row, or `None` when one of them is
+    /// null, which equals nothing.
+    fn key(&self, row: &[Value], left: bool) -> SonicResult<Option<Vec<u8>>> {
+        let mut key = Vec::new();
+        for (on_left, on_right) in self.equal {
+            let value = if left { on_left } else { on_right }.eval(row, &self.runtime.context)?;
+            if let Value::Null = value {
+                return Ok(None);
+            }
+            // Numbers of different types that are equal share a key.
+            group_key(&mut key, &value);
+        }
+        Ok(Some(key))
+    }
+
+    /// Match one left row against the right rows.
+    fn probe(&mut self, left: Row) -> SonicResult<()> {
+        let candidates: Vec<usize> = if self.equal.is_empty() {
+            (0..self.built.len()).collect()
+        } else {
+            match self.key(&left, true)? {
+                Some(key) => self.table.get(&key).cloned().unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let mut found = false;
+        for position in candidates {
+            let mut combined = Vec::with_capacity(self.left_width + self.right_width);
+            combined.extend(left.iter().cloned());
+            combined.extend(self.built[position].iter().cloned());
+            if let Some(condition) = self.condition
+                && !condition.holds(&combined, &self.runtime.context)?
+            {
+                continue;
+            }
+            found = true;
+            self.matched[position] = true;
+            match self.kind {
+                JoinKind::Semi | JoinKind::Anti => break,
+                _ => self.pending.push_back(combined),
+            }
+        }
+        match self.kind {
+            JoinKind::Semi if found => self.pending.push_back(left),
+            JoinKind::Anti if !found => self.pending.push_back(left),
+            JoinKind::Left | JoinKind::Full if !found => {
+                let mut extended = left;
+                extended.resize(self.left_width + self.right_width, Value::Null);
+                self.pending.push_back(extended);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Operator for JoinOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        self.build()?;
+        loop {
+            if let Some(row) = self.pending.pop_front() {
+                return Ok(Some(row));
+            }
+            if self.unmatched.is_none() {
+                if let Some(left) = self.left.next()? {
+                    self.probe(left)?;
+                    continue;
+                }
+                self.unmatched = Some(0);
+            }
+            // The right rows that nothing matched, for right and full joins.
+            if !matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+                return Ok(None);
+            }
+            let position = self.unmatched.as_mut().expect("set above");
+            while *position < self.built.len() && self.matched[*position] {
+                *position += 1;
+            }
+            if *position == self.built.len() {
+                return Ok(None);
+            }
+            let mut row = vec![Value::Null; self.left_width];
+            row.extend(self.built[*position].iter().cloned());
+            *position += 1;
+            return Ok(Some(row));
+        }
+    }
+}
+
+impl Drop for JoinOperator<'_> {
+    fn drop(&mut self) {
+        self.runtime.budget.give_back(self.held);
+    }
+}
+
+struct SetOperationOperator<'a> {
+    left: Box<dyn Operator + 'a>,
+    right: Option<Box<dyn Operator + 'a>>,
+    operator: SetOperator,
+    runtime: &'a Runtime<'a>,
+    /// The rows reported so far, for the operations that report each once.
+    seen: HashSet<Vec<u8>>,
+    /// The rows of the right input, for intersect and except.
+    other: HashSet<Vec<u8>>,
+    on_right: bool,
+    held: usize,
+}
+
+fn row_key(row: &[Value]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for value in row {
+        group_key(&mut key, value);
+    }
+    key
+}
+
+impl SetOperationOperator<'_> {
+    fn remember(&mut self, key: Vec<u8>, into_other: bool) -> SonicResult<bool> {
+        let size = key.len() + 48;
+        let set = if into_other {
+            &mut self.other
+        } else {
+            &mut self.seen
+        };
+        if set.contains(&key) {
+            return Ok(false);
+        }
+        self.runtime.budget.take(size)?;
+        self.held += size;
+        set.insert(key);
+        Ok(true)
+    }
+}
+
+impl Operator for SetOperationOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        match self.operator {
+            SetOperator::UnionAll | SetOperator::Union => loop {
+                let row = if self.on_right {
+                    match &mut self.right {
+                        Some(right) => right.next()?,
+                        None => None,
+                    }
+                } else {
+                    match self.left.next()? {
+                        Some(row) => Some(row),
+                        None => {
+                            self.on_right = true;
+                            continue;
+                        }
+                    }
+                };
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                if self.operator == SetOperator::UnionAll || self.remember(row_key(&row), false)? {
+                    return Ok(Some(row));
+                }
+            },
+            SetOperator::Intersect | SetOperator::Except => {
+                if let Some(mut right) = self.right.take() {
+                    while let Some(row) = right.next()? {
+                        self.remember(row_key(&row), true)?;
+                    }
+                }
+                while let Some(row) = self.left.next()? {
+                    let key = row_key(&row);
+                    let wanted =
+                        self.other.contains(&key) == (self.operator == SetOperator::Intersect);
+                    if wanted && self.remember(key, false)? {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Drop for SetOperationOperator<'_> {
     fn drop(&mut self) {
         self.runtime.budget.give_back(self.held);
     }
