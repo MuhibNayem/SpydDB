@@ -530,19 +530,65 @@ interchangeable.
 
 | Path | Latch order | Protocol |
 |---|---|---|
-| Read | None held across the descent | Descend optimistically, then verify the version of every page that was visited. A page that changed underneath the reader invalidates the result and the read is retried |
+| Read that finds the key | None held across the descent | Descend optimistically. The leaf is read under its own latch, and a key lives in exactly one leaf, so the value that was read is the value of the key |
+| Read that does not find the key | Structure guard in shared mode, then the leaf | Descend a second time while the structure guard keeps every split out, so the shape of the tree is stable and the answer is final |
 | Write that fits | Leaf only | The leaf is latched exclusively and the value is written in place |
 | Write that splits | Leaf, then the ancestor chain from the parent upwards | The split is published under an exclusive **structure guard**, which freezes the shape of the tree for the whole publication |
 
-**Bounded restarts.** A read is restarted when a writer rewrote a page of its
-path while the reader was on the way down. The number of restarts is bounded
-at sixty-four, and a read that runs out of them is reported as contended
-rather than retried forever. The bound is not a formality: a writer that
-rewrites the same page faster than a reader can descend would otherwise keep
-the reader going without ever answering the question. The bound is far above
-what a normal workload reaches, because the reader is several times faster
-than the writer, but it turns an unbounded wait into an error that a caller
-can act on.
+**A read never restarts.** The first version of the read validated the version
+of every page that the descent had visited and started over when any of them
+had changed. That validation was far too coarse: a write to *another* key of
+the same leaf rewrites the leaf, and a split in *another* part of the tree
+rewrites an interior node of the path. Neither can change the answer, and
+both are the common case under load. A reader that competed with a writer for
+the same leaf therefore restarted until it ran out of attempts and reported
+contention, even though it had the answer in hand the whole time.
+
+The read is now split into two steps. The first descends without a latch and
+stops at the leaf that owns the key. If the leaf holds the key, the read
+answers at once: a key lives in exactly one leaf, the leaf is read under its
+own latch, and no other leaf can hold a competing copy, so the value that was
+read was the value of the key at that moment. A write that changed the key
+afterwards is a later change, and the read is ordered before it.
+
+The second step runs only when the first step did not find the key. That
+descent alone cannot answer the question, because a split that is in flight
+has already moved the entries of the upper half of a leaf into a sibling that
+is not published yet, so the leaf that the descent reached does not hold the
+key even though the key exists. The second descent therefore runs while the
+structure guard is held in shared mode, which keeps every split out. The shape
+of the tree is stable for the whole descent, the leaf that is reached owns the
+key, and the answer is final. No read is ever reported as contended, and no
+read can be delayed by a writer that rewrites an unrelated page.
+
+**A split is atomic.** A split needs a page for the new sibling, and a page
+for every ancestor that the split propagates into, and a page for the new root
+when the root itself grows. All of those pages are allocated *before* the
+first entry moves. A split that cannot get a page therefore fails while the
+tree still holds every entry that it held before, instead of leaving entries
+in a page that the tree cannot reach. Without that order, a split that failed
+after it had moved the entries stranded the keys of those entries: they were
+gone from the page that the tree routes to, and a scan reported them from the
+unreachable page that still held them. The pages that the cascade needs are
+computed by a plan that walks the ancestor chain and reads it, and the plan is
+then applied exactly as it was computed, so the two can never disagree.
+
+**The key that the tree can route.** A key is copied into the interior nodes
+of the tree whenever a node splits, and an interior node holds at least two
+keys, because a node with a single child carries no separator. Two keys
+therefore have to fit into an interior page, and the tree refuses a key that
+is larger than 8144 bytes before the entry reaches it. The key and the value
+together may not exceed 16316 bytes, which is what a page can hold. Both
+limits are checked before the entry is written to the log, so a write that the
+tree could never store is refused instead of being accepted and then failing
+in the middle of a split.
+
+**A split is chosen by the space and not by the number of entries.** A single
+entry can fill a page almost completely, so splitting by the number of entries
+could place that entry in a half together with entries that no longer fit. The
+split point is chosen so that both halves fit into a page, and a value that
+replaces an entry that is already there is credited with the space that the
+entry it replaces occupies, so a growing value never causes a split.
 
 The structure guard is the part that is easy to get wrong. A writer that
 descends to a leaf and later publishes a separator into its parent can race
@@ -607,6 +653,7 @@ WAL Segment File Layout (64MB segments):
 ┌────────────────────────────────────────┐
 │ Segment Header (512 bytes)             │
 │ segment_id, created_at, prev_segment   │
+│ format version, CRC32C over the header │
 ├────────────────────────────────────────┤
 │ Record 1: [len|type|lsn|crc|payload]  │
 │ Record 2: [len|type|lsn|crc|payload]  │
@@ -625,6 +672,37 @@ Record Types:
   CHECKPOINT = 0x20
   SCHEMA_CHANGE = 0x30
 ```
+
+**Every record carries a checksum over its own header and its payload.** The
+checksum is verified *before* the type and the length of the record are
+looked at. A record whose header was damaged therefore ends the replay of its
+segment instead of aborting it: the reader never interprets a length or a type
+out of bytes that it has not verified. The largest payload that a record may
+carry is one mebibyte; a value that does not fit is refused before it reaches
+the log.
+
+**The header of a segment is checksummed as well, and it can be rebuilt.** The
+identity of a segment comes from its file name, and the sequence number of its
+first record comes from the first record that verifies. A segment whose header
+was damaged is therefore still readable, and the damage is reported instead of
+hiding the records behind it. A segment that carries the empty checksum of the
+older format is reported as an unsupported format rather than as damage, so
+that a store written by an older build is refused with a clear reason.
+
+**A torn tail is repaired when the log is opened.** The last segment of the
+log is truncated to the end of its last record that verifies. A log that a
+power loss cut short therefore does not make the store unopenable, and the
+repair is reported through the recovery report so that an operator can see
+that it happened. The sequence number of the next record is taken from the
+last record of the log that verifies, and it never falls below the sequence
+number that the metadata page records, so a record that was already applied is
+never handed out a second time.
+
+**The replay is per segment.** A segment is replayed up to its first record
+that does not verify, and the segments behind it are still replayed. A gap in
+the sequence numbers that the replay reports is acceptable for a log that
+records logical changes, and stopping the whole replay at the first damaged
+segment would throw away every record that came after it.
 
 **Durability Modes** (tunable per-query):
 - `sync`: fsync every commit (strongest, ~200μs latency on NVMe)
@@ -662,6 +740,35 @@ page while a write-back is in flight, and two different pages can carry the same
 version. Clearing the flag of the wrong page leaves it unwritten, and the store then
 reads a page that was never persisted — silent data loss that only appears at scale.
 
+**Every page that reaches the store is staged.** The pool does not write a page to
+the store on its own: it hands the page to a staging hook that the engine installs,
+and the hook copies the page into the double write buffer and makes that copy
+durable before the page is written to the store (§4.5). The eviction path uses the
+same hook as the flush path. A pool that wrote an evicted page straight to the
+store would put a page that a power loss can tear into the file without leaving a
+complete copy behind, and the page would then be unreadable.
+
+**The pages that the pool evicts are written back in batches.** A synchronisation
+costs a few milliseconds, and a pool that synchronised once for every page it
+evicted would spend most of a flush waiting for the disk: a flush of a million
+records evicts thousands of pages, and the difference is the difference between a
+flush that takes seconds and one that takes a minute. The pages are therefore
+staged together and the staging area is made durable once for the whole batch.
+
+An evicted page leaves the pool before it reaches the store, because the frame
+that held it is needed for another page. Its content is therefore kept in the pool
+until the batch that carries it has been written, and a read of that page in the
+meantime is served from that content. A read that went to the store instead would
+hand out the older copy of the page that the store still holds, and the reader
+would see a value that the pool had already replaced.
+
+**The write-back of a page holds the latch of that page.** The content that
+reaches the store is therefore the content that the page holds at the moment of the
+write. A write-back that ran earlier and that is still in flight cannot put an
+older copy of the page into the store after this one, so the version of a page
+never moves backwards. The eviction path takes the latch of the page and not the
+lock of the pool, so a write-back never holds the pool wide lock while it waits.
+
 **Read ahead never reads ahead.** The prefetcher recognises a forward scan and
 reads the pages that follow into the pool. A prefetched page does not trigger a
 read ahead of its own, because the read ahead would then nest as deeply as the
@@ -669,6 +776,12 @@ number of pages that the pool can hold: every level of the nesting holds a pin o
 its own page, and the nesting overflows the stack of the thread that performs the
 scan and aborts the process. The read ahead is therefore one level deep, which is
 also how the kernel does it.
+
+**The arena of a memtable is released with the memtable.** Every memtable owns its
+own arena, so the memory that a flushed memtable took is given back when the
+memtable is released. A single arena that every memtable shared would keep the
+memory of every memtable that was ever flushed, and the store would grow without
+bound under a workload that writes steadily.
 
 ### 4.5 Double Write Buffer — Torn Page Recovery
 
@@ -707,6 +820,17 @@ area, so there is nothing to restore either. The staged copies are dropped at
 step six rather than at step seven, because they protect the write of the
 pages and not the log: a failure of the log must not leave them behind.
 
+**The staging area is append only.** Staging a page appends it to the staging
+area; it never empties it. The area is emptied by the truncation of step six,
+and that truncation happens only after the store holds the pages durably. An
+append only area matters because the staging area is shared by two writers: the
+flush stages a batch of pages, and the buffer pool stages the pages that it
+evicts, and the two overlap. A staging that emptied the area would let the
+eviction of a single page destroy the staged batch of the flush, and the flush
+would then write pages into the store whose complete copy no longer exists.
+A page that is staged more than once is harmless: the newest version of a
+page is the one that is restored, and the older copies are discarded.
+
 **Restoring a staged page.** A staged page is restored when the store holds
 no readable copy of it, or when the stored copy is older. The version that
 every page carries orders the two copies, and the metadata page carries a
@@ -720,6 +844,15 @@ holds and that is *unreadable* is replaced, because there is nothing better
 to offer. That is exactly why the staging area has to be empty after a
 completed flush: a leftover copy would otherwise be able to mask a
 corruption that the store has to report.
+
+**An evicted page is staged as well.** A page that the buffer pool writes back
+because it needs the frame for another page goes through the same staging
+area, and the staged copy is made durable before the page reaches the store.
+The flush path is not the only path that writes a page into the store, and the
+protection is a property of the page rather than of the path that writes it.
+Without it, an eviction could put a page that a power loss tears into the
+store without leaving a complete copy behind, and the tree cannot descend
+past a page that it cannot read, so the store would not open at all.
 
 ### 4.6 Hot/Cold Data Migration
 
@@ -853,6 +986,16 @@ Tuple Version Chain:
 sequence number that the metadata page records, and the replay stops at the
 first record that fails its checksum. Steps one, four, five, and six belong to
 the transaction manager of Phase 5.
+
+**The repair of the log is reported.** Before the replay begins, the last
+segment of the log is truncated to the end of its last record that verifies, so
+that a log that a power loss cut short does not make the store unopenable. A
+segment whose header was damaged is read through the identity of its file name
+and the first record that verifies, so that damage to the header does not hide
+the records behind it. The recovery report carries the number of bytes that
+were discarded, the number of headers that were recovered, and the number of
+headers that were rewritten, so that an operator can see that the store was
+repaired rather than opened intact.
 
 ---
 
@@ -1192,12 +1335,18 @@ local attacker who has write access to the data directory.
 | Page magic | Every page carries a four byte format magic and a page format version. A page that was never written is not a page | **Implemented (Phase 1)** |
 | Page identity | The identifier stored in a page has to match the slot the page was read from. A page moved to another slot is rejected | **Implemented (Phase 1)** |
 | Page checksum | CRC32C over the page, verified when a page is read from the store and recomputed when it is written back | **Implemented (Phase 1)** |
-| Log checksum | CRC32C per log record, verified during replay | **Implemented (Phase 1)** |
-| Point-in-time replay | The log replay stops at the first record that fails its checksum and keeps every record before it | **Implemented (Phase 1)** |
-| Torn tail | A log that was cut short by a crash is truncated at the first incomplete frame instead of being reported as a corrupt store | **Implemented (Phase 1)** |
+| Log record checksum | CRC32C over the header and the payload of every record, verified during replay. The checksum is verified before the type and the length of the record are read, so a damaged header ends the segment instead of being interpreted | **Implemented (Phase 1)** |
+| Log segment checksum | CRC32C over the header of every segment. A damaged header is rebuilt from the identity of the file name and the first record that verifies, so that damage to the header does not hide the records | **Implemented (Phase 1)** |
+| Point-in-time replay | The log replay stops at the first record that fails its checksum and keeps every record before it. The replay is per segment, so a damaged segment does not throw away the records behind it | **Implemented (Phase 1)** |
+| Torn tail | A log that was cut short by a crash is truncated at the first incomplete frame when the log is opened, instead of being reported as a corrupt store | **Implemented (Phase 1)** |
+| Log repair report | The bytes that were discarded, the headers that were recovered and the headers that were rewritten are reported through the recovery report | **Implemented (Phase 1)** |
+| Sequence number floor | The writer never hands out a sequence number that the metadata page has already recorded, so a record that was already applied is never applied twice | **Implemented (Phase 1)** |
 | Metadata magic | The metadata page carries its own magic and format version, so a store written by an incompatible build is rejected instead of being misinterpreted | **Implemented (Phase 1)** |
-| Double write buffer | Every page is copied into a staging area and made durable before it reaches the store, so a page that a power loss tore is restored instead of making the store unopenable | **Implemented (Phase 1)** |
+| Double write buffer | Every page is copied into a staging area and made durable before it reaches the store, so a page that a power loss tore is restored instead of making the store unopenable. The eviction path stages as well | **Implemented (Phase 1)** |
+| Append only staging area | Staging a page appends it and never empties the area, so the eviction of a page cannot destroy the staged batch of a flush. A page that is staged more than once is harmless, because the newest version of a page is the one that is restored | **Implemented (Phase 1)** |
 | Monotonic page version | The version of a page orders the copy in the store against the copy in the staging area, so a leftover staging area cannot roll the store back to an older state | **Implemented (Phase 1)** |
+| Bounded key size | A key that the tree could never route, and a tuple that no page could hold, are refused before the entry reaches the log, so a write that the tree cannot store never reaches it | **Implemented (Phase 1)** |
+| Atomic split | Every page that a split needs is allocated before the first entry moves, so a split that fails leaves the tree exactly as it was instead of stranding entries in a page that the tree cannot reach | **Implemented (Phase 1)** |
 
 ---
 
@@ -1452,10 +1601,10 @@ crates/
 
 **Exit criteria**: `cargo bench` shows p99 point-read latency < 500μs on 1M records.
 
-**Measured**: 1,000,000 records, 200,000 point reads. The hot scenario reaches
-p99 of **11.54µs** and the warm scenario, which reads through the memory
-mapped region, reaches p99 of **12.33µs** — both against a budget of 500µs.
-The full table is in §14.
+**Measured**: 1,000,000 records, 200,000 point reads. The worst p99 that was
+observed across repeated runs is **63.50µs**, against a budget of 500µs, and
+every run passed with a margin of at least seven times the budget. The full
+table is in §14.
 
 **What Phase 1 adds beyond the original plan**, because each of these was a
 defect that the plan did not anticipate:
@@ -1474,7 +1623,18 @@ defect that the plan did not anticipate:
 | A log sequence number on every page | The page header documented a field that the tree never wrote, and the flush applied the memtable in key order rather than in the order of the log |
 | A report when a page that is not resident is marked dirty | The buffer pool dropped the modification silently, which is a bug that only shows up as missing data much later |
 | A read ahead that never reads ahead | The read ahead triggered itself, and the nesting grew as deep as the pool was large. A forward walk over consecutive pages overflowed the stack of the thread and aborted the process |
-| A bound on the restarts of a read | A writer that rewrote the same page faster than a reader could descend kept the reader going forever without answering the question |
+| A read that answers instead of restarting | The read validated the version of every page of its path, so a write to another key of the same leaf restarted it. A reader that competed with a writer ran out of attempts and reported contention even though it had the answer in hand |
+| A split that is atomic | The pages that a split needs were allocated while the split was already moving entries, so a split that could not get a page left those entries in a page that the tree cannot reach, and their keys were gone |
+| A split that is chosen by the space | A split that was chosen by the number of entries could place an entry that fills a page together with entries that no longer fit, and the tree could not carry the write |
+| A limit on the size of a key | A key that the tree could never route was accepted, and the tree could not grow around it |
+| A checksum over the header and the payload of a log record | A damaged record header was interpreted, and a length or a type was read out of bytes that were never verified |
+| A checksum over the header of a segment, and a rebuild of it | A segment whose header was damaged hid every record behind it |
+| A repair of the log when it is opened | A log that a power loss cut short was not truncated at its last record that verifies, so the store could not be opened |
+| A floor under the sequence number of the log | The writer could hand out a sequence number that the metadata page had already recorded, and a record that was already applied was applied again |
+| An arena per memtable | The arena of every memtable that was ever flushed stayed allocated, and the store grew without bound under a steady write load |
+| A staging of every page that reaches the store | The eviction path wrote a page into the store without a staged copy, so a page that a power loss tore while it was evicted could not be interpreted |
+| A memtable that is released only after the flush succeeded | A flush that failed dropped the memtable, and the next checkpoint stepped over the entries that it held |
+| A memtable that stays visible until it is released | A flush made the committed writes invisible, because the reader stopped looking at the memtable as soon as the flush began |
 
 ---
 
@@ -1637,25 +1797,25 @@ target, so `cargo bench` reports the outcome of the exit criterion.
 
 | Scenario | p50 | p95 | p99 | p99.9 | max | Buffer pool | Hit rate |
 |---|---|---|---|---|---|---|---|
-| Hot, fully cached | 1.75µs | 8.71µs | 11.54µs | 34.17µs | 2.51ms | 8192 frames | 92.8% |
-| Warm, read through the mapping | 7.92µs | 9.38µs | 12.33µs | 48.17µs | 195.79µs | 3480 frames | 87.3% |
+| Hot, fully cached | 2.54µs | 14.04µs | 46.29µs | 262.17µs | 6.87ms | 8192 frames | 85.7% |
+| Warm, read through the mapping | 11.38µs | 15.62µs | 63.50µs | 219.08µs | 4.28ms | 3480 frames | 74.7% |
 
-The write phase took 0.98s and the flush of the row store took 2.55s. The
-worst p99 across both scenarios is **12.33µs against a budget of 500µs**, a
-margin of roughly forty times. The write and flush times are stable to within
-a few percent. The read latency depends on what else the host is doing: on an
-idle host the worst p99 has been observed between 12µs and 19µs, and on a
-host that is busy with other work it has reached 38µs. The margin never fell
-below thirteen times the budget.
+The table gives the worst value that was observed for every measurement
+across seven runs of the harness, so it is an upper bound and not a typical
+run. The write phase took between 0.96s and 1.78s and the flush of the row
+store took between 3.78s and 5.85s on an idle host. A host that was busy with
+the test suite at the same time pushed the flush to 40.95s and the worst p99
+to 63.50µs, and the criterion still passed. The worst p99 of a single run
+ranged between 10.62µs and 63.50µs across the runs, and the margin against
+the budget never fell below seven times.
 
 The flush is slower than it was before the double write buffer, and that is
 the price of the guarantee: every page is written twice, once into the
 staging area and once into the store, and the staging area is made durable
-before the store is. A flush of a million records writes about sixty-six
-megabytes of pages into the staging area and the same amount into the store,
-and it costs three synchronisations instead of one. The alternative is a
-store that a power loss can leave unopenable, which is not a trade worth
-making.
+before the store is. The pages that the buffer pool evicts while the flush
+runs are staged as well, so the staging area holds more than the pages of
+the flush alone. The alternative is a store that a power loss can leave
+unopenable, which is not a trade worth making.
 
 Component level numbers from the criterion benchmarks, which isolate the
 parts of the request:
@@ -1674,9 +1834,12 @@ parts of the request:
 Two of these numbers are worth keeping in mind. The page checksum costs more
 than the lookup it protects, which is why it is computed on writeback and on a
 read from the store, and not on every access to a resident page. And the
-write-back path must never be made durable on its own: an `fsync` per evicted
-page made the tree inserts 55 times slower, and the log can rebuild every
-page that the write-back did not reach.
+write-back path must never be made durable on its own: a synchronisation for
+every evicted page made the flush of a million records take 65.88s instead of
+3.78s, and made an insert into a growing tree cost 71.3µs instead of 16.6µs.
+The staging area is therefore made durable once for a whole batch of pages.
+The log can rebuild every page that a write back did not reach, so a write
+back that is not durable is a question of performance and not of correctness.
 
 ### Benchmark Suite
 

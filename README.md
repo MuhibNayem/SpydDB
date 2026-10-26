@@ -64,13 +64,20 @@ opened.
 **The row store.** The B+ tree uses 16 KiB slotted pages with CRC32C page
 checksums. Writers take the leaf latch exclusively and publish a split upward
 under an exclusive structure guard, which keeps the ancestor chain valid while
-a separator travels to the root. Readers descend without holding a latch and
-validate the version of every page they visited.
+a separator travels to the root. A reader descends without holding a latch and
+answers as soon as it reaches the leaf that owns the key; a reader that does
+not find the key descends a second time while the structure guard is held in
+shared mode, so that no split can move the key while the answer is decided. A
+split allocates every page that it needs before it moves the first entry, so a
+split that cannot get a page leaves the tree exactly as it was.
 
 **The buffer pool.** Pages are cached in frames that are managed by a CLOCK
 sweep. A frame is only reused after its page has been written back, and the
 dirty flag of a frame is only cleared when the frame still holds the page that
-was written.
+was written. The pages that the pool evicts are written back in batches, and
+the staging area is made durable once for a whole batch: a synchronisation
+costs a few milliseconds, and a pool that synchronised once per evicted page
+would spend most of a flush waiting for the disk.
 
 ## Performance
 
@@ -81,15 +88,19 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 | Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
 | --- | --- | --- | --- | --- | --- |
-| Hot, fully cached | 1.75 µs | 11.54 µs | 34.17 µs | 8192 frames | 92.8% |
-| Warm, read through the memory mapped region | 7.92 µs | 12.33 µs | 48.17 µs | 3480 frames | 87.3% |
+| Hot, fully cached | 2.54 µs | 46.29 µs | 262.17 µs | 8192 frames | 85.7% |
+| Warm, read through the memory mapped region | 11.38 µs | 63.50 µs | 219.08 µs | 3480 frames | 74.7% |
 
-The write phase took 0.98s and the flush into the row store took 2.55s. The
-flush writes every page twice, once into the double write buffer and once into
-the store, which is the price of the torn page guarantee. The read latency
-depends on what else the host is doing: the worst p99 has been observed
-between 12µs on an idle host and 38µs on a busy one, and the margin against
-the budget never fell below thirteen times.
+The table gives the worst value that was observed for every measurement across
+seven runs of the harness, so it is an upper bound and not a typical run. The
+write phase took between 0.96s and 1.78s and the flush into the row store took
+between 3.78s and 5.85s on an idle host. The flush writes every page twice,
+once into the double write buffer and once into the store, which is the price
+of the torn page guarantee, and the pages that the buffer pool evicts during
+the flush are staged as well. A host that was busy with the test suite at the
+same time pushed the flush to 40.95s and the worst p99 to 63.50µs, and the
+criterion still passed. The margin against the budget never fell below seven
+times.
 
 Run the acceptance harness with:
 
