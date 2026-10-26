@@ -391,3 +391,22 @@ fn the_debug_output_of_a_value_still_describes_its_type() {
         "the debug output does not name the variant"
     );
 }
+
+#[test]
+fn a_vector_that_holds_a_nan_is_equal_to_itself() {
+    let vector = Value::Vector(vec![1.0, f32::NAN, 3.0].into());
+    assert_eq!(vector, vector.clone());
+}
+
+#[test]
+fn equal_vectors_hash_alike_and_signed_zeros_are_told_apart() {
+    let positive = Value::Vector(vec![0.0].into());
+    let negative = Value::Vector(vec![-0.0].into());
+
+    // The scalar floats tell the two zeros apart, and the vectors agree with
+    // them, because equal values have to hash alike and the hash sees the
+    // bits.
+    assert_ne!(Value::F32(0.0), Value::F32(-0.0));
+    assert_ne!(positive, negative);
+    assert_eq!(hash_of(&positive), hash_of(&positive.clone()));
+}

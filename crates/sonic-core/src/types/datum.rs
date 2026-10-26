@@ -752,7 +752,15 @@ impl PartialEq for Value {
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             (Value::Date(a), Value::Date(b)) => a == b,
             (Value::Json(a), Value::Json(b)) => a == b,
-            (Value::Vector(a), Value::Vector(b)) => a == b,
+            // Floats compare by their bits, as the scalar floats do, so that
+            // equality is reflexive for a vector that holds a NaN and agrees
+            // with the hash, which hashes the bits.
+            (Value::Vector(a), Value::Vector(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+            }
             (Value::GeoPoint { lat: la, lng: loa }, Value::GeoPoint { lat: lb, lng: lob }) => {
                 la.to_bits() == lb.to_bits() && loa.to_bits() == lob.to_bits()
             }
