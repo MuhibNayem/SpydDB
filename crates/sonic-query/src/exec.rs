@@ -24,7 +24,7 @@ use sonic_storage::StorageEngine;
 use crate::catalog::{CollectionSchema, IndexSchema, PRIMARY_INDEX, index_prefix, prefix_end};
 use crate::expr::{Context, Expr};
 use crate::keys::{Direction, decode_value, encode_value};
-use crate::plan::{Access, KeyRange, Plan, Scan, SortKey};
+use crate::plan::{Access, Aggregate, AggregateFunction, KeyRange, Plan, Scan, SortKey};
 use crate::row::{decode_row, encode_row};
 use crate::types::{Number, coerce, group_key, is_integer_type, sort_order};
 
@@ -153,6 +153,19 @@ pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn
         }),
         Plan::Count { input, .. } => Box::new(CountOperator {
             input: Some(open(input, runtime)?),
+        }),
+        Plan::Aggregate {
+            input,
+            group,
+            aggregates,
+            ..
+        } => Box::new(AggregateOperator {
+            input: Some(open(input, runtime)?),
+            group,
+            aggregates,
+            runtime,
+            output: VecDeque::new(),
+            held: 0,
         }),
     })
 }
@@ -950,6 +963,257 @@ impl Operator for CountOperator<'_> {
             count += 1;
         }
         Ok(Some(vec![Value::U64(count)]))
+    }
+}
+
+// ------------------------------------------------------------ aggregation
+
+/// What an aggregate has seen of one group.
+enum Accumulator {
+    Count(u64),
+    /// An exact sum in integers, or in a decimal of a fixed scale.
+    Exact {
+        sum: i128,
+        scale: u8,
+        count: u64,
+    },
+    Float {
+        sum: f64,
+        count: u64,
+    },
+    Extreme(Option<Value>),
+}
+
+fn overflow(what: &str) -> SonicError {
+    QueryError::TypeError(format!("the {what} is out of range")).into()
+}
+
+impl Accumulator {
+    fn new(aggregate: &Aggregate) -> Accumulator {
+        match aggregate.function {
+            AggregateFunction::Count => Accumulator::Count(0),
+            AggregateFunction::Min | AggregateFunction::Max => Accumulator::Extreme(None),
+            AggregateFunction::Sum | AggregateFunction::Avg => match aggregate.output {
+                DataType::F32 | DataType::F64 => Accumulator::Float { sum: 0.0, count: 0 },
+                // A sum of decimals adds at the scale of its result, and so
+                // does an average, whose result scale is at least the input's.
+                DataType::Decimal { scale, .. } => Accumulator::Exact {
+                    sum: 0,
+                    scale,
+                    count: 0,
+                },
+                _ => Accumulator::Exact {
+                    sum: 0,
+                    scale: 0,
+                    count: 0,
+                },
+            },
+        }
+    }
+
+    fn add(&mut self, function: AggregateFunction, value: Option<&Value>) -> SonicResult<()> {
+        let Some(value) = value else {
+            // count() counts the row itself.
+            if let Accumulator::Count(count) = self {
+                *count += 1;
+            }
+            return Ok(());
+        };
+        if let Value::Null = value {
+            return Ok(());
+        }
+        match self {
+            Accumulator::Count(count) => *count += 1,
+            Accumulator::Float { sum, count } => {
+                *sum += Number::of(value)
+                    .map(Number::to_f64)
+                    .ok_or_else(|| overflow("sum"))?;
+                *count += 1;
+            }
+            Accumulator::Exact { sum, scale, count } => {
+                let lifted = match Number::of(value) {
+                    Some(Number::Integer(integer)) => 10i128
+                        .checked_pow(u32::from(*scale))
+                        .and_then(|factor| integer.checked_mul(factor)),
+                    Some(Number::Decimal {
+                        mantissa,
+                        scale: from,
+                    }) if from <= *scale => 10i128
+                        .checked_pow(u32::from(*scale - from))
+                        .and_then(|factor| mantissa.checked_mul(factor)),
+                    _ => None,
+                }
+                .ok_or_else(|| overflow("sum"))?;
+                *sum = sum.checked_add(lifted).ok_or_else(|| overflow("sum"))?;
+                *count += 1;
+            }
+            Accumulator::Extreme(best) => {
+                let replace = match best {
+                    None => true,
+                    Some(current) => {
+                        let order = sort_order(value, current);
+                        if function == AggregateFunction::Min {
+                            order == std::cmp::Ordering::Less
+                        } else {
+                            order == std::cmp::Ordering::Greater
+                        }
+                    }
+                };
+                if replace {
+                    *best = Some(value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, aggregate: &Aggregate) -> SonicResult<Value> {
+        Ok(match self {
+            Accumulator::Count(count) => Value::U64(count),
+            Accumulator::Extreme(best) => best.unwrap_or(Value::Null),
+            Accumulator::Float { count: 0, .. } | Accumulator::Exact { count: 0, .. } => {
+                Value::Null
+            }
+            Accumulator::Float { sum, count } => match aggregate.function {
+                AggregateFunction::Avg => Value::F64(sum / count as f64),
+                _ => Value::F64(sum),
+            },
+            Accumulator::Exact { sum, scale, count } => {
+                match (aggregate.function, &aggregate.output) {
+                    (AggregateFunction::Avg, DataType::Decimal { .. }) => {
+                        // The sum is at the scale of the result already; the
+                        // division rounds half away from zero.
+                        let count = i128::from(count);
+                        let (quotient, remainder) = (sum / count, sum % count);
+                        let rounded = if remainder.unsigned_abs() * 2 >= count.unsigned_abs() {
+                            quotient + sum.signum()
+                        } else {
+                            quotient
+                        };
+                        Value::Decimal {
+                            mantissa: rounded,
+                            scale,
+                        }
+                    }
+                    (AggregateFunction::Avg, _) => Value::F64(sum as f64 / count as f64),
+                    (_, DataType::Decimal { .. }) => Value::Decimal {
+                        mantissa: sum,
+                        scale,
+                    },
+                    (_, DataType::U64) => {
+                        Value::U64(u64::try_from(sum).map_err(|_| overflow("sum"))?)
+                    }
+                    _ => Value::I64(i64::try_from(sum).map_err(|_| overflow("sum"))?),
+                }
+            }
+        })
+    }
+}
+
+/// One group: its keys, what every aggregate has seen, and the values that
+/// each distinct aggregate has counted.
+struct Group {
+    keys: Row,
+    accumulators: Vec<Accumulator>,
+    seen: Vec<Option<HashSet<Vec<u8>>>>,
+}
+
+struct AggregateOperator<'a> {
+    input: Option<Box<dyn Operator + 'a>>,
+    group: &'a [Expr],
+    aggregates: &'a [Aggregate],
+    runtime: &'a Runtime<'a>,
+    output: VecDeque<Row>,
+    held: usize,
+}
+
+impl AggregateOperator<'_> {
+    fn new_group(&self, keys: Row) -> Group {
+        Group {
+            keys,
+            accumulators: self.aggregates.iter().map(Accumulator::new).collect(),
+            seen: self
+                .aggregates
+                .iter()
+                .map(|aggregate| aggregate.distinct.then(HashSet::new))
+                .collect(),
+        }
+    }
+
+    fn run(&mut self) -> SonicResult<()> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        // Groups in the order in which their first row arrived.
+        let mut groups: Vec<Group> = Vec::new();
+        let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+        if self.group.is_empty() {
+            groups.push(self.new_group(Vec::new()));
+        }
+        while let Some(row) = input.next()? {
+            let mut keys = Vec::with_capacity(self.group.len());
+            let mut key = Vec::new();
+            for expr in self.group {
+                let value = expr.eval(&row, &self.runtime.context)?;
+                group_key(&mut key, &value);
+                keys.push(value);
+            }
+            let slot = match index.get(&key) {
+                Some(&slot) => slot,
+                None if self.group.is_empty() => 0,
+                None => {
+                    let size = key.len() + row_size(&keys) + 64 * self.aggregates.len();
+                    self.runtime.budget.take(size)?;
+                    self.held += size;
+                    groups.push(self.new_group(keys));
+                    index.insert(key, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[slot];
+            for (position, aggregate) in self.aggregates.iter().enumerate() {
+                let value = match &aggregate.argument {
+                    Some(argument) => Some(argument.eval(&row, &self.runtime.context)?),
+                    None => None,
+                };
+                if let (Some(seen), Some(value)) = (&mut group.seen[position], &value) {
+                    if let Value::Null = value {
+                        continue;
+                    }
+                    let mut distinct = Vec::new();
+                    group_key(&mut distinct, value);
+                    if seen.contains(&distinct) {
+                        continue;
+                    }
+                    let size = distinct.len() + 48;
+                    self.runtime.budget.take(size)?;
+                    self.held += size;
+                    seen.insert(distinct);
+                }
+                group.accumulators[position].add(aggregate.function, value.as_ref())?;
+            }
+        }
+        for group in groups {
+            let mut row = group.keys;
+            for (accumulator, aggregate) in group.accumulators.into_iter().zip(self.aggregates) {
+                row.push(accumulator.finish(aggregate)?);
+            }
+            self.output.push_back(row);
+        }
+        Ok(())
+    }
+}
+
+impl Operator for AggregateOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        self.run()?;
+        Ok(self.output.pop_front())
+    }
+}
+
+impl Drop for AggregateOperator<'_> {
+    fn drop(&mut self) {
+        self.runtime.budget.give_back(self.held);
     }
 }
 

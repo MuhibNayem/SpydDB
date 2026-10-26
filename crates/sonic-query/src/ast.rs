@@ -579,3 +579,91 @@ pub enum Retention {
     Duration(Expression),
     Calendar { count: u64, unit: Name },
 }
+
+impl Expression {
+    /// The expressions directly inside this one, for rewriting. A subquery
+    /// is a query of its own and is not entered.
+    pub fn children_mut(&mut self) -> Vec<&mut Expression> {
+        let mut children: Vec<&mut Expression> = Vec::new();
+        match &mut self.kind {
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Parameter(_)
+            | ExpressionKind::Field(_)
+            | ExpressionKind::Exists(_)
+            | ExpressionKind::Subquery(_) => {}
+            ExpressionKind::Unary { operand, .. }
+            | ExpressionKind::IsNull { operand, .. }
+            | ExpressionKind::Cast { operand, .. } => children.push(operand),
+            ExpressionKind::And(operands)
+            | ExpressionKind::Or(operands)
+            | ExpressionKind::Array(operands) => children.extend(operands.iter_mut()),
+            ExpressionKind::Binary { left, right, .. } => {
+                children.push(left);
+                children.push(right);
+            }
+            ExpressionKind::InList { operand, list, .. } => {
+                children.push(operand);
+                children.extend(list.iter_mut());
+            }
+            ExpressionKind::InExpression { operand, set, .. } => {
+                children.push(operand);
+                children.push(set);
+            }
+            ExpressionKind::Between {
+                operand, low, high, ..
+            } => {
+                children.push(operand);
+                children.push(low);
+                children.push(high);
+            }
+            ExpressionKind::Like {
+                operand, pattern, ..
+            } => {
+                children.push(operand);
+                children.push(pattern);
+            }
+            ExpressionKind::Call {
+                arguments, over, ..
+            } => {
+                children.extend(arguments.iter_mut());
+                if let Some(over) = over {
+                    children.extend(over.partition_by.iter_mut());
+                    children.extend(over.sort_by.iter_mut().map(|key| &mut key.expression));
+                    if let Some(frame) = &mut over.frame {
+                        for bound in [&mut frame.start, &mut frame.end] {
+                            if let FrameBound::Preceding(offset) | FrameBound::Following(offset) =
+                                bound
+                            {
+                                children.push(offset);
+                            }
+                        }
+                    }
+                }
+            }
+            ExpressionKind::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                if let Some(operand) = operand {
+                    children.push(operand);
+                }
+                for (condition, result) in branches {
+                    children.push(condition);
+                    children.push(result);
+                }
+                if let Some(otherwise) = otherwise {
+                    children.push(otherwise);
+                }
+            }
+            ExpressionKind::Object(entries) => {
+                children.extend(entries.iter_mut().map(|(_, value)| value))
+            }
+            ExpressionKind::Index { operand, index } => {
+                children.push(operand);
+                children.push(index);
+            }
+        }
+        children
+    }
+}

@@ -314,10 +314,263 @@ impl<'a> Analyzer<'a> {
     /// The plan of a pipeline that only reads.
     fn pipeline(&mut self, query: &Query) -> SonicResult<Plan> {
         let mut plan = self.source_plan(&query.source)?;
-        for operation in &query.operations {
+        let mut operations = query.operations.iter().peekable();
+        while let Some(operation) = operations.next() {
+            // `group by` names the keys of the `agg` that follows it.
+            if let OperationKind::Group(keys) = &operation.kind
+                && let Some(next) = operations.peek()
+                && let OperationKind::Aggregate { aggregates, by } = &next.kind
+            {
+                if let Some(extra) = by.first() {
+                    return Err(self.error(
+                        extra.expression.span,
+                        "the keys are named once: by `group by`, or by `agg ... by`",
+                    ));
+                }
+                let span = operation.span.to(next.span);
+                operations.next();
+                plan = self.aggregate(plan, keys, aggregates, span)?;
+                continue;
+            }
             plan = self.operation(plan, operation)?;
         }
         Ok(plan)
+    }
+
+    /// Group the rows by `keys` and compute `aggregates` for every group.
+    fn aggregate(
+        &mut self,
+        plan: Plan,
+        keys: &[ast::Projection],
+        aggregates: &[ast::Projection],
+        span: Span,
+    ) -> SonicResult<Plan> {
+        let input = plan.columns().to_vec();
+        let mut group = Vec::with_capacity(keys.len());
+        let mut scope = Vec::with_capacity(keys.len());
+        for key in keys {
+            let typed = self.expression(&key.expression, &input)?;
+            let qualifier = match (&typed.expr, &key.alias) {
+                (Expr::Column(position), None) => input[*position].qualifier.clone(),
+                _ => None,
+            };
+            scope.push(Column {
+                name: self.output_name(key, &input),
+                qualifier,
+                ty: typed.ty,
+            });
+            group.push(typed.expr);
+        }
+        self.unique_names(&scope, span)?;
+
+        // Every aggregate call becomes a hidden column of the grouping, and
+        // the expression around it is computed over the groups.
+        let mut lifted: Vec<crate::plan::Aggregate> = Vec::new();
+        let mut hidden: Vec<Column> = Vec::new();
+        let mut rewritten = Vec::with_capacity(aggregates.len());
+        for projection in aggregates {
+            let mut expression = projection.expression.clone();
+            self.lift_aggregates(&mut expression, &input, &mut lifted, &mut hidden, false)?;
+            rewritten.push((projection, expression));
+        }
+        let mut columns = scope.clone();
+        columns.extend(hidden.iter().cloned());
+        let grouped = Plan::Aggregate {
+            input: Box::new(plan),
+            group,
+            aggregates: lifted,
+            columns: columns.clone(),
+        };
+
+        let mut expressions: Vec<Expr> = (0..scope.len()).map(Expr::Column).collect();
+        let mut out = scope;
+        for (projection, expression) in rewritten {
+            let typed = self.expression(&expression, &columns).map_err(|error| {
+                match &error {
+                    sonic_core::SonicError::Query(sonic_core::error::QueryError::TypeError(message))
+                        if message.contains("there is no field") =>
+                    {
+                        self.error(
+                            projection.expression.span,
+                            "a field in `agg` is one of the keys, or inside an aggregate such as sum(...)",
+                        )
+                    }
+                    _ => error,
+                }
+            })?;
+            out.push(Column {
+                name: self.output_name(projection, &input),
+                qualifier: None,
+                ty: typed.ty,
+            });
+            expressions.push(typed.expr);
+        }
+        self.unique_names(&out, span)?;
+        Ok(Plan::Project {
+            input: Box::new(grouped),
+            expressions,
+            columns: out,
+        })
+    }
+
+    /// Replace every aggregate call in `expression` with a reference to a
+    /// hidden column that the grouping computes.
+    fn lift_aggregates(
+        &mut self,
+        expression: &mut Expression,
+        input: &[Column],
+        lifted: &mut Vec<crate::plan::Aggregate>,
+        hidden: &mut Vec<Column>,
+        inside: bool,
+    ) -> SonicResult<()> {
+        if let ExpressionKind::Call {
+            name,
+            arguments,
+            distinct,
+            star,
+            over: None,
+        } = &expression.kind
+        {
+            let word = name.value.to_ascii_lowercase();
+            let function = match word.as_str() {
+                "count" => Some(crate::plan::AggregateFunction::Count),
+                "sum" => Some(crate::plan::AggregateFunction::Sum),
+                "avg" => Some(crate::plan::AggregateFunction::Avg),
+                "min" => Some(crate::plan::AggregateFunction::Min),
+                "max" => Some(crate::plan::AggregateFunction::Max),
+                _ => None,
+            };
+            if let Some(function) = function {
+                if inside {
+                    return Err(self.error(
+                        expression.span,
+                        "an aggregate cannot hold another aggregate",
+                    ));
+                }
+                let (aggregate, ty) = self.aggregate_call(
+                    function,
+                    &word,
+                    arguments,
+                    *distinct,
+                    *star,
+                    input,
+                    expression.span,
+                )?;
+                let column = format!("\u{0}aggregate{}", lifted.len());
+                lifted.push(aggregate);
+                hidden.push(Column {
+                    name: column.clone(),
+                    qualifier: None,
+                    ty,
+                });
+                expression.kind = ExpressionKind::Field(vec![Name {
+                    value: column,
+                    span: expression.span,
+                }]);
+                return Ok(());
+            }
+        }
+        for child in expression.children_mut() {
+            self.lift_aggregates(child, input, lifted, hidden, inside)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_call(
+        &mut self,
+        function: crate::plan::AggregateFunction,
+        word: &str,
+        arguments: &[Expression],
+        distinct: bool,
+        star: bool,
+        input: &[Column],
+        span: Span,
+    ) -> SonicResult<(crate::plan::Aggregate, Type)> {
+        use crate::plan::AggregateFunction as F;
+        if star && function != F::Count {
+            return Err(self.error(
+                span,
+                format!("`{word}(*)` means nothing; count(*) counts rows"),
+            ));
+        }
+        let argument = match (function, arguments) {
+            (F::Count, []) => None,
+            (_, [argument]) => {
+                // An aggregate inside an aggregate's argument is refused.
+                let mut argument = argument.clone();
+                let (mut scratch, mut columns) = (Vec::new(), Vec::new());
+                self.lift_aggregates(&mut argument, input, &mut scratch, &mut columns, true)?;
+                Some(self.expression(&argument, input)?)
+            }
+            _ => return Err(self.error(span, format!("`{word}` takes one value"))),
+        };
+        if distinct && argument.is_none() {
+            return Err(self.error(span, "count(distinct ...) counts the values of something"));
+        }
+        let (output, ty) = match function {
+            F::Count => (DataType::U64, Type::Data(DataType::U64)),
+            F::Min | F::Max => {
+                let ty = argument.as_ref().expect("one argument").ty.clone();
+                if matches!(
+                    ty,
+                    Type::Data(
+                        DataType::Json
+                            | DataType::Vector { .. }
+                            | DataType::GeoPoint
+                            | DataType::GeoPolygon
+                    )
+                ) {
+                    return Err(
+                        self.error(span, format!("values of type {} have no order", ty.name()))
+                    );
+                }
+                (ty.data_type(), ty)
+            }
+            F::Sum | F::Avg => {
+                let ty = argument.as_ref().expect("one argument").ty.clone();
+                let output = match (&ty, function) {
+                    (Type::Null, _) => DataType::I64,
+                    (Type::Interval, F::Sum) => DataType::I64,
+                    (Type::Data(DataType::F32 | DataType::F64), _) => DataType::F64,
+                    (Type::Data(DataType::Decimal { scale, .. }), F::Sum) => DataType::Decimal {
+                        precision: 38,
+                        scale: *scale,
+                    },
+                    (Type::Data(DataType::Decimal { scale, .. }), _) => DataType::Decimal {
+                        precision: 38,
+                        scale: (*scale).max(6),
+                    },
+                    (Type::Data(data_type), F::Avg) if is_integer_type(data_type) => DataType::F64,
+                    (
+                        Type::Data(DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64),
+                        _,
+                    ) => DataType::U64,
+                    (Type::Data(data_type), _) if is_integer_type(data_type) => DataType::I64,
+                    _ => {
+                        return Err(self.error(
+                            span,
+                            format!("`{word}` adds numbers, and this is {}", ty.name()),
+                        ));
+                    }
+                };
+                let result = if ty == Type::Interval && function == F::Sum {
+                    Type::Interval
+                } else {
+                    Type::Data(output.clone())
+                };
+                (output, result)
+            }
+        };
+        Ok((
+            crate::plan::Aggregate {
+                function,
+                argument: argument.map(|typed| typed.expr),
+                distinct,
+                output,
+            },
+            ty,
+        ))
     }
 
     fn source_plan(&mut self, source: &Source) -> SonicResult<Plan> {
@@ -557,13 +810,9 @@ impl<'a> Analyzer<'a> {
                 self.consistency(*level, span)?;
                 plan
             }
-            OperationKind::Group(_) | OperationKind::Aggregate { .. } => {
-                return Err(not_available(
-                    self.source,
-                    span,
-                    "grouping and aggregation",
-                    3,
-                ));
+            OperationKind::Group(keys) => self.aggregate(plan, keys, &[], span)?,
+            OperationKind::Aggregate { aggregates, by } => {
+                self.aggregate(plan, by, aggregates, span)?
             }
             OperationKind::Join { .. } => {
                 return Err(not_available(self.source, span, "a join", 3));

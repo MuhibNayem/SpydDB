@@ -89,6 +89,30 @@ pub struct Scan {
     pub needed: Vec<bool>,
 }
 
+/// An aggregate function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    /// The number of rows, or of the values that are not null.
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+/// One aggregate that a grouping computes for every group.
+#[derive(Debug, Clone)]
+pub struct Aggregate {
+    pub function: AggregateFunction,
+    /// The value that it aggregates; `None` for `count()`, which counts rows.
+    pub argument: Option<Expr>,
+    /// Whether every value counts once.
+    pub distinct: bool,
+    /// The type of the result, which decides how sums are added: exactly in
+    /// integers or decimals, or as floats.
+    pub output: sonic_core::types::datum::DataType,
+}
+
 /// A query plan.
 #[derive(Debug, Clone)]
 pub enum Plan {
@@ -127,6 +151,15 @@ pub enum Plan {
         input: Box<Plan>,
         column: Column,
     },
+    /// One row for every group of input rows that share their keys, with
+    /// the keys and then the aggregates. Without keys, one row for the whole
+    /// input, even when it is empty.
+    Aggregate {
+        input: Box<Plan>,
+        group: Vec<Expr>,
+        aggregates: Vec<Aggregate>,
+        columns: Vec<Column>,
+    },
 }
 
 impl Plan {
@@ -134,7 +167,9 @@ impl Plan {
     pub fn columns(&self) -> &[Column] {
         match self {
             Plan::Scan(scan) => &scan.columns,
-            Plan::Values { columns, .. } | Plan::Project { columns, .. } => columns,
+            Plan::Values { columns, .. }
+            | Plan::Project { columns, .. }
+            | Plan::Aggregate { columns, .. } => columns,
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
@@ -273,6 +308,17 @@ fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
         Plan::Count { input, column } => Plan::Count {
             input: Box::new(rewrite(*input)),
             column,
+        },
+        Plan::Aggregate {
+            input,
+            group,
+            aggregates,
+            columns,
+        } => Plan::Aggregate {
+            input: Box::new(rewrite(*input)),
+            group,
+            aggregates,
+            columns,
         },
     }
 }
@@ -569,6 +615,23 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
         }
         // A count reads no column, only the number of rows.
         Plan::Count { input, .. } => mark_needed(input, Vec::new()),
+        Plan::Aggregate {
+            input,
+            group,
+            aggregates,
+            ..
+        } => {
+            let mut read = Vec::new();
+            for key in group.iter() {
+                key.columns(&mut read);
+            }
+            for aggregate in aggregates.iter() {
+                if let Some(argument) = &aggregate.argument {
+                    argument.columns(&mut read);
+                }
+            }
+            mark_needed(input, read);
+        }
     }
 }
 
@@ -656,6 +719,20 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
         }
         Plan::Count { input, .. } => {
             let _ = writeln!(out, "{indent}count");
+            describe(input, depth + 1, out);
+        }
+        Plan::Aggregate {
+            input,
+            group,
+            aggregates,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "{indent}aggregate {} values by {} keys",
+                aggregates.len(),
+                group.len()
+            );
             describe(input, depth + 1, out);
         }
     }

@@ -373,7 +373,7 @@ fn errors_point_at_the_mistake() {
     assert!(error(&database, "users | pick name, name").contains("two fields are named"));
     assert!(error(&database, "users | get name=\"x\"").contains("whole primary key"));
     assert!(error(&database, "users | pick name | delete").contains("may only choose rows"));
-    assert!(error(&database, "users | agg count()").contains("phase 3"));
+    assert!(error(&database, "users | join users as u on id == u.id").contains("phase 3"));
     assert!(
         error(
             &database,
@@ -558,7 +558,7 @@ fn every_documented_example_runs_or_names_its_phase() {
     let expected = [
         "runs",    // users | get id=42
         "runs",    // filtered scan
-        "phase 3", // aggregation
+        "runs",    // aggregation
         "phase 3", // joins
         "phase 3", // window functions
         "runs",    // insert
@@ -571,8 +571,8 @@ fn every_documented_example_runs_or_names_its_phase() {
         "phase 4", // attribute policy
         "phase 4", // audit
         "phase 5", // serializable
-        "phase 3", // snapshot report, which groups
-        "phase 3", // eventual analytics, which aggregates
+        "phase 5", // snapshot report
+        "runs",    // eventual analytics
         "phase 4", // read-your-writes on session.user_id
         "phase 7", // time-series retention and downsampling
         "phase 7", // continuous aggregate
@@ -978,4 +978,118 @@ fn rows_may_be_bound_as_documents() {
             .execute_with("users | insert $1", &[Value::I64(1)])
             .is_err()
     );
+}
+
+fn orders(database: &Database) {
+    run(
+        database,
+        "create collection orders { id: u64 primary auto_increment, customer: string, total: decimal(12, 2), qty: i32, at: timestamp }",
+    );
+    run(
+        database,
+        r#"orders | insert [
+            { customer: "a", total: 10.50, qty: 1, at: "2026-10-01T10:15:00Z" },
+            { customer: "b", total: 20.00, qty: 2, at: "2026-10-01T10:45:00Z" },
+            { customer: "a", total: 5.25, qty: 3, at: "2026-10-01T11:05:00Z" },
+            { customer: "c", total: 1.00, at: "2026-10-02T09:00:00Z" },
+            { customer: "a", total: 4.25, qty: 1, at: "2026-10-02T09:30:00Z" }
+        ]"#,
+    );
+}
+
+#[test]
+fn aggregates_group_rows_exactly() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    orders(&database);
+    let grouped = run(
+        &database,
+        "orders | group by customer | agg count() as n, sum(total) as revenue, avg(total) as mean, min(qty) as least, max(at) as last | sort -revenue",
+    );
+    let names: Vec<&str> = grouped
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(names, ["customer", "n", "revenue", "mean", "least", "last"]);
+    assert_eq!(strings(&grouped, "customer"), ["a", "b", "c"]);
+    assert_eq!(
+        grouped.column("n").unwrap(),
+        vec![Value::U64(3), Value::U64(1), Value::U64(1)]
+    );
+    assert_eq!(
+        grouped.rows[0][2],
+        Value::Decimal {
+            mantissa: 2_000,
+            scale: 2
+        }
+    );
+    assert_eq!(
+        grouped.rows[0][3],
+        Value::Decimal {
+            mantissa: 6_666_667,
+            scale: 6
+        }
+    );
+    assert_eq!(grouped.rows[2][4], Value::Null);
+
+    // Keys may be computed, and aggregates may sit inside expressions.
+    let hourly = run(
+        &database,
+        "orders | agg count() as n, sum(qty) * 10 as scaled by hour(at) | sort hour",
+    );
+    assert_eq!(
+        hourly.column("n").unwrap(),
+        vec![Value::U64(2), Value::U64(1), Value::U64(2)]
+    );
+    assert_eq!(
+        hourly.column("scaled").unwrap(),
+        vec![Value::I64(30), Value::I64(30), Value::I64(10)]
+    );
+    let distinct = run(
+        &database,
+        "orders | agg count(distinct customer) as customers, count(qty) as with_qty, count(*) as rows",
+    );
+    assert_eq!(
+        distinct.rows,
+        vec![vec![Value::U64(3), Value::U64(4), Value::U64(5)]]
+    );
+    let ratio = run(&database, "orders | agg sum(total) / count() as mean");
+    assert_eq!(
+        ratio.rows[0][0],
+        Value::Decimal {
+            mantissa: 82_000_000,
+            scale: 7
+        }
+    );
+
+    // Without keys an empty input still gives one row; with keys, none.
+    let empty = run(
+        &database,
+        r#"orders | where customer == "z" | agg count() as n, sum(total) as s"#,
+    );
+    assert_eq!(empty.rows, vec![vec![Value::U64(0), Value::Null]]);
+    assert!(
+        run(
+            &database,
+            r#"orders | where customer == "z" | group by customer | agg count()"#
+        )
+        .rows
+        .is_empty()
+    );
+    // A filter after a grouping filters groups.
+    let busy = run(
+        &database,
+        "orders | group by customer | agg count() as n | where n > 1 | pick customer",
+    );
+    assert_eq!(strings(&busy, "customer"), ["a"]);
+    // group by alone lists the keys.
+    assert_eq!(
+        run(&database, "orders | group by customer | count").rows[0][0],
+        Value::U64(3)
+    );
+
+    assert!(error(&database, "orders | group by customer | agg qty").contains("one of the keys"));
+    assert!(error(&database, "orders | agg sum(count())").contains("cannot hold another"));
+    assert!(error(&database, "orders | agg sum(customer)").contains("adds numbers"));
 }
