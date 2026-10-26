@@ -1,9 +1,15 @@
 //! Write-ahead log reader and crash recovery.
 //!
-//! Recovery replays the log in sequence order and stops at the first record
-//! that fails its checksum. This point-in-time recovery model guarantees that
-//! a record is either replayed in full or not at all, so a crash during an
+//! Recovery replays the log in sequence order. A segment is replayed up to
+//! the first record that fails its checksum, and the rest of that segment is
+//! left unreplayed. The segment that follows is replayed from its start, so a
+//! record is either replayed in full or not at all, and a crash during an
 //! append can never expose a partially applied mutation.
+//!
+//! The checksum of a record covers the fields of its header as well as its
+//! payload. The length, the type, and the sequence number decide how a record
+//! is read and where it belongs in the log, so a record whose header was
+//! damaged is rejected instead of being interpreted.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +17,7 @@ use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
 use super::record::{Record, RecordFrame, decode_frame};
-use super::segment::{self, SegmentInfo};
+use super::segment::{self, HeaderTrust, SegmentInfo};
 
 /// Outcome of a replay pass over the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +53,18 @@ impl WalReader {
         self.segments.len()
     }
 
+    /// Number of segment files whose header did not verify.
+    ///
+    /// The identity of such a segment was recovered from the name of its file
+    /// and the sequence range that it holds was recovered from the records
+    /// inside it, so its records are still replayed.
+    pub fn recovered_segment_count(&self) -> u64 {
+        self.segments
+            .iter()
+            .filter(|segment| segment.header_trust == HeaderTrust::Recovered)
+            .count() as u64
+    }
+
     /// Sequence number of the last checkpoint recorded in the log.
     pub fn last_checkpoint_lsn(&self) -> SonicResult<LogSequenceNumber> {
         let mut checkpoint = 0u64;
@@ -69,9 +87,9 @@ impl WalReader {
 
     /// Replay every record with a sequence number at or above `from_lsn`.
     ///
-    /// The handler receives each decoded record in log order. Replay stops at
-    /// the first record that fails validation, leaving the remainder of the
-    /// log unreplayed.
+    /// The handler receives each decoded record in log order. A segment is
+    /// replayed up to the first record that fails validation, and the records
+    /// behind it are left unreplayed.
     pub fn replay<F>(
         &self,
         from_lsn: LogSequenceNumber,
@@ -228,5 +246,77 @@ mod tests {
 
         assert_eq!(summary.records_replayed, 3);
         assert!(summary.truncated_tail);
+    }
+
+    #[test]
+    fn test_a_torn_tail_is_repaired_so_that_the_records_after_it_are_readable() {
+        let dir = TempDir::new().unwrap();
+        {
+            let writer = WalWriter::open(dir.path(), &config()).unwrap();
+            writer
+                .append(&Record::Insert {
+                    key: b"a".to_vec(),
+                    value: b"1".to_vec(),
+                })
+                .unwrap();
+            writer.close().unwrap();
+        }
+
+        // A crash in the middle of an append leaves the remains of a record
+        // at the end of the log.
+        let path = dir.path().join(segment::segment_file_name(0));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[0xAB; 37]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let writer = WalWriter::open(dir.path(), &config()).unwrap();
+        assert!(writer.repair().discarded_bytes > 0);
+        writer
+            .append(&Record::Insert {
+                key: b"b".to_vec(),
+                value: b"2".to_vec(),
+            })
+            .unwrap();
+        writer.close().unwrap();
+
+        // The record that was appended behind the torn tail has to be
+        // readable, otherwise the write was acknowledged and lost.
+        let reader = WalReader::open(dir.path()).unwrap();
+        let mut seen = Vec::new();
+        let summary = reader
+            .replay(1, |frame| {
+                seen.push(frame.lsn);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(seen, vec![1, 2]);
+        assert!(!summary.truncated_tail);
+    }
+
+    #[test]
+    fn test_a_damaged_segment_header_does_not_hide_the_records() {
+        let dir = TempDir::new().unwrap();
+        write_sample(dir.path());
+
+        let path = dir.path().join(segment::segment_file_name(0));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[32] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let reader = WalReader::open(dir.path()).unwrap();
+        assert_eq!(reader.recovered_segment_count(), 1);
+
+        let mut seen = Vec::new();
+        let summary = reader
+            .replay(1, |frame| {
+                seen.push(frame.lsn);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(seen, vec![1, 2, 3, 4]);
+        assert_eq!(summary.records_replayed, 4);
+        assert!(!summary.truncated_tail);
     }
 }

@@ -2,8 +2,15 @@
 //!
 //! Every record is framed with a fixed 24-byte header that carries the
 //! payload length, the record type, the log sequence number, and a CRC32C
-//! checksum over the payload. The checksum lets recovery distinguish a
-//! complete record from one that was torn by a crash mid-write.
+//! checksum over the header and the payload. The checksum lets recovery
+//! distinguish a complete record from one that was torn by a crash mid-write.
+//!
+//! The checksum covers the header as well as the payload. The length, the
+//! type, and the sequence number decide how a record is read and where it
+//! belongs in the log, so a record whose header was damaged must be rejected
+//! rather than interpreted. A record whose sequence number was damaged and
+//! accepted would be replayed at the wrong position in the log, or skipped
+//! altogether, and the write that it describes would be lost.
 
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
@@ -15,8 +22,18 @@ const OFFSET_TYPE: usize = 4;
 const OFFSET_LSN: usize = 8;
 const OFFSET_CHECKSUM: usize = 16;
 
+/// Number of leading header bytes that the checksum covers.
+///
+/// The checksum field itself and the reserved bytes behind it are outside the
+/// covered range.
+const CHECKSUMMED_HEADER_SIZE: usize = OFFSET_CHECKSUM;
+
 /// Maximum payload size accepted for a single record.
-pub const MAX_PAYLOAD_SIZE: u32 = 256 * 1024 * 1024;
+///
+/// The limit bounds the memory that a single damaged record can ask the
+/// reader to allocate, because the reader has to allocate the frame before it
+/// can verify the checksum that covers the length.
+pub const MAX_PAYLOAD_SIZE: u32 = 1024 * 1024;
 
 /// Discriminant of a write-ahead log record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +185,12 @@ impl Record {
         buffer.push(0);
         buffer.extend_from_slice(&[0u8; 2]);
         buffer.extend_from_slice(&lsn.to_le_bytes());
-        buffer.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
+        buffer.extend_from_slice(&[0u8; 4]);
         buffer.extend_from_slice(&[0u8; 4]);
         buffer.extend_from_slice(&payload);
+
+        let checksum = frame_checksum(&buffer, payload.len());
+        buffer[OFFSET_CHECKSUM..OFFSET_CHECKSUM + 4].copy_from_slice(&checksum.to_le_bytes());
 
         Ok(buffer)
     }
@@ -339,12 +359,12 @@ pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
         )));
     }
 
-    let record_type = RecordType::from_u8(bytes[OFFSET_TYPE])?;
+    let record_type = RecordType::from_u8(bytes[OFFSET_TYPE]);
     let lsn = read_u64(bytes, OFFSET_LSN)?;
     let expected_crc = read_u32(bytes, OFFSET_CHECKSUM)?;
     let payload = &bytes[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len];
 
-    let actual_crc = crc32c::crc32c(payload);
+    let actual_crc = frame_checksum(bytes, payload_len);
     if actual_crc != expected_crc {
         return Err(SonicError::Storage(
             sonic_core::error::StorageError::WalChecksumMismatch {
@@ -355,10 +375,25 @@ pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
         ));
     }
 
+    let record_type = record_type?;
+
     Ok(RecordFrame {
         lsn,
         record: Record::decode(record_type, payload)?,
     })
+}
+
+/// Compute the checksum of a framed record.
+///
+/// The checksum covers the header fields that decide how the record is read
+/// and where it belongs in the log, together with the payload. The checksum
+/// field itself is left out of the range.
+fn frame_checksum(frame: &[u8], payload_len: usize) -> u32 {
+    let checksum = crc32c::crc32c(&frame[..CHECKSUMMED_HEADER_SIZE]);
+    crc32c::crc32c_append(
+        checksum,
+        &frame[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len],
+    )
 }
 
 /// Total framed size of a record with the given payload length.

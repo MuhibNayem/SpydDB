@@ -20,14 +20,35 @@ use sonic_core::config::{WalConfig, WalDurability};
 use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
-use super::record::Record;
-use super::segment::{self, SEGMENT_HEADER_SIZE, SegmentHeader, SegmentInfo};
+use super::record::{Record, decode_frame};
+use super::segment::{
+    self, HeaderTrust, SEGMENT_HEADER_SIZE, SegmentHeader, SegmentInfo, SegmentRead, SegmentReader,
+};
 
 /// Buffer size used when draining the log to the operating system.
 const FLUSH_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Amount of buffered data that forces an early flush in batch durability mode.
 const BATCH_FLUSH_THRESHOLD: usize = 1024 * 1024;
+
+/// What had to be repaired in the log when it was opened.
+///
+/// A crash in the middle of an append leaves a partial record at the end of
+/// the log. The repair cuts the tail of the log back to the last record that
+/// verifies, so that the records that are appended next can be read back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogRepair {
+    /// Number of bytes that were discarded from the tail of the log.
+    pub discarded_bytes: u64,
+
+    /// Number of segment headers that did not verify and were recovered from
+    /// the name of their file and the records inside them.
+    pub recovered_headers: u64,
+
+    /// Number of segment headers that were written again because the write of
+    /// the header was interrupted.
+    pub rewritten_headers: u64,
+}
 
 struct WalState {
     active: Vec<u8>,
@@ -57,18 +78,41 @@ pub struct WalWriter {
     durability: WalDurability,
     shutting_down: AtomicBool,
     flusher: Mutex<Option<JoinHandle<()>>>,
+    repair: LogRepair,
 }
 
 impl WalWriter {
     /// Open or create a write-ahead log rooted at `directory`.
+    ///
+    /// The tail of an existing log is repaired before the log is opened for
+    /// appending. A crash in the middle of an append leaves a partial record
+    /// behind, and a reader stops at the first record that fails its checksum.
+    /// Appending behind such a record would place every new record behind the
+    /// damage, where no reader would ever reach it, so the tail is cut back
+    /// to the last record that verifies.
     pub fn open(directory: &Path, config: &WalConfig) -> SonicResult<Self> {
+        Self::open_with_minimum_lsn(directory, config, 0)
+    }
+
+    /// Open a write-ahead log whose sequence numbers must not fall below
+    /// `minimum_lsn`.
+    ///
+    /// The floor matters when the log lost records that the store had already
+    /// applied. The records are gone from the log, but the store still holds
+    /// the mutations that they described, so the sequence numbers that the log
+    /// hands out may not fall behind the sequence number that the store has
+    /// reached.
+    pub fn open_with_minimum_lsn(
+        directory: &Path,
+        config: &WalConfig,
+        minimum_lsn: LogSequenceNumber,
+    ) -> SonicResult<Self> {
         crate::security::create_private_directory(directory)?;
 
         let segments = segment::list_segments(directory)?;
-        let next_lsn = match segments.last() {
-            Some(last) => last_lsn_of(last)? + 1,
-            None => 1,
-        };
+        let (next_lsn, repair) = prepare_log(&segments, minimum_lsn)?;
+        let segments = segment::list_segments(directory)?;
+        let active = open_active_segment(directory, &segments)?;
 
         let shared = Arc::new(Shared {
             state: Mutex::new(WalState {
@@ -92,6 +136,7 @@ impl WalWriter {
             durability,
             shutting_down: AtomicBool::new(false),
             flusher: Mutex::new(None),
+            repair,
         };
 
         let flusher_shared = Arc::clone(&shared);
@@ -109,11 +154,17 @@ impl WalWriter {
                     flusher_durability,
                     flusher_interval,
                     flusher_segment_size,
+                    Some(active),
                 )
             })?;
         *writer.flusher.lock() = Some(handle);
 
         Ok(writer)
+    }
+
+    /// What had to be repaired in the log when it was opened.
+    pub fn repair(&self) -> LogRepair {
+        self.repair
     }
 
     /// Buffer a record and return the sequence number assigned to it.
@@ -137,11 +188,18 @@ impl WalWriter {
             }
 
             let lsn = state.next_lsn;
+
+            // The record is encoded before the sequence number is consumed. A
+            // record that cannot be encoded therefore leaves no hole in the
+            // sequence, and the first sequence number of the buffer still
+            // names a record that is really in the log.
+            let encoded = record.encode(lsn)?;
+
             state.next_lsn += 1;
             if state.active.is_empty() {
                 state.active_first_lsn = lsn;
             }
-            state.active.extend_from_slice(&record.encode(lsn)?);
+            state.active.extend_from_slice(&encoded);
             state.pending_lsn = lsn;
             lsn
         };
@@ -204,14 +262,20 @@ impl WalWriter {
     ///
     /// A segment may be removed only when the segment that follows it starts
     /// at or before `flushed_lsn + 1`, which proves that every record inside
-    /// it has already been persisted into the row store.
+    /// it has already been persisted into the row store. The first sequence
+    /// number of the following segment is only known when its header verified
+    /// or when one of its records could be read, so a segment whose first
+    /// sequence number is unknown never releases the segment before it.
     pub fn prune_flushed(&self, flushed_lsn: LogSequenceNumber) -> SonicResult<usize> {
         let segments = segment::list_segments(&self.directory)?;
         let mut removed = 0usize;
 
         for window in segments.windows(2) {
             let (current, next) = (&window[0], &window[1]);
-            if next.header.first_lsn <= flushed_lsn + 1 && current.path.exists() {
+            let Some(next_first_lsn) = next.first_lsn else {
+                continue;
+            };
+            if next_first_lsn <= flushed_lsn + 1 && current.path.exists() {
                 std::fs::remove_file(&current.path)?;
                 removed += 1;
             }
@@ -258,20 +322,156 @@ impl Drop for WalWriter {
     }
 }
 
+/// Prepare the log for appending and report what had to be repaired.
+///
+/// The tail of the last segment is cut back to the last record that verifies.
+/// The bytes that are discarded are the remains of a record whose write was
+/// interrupted, or the remains of a record that no longer matches its
+/// checksum. Nothing that a reader could reach is discarded: a reader stops at
+/// the first record that fails its checksum, so the records behind such a
+/// record were already out of reach.
+fn prepare_log(
+    segments: &[SegmentInfo],
+    minimum_lsn: LogSequenceNumber,
+) -> SonicResult<(LogSequenceNumber, LogRepair)> {
+    let mut repair = LogRepair {
+        recovered_headers: segments
+            .iter()
+            .filter(|segment| segment.header_trust == HeaderTrust::Recovered)
+            .count() as u64,
+        discarded_bytes: 0,
+        rewritten_headers: 0,
+    };
+
+    let Some(last) = segments.last() else {
+        return Ok((minimum_lsn + 1, repair));
+    };
+
+    if last.size_bytes < SEGMENT_HEADER_SIZE as u64 {
+        let next_lsn = next_lsn_after(segments, minimum_lsn)?;
+        rewrite_segment_header(last, next_lsn)?;
+        repair.rewritten_headers = 1;
+        return Ok((next_lsn, repair));
+    }
+
+    let scan = scan_segment(&last.path)?;
+    let next_lsn = match scan.last_valid_lsn {
+        Some(lsn) => lsn.max(minimum_lsn) + 1,
+        None => next_lsn_after(segments, minimum_lsn)?,
+    };
+
+    if scan.valid_end < last.size_bytes {
+        truncate_segment(&last.path, scan.valid_end)?;
+        repair.discarded_bytes = last.size_bytes - scan.valid_end;
+    }
+
+    Ok((next_lsn, repair))
+}
+
+/// The records that a scan of a segment found.
+struct SegmentScan {
+    /// Offset just behind the last record that verifies.
+    valid_end: u64,
+
+    /// Sequence number of the last record that verifies.
+    last_valid_lsn: Option<LogSequenceNumber>,
+}
+
+/// Scan the records of a segment and report how far the records that verify
+/// reach.
+///
+/// The scan stops at the first record that does not verify, because a reader
+/// stops at the same place and no record behind it can be reached.
+fn scan_segment(path: &Path) -> SonicResult<SegmentScan> {
+    let mut reader = SegmentReader::open(path)?;
+    let mut valid_end = SEGMENT_HEADER_SIZE as u64;
+    let mut last_valid_lsn = None;
+
+    while let SegmentRead::Record(frame) = reader.read_record()? {
+        match decode_frame(&frame) {
+            Ok(decoded) => {
+                valid_end += frame.len() as u64;
+                last_valid_lsn = Some(decoded.lsn);
+            }
+            Err(_) => break,
+        }
+    }
+
+    Ok(SegmentScan {
+        valid_end,
+        last_valid_lsn,
+    })
+}
+
+/// Find the sequence number that the next record appended to the log must use.
+///
+/// The sequence number is taken from the last record of the log that verifies.
+/// A segment that holds no record that verifies is passed over, so a segment
+/// whose records were all lost does not hand the sequence numbers of the log
+/// back.
+fn next_lsn_after(
+    segments: &[SegmentInfo],
+    minimum_lsn: LogSequenceNumber,
+) -> SonicResult<LogSequenceNumber> {
+    for segment in segments.iter().rev() {
+        if segment.size_bytes < SEGMENT_HEADER_SIZE as u64 {
+            continue;
+        }
+        let scan = scan_segment(&segment.path)?;
+        if let Some(lsn) = scan.last_valid_lsn {
+            return Ok(lsn.max(minimum_lsn) + 1);
+        }
+    }
+
+    Ok(minimum_lsn + 1)
+}
+
+/// Cut a segment back to the given length.
+fn truncate_segment(path: &Path, length: u64) -> SonicResult<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(length)?;
+    file.sync_all()?;
+
+    Ok(())
+}
+
+/// Give a segment whose header was interrupted a header that verifies again.
+///
+/// The write of the header of a segment is finished and made durable before
+/// the first record is appended to it, so a segment that is shorter than its
+/// header holds no record at all. The segment is given a header again so that
+/// the records that are appended to it can be read back.
+fn rewrite_segment_header(info: &SegmentInfo, first_lsn: LogSequenceNumber) -> SonicResult<()> {
+    let previous_segment_id = if info.segment_id == 0 {
+        segment::NO_PREVIOUS_SEGMENT
+    } else {
+        info.segment_id - 1
+    };
+
+    let header = SegmentHeader::new(
+        info.segment_id,
+        previous_segment_id,
+        first_lsn,
+        sonic_core::util::wall_clock_us(),
+    );
+
+    let mut file = OpenOptions::new().write(true).open(&info.path)?;
+    file.set_len(0)?;
+    file.write_all(&header.encode())?;
+    file.sync_all()?;
+
+    Ok(())
+}
+
 fn flusher_loop(
     shared: Arc<Shared>,
     directory: PathBuf,
     durability: WalDurability,
     group_commit_interval: Duration,
     segment_size: u64,
+    segment_state: Option<ActiveSegment>,
 ) {
-    let mut segment_state = match open_active_segment(&directory) {
-        Ok(state) => Some(state),
-        Err(error) => {
-            record_failure(&shared, error.to_string());
-            return;
-        }
-    };
+    let mut segment_state = segment_state;
 
     loop {
         let (mut data, target_lsn, first_lsn) = {
@@ -379,8 +579,12 @@ struct ActiveSegment {
     bytes_written: u64,
 }
 
-fn open_active_segment(directory: &Path) -> SonicResult<ActiveSegment> {
-    let segments = segment::list_segments(directory)?;
+/// Open the segment that the log appends to.
+///
+/// The tail of the segment was already cut back to the last record that
+/// verifies when the log was opened, so appending behind the end of the file
+/// places the new records where a reader will reach them.
+fn open_active_segment(directory: &Path, segments: &[SegmentInfo]) -> SonicResult<ActiveSegment> {
     match segments.last() {
         Some(last) => {
             let mut file = OpenOptions::new().read(true).write(true).open(&last.path)?;
@@ -422,27 +626,6 @@ fn create_segment_file(
     file.sync_all()?;
 
     Ok(file)
-}
-
-fn last_lsn_of(info: &SegmentInfo) -> SonicResult<LogSequenceNumber> {
-    let mut reader = segment::SegmentReader::open(&info.path)?;
-    let mut last = info.header.first_lsn.saturating_sub(1);
-
-    while let segment::SegmentRead::Record(frame) = reader.read_record()? {
-        if frame.len() >= 16 {
-            last = u64::from_le_bytes(frame[8..16].try_into().unwrap());
-        }
-    }
-
-    Ok(last)
-}
-
-fn record_failure(shared: &Shared, message: String) {
-    {
-        let mut state = shared.state.lock();
-        state.failure = Some(message);
-    }
-    shared.sync_signal.notify_all();
 }
 
 #[cfg(test)]
@@ -509,6 +692,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(lsn, 3);
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn test_a_record_that_cannot_be_encoded_does_not_consume_a_sequence_number() {
+        let dir = TempDir::new().unwrap();
+        let writer = WalWriter::open(dir.path(), &config(WalDurability::Sync)).unwrap();
+
+        let oversized = vec![0xABu8; 2 * 1024 * 1024];
+        let error = writer
+            .stage(&Record::Insert {
+                key: b"key".to_vec(),
+                value: oversized,
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("limit"),
+            "unexpected error: {error}"
+        );
+
+        assert_eq!(writer.next_lsn(), 1);
+
+        let lsn = writer
+            .append(&Record::Insert {
+                key: b"key".to_vec(),
+                value: b"value".to_vec(),
+            })
+            .unwrap();
+        assert_eq!(lsn, 1);
         writer.close().unwrap();
     }
 
