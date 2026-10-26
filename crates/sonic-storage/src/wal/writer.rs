@@ -360,7 +360,6 @@ fn write_batch(
         };
     }
 
-    let segment = segment_state.as_mut().unwrap();
     segment.file.write_all(data)?;
     segment.bytes_written += data.len() as u64;
 
