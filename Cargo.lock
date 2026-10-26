@@ -719,6 +719,7 @@ dependencies = [
 name = "sonic-query"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "sonic-core",
  "sonic-storage",
  "tempfile",

@@ -12,4 +12,5 @@ sonic-core = { path = "../sonic-core" }
 sonic-storage = { path = "../sonic-storage" }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

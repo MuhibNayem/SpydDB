@@ -7,6 +7,7 @@
 //! runs the plan against the storage engine.
 
 pub mod ast;
+pub mod keys;
 pub mod lexer;
 pub mod parser;
 pub mod token;
