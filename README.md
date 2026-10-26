@@ -155,12 +155,21 @@ already held.
 
 ## Security
 
-The engine refuses to start a production deployment that is missing a security
-control: row-level security, the audit log, role-based access control, a
-master key, TLS, mutual TLS, synchronous log writes, and synchronous log
-durability. The store creates its directories and files with owner-only
-permissions and refuses to run in production when an existing path is reachable
-by other users.
+The engine refuses to start a production configuration that switches off a
+security control: row-level security, the audit log, role-based access
+control, a master key, TLS, mutual TLS, synchronous log writes, or synchronous
+log durability.
+
+Phase 1 implements the storage controls among them: synchronous log writes and
+durability, owner-only permissions, and the exclusive lock of the store.
+Row-level security, the audit log, access control, column encryption, and TLS
+arrive with Phases 4 to 6. Until then their switches only shape the
+configuration; switching them on does not protect anything yet.
+
+The store creates its directories and files with owner-only permissions, and in
+production it refuses to touch an existing file or directory that the group or
+other users can reach. It takes an exclusive lock on the store before it opens
+any file of it, so a second engine cannot open the same store.
 
 Every number that the store reads out of a file is treated as an attacker
 supplied number. The metadata page is checked against the size of the file
