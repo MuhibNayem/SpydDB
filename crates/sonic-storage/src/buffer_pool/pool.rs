@@ -385,11 +385,18 @@ impl BufferPool {
     }
 
     /// Mark a page as holding unflushed modifications.
-    pub fn mark_dirty(&self, page_id: PageId) {
+    ///
+    /// The page has to be resident in the pool. A page that is not resident
+    /// cannot be marked, and the caller has to learn about that instead of
+    /// losing the modification silently.
+    pub fn mark_dirty(&self, page_id: PageId) -> SonicResult<()> {
         let state = self.state.lock();
-        if let Some(&frame_id) = state.table.get(&page_id) {
-            self.frames[frame_id].mark_dirty();
-        }
+        let Some(&frame_id) = state.table.get(&page_id) else {
+            return Err(SonicError::Storage(StorageError::PageNotFound(page_id)));
+        };
+
+        self.frames[frame_id].mark_dirty();
+        Ok(())
     }
 
     /// Number of pages that have been allocated from the store.
@@ -621,7 +628,7 @@ mod tests {
             page.insert(0, b"key", b"value").unwrap();
             page.set_lsn(7);
         }
-        pool.mark_dirty(page_id);
+        pool.mark_dirty(page_id).unwrap();
         drop(guard);
 
         pool.flush_all().unwrap();
@@ -639,7 +646,7 @@ mod tests {
             page.insert(0, b"persisted", b"value").unwrap();
             page.set_lsn(1);
         }
-        pool.mark_dirty(page_id);
+        pool.mark_dirty(page_id).unwrap();
         pool.flush_all().unwrap();
         drop(guard);
 
@@ -707,7 +714,7 @@ mod tests {
                     .unwrap();
                 page.seal();
             }
-            pool.mark_dirty(guard.page_id());
+            pool.mark_dirty(guard.page_id()).unwrap();
             drop(guard);
         }
 

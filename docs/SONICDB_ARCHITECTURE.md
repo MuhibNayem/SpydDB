@@ -496,10 +496,10 @@ Purpose: Sub-millisecond point lookups, OLTP transactions, recent/hot data.
 | 9 | `flags` | 1B | Reserved |
 | 10 | `slot_count` | 2B | Number of slots in the slot array |
 | 12 | `data_end` | 2B | First free byte of the tuple region |
-| 16 | `lsn` | 8B | Log sequence number of the last change to the page |
+| 16 | `lsn` | 8B | Log sequence number of the newest change that the page holds |
 | 24 | `checksum` | 4B | CRC32C over the page, verified on read |
 | 28 | `right_link` | 8B | Next leaf in the chain, or the sentinel |
-| 36 | `version` | 8B | Incremented on every mutation; the basis of the optimistic validation |
+| 36 | `version` | 8B | Incremented on every mutation; the basis of the optimistic validation and of the ordering of two copies of a page |
 | 44 | `magic` | 4B | `SNPG` — the page was written by SonicDB |
 | 48 | `format` | 2B | Version of the page layout |
 
@@ -507,6 +507,24 @@ The magic and the identity check are what make an unwritten page a rejected
 page rather than an empty one. Without them, a page that was never written is
 indistinguishable from an empty page, and an extended or truncated file is
 read as valid storage instead of being reported as damage.
+
+**The log sequence number of a page.** The number is the position in the log of
+the newest mutation whose effect the page holds, and it never moves backwards:
+a change that carries an older number leaves the page as it is, because the
+page already holds something newer. The row store is updated in the order of
+the log — the entries of a memtable are sorted by the number that they carry
+before they are written into the tree — so the number of a page is exact
+rather than an approximation. The metadata page carries the number that it
+describes, and the metadata page has a version of its own for the same reason
+that the other pages have one: two copies of the metadata page have to be
+orderable, because a recovery decides between them.
+
+**Ordering two copies of a page.** The version of a page is what orders the
+copy that the store holds against the copy that the staging area holds
+(§4.5). The version counts the modifications of the page and is therefore
+monotonic for the lifetime of the page. The log sequence number answers a
+different question — it names the position in the log — and the two are not
+interchangeable.
 
 **Concurrency protocol**:
 
@@ -634,7 +652,58 @@ page while a write-back is in flight, and two different pages can carry the same
 version. Clearing the flag of the wrong page leaves it unwritten, and the store then
 reads a page that was never persisted — silent data loss that only appears at scale.
 
-### 4.5 Hot/Cold Data Migration
+### 4.5 Double Write Buffer — Torn Page Recovery
+
+A page reaches the store with a single write of sixteen kilobytes. A power
+loss during that write leaves a page whose checksum does not match its
+contents, and such a page cannot be interpreted at all: the tree cannot
+descend past it, so the store cannot be opened. The write-ahead log does not
+help either, because it holds the records and not the pages, and the pages
+that were flushed earlier are no longer in the log.
+
+Every page that is about to be written is therefore copied into a staging area
+first, and the staging area is made durable before the page reaches the
+store. A page that a power loss tore is still available in its complete form,
+and the next start of the engine restores it before the log is replayed. This
+is the double write buffer of InnoDB, and it is why an InnoDB database
+survives a power loss in the middle of a flush.
+
+```
+Flush order:
+
+  1. copy the pages into the staging area        (doublewrite.db)
+  2. make the staging area durable                (fsync)
+  3. write the pages into the store file
+  4. write the metadata page into the store file
+  5. make the store durable                       (fsync)
+  6. empty the staging area                       (truncate and fsync)
+  7. record the checkpoint in the log
+  8. release the log segments that it covers
+```
+
+The order carries the argument. The staged copies are durable before step
+three, so a crash from step three onwards always leaves a complete copy
+behind. A crash between steps one and two leaves the store untouched, so
+there is nothing to restore. A crash after step six leaves an empty staging
+area, so there is nothing to restore either. The staged copies are dropped at
+step six rather than at step seven, because they protect the write of the
+pages and not the log: a failure of the log must not leave them behind.
+
+**Restoring a staged page.** A staged page is restored when the store holds
+no readable copy of it, or when the stored copy is older. The version that
+every page carries orders the two copies, and the metadata page carries a
+version of its own so that it can be ordered as well. A staged page that is
+not newer than the stored one is discarded, so a staging area that was left
+behind by an earlier flush can never roll the store back to an older state.
+
+The order of the two conditions matters. A page that the store holds and that
+is readable is never replaced by an older copy, but a page that the store
+holds and that is *unreadable* is replaced, because there is nothing better
+to offer. That is exactly why the staging area has to be empty after a
+completed flush: a leftover copy would otherwise be able to mask a
+corruption that the store has to report.
+
+### 4.6 Hot/Cold Data Migration
 
 ```mermaid
 stateDiagram-v2
@@ -752,13 +821,20 @@ Tuple Version Chain:
 
 ### Crash Recovery
 
-1. On startup: scan WAL from last checkpoint
-2. Redo all committed transactions
-3. Undo all uncommitted transactions
-4. Rebuild in-memory indexes from base pages
-5. Resume normal operation
+1. On startup: restore the pages that a power loss tore from the double write
+   buffer (§4.5), before the metadata is read
+2. On startup: scan WAL from last checkpoint
+3. Redo all committed transactions
+4. Undo all uncommitted transactions
+5. Rebuild in-memory indexes from base pages
+6. Resume normal operation
 
 **Recovery time target**: < 2 seconds for 1GB WAL
+
+**Implemented (Phase 1)**: steps two and three. The log is replayed from the
+sequence number that the metadata page records, and the replay stops at the
+first record that fails its checksum. Steps one, four, five, and six belong to
+the transaction manager of Phase 5.
 
 ---
 
@@ -1076,6 +1152,7 @@ The store applies the following policy:
 | Log directory | `0700` | Same |
 | Data file | `0600` | Created with owner-only permissions |
 | Log segment | `0600` | Same |
+| Staging file | `0600` | The double write buffer holds complete copies of pages, so it carries the same data as the store file |
 
 In a **production** deployment the engine additionally **refuses to start** when
 a path that already exists is reachable by the group or by other users. It
@@ -1101,6 +1178,8 @@ local attacker who has write access to the data directory.
 | Point-in-time replay | The log replay stops at the first record that fails its checksum and keeps every record before it | **Implemented (Phase 1)** |
 | Torn tail | A log that was cut short by a crash is truncated at the first incomplete frame instead of being reported as a corrupt store | **Implemented (Phase 1)** |
 | Metadata magic | The metadata page carries its own magic and format version, so a store written by an incompatible build is rejected instead of being misinterpreted | **Implemented (Phase 1)** |
+| Double write buffer | Every page is copied into a staging area and made durable before it reaches the store, so a page that a power loss tore is restored instead of making the store unopenable | **Implemented (Phase 1)** |
+| Monotonic page version | The version of a page orders the copy in the store against the copy in the staging area, so a leftover staging area cannot roll the store back to an older state | **Implemented (Phase 1)** |
 
 ---
 
@@ -1274,6 +1353,7 @@ sonicdb/
 │       │   ├── engine.rs               # StorageEngine facade, recovery, flush
 │       │   ├── page.rs                 # 16KB slotted page, header, checksum
 │       │   ├── meta.rs                 # Metadata page, magic, format version
+│       │   ├── double_write.rs         # Staging area, torn page recovery
 │       │   ├── security.rs             # Store file permissions
 │       │   ├── wal/
 │       │   │   ├── mod.rs
@@ -1308,7 +1388,9 @@ sonicdb/
 │   │   ├── lib.rs                      # Options, generator, percentiles
 │   │   ├── storage_bench.rs            # The acceptance scenarios
 │   │   └── main.rs                     # Command line entry point
-│   └── benches/micro.rs                # Criterion component benchmarks
+│   └── benches/
+│       ├── micro.rs                    # Criterion component benchmarks
+│       └── acceptance.rs               # The Phase 1 acceptance measurement
 │
 └── docs/
     └── SONICDB_ARCHITECTURE.md
@@ -1353,8 +1435,8 @@ crates/
 **Exit criteria**: `cargo bench` shows p99 point-read latency < 500μs on 1M records.
 
 **Measured**: 1,000,000 records, 200,000 point reads. The hot scenario reaches
-p99 of **11.17µs** and the warm scenario, which reads through the memory
-mapped region, reaches p99 of **16.88µs** — both against a budget of 500µs.
+p99 of **11.54µs** and the warm scenario, which reads through the memory
+mapped region, reaches p99 of **12.33µs** — both against a budget of 500µs.
 The full table is in §14.
 
 **What Phase 1 adds beyond the original plan**, because each of these was a
@@ -1369,6 +1451,10 @@ defect that the plan did not anticipate:
 | A redacted `Debug` for `Value` | The derived implementation printed the plaintext into every log line that formatted a value |
 | A tombstone tag on the memtable | An empty value was indistinguishable from a delete |
 | `u32` lengths in the log framing | A `u16` length silently corrupted every value above 64KiB |
+| A double write buffer | A page that a power loss tore while it was written could not be interpreted, and the tree cannot descend past an unreadable page, so the store could not be opened at all |
+| An idempotent close | The drop of an engine closed it a second time, and the second flush failed against a closed log in the middle, which left the staging area populated and hid a corrupted metadata page on the next start |
+| A log sequence number on every page | The page header documented a field that the tree never wrote, and the flush applied the memtable in key order rather than in the order of the log |
+| A report when a page that is not resident is marked dirty | The buffer pool dropped the modification silently, which is a bug that only shows up as missing data much later |
 
 ---
 
@@ -1525,31 +1611,42 @@ of the foundation rather than of the shield.
 
 Measured on an Apple Silicon host, 1,000,000 records of 100 byte values,
 200,000 point reads per scenario. The acceptance harness exits with a
-non-zero status when the ninety-ninth percentile leaves the budget.
+non-zero status when the ninety-ninth percentile leaves the budget, and it
+runs both as the `sonic-bench` binary and as the `acceptance` benchmark
+target, so `cargo bench` reports the outcome of the exit criterion.
 
 | Scenario | p50 | p95 | p99 | p99.9 | max | Buffer pool | Hit rate |
 |---|---|---|---|---|---|---|---|
-| Hot, fully cached | 1.92µs | 9.12µs | 11.17µs | 41.08µs | 537.62µs | 8192 frames | 92.8% |
-| Warm, read through the mapping | 8.17µs | 9.25µs | 16.88µs | 67.29µs | 1.53ms | 3480 frames | 87.3% |
+| Hot, fully cached | 1.75µs | 8.71µs | 11.54µs | 34.17µs | 2.51ms | 8192 frames | 92.8% |
+| Warm, read through the mapping | 7.92µs | 9.38µs | 12.33µs | 48.17µs | 195.79µs | 3480 frames | 87.3% |
 
-The write phase took 0.89s and the flush of the row store took 2.22s. The
-worst p99 across both scenarios is **16.88µs against a budget of 500µs**, a
-margin of roughly thirty times. The figures move by a few microseconds
+The write phase took 0.98s and the flush of the row store took 2.55s. The
+worst p99 across both scenarios is **12.33µs against a budget of 500µs**, a
+margin of roughly forty times. The figures move by a few microseconds
 between runs; the margin does not.
+
+The flush is slower than it was before the double write buffer, and that is
+the price of the guarantee: every page is written twice, once into the
+staging area and once into the store, and the staging area is made durable
+before the store is. A flush of a million records writes about sixty-six
+megabytes of pages into the staging area and the same amount into the store,
+and it costs three synchronisations instead of one. The alternative is a
+store that a power loss can leave unopenable, which is not a trade worth
+making.
 
 Component level numbers from the criterion benchmarks, which isolate the
 parts of the request:
 
 | Component | Time | Note |
 |---|---|---|
-| Slotted page insert | 88ns | Includes the tuple copy and the slot shift |
-| Slotted page lookup | 71ns | Binary search over the slot array |
-| Page checksum | 854ns | CRC32C over 16KiB, hardware accelerated |
-| B+ tree point read | 253ns | The complete descent and the lookup |
-| B+ tree insert | 1.54µs | Includes the descent and the in-page write |
-| Log record encode | 179ns | Framing, CRC32C, and the allocation |
-| Log record decode | 71ns | Framing and the checksum verification |
-| Memtable lookup | 76ns | Lock-free skip list, arena-backed value |
+| Slotted page insert | 82ns | Includes the tuple copy and the slot shift |
+| Slotted page lookup | 68ns | Binary search over the slot array |
+| Page checksum | 818ns | CRC32C over 16KiB, hardware accelerated |
+| B+ tree point read | 236ns | The complete descent and the lookup |
+| B+ tree insert | 1.27µs | Includes the descent and the in-page write |
+| Log record encode | 165ns | Framing, CRC32C, and the allocation |
+| Log record decode | 73ns | Framing and the checksum verification |
+| Memtable lookup | 74ns | Lock-free skip list, arena-backed value |
 
 Two of these numbers are worth keeping in mind. The page checksum costs more
 than the lookup it protects, which is why it is computed on writeback and on a

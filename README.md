@@ -11,10 +11,14 @@ the storage foundation that every later phase builds on.
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
-| 2 | Transaction manager, MVCC, snapshot isolation | Planned |
+| 2 | SonicQL parser, analyzer, planner, and optimizer | Planned |
 | 3 | Columnar store, compression, vectorised execution | Planned |
-| 4 | Column encryption, key management | Planned |
-| 5 | Row-level security, role-based access control, audit log | Planned |
+| 4 | Column encryption, key management, storage integrity | Planned |
+| 5 | Row-level security, role-based access control, audit log, transactions | Planned |
+| 6 | SonicWire protocol, gRPC server, command line interface | Planned |
+| 7 | Hot and cold data migration | Planned |
+| 8 | OpenTelemetry, built-in diagnostics | Planned |
+| 9 | Distribution | Future |
 
 ## Layout
 
@@ -38,7 +42,9 @@ of each paying for their own.
 the write lock. Every record that reached the log before the freeze is inside
 the memtable that is being frozen, which makes the flush boundary exact: the
 highest sequence number of the frozen memtable is also the highest sequence
-number that is safely applied to the row store.
+number that is safely applied to the row store. The frozen memtable is applied
+to the tree in the order of the log, so the sequence number that a page
+records is the newest change that the page holds.
 
 **Durability.** The row store pages are written and flushed before the metadata
 page that claims they exist, and the metadata page is written before the log
@@ -46,6 +52,14 @@ segments it covers are released. A crash at any point leaves the store
 recoverable, and a write is only acknowledged after the log record that
 describes it is durable. Page-cache writeback is never made durable on its own,
 because the log can rebuild it.
+
+**Torn pages.** A page reaches the store with a single sixteen kilobyte write,
+and a power loss during that write leaves a page that cannot be interpreted.
+Every page is therefore copied into a double write buffer first, and that
+buffer is made durable before the page reaches the store. The next start of
+the engine restores a torn page from the buffer before it reads the metadata,
+so a crash in the middle of a flush cannot leave a store that cannot be
+opened.
 
 **The row store.** The B+ tree uses 16 KiB slotted pages with CRC32C page
 checksums. Writers take the leaf latch exclusively and publish a split upward
@@ -67,12 +81,13 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 | Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
 | --- | --- | --- | --- | --- | --- |
-| Hot, fully cached | 1.92 µs | 11.17 µs | 41.08 µs | 8192 frames | 92.8% |
-| Warm, read through the memory mapped region | 8.17 µs | 16.88 µs | 67.29 µs | 3480 frames | 87.3% |
+| Hot, fully cached | 1.75 µs | 11.54 µs | 34.17 µs | 8192 frames | 92.8% |
+| Warm, read through the memory mapped region | 7.92 µs | 12.33 µs | 48.17 µs | 3480 frames | 87.3% |
 
-The write phase took 0.89s and the flush into the row store took 2.22s. The
-numbers move by a few microseconds between runs; the margin against the
-budget does not.
+The write phase took 0.98s and the flush into the row store took 2.55s. The
+flush writes every page twice, once into the double write buffer and once into
+the store, which is the price of the torn page guarantee. The numbers move by
+a few microseconds between runs; the margin against the budget does not.
 
 Run the acceptance harness with:
 
@@ -82,7 +97,14 @@ cargo build --release -p sonic-bench
 ```
 
 The harness exits with a non-zero status when the ninety-ninth percentile
-leaves the budget. The component level benchmarks live in `cargo bench`:
+leaves the budget. The same measurement is also a benchmark target, so
+`cargo bench` reports the outcome of the exit criterion:
+
+```bash
+cargo bench -p sonic-bench --bench acceptance -- --records 1000000 --reads 200000
+```
+
+The component level benchmarks live in `cargo bench` as well:
 
 ```bash
 cargo bench -p sonic-bench --bench micro
@@ -98,9 +120,9 @@ cargo audit
 ```
 
 The test suite covers the happy path and the edges around it: torn log tails,
-crashes between the log and the row store, corrupt pages, oversized values,
-concurrent writers against concurrent flushes, and permission failures on the
-store directory.
+crashes between the log and the row store, pages torn by a power loss during
+a flush, corrupt pages, oversized values, concurrent writers against
+concurrent flushes, and permission failures on the store directory.
 
 ## Security
 

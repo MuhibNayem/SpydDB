@@ -17,7 +17,9 @@ use crate::buffer_pool::arena::{Arena, ArenaValue};
 
 /// A value held by the memtable.
 ///
-/// An empty value is a tombstone that hides older versions of the key.
+/// A value is framed as a tag byte, the log sequence number of the mutation
+/// that produced it, and the payload of a live value. A tombstone carries no
+/// payload at all.
 pub type MemValue = ArenaValue;
 
 /// Marker byte that prefixes a live value inside the arena.
@@ -26,15 +28,42 @@ pub type MemValue = ArenaValue;
 /// payload at all, stays distinguishable from it.
 const LIVE_VALUE_TAG: u8 = 0x01;
 
+/// Marker byte that prefixes a tombstone inside the arena.
+const TOMBSTONE_TAG: u8 = 0x02;
+
+/// Number of bytes that every stored value carries in front of its payload.
+///
+/// The framing is a single tag byte followed by the eight bytes of the log
+/// sequence number.
+const VALUE_HEADER_SIZE: usize = 9;
+
+/// Offset of the log sequence number inside a stored value.
+const VALUE_LSN_OFFSET: usize = 1;
+
 /// Extract the payload of a stored value.
 ///
 /// Returns `None` when the value is a tombstone.
 pub fn payload_of(value: &MemValue) -> Option<&[u8]> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(&value[1..])
+    match value.first() {
+        Some(&LIVE_VALUE_TAG) => Some(&value[VALUE_HEADER_SIZE..]),
+        _ => None,
     }
+}
+
+/// Extract the log sequence number of a stored value.
+///
+/// The number identifies the mutation that produced the value. A value that
+/// does not carry a complete header reports zero.
+pub fn lsn_of(value: &MemValue) -> LogSequenceNumber {
+    if value.len() < VALUE_HEADER_SIZE {
+        return 0;
+    }
+
+    u64::from_le_bytes(
+        value[VALUE_LSN_OFFSET..VALUE_LSN_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    )
 }
 
 /// A sorted, lock-free buffer of recent writes.
@@ -67,9 +96,12 @@ impl MemTable {
     }
 
     fn write(&self, key: &[u8], value: Option<&[u8]>, lsn: LogSequenceNumber) -> SonicResult<()> {
+        let lsn_bytes = lsn.to_le_bytes();
         let stored = match value {
-            Some(value) => self.arena.copy_tagged(LIVE_VALUE_TAG, value)?,
-            None => self.arena.allocate(0)?,
+            Some(value) => self
+                .arena
+                .copy_parts(&[&[LIVE_VALUE_TAG], &lsn_bytes, value])?,
+            None => self.arena.copy_parts(&[&[TOMBSTONE_TAG], &lsn_bytes])?,
         };
         let footprint = key.len() + stored.len();
 
@@ -126,6 +158,24 @@ impl MemTable {
             .map(|entry| (entry.key().to_vec(), entry.value().clone()))
     }
 
+    /// Collect the entries in the order of the log.
+    ///
+    /// The skip list is ordered by key, but the row store is updated in the
+    /// order of the log. The log sequence number that a page carries has to
+    /// describe the newest change that the page holds, and a page that is
+    /// updated out of order would carry a number that is older than one of the
+    /// changes that it already holds.
+    pub fn entries_in_log_order(&self) -> Vec<(LogSequenceNumber, Vec<u8>, MemValue)> {
+        let mut entries = self
+            .iter()
+            .map(|(key, value)| (lsn_of(&value), key, value))
+            .collect::<Vec<_>>();
+
+        entries.sort_unstable_by_key(|(lsn, _, _)| *lsn);
+
+        entries
+    }
+
     /// Collect the entries whose keys fall in `[start, end)` in key order.
     ///
     /// An absent upper bound means that the scan continues to the end of the
@@ -180,7 +230,39 @@ mod tests {
         table.delete(b"key", 2).unwrap();
 
         let value = table.get(b"key").unwrap();
-        assert!(value.is_empty());
+        assert!(payload_of(&value).is_none());
+        assert_eq!(lsn_of(&value), 2);
+    }
+
+    #[test]
+    fn test_a_stored_value_carries_the_log_sequence_number_of_its_mutation() {
+        let table = memtable();
+        table.put(b"key", b"value", 17).unwrap();
+
+        let value = table.get(b"key").unwrap();
+        assert_eq!(lsn_of(&value), 17);
+        assert_eq!(payload_of(&value).unwrap(), b"value");
+    }
+
+    #[test]
+    fn test_the_entries_are_collected_in_the_order_of_the_log() {
+        let table = memtable();
+        table.put(b"charlie", b"3", 30).unwrap();
+        table.put(b"alpha", b"1", 10).unwrap();
+        table.put(b"bravo", b"2", 20).unwrap();
+
+        let entries = table.entries_in_log_order();
+        let lsns = entries.iter().map(|(lsn, _, _)| *lsn).collect::<Vec<_>>();
+        assert_eq!(lsns, vec![10, 20, 30]);
+
+        let keys = entries
+            .iter()
+            .map(|(_, key, _)| key.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            vec![b"alpha".to_vec(), b"bravo".to_vec(), b"charlie".to_vec()]
+        );
     }
 
     #[test]
@@ -205,7 +287,9 @@ mod tests {
         let table = memtable();
         table.put(b"key", b"value", 42).unwrap();
 
-        assert_eq!(table.size_bytes(), 9);
+        // Three key bytes, and a value that carries a tag byte, the eight bytes
+        // of the log sequence number, and the five bytes of the payload.
+        assert_eq!(table.size_bytes(), 3 + 1 + 8 + 5);
         assert_eq!(table.max_lsn(), 42);
         assert!(!table.is_full(1024));
         assert!(table.is_full(8));

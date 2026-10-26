@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
-use sonic_core::{PageId, SonicError, SonicResult};
+use sonic_core::{LogSequenceNumber, PageId, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
 use crate::page::{Page, PageType, SlotPosition};
@@ -102,7 +102,10 @@ impl BTree {
     }
 
     /// Insert or replace the value stored under `key`.
-    pub fn put(&self, key: &[u8], value: &[u8]) -> SonicResult<()> {
+    ///
+    /// The page that holds the key records `lsn` as the log sequence number of
+    /// the newest change that it holds.
+    pub fn put(&self, key: &[u8], value: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
         {
             let _structure = self.structure.read();
             let descent = self.descend(key)?;
@@ -112,12 +115,13 @@ impl BTree {
             if leaf.can_fit(key.len(), value.len()) {
                 insert_into_page(&mut leaf, key, value)?;
                 leaf.bump_version();
-                self.pool.mark_dirty(descent.leaf_id);
+                leaf.raise_lsn(lsn);
+                self.pool.mark_dirty(descent.leaf_id)?;
                 return Ok(());
             }
         }
 
-        self.put_with_split(key, value)
+        self.put_with_split(key, value, lsn)
     }
 
     /// Insert `key` and split the leaf that owns it when it does not fit.
@@ -125,7 +129,7 @@ impl BTree {
     /// The exclusive structure guard freezes the shape of the tree, so the
     /// ancestor chain captured by the descent still describes the tree when
     /// the new sibling is published into it.
-    fn put_with_split(&self, key: &[u8], value: &[u8]) -> SonicResult<()> {
+    fn put_with_split(&self, key: &[u8], value: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
         let _structure = self.structure.write();
 
         let descent = self.descend(key)?;
@@ -135,7 +139,8 @@ impl BTree {
         if leaf.can_fit(key.len(), value.len()) {
             insert_into_page(&mut leaf, key, value)?;
             leaf.bump_version();
-            self.pool.mark_dirty(descent.leaf_id);
+            leaf.raise_lsn(lsn);
+            self.pool.mark_dirty(descent.leaf_id)?;
             return Ok(());
         }
 
@@ -148,36 +153,43 @@ impl BTree {
         right_page.set_right_link(leaf.right_link());
         leaf.set_right_link(right_page_id);
         leaf.bump_version();
+        leaf.raise_lsn(lsn);
         right_page.bump_version();
+        right_page.raise_lsn(lsn);
 
         {
             let mut installed = right_guard.write();
             *installed = right_page;
         }
-        self.pool.mark_dirty(right_page_id);
+        self.pool.mark_dirty(right_page_id)?;
 
         if key < separator.as_slice() {
             insert_into_page(&mut leaf, key, value)?;
             leaf.bump_version();
+            leaf.raise_lsn(lsn);
         } else {
             let mut right_page = right_guard.write();
             insert_into_page(&mut right_page, key, value)?;
             right_page.bump_version();
-            self.pool.mark_dirty(right_page_id);
+            right_page.raise_lsn(lsn);
+            self.pool.mark_dirty(right_page_id)?;
         }
-        self.pool.mark_dirty(descent.leaf_id);
+        self.pool.mark_dirty(descent.leaf_id)?;
 
         if descent.ancestors.is_empty() {
             let left_low_key = leaf.key(0)?.to_vec();
-            self.install_new_root(descent.leaf_id, left_low_key, right_page_id, separator)?;
+            self.install_new_root(descent.leaf_id, left_low_key, right_page_id, separator, lsn)?;
             return Ok(());
         }
 
-        self.publish_separator(&descent.ancestors, separator, right_page_id)
+        self.publish_separator(&descent.ancestors, separator, right_page_id, lsn)
     }
 
     /// Remove `key`, returning whether it was present.
-    pub fn delete(&self, key: &[u8]) -> SonicResult<bool> {
+    ///
+    /// The page that held the key records `lsn` as the log sequence number of
+    /// the newest change that it holds.
+    pub fn delete(&self, key: &[u8], lsn: LogSequenceNumber) -> SonicResult<bool> {
         let _structure = self.structure.read();
 
         let descent = self.descend(key)?;
@@ -190,7 +202,8 @@ impl BTree {
         };
         leaf.remove(slot)?;
         leaf.bump_version();
-        self.pool.mark_dirty(descent.leaf_id);
+        leaf.raise_lsn(lsn);
+        self.pool.mark_dirty(descent.leaf_id)?;
 
         Ok(true)
     }
@@ -321,6 +334,7 @@ impl BTree {
         ancestors: &[PageId],
         separator: Vec<u8>,
         right_child: PageId,
+        lsn: LogSequenceNumber,
     ) -> SonicResult<()> {
         let Some(&parent_id) = ancestors.last() else {
             return Err(SonicError::Corruption(
@@ -339,7 +353,8 @@ impl BTree {
         if parent.can_fit(separator.len(), CHILD_ID_WIDTH) {
             parent.insert(position, &separator, &right_child.to_le_bytes())?;
             parent.bump_version();
-            self.pool.mark_dirty(parent_id);
+            parent.raise_lsn(lsn);
+            self.pool.mark_dirty(parent_id)?;
             return Ok(());
         }
 
@@ -360,20 +375,24 @@ impl BTree {
             let mut installed = new_right_guard.write();
             *installed = right_page;
             installed.bump_version();
+            installed.raise_lsn(lsn);
         }
-        self.pool.mark_dirty(new_right_id);
+        self.pool.mark_dirty(new_right_id)?;
         parent.bump_version();
-        self.pool.mark_dirty(parent_id);
+        parent.raise_lsn(lsn);
+        self.pool.mark_dirty(parent_id)?;
 
         if position >= split_at {
             let mut right_page = new_right_guard.write();
             right_page.insert(position - split_at, &separator, &right_child.to_le_bytes())?;
             right_page.bump_version();
-            self.pool.mark_dirty(new_right_id);
+            right_page.raise_lsn(lsn);
+            self.pool.mark_dirty(new_right_id)?;
         } else {
             parent.insert(position, &separator, &right_child.to_le_bytes())?;
             parent.bump_version();
-            self.pool.mark_dirty(parent_id);
+            parent.raise_lsn(lsn);
+            self.pool.mark_dirty(parent_id)?;
         }
 
         // The root has no grandparent, so the tree grows a new root that owns
@@ -387,11 +406,11 @@ impl BTree {
                 right_page.key(0)?.to_vec()
             };
 
-            self.install_new_root(parent_id, left_low_key, new_right_id, right_low_key)?;
+            self.install_new_root(parent_id, left_low_key, new_right_id, right_low_key, lsn)?;
             return Ok(());
         }
 
-        self.publish_separator(&ancestors[..ancestors.len() - 1], up_key, new_right_id)
+        self.publish_separator(&ancestors[..ancestors.len() - 1], up_key, new_right_id, lsn)
     }
 
     /// Install a new root that owns the two halves of the old root.
@@ -404,6 +423,7 @@ impl BTree {
         left_low_key: Vec<u8>,
         right_id: PageId,
         right_low_key: Vec<u8>,
+        lsn: LogSequenceNumber,
     ) -> SonicResult<()> {
         let new_root = self.pool.allocate_page(PageType::Internal)?;
         let new_root_id = new_root.page_id();
@@ -413,8 +433,9 @@ impl BTree {
             page.insert(0, &left_low_key, &left_id.to_le_bytes())?;
             page.insert(1, &right_low_key, &right_id.to_le_bytes())?;
             page.bump_version();
+            page.raise_lsn(lsn);
         }
-        self.pool.mark_dirty(new_root_id);
+        self.pool.mark_dirty(new_root_id)?;
 
         self.root_page_id.store(new_root_id, Ordering::Release);
 
@@ -466,9 +487,51 @@ mod tests {
     }
 
     #[test]
+    fn test_a_page_carries_the_log_sequence_number_of_its_newest_change() {
+        let (_dir, tree) = tree(64);
+        tree.put(b"key", b"value", 42).unwrap();
+
+        let root = tree.pool.fetch(tree.root_page_id()).unwrap();
+        assert_eq!(root.read().lsn(), 42);
+    }
+
+    #[test]
+    fn test_the_log_sequence_number_of_a_page_never_moves_backwards() {
+        let (_dir, tree) = tree(64);
+        tree.put(b"key", b"value", 42).unwrap();
+        tree.put(b"key", b"other", 7).unwrap();
+
+        let root = tree.pool.fetch(tree.root_page_id()).unwrap();
+        assert_eq!(root.read().lsn(), 42);
+    }
+
+    #[test]
+    fn test_a_split_carries_the_log_sequence_number_of_the_write_that_caused_it() {
+        let (_dir, tree) = tree(64);
+        let value = vec![b'x'; 512];
+
+        for index in 0..64u32 {
+            tree.put(&index.to_be_bytes(), &value, u64::from(index) + 1)
+                .unwrap();
+        }
+
+        // The leaf that owns the last key carries the sequence number of the
+        // write that put the key into it.
+        let descent = tree.descend(&63u32.to_be_bytes()).unwrap();
+        let leaf = tree.pool.fetch(descent.leaf_id).unwrap();
+        assert_eq!(leaf.read().lsn(), 64);
+
+        // The root only changes when a split reaches it, so its number is the
+        // sequence number of the write that caused the last of those splits.
+        let root = tree.pool.fetch(tree.root_page_id()).unwrap();
+        assert!(root.read().lsn() <= 64);
+        assert!(root.read().lsn() > 0);
+    }
+
+    #[test]
     fn test_put_and_get_single_entry() {
         let (_dir, tree) = tree(64);
-        tree.put(b"alpha", b"one").unwrap();
+        tree.put(b"alpha", b"one", 1).unwrap();
 
         assert_eq!(tree.get(b"alpha").unwrap().unwrap(), b"one");
         assert!(tree.get(b"beta").unwrap().is_none());
@@ -477,8 +540,8 @@ mod tests {
     #[test]
     fn test_put_overwrites_existing_value() {
         let (_dir, tree) = tree(64);
-        tree.put(b"key", b"first").unwrap();
-        tree.put(b"key", b"second").unwrap();
+        tree.put(b"key", b"first", 1).unwrap();
+        tree.put(b"key", b"second", 2).unwrap();
 
         assert_eq!(tree.get(b"key").unwrap().unwrap(), b"second");
     }
@@ -489,7 +552,8 @@ mod tests {
         let count = 2_000u32;
 
         for index in 0..count {
-            tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+            tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                .unwrap();
         }
 
         for index in 0..count {
@@ -504,7 +568,8 @@ mod tests {
         let count = 1_000u32;
 
         for index in (0..count).rev() {
-            tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+            tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                .unwrap();
         }
 
         for index in 0..count {
@@ -520,7 +585,8 @@ mod tests {
     fn test_scan_returns_entries_in_key_order() {
         let (_dir, tree) = tree(64);
         for index in (0..500u32).rev() {
-            tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+            tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                .unwrap();
         }
 
         let entries = tree.scan(b"", None).unwrap();
@@ -535,7 +601,8 @@ mod tests {
     fn test_scan_respects_bounds() {
         let (_dir, tree) = tree(64);
         for index in 0..100u32 {
-            tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+            tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                .unwrap();
         }
 
         let entries = tree.scan(&key_of(10), Some(&key_of(20))).unwrap();
@@ -547,22 +614,23 @@ mod tests {
     #[test]
     fn test_delete_removes_entry() {
         let (_dir, tree) = tree(64);
-        tree.put(b"key", b"value").unwrap();
+        tree.put(b"key", b"value", 1).unwrap();
 
-        assert!(tree.delete(b"key").unwrap());
+        assert!(tree.delete(b"key", 2).unwrap());
         assert!(tree.get(b"key").unwrap().is_none());
-        assert!(!tree.delete(b"key").unwrap());
+        assert!(!tree.delete(b"key", 2).unwrap());
     }
 
     #[test]
     fn test_delete_keeps_other_entries() {
         let (_dir, tree) = tree(64);
         for index in 0..200u32 {
-            tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+            tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                .unwrap();
         }
 
         for index in (0..200u32).step_by(2) {
-            assert!(tree.delete(&key_of(index)).unwrap());
+            assert!(tree.delete(&key_of(index), u64::from(index) + 1).unwrap());
         }
 
         for index in 0..200u32 {
@@ -589,7 +657,8 @@ mod tests {
 
             let tree = BTree::open(Arc::clone(&pool), root_id);
             for index in 0..500u32 {
-                tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+                tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                    .unwrap();
             }
             tree.flush().unwrap();
 
@@ -639,7 +708,8 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for round in 0..300u32 {
                     let index = round + u32::from(writer) * 1000;
-                    tree.put(&key_of(index), &index.to_le_bytes()).unwrap();
+                    tree.put(&key_of(index), &index.to_le_bytes(), u64::from(index) + 1)
+                        .unwrap();
                 }
             }));
         }

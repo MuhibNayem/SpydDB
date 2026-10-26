@@ -17,3 +17,7 @@ criterion = "0.5"
 [[bench]]
 name = "micro"
 harness = false
+
+[[bench]]
+name = "acceptance"
+harness = false

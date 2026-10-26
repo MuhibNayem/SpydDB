@@ -153,19 +153,31 @@ impl Arena {
         Ok(value)
     }
 
-    /// Copy `bytes` into the arena behind a single leading tag byte.
+    /// Copy several byte ranges into the arena as one contiguous range.
     ///
-    /// The tag lets a stored value carry a marker without reserving a byte
-    /// range that a caller could collide with.
-    pub fn copy_tagged(&self, tag: u8, bytes: &[u8]) -> SonicResult<ArenaValue> {
-        let value = self.allocate(1 + bytes.len())?;
+    /// The parts are laid out in the order they are given, which lets a caller
+    /// frame a value with a header without a second allocation.
+    pub fn copy_parts(&self, parts: &[&[u8]]) -> SonicResult<ArenaValue> {
+        let total = parts.iter().map(|part| part.len()).sum();
+        let value = self.allocate(total)?;
+
+        if total == 0 {
+            return Ok(value);
+        }
 
         // SAFETY: the range was reserved by `allocate` and has not been
         // published yet, so no other reference can alias it.
         unsafe {
-            let destination = value.chunk.bytes.as_ptr().add(value.offset) as *mut u8;
-            std::ptr::write(destination, tag);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.add(1), bytes.len());
+            let mut destination = value.chunk.bytes.as_ptr().add(value.offset) as *mut u8;
+
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+
+                std::ptr::copy_nonoverlapping(part.as_ptr(), destination, part.len());
+                destination = destination.add(part.len());
+            }
         }
 
         Ok(value)

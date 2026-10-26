@@ -594,7 +594,17 @@ fn flushing_an_unknown_page_is_a_no_op() {
     let dir = TempDir::new().unwrap();
     let pool = pool_with(&dir.path().join("data.db"), 8);
     pool.flush_page(4242).unwrap();
-    pool.mark_dirty(4242);
+}
+
+#[test]
+fn marking_an_unknown_page_as_dirty_is_reported() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 8);
+
+    assert!(
+        pool.mark_dirty(4242).is_err(),
+        "a modification of a page that is not resident was dropped silently"
+    );
 }
 
 #[test]
@@ -788,7 +798,7 @@ fn memtable_delete_of_an_unknown_key_still_writes_a_tombstone() {
     tables.delete(b"missing", 1).unwrap();
 
     let value = tables.get(b"missing").unwrap();
-    assert!(value.is_empty());
+    assert!(payload_of(&value).is_none());
 }
 
 #[test]
@@ -797,16 +807,20 @@ fn memtable_tombstone_over_a_tombstone_stays_deleted() {
     tables.delete(b"key", 1).unwrap();
     tables.delete(b"key", 2).unwrap();
 
-    assert!(tables.get(b"key").unwrap().is_empty());
+    assert!(payload_of(&tables.get(b"key").unwrap()).is_none());
 }
 
 #[test]
 fn memtable_freezes_exactly_at_the_budget() {
-    let tables = MemTables::new(9);
+    // Three key bytes, and a value that carries a tag byte, the eight bytes of
+    // the log sequence number, and the five bytes of the payload.
+    let footprint = 3 + 1 + 8 + 5;
+
+    let tables = MemTables::new(footprint - 1);
     tables.put(b"key", b"value", 1).unwrap();
     assert!(tables.should_freeze());
 
-    let tables = MemTables::new(10);
+    let tables = MemTables::new(footprint + 1);
     tables.put(b"key", b"value", 1).unwrap();
     assert!(!tables.should_freeze());
 }
@@ -817,7 +831,6 @@ fn memtable_stores_a_zero_length_value() {
     tables.put(b"key", b"", 1).unwrap();
 
     let value = tables.get(b"key").unwrap();
-    assert!(!value.is_empty());
     assert_eq!(payload_of(&value).unwrap(), b"");
 }
 
@@ -841,7 +854,7 @@ fn empty_tree_returns_nothing() {
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
 
     assert!(tree.get(b"missing").unwrap().is_none());
-    assert!(!tree.delete(b"missing").unwrap());
+    assert!(!tree.delete(b"missing", 1).unwrap());
     assert!(tree.scan(b"", None).unwrap().is_empty());
 }
 
@@ -850,7 +863,7 @@ fn single_entry_round_trips() {
     let dir = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
 
-    tree.put(b"key", b"value").unwrap();
+    tree.put(b"key", b"value", 1).unwrap();
     assert_eq!(tree.get(b"key").unwrap().unwrap(), b"value");
     assert_eq!(tree.scan(b"", None).unwrap().len(), 1);
 }
@@ -861,7 +874,7 @@ fn prefix_keys_are_ordered_correctly() {
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
 
     for key in [b"a".as_slice(), b"ab", b"abc", b"b", b""] {
-        tree.put(key, b"v").unwrap();
+        tree.put(key, b"v", 1).unwrap();
     }
 
     let entries = tree.scan(b"", None).unwrap();
@@ -889,7 +902,7 @@ fn the_root_identifier_changes_when_the_root_splits() {
 
     let initial_root = tree.root_page_id();
     for index in 0..2_000u32 {
-        tree.put(&index.to_be_bytes(), b"value").unwrap();
+        tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
     }
 
     assert_ne!(tree.root_page_id(), initial_root);
@@ -900,7 +913,7 @@ fn scan_with_an_empty_range_returns_nothing() {
     let dir = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
     for index in 0..100u32 {
-        tree.put(&index.to_be_bytes(), b"value").unwrap();
+        tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
     }
 
     assert!(
@@ -915,7 +928,7 @@ fn scan_with_inverted_bounds_returns_nothing() {
     let dir = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
     for index in 0..100u32 {
-        tree.put(&index.to_be_bytes(), b"value").unwrap();
+        tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
     }
 
     let entries = tree
@@ -929,7 +942,7 @@ fn scan_from_a_key_that_does_not_exist_starts_at_the_next_key() {
     let dir = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
     for index in 0..100u32 {
-        tree.put(&index.to_be_bytes(), b"value").unwrap();
+        tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
     }
 
     let entries = tree
@@ -944,7 +957,7 @@ fn a_zero_length_key_is_stored_and_found() {
     let dir = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
 
-    tree.put(b"", b"value").unwrap();
+    tree.put(b"", b"value", 1).unwrap();
     assert_eq!(tree.get(b"").unwrap().unwrap(), b"value");
 }
 
@@ -954,10 +967,10 @@ fn deleting_every_entry_empties_the_tree() {
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
 
     for index in 0..500u32 {
-        tree.put(&index.to_be_bytes(), b"value").unwrap();
+        tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
     }
     for index in 0..500u32 {
-        assert!(tree.delete(&index.to_be_bytes()).unwrap());
+        assert!(tree.delete(&index.to_be_bytes(), 2).unwrap());
     }
 
     assert!(tree.scan(b"", None).unwrap().is_empty());
@@ -972,7 +985,7 @@ fn a_large_value_is_stored_in_a_split_leaf() {
     let (_pool, tree) = tree_with(&dir.path().join("data.db"), 64);
 
     let value = vec![b'x'; 8_000];
-    tree.put(b"large", &value).unwrap();
+    tree.put(b"large", &value, 1).unwrap();
     assert_eq!(tree.get(b"large").unwrap().unwrap().len(), 8_000);
 }
 
@@ -998,7 +1011,7 @@ fn concurrent_readers_and_writers_finish_within_the_budget() {
             let tree = Arc::clone(&tree);
             handles.push(std::thread::spawn(move || {
                 for round in 0..1_000u32 {
-                    tree.put(&round.to_be_bytes(), b"value").unwrap();
+                    tree.put(&round.to_be_bytes(), b"value", 1).unwrap();
                 }
             }));
         }
@@ -1023,7 +1036,7 @@ fn a_meta_page_is_readable_after_a_flush() {
 
         let tree = BTree::open(Arc::clone(&pool), root_id);
         for index in 0..300u32 {
-            tree.put(&index.to_be_bytes(), b"value").unwrap();
+            tree.put(&index.to_be_bytes(), b"value", 1).unwrap();
         }
         tree.flush().unwrap();
 

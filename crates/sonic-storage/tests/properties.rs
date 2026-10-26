@@ -399,11 +399,11 @@ fn btree_matches_a_reference_model() {
 
             if rng.boolean() && !model.is_empty() {
                 let victim = model.keys().next().cloned().unwrap();
-                assert!(tree.delete(&victim).unwrap());
+                assert!(tree.delete(&victim, 1).unwrap());
                 model.remove(&victim);
             } else {
                 let value = rng.byte_string(48);
-                tree.put(&key, &value).unwrap();
+                tree.put(&key, &value, 1).unwrap();
                 model.insert(key, value);
             }
 
@@ -450,7 +450,7 @@ fn btree_never_panics_on_arbitrary_keys() {
         for _ in 0..500 {
             let key = rng.byte_string(64);
             let _ = tree.get(&key);
-            let _ = tree.delete(&key);
+            let _ = tree.delete(&key, 1);
             let _ = tree.scan(&key, None);
         }
     }
@@ -471,13 +471,13 @@ fn btree_reinserting_every_key_keeps_the_tree_consistent() {
     let mut keys = Vec::new();
     for index in 0..2_000u32 {
         let key = index.to_be_bytes().to_vec();
-        tree.put(&key, b"first").unwrap();
+        tree.put(&key, b"first", 1).unwrap();
         keys.push(key);
     }
 
     for (index, key) in keys.iter().enumerate() {
         let value = format!("second-{index}").into_bytes();
-        tree.put(key, &value).unwrap();
+        tree.put(key, &value, 1).unwrap();
     }
 
     let scanned = tree.scan(b"", None).unwrap();
@@ -532,7 +532,7 @@ fn concurrent_writers_never_lose_a_subtree() {
 
                 for _ in 0..KEYS_PER_WORKER {
                     let key = rng.below(KEY_SPACE as usize) as u32;
-                    tree.put(&key.to_be_bytes(), &key.to_le_bytes()).unwrap();
+                    tree.put(&key.to_be_bytes(), &key.to_le_bytes(), 1).unwrap();
                     written.push(key);
                 }
 
@@ -603,7 +603,8 @@ fn concurrent_tree_writers_never_lose_an_entry() {
             handles.push(std::thread::spawn(move || {
                 for index in 0..500u32 {
                     let key = ((worker as u32) << 20) | index;
-                    tree.put(&key.to_be_bytes(), &index.to_le_bytes()).unwrap();
+                    tree.put(&key.to_be_bytes(), &index.to_le_bytes(), 1)
+                        .unwrap();
                 }
             }));
         }

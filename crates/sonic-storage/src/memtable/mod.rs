@@ -59,9 +59,9 @@ impl MemTables {
 
     /// Look up the newest value stored under `key`.
     ///
-    /// Returns `None` when the key is absent. A tombstone is returned as an
-    /// empty value; use [`payload_of`] to tell a tombstone from a live value
-    /// that happens to be empty.
+    /// Returns `None` when the key is absent. A tombstone is returned as a
+    /// value that carries no payload; use [`payload_of`] to tell a tombstone
+    /// from a live value that happens to be empty.
     pub fn get(&self, key: &[u8]) -> Option<MemValue> {
         let state = self.state.read();
 
@@ -194,7 +194,7 @@ mod tests {
         tables.delete(b"key", 2).unwrap();
 
         let value = tables.get(b"key").unwrap();
-        assert!(value.is_empty());
+        assert!(payload_of(&value).is_none());
     }
 
     #[test]

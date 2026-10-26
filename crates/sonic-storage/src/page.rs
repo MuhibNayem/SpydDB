@@ -194,7 +194,12 @@ impl Page {
         self.bytes[OFFSET_FLAGS] = flags;
     }
 
-    /// Log sequence number of the last mutation applied to this page.
+    /// Log sequence number of the last change to this page.
+    ///
+    /// The number is the position in the write-ahead log of the newest
+    /// mutation whose effect the page holds. It never moves backwards: a
+    /// change that carries an older number leaves the page as it is, because
+    /// the page already holds something newer.
     pub fn lsn(&self) -> u64 {
         u64::from_le_bytes(self.bytes[OFFSET_LSN..OFFSET_LSN + 8].try_into().unwrap())
     }
@@ -202,6 +207,16 @@ impl Page {
     /// Overwrite the log sequence number of this page.
     pub fn set_lsn(&mut self, lsn: u64) {
         self.bytes[OFFSET_LSN..OFFSET_LSN + 8].copy_from_slice(&lsn.to_le_bytes());
+    }
+
+    /// Raise the log sequence number of this page to `lsn`.
+    ///
+    /// The number never moves backwards: a page that already holds a newer
+    /// change keeps that number.
+    pub fn raise_lsn(&mut self, lsn: u64) {
+        if lsn > self.lsn() {
+            self.set_lsn(lsn);
+        }
     }
 
     /// Identifier of the next leaf in the chain, or [`NO_RIGHT_LINK`].

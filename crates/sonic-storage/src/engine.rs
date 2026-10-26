@@ -23,6 +23,12 @@
 //! sequence number of the frozen memtable is also the highest sequence number
 //! that is safely applied to the row store.
 //!
+//! The frozen memtable is applied to the row store in the order of the log.
+//! The skip list that holds the memtable is ordered by key, so the entries
+//! are sorted by the sequence number that they carry before they are written
+//! into the tree. The order matters because the sequence number that a page
+//! records has to describe the newest change that the page holds.
+//!
 //! The order in which a flush makes progress is therefore the order of the
 //! log, and a recovery that replays the log produces exactly the state that
 //! the row store had before the crash.
@@ -185,13 +191,18 @@ impl EngineInner {
         while let Some(memtable) = self.memtables.take_oldest() {
             let applied_lsn = memtable.max_lsn();
 
-            for (key, value) in memtable.iter() {
+            // The row store is updated in the order of the log. The skip list
+            // that holds the memtable is ordered by key, so the entries are
+            // collected and sorted by the log sequence number that they carry.
+            // The order matters because the log sequence number of a page has
+            // to describe the newest change that the page holds.
+            for (lsn, key, value) in memtable.entries_in_log_order() {
                 match payload_of(&value) {
                     Some(payload) => {
-                        self.tree.put(&key, payload)?;
+                        self.tree.put(&key, payload, lsn)?;
                     }
                     None => {
-                        self.tree.delete(&key)?;
+                        self.tree.delete(&key, lsn)?;
                     }
                 }
             }
@@ -340,11 +351,11 @@ impl StorageEngine {
                 Record::Put { key, value }
                 | Record::Insert { key, value }
                 | Record::Update { key, value } => {
-                    tree.put(key, value)?;
+                    tree.put(key, value, frame.lsn)?;
                     mutations_replayed += 1;
                 }
                 Record::Delete { key } => {
-                    tree.delete(key)?;
+                    tree.delete(key, frame.lsn)?;
                     mutations_replayed += 1;
                 }
                 Record::Checkpoint { .. }

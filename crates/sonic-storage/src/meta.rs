@@ -57,9 +57,13 @@ impl MetaPage {
     }
 
     /// Encode this metadata into an on-disk page.
+    ///
+    /// The page carries the log sequence number of the newest change that the
+    /// metadata describes, which is the same number that the metadata records.
     pub fn encode(&self) -> Page {
         let mut page = Page::new(META_PAGE_ID, PageType::Meta);
         page.set_version(self.version);
+        page.set_lsn(self.last_lsn);
         let bytes = page.as_bytes_mut();
 
         bytes[MAGIC_OFFSET..MAGIC_OFFSET + 4].copy_from_slice(&FILE_MAGIC);

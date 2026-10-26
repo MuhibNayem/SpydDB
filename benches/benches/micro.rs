@@ -96,7 +96,8 @@ fn btree(c: &mut Criterion) {
     let tree = BTree::open(Arc::clone(&pool), root_id);
 
     for index in 0..5_000u32 {
-        tree.put(&index.to_be_bytes(), &value(index)).unwrap();
+        tree.put(&index.to_be_bytes(), &value(index), u64::from(index) + 1)
+            .unwrap();
     }
 
     let mut group = c.benchmark_group("btree");
@@ -112,7 +113,12 @@ fn btree(c: &mut Criterion) {
         let mut counter = 10_000u32;
         b.iter(|| {
             counter += 1;
-            tree.put(&counter.to_be_bytes(), &value(counter)).unwrap();
+            tree.put(
+                &counter.to_be_bytes(),
+                &value(counter),
+                u64::from(counter) + 1,
+            )
+            .unwrap();
         })
     });
 

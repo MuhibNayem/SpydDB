@@ -59,3 +59,5 @@ jobs:
         run: cargo build --release -p sonic-bench --locked
       - name: Measure the point-read latency
         run: ./target/release/sonic-bench --records 1000000 --reads 200000
+      - name: Run the acceptance measurement as a benchmark
+        run: cargo bench -p sonic-bench --bench acceptance -- --records 1000000 --reads 200000

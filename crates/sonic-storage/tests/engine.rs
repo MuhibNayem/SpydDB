@@ -790,6 +790,79 @@ fn closing_an_engine_twice_is_harmless() {
 }
 
 #[test]
+fn a_stored_page_carries_the_log_sequence_number_of_its_newest_change() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let store = directory.path().join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+
+    // The first record of a fresh log carries the sequence number one.
+    assert_eq!(region.read_page(1).unwrap().lsn(), 1);
+    assert_eq!(region.read_page(0).unwrap().lsn(), 1);
+}
+
+#[test]
+fn a_stored_page_carries_the_log_sequence_number_of_the_newest_write() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"first", b"value").unwrap();
+    engine.put(b"second", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let store = directory.path().join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+
+    assert_eq!(region.read_page(1).unwrap().lsn(), 2);
+    assert_eq!(region.read_page(0).unwrap().lsn(), 2);
+}
+
+#[test]
+fn the_metadata_page_carries_the_log_sequence_number_that_it_describes() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let store = directory.path().join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+    let metadata = sonic_storage::meta::MetaPage::decode(&region.read_page(0).unwrap()).unwrap();
+
+    assert_eq!(metadata.last_lsn, 1);
+    assert_eq!(region.read_page(0).unwrap().lsn(), metadata.last_lsn);
+}
+
+#[test]
+fn a_store_that_is_reopened_keeps_the_log_sequence_number_of_its_pages() {
+    let directory = TempDir::new().unwrap();
+
+    {
+        let engine = StorageEngine::open(&config(directory.path())).unwrap();
+        engine.put(b"key", b"value").unwrap();
+        engine.flush().unwrap();
+    }
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"other", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    let store = directory.path().join("data.db");
+    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+    let metadata = sonic_storage::meta::MetaPage::decode(&region.read_page(0).unwrap()).unwrap();
+
+    // The page and the metadata agree on the position in the log that they
+    // describe, and that position is newer than the one of the first flush.
+    assert_eq!(region.read_page(1).unwrap().lsn(), metadata.last_lsn);
+    assert!(metadata.last_lsn > 1);
+}
+
+#[test]
 fn a_torn_metadata_page_is_restored_from_the_staging_area() {
     let directory = TempDir::new().unwrap();
     let engine = StorageEngine::open(&config(directory.path())).unwrap();
