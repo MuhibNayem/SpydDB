@@ -58,6 +58,13 @@ pub struct Frame {
     pin_count: AtomicUsize,
     usage_count: AtomicU8,
     is_dirty: AtomicBool,
+
+    /// Set while the page that the frame is registered for is being read in.
+    ///
+    /// The thread that loads the page holds the page latch exclusively for
+    /// the whole load, so a reader that finds the flag set waits on the latch
+    /// and then checks that the load succeeded.
+    loading: AtomicBool,
 }
 
 impl Frame {
@@ -68,6 +75,7 @@ impl Frame {
             pin_count: AtomicUsize::new(0),
             usage_count: AtomicU8::new(0),
             is_dirty: AtomicBool::new(false),
+            loading: AtomicBool::new(false),
         }
     }
 
@@ -284,68 +292,121 @@ impl BufferPool {
     /// nesting holds a pin on its own page. The nesting would overflow the
     /// stack of the thread that performs the scan and abort the process.
     fn fetch_page(self: &Arc<Self>, page_id: PageId, read_ahead: bool) -> SonicResult<PageGuard> {
-        {
+        loop {
+            if let Some(guard) = self.fetch_resident(page_id) {
+                return Ok(guard);
+            }
+            if let Some(guard) = self.load_page(page_id, read_ahead)? {
+                return Ok(guard);
+            }
+        }
+    }
+
+    /// Pin the frame that holds `page_id`, when the page is resident.
+    ///
+    /// A frame whose page is still being read in is waited for. When the load
+    /// failed the frame no longer names the page, and the caller loads it
+    /// again, which reports the failure to it as well.
+    fn fetch_resident(&self, page_id: PageId) -> Option<PageGuard> {
+        let frame = {
             let state = self.state.lock();
-            if let Some(&frame_id) = state.table.get(&page_id) {
-                let frame = &self.frames[frame_id];
-                frame.pin();
-                frame.touch();
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(PageGuard {
-                    frame: Arc::clone(frame),
-                });
+            let &frame_id = state.table.get(&page_id)?;
+            let frame = &self.frames[frame_id];
+            frame.pin();
+            frame.touch();
+            Arc::clone(frame)
+        };
+
+        if frame.loading.load(Ordering::Acquire) {
+            // The loader holds the latch exclusively until the page is in
+            // place, so taking the latch in shared mode waits for the load.
+            drop(frame.read());
+            if frame.page_id() != page_id {
+                frame.unpin();
+                return None;
             }
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(PageGuard { frame })
+    }
 
+    /// Read a page that is not resident into a frame of the pool.
+    ///
+    /// The frame is registered for the page before the page is read, and the
+    /// page latch is held exclusively until the content is in place. Exactly
+    /// one thread therefore loads a page: a second reader finds the frame and
+    /// waits for the latch instead of reading a second copy that could
+    /// overwrite a newer one, and the frame cannot be evicted while it loads,
+    /// because the loader holds a pin on it.
+    ///
+    /// The newest copy of a page that no frame holds is the newest copy in the
+    /// pending list, and the copy in the store otherwise. Nothing else can
+    /// produce a newer copy while the page is registered to this frame.
+    ///
+    /// Returns `None` when another thread registered the page first.
+    fn load_page(
+        self: &Arc<Self>,
+        page_id: PageId,
+        read_ahead: bool,
+    ) -> SonicResult<Option<PageGuard>> {
         let frame_id = self.acquire_frame()?;
-        let frame = &self.frames[frame_id];
+        let frame = Arc::clone(&self.frames[frame_id]);
 
-        // The page is read once the frame that will hold it is owned. A copy
-        // that was read before the frame was acquired may be stale, because
-        // another thread may have loaded the page, modified it, and written it
-        // back to the store while the frame was being acquired.
-        //
-        // A page that was evicted and that is waiting for the next write back
-        // is served from the pending list. The store still holds the older
-        // copy of such a page, and reading it would hand out a version that
-        // the pool has already replaced.
-        let pending_page = {
-            let pending = self.pending.lock();
-            pending
-                .iter()
-                .find(|(queued, _)| *queued == page_id)
-                .map(|(_, page)| (**page).clone())
-        };
-
-        let page = match pending_page {
-            Some(page) => {
-                // The page was found in memory, so it is a hit even though it
-                // is not held by a frame of the pool.
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                page
-            }
-            None => self.region.read_page(page_id)?,
-        };
-
-        {
+        let mut latch = {
             let mut state = self.state.lock();
-            if let Some(&existing) = state.table.get(&page_id) {
+            if state.table.contains_key(&page_id) {
                 drop(state);
                 self.release_frame(frame_id);
-                let existing_frame = &self.frames[existing];
-                existing_frame.pin();
-                existing_frame.touch();
-                return Ok(PageGuard {
-                    frame: Arc::clone(existing_frame),
-                });
+                return Ok(None);
             }
 
-            *frame.write() = page;
-            frame.page_id.store(page_id, Ordering::Release);
+            // The frame is pinned by this thread and is not registered for
+            // any page, so no other thread holds its latch for longer than a
+            // write back takes to copy it.
+            let latch = frame.write();
+            frame.loading.store(true, Ordering::Release);
             frame.is_dirty.store(false, Ordering::Release);
+            frame.page_id.store(page_id, Ordering::Release);
             state.table.insert(page_id, frame_id);
+            latch
+        };
+
+        let loaded = match self.pending_copy(page_id) {
+            Some(page) => {
+                // The page was found in memory, so it is a hit even though it
+                // was not held by a frame of the pool.
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Ok(page)
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.region.read_page(page_id)
+            }
+        };
+
+        match loaded {
+            Ok(page) => {
+                *latch = page;
+                frame.loading.store(false, Ordering::Release);
+                drop(latch);
+            }
+            Err(error) => {
+                {
+                    let mut state = self.state.lock();
+                    if state.table.get(&page_id) == Some(&frame_id) {
+                        state.table.remove(&page_id);
+                    }
+                    frame.page_id.store(NO_PAGE, Ordering::Release);
+                    frame.loading.store(false, Ordering::Release);
+                }
+                drop(latch);
+                // The frame is no longer registered for any page. Readers that
+                // were waiting for it still hold a pin, so it is not put on
+                // the free list; the clock sweep reclaims it once it is idle.
+                frame.unpin();
+                return Err(error);
+            }
         }
 
         frame.touch();
@@ -354,9 +415,21 @@ impl BufferPool {
             self.prefetch_ahead(page_id);
         }
 
-        Ok(PageGuard {
-            frame: Arc::clone(frame),
-        })
+        Ok(Some(PageGuard { frame }))
+    }
+
+    /// The newest copy of a page that was evicted and that waits for its
+    /// write back.
+    ///
+    /// Copies are appended in the order of their eviction, so the last copy of
+    /// a page is its newest one.
+    fn pending_copy(&self, page_id: PageId) -> Option<Page> {
+        let pending = self.pending.lock();
+        pending
+            .iter()
+            .rev()
+            .find(|(queued, _)| *queued == page_id)
+            .map(|(_, page)| (**page).clone())
     }
 
     /// Allocate a new page and return a handle to it.
@@ -429,28 +502,42 @@ impl BufferPool {
                 continue;
             }
             let guard = frame.read();
-            captured.push((
-                Arc::clone(frame),
-                frame.page_id(),
-                guard.version(),
-                guard.clone(),
-            ));
+            let page_id = frame.page_id();
+            if page_id == NO_PAGE {
+                continue;
+            }
+            captured.push((Arc::clone(frame), page_id, guard.version(), guard.clone()));
         }
 
         // The pages that were evicted and that are waiting for their write
         // back are written as well. They are not held by a frame any more, so
         // nothing else would write them, and the checkpoint that the caller
         // records may only cover pages that the store holds.
-        let pending_pages: Vec<(PageId, Arc<Page>)> = {
-            let pending = self.pending.lock();
-            pending.clone()
-        };
+        let pending_pages: Vec<(PageId, Arc<Page>)> = self.pending.lock().clone();
 
-        let mut pages = captured
-            .iter()
-            .map(|(_, _, _, page)| page.clone())
-            .collect::<Vec<_>>();
-        pages.extend(pending_pages.iter().map(|(_, page)| (**page).clone()));
+        // A page can have a copy in the pending list and a newer copy in a
+        // frame, when it was read back and modified after its eviction. Every
+        // page is written once, with its newest copy: writing both would let
+        // the order of the writes decide which copy the store keeps, and the
+        // frame would be marked clean although the store held the older copy.
+        let mut newest: HashMap<PageId, (u64, Page)> = HashMap::new();
+        for (page_id, page) in &pending_pages {
+            let version = page.version();
+            if newest.get(page_id).is_none_or(|(held, _)| *held < version) {
+                newest.insert(*page_id, (version, (**page).clone()));
+            }
+        }
+        for (_, page_id, version, page) in &captured {
+            if newest
+                .get(page_id)
+                .is_none_or(|(held, _)| *held <= *version)
+            {
+                newest.insert(*page_id, (*version, page.clone()));
+            }
+        }
+
+        let mut pages: Vec<Page> = newest.into_values().map(|(_, page)| page).collect();
+        pages.sort_unstable_by_key(Page::page_id);
 
         // The staging callback runs even when no page is dirty, because the
         // caller may stage a page of its own, such as the metadata.
@@ -462,16 +549,20 @@ impl BufferPool {
 
         self.region.write_pages(&pages)?;
         self.flushed_pages
-            .fetch_add(captured.len() as u64, Ordering::Relaxed);
+            .fetch_add(pages.len() as u64, Ordering::Relaxed);
 
         for (frame, page_id, version, _) in captured {
             clear_dirty_if_unchanged(&frame, page_id, version);
         }
 
+        // Only the copies that were written leave the list.
         {
-            let written: Vec<PageId> = pending_pages.iter().map(|(id, _)| *id).collect();
             let mut pending = self.pending.lock();
-            pending.retain(|(queued, _)| !written.contains(queued));
+            pending.retain(|(_, queued)| {
+                !pending_pages
+                    .iter()
+                    .any(|(_, written)| Arc::ptr_eq(written, queued))
+            });
         }
 
         Ok(())
@@ -656,7 +747,7 @@ impl BufferPool {
                 continue;
             }
 
-            let (victim, needs_flush) = {
+            let queued = {
                 let mut state = self.state.lock();
 
                 if frame.pin_count() > 0 {
@@ -669,69 +760,50 @@ impl BufferPool {
                 }
 
                 let victim = frame.page_id.load(Ordering::Acquire);
+                let dirty = victim != NO_PAGE && frame.is_dirty.load(Ordering::Acquire);
+
+                // A dirty page is handed to the pending list in the same
+                // critical section that removes it from the page table. A
+                // reader that misses the page in the table therefore always
+                // finds it in the pending list, and never reads the older
+                // copy that the store still holds, or a slot of the store
+                // that was never written. No thread holds a pin on the frame,
+                // so its content cannot change while it is copied.
+                if dirty {
+                    let copy = Arc::new(frame.read().clone());
+                    let mut pending = self.pending.lock();
+                    pending.retain(|(queued, _)| *queued != victim);
+                    pending.push((victim, copy));
+                }
+
                 if victim != NO_PAGE {
                     state.table.remove(&victim);
                 }
 
                 frame.page_id.store(NO_PAGE, Ordering::Release);
+                frame.is_dirty.store(false, Ordering::Release);
                 frame.pin();
 
-                (victim, frame.is_dirty.load(Ordering::Acquire))
+                dirty
             };
 
-            if needs_flush {
-                // The write back and the evictions are ordered against each
-                // other, so that a page cannot be written twice with two
-                // different versions.
-                let _write_back = self.write_back.lock();
-
-                // The page is written under its own latch, so the content that
-                // reaches the store is the content that the page holds at the
-                // moment of the write. A write back that ran earlier and that
-                // is still in flight therefore cannot put an older copy of the
-                // page into the store after this one.
-                let guard = frame.write();
-                let version = guard.version();
-
-                // The page leaves the pool before it reaches the store, so its
-                // content is kept until the batch that carries it has been
-                // written. A read of the page in the meantime is served from
-                // that content and never sees the older copy of the page that
-                // the store still holds.
-                {
-                    let mut pending = self.pending.lock();
-                    pending.retain(|(queued, _)| *queued != victim);
-                    pending.push((victim, Arc::new(guard.clone())));
-                }
-
-                // A page that was modified while it was being written out
-                // still holds changes that the file does not, so it has to
-                // stay dirty.
-                if guard.version() == version {
-                    frame.is_dirty.store(false, Ordering::Release);
-                }
-
-                drop(guard);
-
+            if queued {
                 // The pages are written back in a batch, so that the staging
                 // area is made durable once for the whole batch and not once
                 // for every page. A synchronisation costs a few milliseconds,
                 // and a pool that synchronised once per evicted page would
                 // spend most of a flush waiting for the disk.
-                let full = {
-                    let pending = self.pending.lock();
-                    pending.len() >= WRITEBACK_BATCH_SIZE
-                };
-                if full && let Err(error) = self.write_back_pending() {
-                    // The page could not be written back, so the frame has
-                    // to keep holding it. Returning the frame to the pool
-                    // with its contents intact lets a later sweep write it
-                    // out. The content of the page is in the pending list
-                    // as well, so a later write back reaches it either
-                    // way.
-                    drop(_write_back);
-                    self.restore_frame(index, victim);
-                    return Err(error);
+                let full = self.pending.lock().len() >= WRITEBACK_BATCH_SIZE;
+                if full {
+                    let _write_back = self.write_back.lock();
+                    if let Err(error) = self.write_back_pending() {
+                        // The evicted page stays in the pending list, where
+                        // every reader finds it and the next write back
+                        // retries it, so the frame can still be released.
+                        drop(_write_back);
+                        self.release_frame(index);
+                        return Err(error);
+                    }
                 }
             }
 
@@ -777,30 +849,22 @@ impl BufferPool {
 
         self.region.write_pages(&pages)?;
 
+        // Only the copies that were written leave the list. A newer copy of a
+        // page that was queued while the batch was written stays, because it
+        // has not reached the store yet.
         {
             let mut pending = self.pending.lock();
-            pending.retain(|(queued, _)| !batch.iter().any(|(written, _)| written == queued));
+            pending.retain(|(_, queued)| {
+                !batch
+                    .iter()
+                    .any(|(_, written)| Arc::ptr_eq(written, queued))
+            });
         }
 
         self.flushed_pages
             .fetch_add(pages.len() as u64, Ordering::Relaxed);
 
         Ok(())
-    }
-
-    /// Put a frame that could not be evicted back into the page table.
-    fn restore_frame(&self, frame_id: FrameId, page_id: PageId) {
-        let frame = &self.frames[frame_id];
-
-        if page_id != NO_PAGE {
-            frame.page_id.store(page_id, Ordering::Release);
-            self.state.lock().table.insert(page_id, frame_id);
-        } else {
-            frame.is_dirty.store(false, Ordering::Release);
-            self.state.lock().free_frames.push(frame_id);
-        }
-
-        frame.unpin();
     }
 }
 
@@ -989,6 +1053,106 @@ mod tests {
 
         let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
         assert_eq!(region.read_page(page_id).unwrap().key(0).unwrap(), b"key");
+    }
+
+    #[test]
+    fn test_a_page_that_is_being_evicted_is_never_read_from_the_store() {
+        let (_dir, pool) = pool_with(2);
+
+        // The staging hook parks the first write back while it holds the
+        // write back lock, which is the moment at which an eviction used to
+        // leave its page neither in the page table nor in the pending list.
+        let (parked_sender, parked) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        let parked_sender = Mutex::new(Some(parked_sender));
+        pool.set_staging_hook(Arc::new(move |_: &[Page]| {
+            if let Some(sender) = parked_sender.lock().take() {
+                sender.send(()).unwrap();
+                if let Some(receiver) = released.lock().take() {
+                    receiver.recv().unwrap();
+                }
+            }
+            Ok(())
+        }))
+        .unwrap();
+
+        let flusher_pool = Arc::clone(&pool);
+        let flusher = std::thread::spawn(move || flusher_pool.flush_all().unwrap());
+        parked.recv().unwrap();
+
+        // A page that the store has never seen is modified and then evicted,
+        // and read back while the write back is still parked. The work runs
+        // on its own thread, so that a pool that blocks the eviction behind
+        // the parked write back fails the test instead of hanging it.
+        let worker_pool = Arc::clone(&pool);
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let guard = worker_pool.allocate_page(PageType::Leaf).unwrap();
+            let page_id = guard.page_id();
+            guard.write().insert(0, b"key", b"value").unwrap();
+            worker_pool.mark_dirty(page_id).unwrap();
+            drop(guard);
+
+            for _ in 0..2 {
+                drop(worker_pool.allocate_page(PageType::Leaf).unwrap());
+            }
+
+            let fetched = worker_pool
+                .fetch(page_id)
+                .map(|guard| guard.read().payload(0).unwrap().to_vec());
+            let _ = done.send(fetched.map_err(|error| error.to_string()));
+        });
+
+        let fetched = outcome
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the eviction waited for the parked write back");
+        assert_eq!(
+            fetched.expect("the evicted page must stay readable"),
+            b"value"
+        );
+
+        release.send(()).unwrap();
+        flusher.join().unwrap();
+    }
+
+    #[test]
+    fn test_a_write_back_keeps_the_newest_copy_of_a_page_that_was_evicted_and_read_back() {
+        let (dir, pool) = pool_with(2);
+
+        let guard = pool.allocate_page(PageType::Leaf).unwrap();
+        let page_id = guard.page_id();
+        {
+            let mut page = guard.write();
+            page.insert(0, b"key", b"old").unwrap();
+            page.bump_version();
+        }
+        pool.mark_dirty(page_id).unwrap();
+        drop(guard);
+
+        // The page is evicted into the pending list and read back from it.
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        drop(pool.allocate_page(PageType::Leaf).unwrap());
+        let guard = pool.fetch(page_id).unwrap();
+        {
+            let mut page = guard.write();
+            page.remove(0).unwrap();
+            page.insert(0, b"key", b"new").unwrap();
+            page.bump_version();
+        }
+        pool.mark_dirty(page_id).unwrap();
+        drop(guard);
+
+        // The write back sees the older copy in the pending list and the
+        // newer copy in the frame, and the store has to keep the newer one.
+        pool.flush_all().unwrap();
+
+        let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+        assert_eq!(
+            region.read_page(page_id).unwrap().payload(0).unwrap(),
+            b"new"
+        );
+        assert!(pool.pending.lock().is_empty());
     }
 
     #[test]
