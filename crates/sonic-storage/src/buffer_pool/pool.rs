@@ -219,6 +219,17 @@ impl BufferPool {
 
     /// Fetch a page, loading it from the store when it is not resident.
     pub fn fetch(self: &Arc<Self>, page_id: PageId) -> SonicResult<PageGuard> {
+        self.fetch_page(page_id, true)
+    }
+
+    /// Fetch a page and, when the access continues a forward scan, read ahead.
+    ///
+    /// The read ahead must never read ahead itself. A prefetched page that
+    /// triggered another read ahead would nest the fetches as deeply as the
+    /// number of pages that the pool can hold, because every level of the
+    /// nesting holds a pin on its own page. The nesting would overflow the
+    /// stack of the thread that performs the scan and abort the process.
+    fn fetch_page(self: &Arc<Self>, page_id: PageId, read_ahead: bool) -> SonicResult<PageGuard> {
         {
             let state = self.state.lock();
             if let Some(&frame_id) = state.table.get(&page_id) {
@@ -259,7 +270,7 @@ impl BufferPool {
 
         frame.touch();
 
-        if self.prefetcher.observe(page_id) {
+        if read_ahead && self.prefetcher.observe(page_id) {
             self.prefetch_ahead(page_id);
         }
 
@@ -427,9 +438,19 @@ impl BufferPool {
         }
     }
 
+    /// Read the pages that follow `page_id` into the pool.
+    ///
+    /// The pages are fetched without reading ahead themselves, so the read
+    /// ahead stays one level deep. A page that cannot be read is skipped: the
+    /// page is read again when something asks for it, and the failure is
+    /// reported there.
     fn prefetch_ahead(self: &Arc<Self>, page_id: PageId) {
         let range = self.prefetcher.read_ahead_range(page_id);
-        let limit = self.region.page_count() as PageId;
+
+        // Only the pages that the store allocated are worth reading. The file
+        // may be longer than the pages that were written to it, and a page
+        // that was never written cannot be read.
+        let limit = self.next_page_id.load(Ordering::Acquire);
 
         for target in range {
             if target >= limit {
@@ -442,7 +463,7 @@ impl BufferPool {
             if !ready {
                 continue;
             }
-            let _ = self.fetch(target);
+            let _ = self.fetch_page(target, false);
         }
     }
 

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
+use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, PageId, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
@@ -21,6 +22,17 @@ use crate::page::{Page, PageType, SlotPosition};
 
 /// Width of the child page identifier stored in an interior node entry.
 const CHILD_ID_WIDTH: usize = 8;
+
+/// Highest number of times a read is restarted before it is reported as
+/// contended.
+///
+/// A read descends without holding a latch and verifies afterwards that no
+/// page it visited was rewritten. A writer that rewrites a page of the path
+/// while the reader is on its way down invalidates the result, and the read
+/// starts over. The number of restarts is bounded, because a writer that
+/// rewrites the same page faster than the reader can descend would otherwise
+/// keep the reader going forever without ever answering the question.
+const MAX_READ_ATTEMPTS: u32 = 64;
 
 /// The route taken to reach a leaf, captured before any lock is held.
 struct Descent {
@@ -67,8 +79,19 @@ impl BTree {
     }
 
     /// Look up the value stored under `key`.
+    ///
+    /// The read descends without holding a latch and verifies afterwards that
+    /// no page it visited was rewritten. A writer that rewrites a page of the
+    /// path while the reader is on its way down invalidates the result, and
+    /// the read starts over. The number of restarts is bounded, because a
+    /// writer that rewrites the same page faster than the reader can descend
+    /// would otherwise keep the reader going forever.
     pub fn get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+        let mut attempts = 0u32;
+
         loop {
+            attempts += 1;
+
             let mut path = Vec::new();
             let mut node_id = self.root_page_id();
 
@@ -97,6 +120,12 @@ impl BTree {
 
             if self.validate(&path)? {
                 return Ok(found);
+            }
+
+            if attempts >= MAX_READ_ATTEMPTS {
+                return Err(SonicError::Storage(StorageError::ReadContention {
+                    attempts,
+                }));
             }
         }
     }

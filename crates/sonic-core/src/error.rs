@@ -126,6 +126,10 @@ pub enum StorageError {
 
     /// MemTable is at capacity and needs flushing.
     MemTableFull { size_bytes: usize },
+
+    /// A read could not be completed because the pages on its path were
+    /// rewritten too often to validate the result.
+    ReadContention { attempts: u32 },
 }
 
 impl fmt::Display for StorageError {
@@ -159,6 +163,12 @@ impl fmt::Display for StorageError {
             StorageError::DuplicateKey(key) => write!(f, "duplicate key: {key}"),
             StorageError::MemTableFull { size_bytes } => {
                 write!(f, "memtable full ({size_bytes} bytes)")
+            }
+            StorageError::ReadContention { attempts } => {
+                write!(
+                    f,
+                    "read gave up after {attempts} attempts because the pages it reads were rewritten too often"
+                )
             }
         }
     }

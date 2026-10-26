@@ -534,6 +534,16 @@ interchangeable.
 | Write that fits | Leaf only | The leaf is latched exclusively and the value is written in place |
 | Write that splits | Leaf, then the ancestor chain from the parent upwards | The split is published under an exclusive **structure guard**, which freezes the shape of the tree for the whole publication |
 
+**Bounded restarts.** A read is restarted when a writer rewrote a page of its
+path while the reader was on the way down. The number of restarts is bounded
+at sixty-four, and a read that runs out of them is reported as contended
+rather than retried forever. The bound is not a formality: a writer that
+rewrites the same page faster than a reader can descend would otherwise keep
+the reader going without ever answering the question. The bound is far above
+what a normal workload reaches, because the reader is several times faster
+than the writer, but it turns an unbounded wait into an error that a caller
+can act on.
+
 The structure guard is the part that is easy to get wrong. A writer that
 descends to a leaf and later publishes a separator into its parent can race
 with a concurrent split of that parent: the parent may have been split, and
@@ -651,6 +661,14 @@ page version alone is not enough: a frame can be evicted and handed to a differe
 page while a write-back is in flight, and two different pages can carry the same
 version. Clearing the flag of the wrong page leaves it unwritten, and the store then
 reads a page that was never persisted — silent data loss that only appears at scale.
+
+**Read ahead never reads ahead.** The prefetcher recognises a forward scan and
+reads the pages that follow into the pool. A prefetched page does not trigger a
+read ahead of its own, because the read ahead would then nest as deeply as the
+number of pages that the pool can hold: every level of the nesting holds a pin on
+its own page, and the nesting overflows the stack of the thread that performs the
+scan and aborts the process. The read ahead is therefore one level deep, which is
+also how the kernel does it.
 
 ### 4.5 Double Write Buffer — Torn Page Recovery
 
@@ -1455,6 +1473,8 @@ defect that the plan did not anticipate:
 | An idempotent close | The drop of an engine closed it a second time, and the second flush failed against a closed log in the middle, which left the staging area populated and hid a corrupted metadata page on the next start |
 | A log sequence number on every page | The page header documented a field that the tree never wrote, and the flush applied the memtable in key order rather than in the order of the log |
 | A report when a page that is not resident is marked dirty | The buffer pool dropped the modification silently, which is a bug that only shows up as missing data much later |
+| A read ahead that never reads ahead | The read ahead triggered itself, and the nesting grew as deep as the pool was large. A forward walk over consecutive pages overflowed the stack of the thread and aborted the process |
+| A bound on the restarts of a read | A writer that rewrote the same page faster than a reader could descend kept the reader going forever without answering the question |
 
 ---
 

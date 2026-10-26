@@ -597,6 +597,75 @@ fn flushing_an_unknown_page_is_a_no_op() {
 }
 
 #[test]
+fn a_read_against_a_page_that_is_rewritten_continuously_still_answers() {
+    // A read descends without holding a latch and verifies afterwards that no
+    // page it visited was rewritten. A writer that rewrites the page faster
+    // than the reader can descend must not keep the reader going forever: the
+    // read either answers or reports the contention, but it always finishes.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 64);
+    let tree = Arc::new(tree);
+    tree.put(b"key", b"value", 1).unwrap();
+
+    let writer_tree = Arc::clone(&tree);
+    let writer = std::thread::spawn(move || {
+        for index in 0..200_000u64 {
+            writer_tree.put(b"key", b"value", index + 2).unwrap();
+        }
+    });
+
+    with_timeout(Duration::from_secs(30), move || {
+        for _ in 0..2_000 {
+            match tree.get(b"key") {
+                Ok(Some(value)) => assert_eq!(value, b"value"),
+                Ok(None) => panic!("the key that was written is missing"),
+                Err(sonic_core::SonicError::Storage(
+                    sonic_core::error::StorageError::ReadContention { .. },
+                )) => {}
+                Err(error) => panic!("unexpected error: {error}"),
+            }
+        }
+    });
+
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_forward_walk_over_consecutive_pages_does_not_nest_the_read_ahead() {
+    // The read ahead must not read ahead itself. A prefetched page that
+    // triggered another read ahead would nest the fetches as deeply as the
+    // number of pages that the pool can hold, because every level of the
+    // nesting holds a pin on its own page, and the nesting overflows the
+    // stack of the thread that performs the walk.
+    let directory = TempDir::new().unwrap();
+    let store = directory.path().join("data.db");
+    let region = Arc::new(MmapRegion::open(&store).unwrap());
+    region.grow(PAGE_SIZE * 5000).unwrap();
+
+    let pages = (1..5000u64)
+        .map(|page_id| Page::new(page_id, PageType::Leaf))
+        .collect::<Vec<_>>();
+    region.write_pages(&pages).unwrap();
+
+    let pool = Arc::new(BufferPool::new(Arc::clone(&region), 8192));
+
+    // The read ahead only reaches the pages that the store allocated, so the
+    // counter has to know about them.
+    pool.restore_page_id_counter(5000);
+
+    let walker = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            for page_id in 1..5000u64 {
+                pool.fetch(page_id).unwrap();
+            }
+        })
+        .unwrap();
+
+    walker.join().expect("the forward walk did not finish");
+}
+
+#[test]
 fn marking_an_unknown_page_as_dirty_is_reported() {
     let dir = TempDir::new().unwrap();
     let pool = pool_with(&dir.path().join("data.db"), 8);
