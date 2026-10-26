@@ -1,8 +1,17 @@
 //! B+ tree row store.
 //!
 //! Keys are ordered byte strings and values are opaque byte strings. Interior
-//! nodes store the lowest key of each child subtree, so the child that owns a
-//! key is the last entry whose separator is not greater than that key.
+//! nodes store a lower bound of the keys of each child subtree, so the child
+//! that owns a key is the last entry whose separator is not greater than that
+//! key.
+//!
+//! The leftmost child of every level owns every key below the separator of its
+//! right neighbour, including keys that are smaller than any key the tree held
+//! when the child was created. Its separator is therefore the empty key, which
+//! sorts below every key. A separator that recorded the lowest key of the child
+//! instead would become stale as soon as a smaller key arrived, and a split of
+//! the child would then publish a separator that sorts before it and take over
+//! the keys that the child still holds.
 //!
 //! Readers traverse the tree without holding a latch across the descent, which
 //! is the optimistic lock coupling protocol. A reader that finds the key it
@@ -87,6 +96,9 @@ enum CascadeStep {
     },
 
     /// The root grows, and it owns both halves of the old root.
+    ///
+    /// The left half is the leftmost node of its level, so its separator is
+    /// the empty key.
     NewRoot {
         left_id: PageId,
         left_low_key: Vec<u8>,
@@ -332,7 +344,7 @@ impl BTree {
         // owns both halves of the old one.
         let root_step = CascadeStep::NewRoot {
             left_id: descent.leaf_id,
-            left_low_key: leaf.key(0)?.to_vec(),
+            left_low_key: Vec::new(),
             right_id: right_page_id,
             right_low_key: separator,
             new_page: new_root_id,
@@ -512,14 +524,6 @@ impl BTree {
                 node.key(split_at)?.to_vec()
             };
 
-            // The lowest key of the left half is the separator when the
-            // separator is written into the node ahead of every other key.
-            let left_low_key = if !entry_goes_right && position == 0 {
-                separator.clone()
-            } else {
-                node.key(0)?.to_vec()
-            };
-
             drop(node);
             drop(guard);
 
@@ -548,7 +552,7 @@ impl BTree {
                 let new_root = self.pool.allocate_page(PageType::Internal)?;
                 steps.push(CascadeStep::NewRoot {
                     left_id: node_id,
-                    left_low_key,
+                    left_low_key: Vec::new(),
                     right_id: new_page_id,
                     right_low_key: separator,
                     new_page: new_root.page_id(),
@@ -933,6 +937,41 @@ mod tests {
                 "missing key {index}"
             );
         }
+    }
+
+    #[test]
+    fn test_keys_below_the_first_separator_survive_a_split_of_the_leftmost_leaf() {
+        let (_dir, tree) = tree(64);
+        let value = vec![b'x'; 512];
+        let mut lsn = 0u64;
+
+        // High keys first, until the root leaf splits and the tree has a
+        // separator for its leftmost child.
+        let mut high = 10_000u32;
+        let root = tree.root_page_id();
+        while tree.root_page_id() == root {
+            lsn += 1;
+            tree.put(&key_of(high), &value, lsn).unwrap();
+            high += 1;
+        }
+
+        // Keys below every key that the tree held when its root split go to
+        // the leftmost leaf, until it splits as well, several times.
+        for low in 0..400u32 {
+            lsn += 1;
+            tree.put(&key_of(low), &value, lsn).unwrap();
+        }
+
+        for index in (0..400u32).chain(10_000..high) {
+            assert!(
+                tree.get(&key_of(index)).unwrap().is_some(),
+                "key {index} cannot be found after the leftmost leaf split"
+            );
+        }
+        assert_eq!(
+            tree.scan(b"", None).unwrap().len(),
+            400 + (high - 10_000) as usize
+        );
     }
 
     #[test]
