@@ -36,6 +36,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
 
+  msrv:
+    name: Minimum supported Rust (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Build on the minimum supported version
+        run: cargo check --workspace --all-targets --locked
+
   security:
     name: Security audit
     runs-on: ubuntu-latest
