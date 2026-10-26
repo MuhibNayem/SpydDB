@@ -21,6 +21,9 @@ pub use engine::{EngineStats, MAX_TUPLE_SIZE, RecoveryReport, StorageEngine};
 pub use memtable::{MemTable, MemTables};
 pub use meta::{FILE_MAGIC, FORMAT_VERSION, META_PAGE_ID, MetaPage};
 pub use mmap::MmapRegion;
-pub use page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotEntry, SlotPosition};
-pub use row_store::{BTree, Cursor};
+pub use page::{
+    MAX_TUPLE_LEN, MAX_TUPLE_PAYLOAD, PAGE_CAPACITY, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType,
+    SlotEntry, SlotPosition,
+};
+pub use row_store::{BTree, Cursor, MAX_KEY_SIZE};
 pub use wal::{Record, RecordType, WalReader, WalWriter};

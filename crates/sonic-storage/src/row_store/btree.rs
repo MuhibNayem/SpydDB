@@ -4,35 +4,35 @@
 //! nodes store the lowest key of each child subtree, so the child that owns a
 //! key is the last entry whose separator is not greater than that key.
 //!
-//! Readers traverse the tree without holding a latch across the descent and
-//! validate afterwards that no node they visited was rewritten, which is the
-//! optimistic lock coupling protocol. Writers take the page latch exclusively
-//! and always acquire it from the root down, so a writer never waits for a
-//! lock that a reader holds.
+//! Readers traverse the tree without holding a latch across the descent, which
+//! is the optimistic lock coupling protocol. A reader that finds the key it
+//! was asked for answers at once, because a key lives in exactly one leaf and
+//! the leaf is read under its own latch. A reader that does not find the key
+//! descends a second time while holding the structure guard in shared mode, so
+//! that no split can move the key while the answer is decided. Writers take the
+//! page latch exclusively and always acquire it from the root down, so a writer
+//! never waits for a lock that a reader holds.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
-use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, PageId, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
-use crate::page::{Page, PageType, SlotPosition};
+use crate::page::{MAX_TUPLE_PAYLOAD, PAGE_CAPACITY, Page, PageType, SLOT_SIZE, SlotPosition};
 
 /// Width of the child page identifier stored in an interior node entry.
 const CHILD_ID_WIDTH: usize = 8;
 
-/// Highest number of times a read is restarted before it is reported as
-/// contended.
+/// Largest key that the tree can route.
 ///
-/// A read descends without holding a latch and verifies afterwards that no
-/// page it visited was rewritten. A writer that rewrites a page of the path
-/// while the reader is on its way down invalidates the result, and the read
-/// starts over. The number of restarts is bounded, because a writer that
-/// rewrites the same page faster than the reader can descend would otherwise
-/// keep the reader going forever without ever answering the question.
-const MAX_READ_ATTEMPTS: u32 = 64;
+/// A key is copied into the interior nodes of the tree whenever a node
+/// splits, and an interior node holds at least two keys, because a node with
+/// a single child carries no separator. Two keys therefore have to fit into
+/// an interior page, and a key that is larger than this could never be routed
+/// to once the tree grew around it.
+pub const MAX_KEY_SIZE: usize = (PAGE_CAPACITY - 2 * SLOT_SIZE - 2 * (4 + CHILD_ID_WIDTH)) / 2;
 
 /// The route taken to reach a leaf, captured before any lock is held.
 struct Descent {
@@ -41,6 +41,43 @@ struct Descent {
 
     /// Identifier of the leaf that owns the key.
     leaf_id: PageId,
+}
+
+/// A step of the cascade that publishes a separator into the tree.
+///
+/// The steps are planned before the first entry is moved, so that every page
+/// that the cascade needs is allocated first. A split that cannot get the
+/// pages it needs then fails while the tree still holds every entry that it
+/// held before, instead of leaving entries in a page that the tree cannot
+/// reach.
+enum CascadeStep {
+    /// The node takes the separator and the child that the separator leads to.
+    Absorb {
+        node_id: PageId,
+        position: u16,
+        separator: Vec<u8>,
+        child: PageId,
+    },
+
+    /// The node splits, and the entries above the split move into a new page.
+    Split {
+        node_id: PageId,
+        position: u16,
+        split_at: u16,
+        entry_goes_right: bool,
+        separator: Vec<u8>,
+        child: PageId,
+        new_page: PageId,
+    },
+
+    /// The root grows, and it owns both halves of the old root.
+    NewRoot {
+        left_id: PageId,
+        left_low_key: Vec<u8>,
+        right_id: PageId,
+        right_low_key: Vec<u8>,
+        new_page: PageId,
+    },
 }
 
 /// A B+ tree over the pages managed by a [`BufferPool`].
@@ -80,52 +117,60 @@ impl BTree {
 
     /// Look up the value stored under `key`.
     ///
-    /// The read descends without holding a latch and verifies afterwards that
-    /// no page it visited was rewritten. A writer that rewrites a page of the
-    /// path while the reader is on its way down invalidates the result, and
-    /// the read starts over. The number of restarts is bounded, because a
-    /// writer that rewrites the same page faster than the reader can descend
-    /// would otherwise keep the reader going forever.
+    /// The read descends without holding a latch across the path and stops at
+    /// the leaf that owns the key. A key lives in exactly one leaf of the tree,
+    /// and the leaf is read under its own latch, so a reader that finds the key
+    /// answers at once: the value it read was the value of the key at the
+    /// moment the leaf was read. A writer that changed another key of the same
+    /// leaf, or that split another part of the tree, does not make the reader
+    /// start over, because neither of them can change the answer.
+    ///
+    /// A reader that does not find the key cannot answer from that descent
+    /// alone. A split that is in flight has already moved the entries of the
+    /// upper half of a leaf into a sibling that is not published yet, so the
+    /// leaf that the descent reached does not hold the key even though the key
+    /// exists. The read therefore descends a second time while holding the
+    /// structure guard in shared mode. The guard keeps every split out, so the
+    /// shape of the tree is stable for the whole descent, the leaf that is
+    /// reached owns the key, and the answer is final.
     pub fn get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
-        let mut attempts = 0u32;
+        if let Some(value) = self.lookup(key)? {
+            return Ok(Some(value));
+        }
+
+        let _structure = self.structure.read();
+        self.lookup(key)
+    }
+
+    /// Walk from the root to the leaf that owns `key` and read the key from it.
+    ///
+    /// The caller must not hold the structure guard, so the descent observes a
+    /// tree that a writer may be changing. The result therefore says only that
+    /// the leaf that was reached did not hold the key. The key may still exist
+    /// in a sibling that a split has created but not published, which is why a
+    /// caller that did not find the key has to decide again under the guard.
+    fn lookup(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+        let mut node_id = self.root_page_id();
 
         loop {
-            attempts += 1;
+            let guard = self.pool.fetch(node_id)?;
+            let page = guard.read();
 
-            let mut path = Vec::new();
-            let mut node_id = self.root_page_id();
-
-            let found = loop {
-                let guard = self.pool.fetch(node_id)?;
-                let page = guard.read();
-                path.push((node_id, page.version()));
-
-                match page.page_type()? {
-                    PageType::Leaf => {
-                        break match page.find_slot(key)? {
-                            SlotPosition::Found(slot) => Some(page.payload(slot)?.to_vec()),
-                            SlotPosition::Absent(_) => None,
-                        };
-                    }
-                    PageType::Internal => {
-                        node_id = read_child_id(&page, page.find_child(key)?)?;
-                    }
-                    PageType::Meta => {
-                        return Err(SonicError::Corruption(format!(
-                            "page {node_id} is a metadata page and cannot hold tree entries"
-                        )));
-                    }
+            match page.page_type()? {
+                PageType::Leaf => {
+                    return match page.find_slot(key)? {
+                        SlotPosition::Found(slot) => Ok(Some(page.payload(slot)?.to_vec())),
+                        SlotPosition::Absent(_) => Ok(None),
+                    };
                 }
-            };
-
-            if self.validate(&path)? {
-                return Ok(found);
-            }
-
-            if attempts >= MAX_READ_ATTEMPTS {
-                return Err(SonicError::Storage(StorageError::ReadContention {
-                    attempts,
-                }));
+                PageType::Internal => {
+                    node_id = read_child_id(&page, page.find_child(key)?)?;
+                }
+                PageType::Meta => {
+                    return Err(SonicError::Corruption(format!(
+                        "page {node_id} is a metadata page and cannot hold tree entries"
+                    )));
+                }
             }
         }
     }
@@ -135,13 +180,15 @@ impl BTree {
     /// The page that holds the key records `lsn` as the log sequence number of
     /// the newest change that it holds.
     pub fn put(&self, key: &[u8], value: &[u8], lsn: LogSequenceNumber) -> SonicResult<()> {
+        validate_entry(key, value)?;
+
         {
             let _structure = self.structure.read();
             let descent = self.descend(key)?;
             let leaf_guard = self.pool.fetch(descent.leaf_id)?;
             let mut leaf = leaf_guard.write();
 
-            if leaf.can_fit(key.len(), value.len()) {
+            if fits_in_page(&leaf, key, value)? {
                 insert_into_page(&mut leaf, key, value)?;
                 leaf.bump_version();
                 leaf.raise_lsn(lsn);
@@ -165,19 +212,58 @@ impl BTree {
         let leaf_guard = self.pool.fetch(descent.leaf_id)?;
         let mut leaf = leaf_guard.write();
 
-        if leaf.can_fit(key.len(), value.len()) {
-            insert_into_page(&mut leaf, key, value)?;
-            leaf.bump_version();
-            leaf.raise_lsn(lsn);
-            self.pool.mark_dirty(descent.leaf_id)?;
-            return Ok(());
-        }
+        let position = match leaf.find_slot(key)? {
+            SlotPosition::Found(_) => {
+                // A value that replaces an entry that is already there always
+                // fits, because the space that the entry occupies is freed
+                // before the new one is written. A tuple that does not fit
+                // even then is larger than a page, which the tree refuses
+                // before the entry reaches it.
+                return Err(SonicError::InvalidArgument(format!(
+                    "a key of {} bytes and a value of {} bytes do not fit into a page",
+                    key.len(),
+                    value.len()
+                )));
+            }
+            SlotPosition::Absent(position) => position,
+        };
+
+        let entry_cost = Page::tuple_len(key.len(), value.len()) + SLOT_SIZE;
+        let split = choose_split_point(&leaf, position, entry_cost)?;
+        let (split_at, entry_goes_right) = split_boundary(split, position);
+
+        // The separator that the split publishes is the lowest key of the new
+        // page. It is read before the leaf is touched, because the pages of
+        // the whole cascade are allocated before the first entry moves.
+        let separator = if entry_goes_right && position == split_at {
+            key.to_vec()
+        } else {
+            leaf.key(split_at)?.to_vec()
+        };
 
         let right_guard = self.pool.allocate_page(PageType::Leaf)?;
         let right_page_id = right_guard.page_id();
-        let split_at = leaf.slot_count() / 2;
+
+        // Every page that the split needs is allocated before the leaf is
+        // touched. A split that cannot get a page fails while the tree still
+        // holds every entry that it held before.
+        let (new_root_id, cascade) = if descent.ancestors.is_empty() {
+            let new_root = self.pool.allocate_page(PageType::Internal)?;
+            (Some(new_root.page_id()), Vec::new())
+        } else {
+            (
+                None,
+                self.plan_cascade(&descent.ancestors, separator.clone(), right_page_id)?,
+            )
+        };
+
         let mut right_page = leaf.split(right_page_id, split_at)?;
-        let separator = right_page.key(0)?.to_vec();
+
+        if entry_goes_right {
+            right_page.insert((position as usize - split_at as usize) as u16, key, value)?;
+        } else {
+            insert_into_page(&mut leaf, key, value)?;
+        }
 
         right_page.set_right_link(leaf.right_link());
         leaf.set_right_link(right_page_id);
@@ -191,27 +277,22 @@ impl BTree {
             *installed = right_page;
         }
         self.pool.mark_dirty(right_page_id)?;
-
-        if key < separator.as_slice() {
-            insert_into_page(&mut leaf, key, value)?;
-            leaf.bump_version();
-            leaf.raise_lsn(lsn);
-        } else {
-            let mut right_page = right_guard.write();
-            insert_into_page(&mut right_page, key, value)?;
-            right_page.bump_version();
-            right_page.raise_lsn(lsn);
-            self.pool.mark_dirty(right_page_id)?;
-        }
         self.pool.mark_dirty(descent.leaf_id)?;
 
-        if descent.ancestors.is_empty() {
-            let left_low_key = leaf.key(0)?.to_vec();
-            self.install_new_root(descent.leaf_id, left_low_key, right_page_id, separator, lsn)?;
-            return Ok(());
-        }
+        let Some(new_root_id) = new_root_id else {
+            return self.apply_cascade(&cascade, lsn);
+        };
 
-        self.publish_separator(&descent.ancestors, separator, right_page_id, lsn)
+        // The leaf was the root of the tree, so the tree grows a new root that
+        // owns both halves of the old one.
+        let root_step = CascadeStep::NewRoot {
+            left_id: descent.leaf_id,
+            left_low_key: leaf.key(0)?.to_vec(),
+            right_id: right_page_id,
+            right_low_key: separator,
+            new_page: new_root_id,
+        };
+        self.apply_cascade(&[root_step], lsn)
     }
 
     /// Remove `key`, returning whether it was present.
@@ -302,16 +383,6 @@ impl BTree {
         self.pool.flush_all()
     }
 
-    fn validate(&self, path: &[(PageId, u64)]) -> SonicResult<bool> {
-        for (page_id, version) in path {
-            let guard = self.pool.fetch(*page_id)?;
-            if guard.read().version() != *version {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Walk from the root to the leaf that owns `key`.
     ///
     /// The caller must hold the structure guard, so the shape of the tree
@@ -345,7 +416,7 @@ impl BTree {
         }
     }
 
-    /// Publish a newly created child into its parent.
+    /// Plan the cascade that publishes a separator into the ancestor chain.
     ///
     /// The separator that belongs to the new child is inserted into the
     /// parent. When the parent has no room left it is split, and the split is
@@ -355,118 +426,178 @@ impl BTree {
     /// further, because the root has no grandparent. The tree then grows a new
     /// root that owns both halves of the old one.
     ///
-    /// The caller holds the exclusive structure guard, so the ancestor chain
-    /// still describes the tree and the parent cannot be split by another
-    /// writer while it is being modified here.
-    fn publish_separator(
+    /// The plan is computed before anything is changed, and it allocates every
+    /// page that the cascade needs. The caller holds the exclusive structure
+    /// guard, so the ancestor chain still describes the tree and no page of it
+    /// can be split by another writer while the plan is computed.
+    fn plan_cascade(
         &self,
         ancestors: &[PageId],
         separator: Vec<u8>,
         right_child: PageId,
-        lsn: LogSequenceNumber,
-    ) -> SonicResult<()> {
-        let Some(&parent_id) = ancestors.last() else {
-            return Err(SonicError::Corruption(
-                "a separator cannot be published without a parent page".to_owned(),
-            ));
-        };
+    ) -> SonicResult<Vec<CascadeStep>> {
+        let mut steps = Vec::new();
+        let mut separator = separator;
+        let mut child = right_child;
+        let mut level = ancestors.len();
 
-        let parent_guard = self.pool.fetch(parent_id)?;
-        let mut parent = parent_guard.write();
+        loop {
+            let node_id = ancestors[level - 1];
+            let guard = self.pool.fetch(node_id)?;
+            let node = guard.read();
 
-        let position = match parent.find_slot(&separator)? {
-            SlotPosition::Found(slot) => slot,
-            SlotPosition::Absent(slot) => slot,
-        };
-
-        if parent.can_fit(separator.len(), CHILD_ID_WIDTH) {
-            parent.insert(position, &separator, &right_child.to_le_bytes())?;
-            parent.bump_version();
-            parent.raise_lsn(lsn);
-            self.pool.mark_dirty(parent_id)?;
-            return Ok(());
-        }
-
-        let count = parent.slot_count();
-        let split_at = (count / 2).clamp(1, count - 1);
-
-        let new_right_guard = self.pool.allocate_page(PageType::Internal)?;
-        let new_right_id = new_right_guard.page_id();
-        let right_page = parent.split(new_right_id, split_at)?;
-
-        let up_key = if position == split_at {
-            separator.clone()
-        } else {
-            right_page.key(0)?.to_vec()
-        };
-
-        {
-            let mut installed = new_right_guard.write();
-            *installed = right_page;
-            installed.bump_version();
-            installed.raise_lsn(lsn);
-        }
-        self.pool.mark_dirty(new_right_id)?;
-        parent.bump_version();
-        parent.raise_lsn(lsn);
-        self.pool.mark_dirty(parent_id)?;
-
-        if position >= split_at {
-            let mut right_page = new_right_guard.write();
-            right_page.insert(position - split_at, &separator, &right_child.to_le_bytes())?;
-            right_page.bump_version();
-            right_page.raise_lsn(lsn);
-            self.pool.mark_dirty(new_right_id)?;
-        } else {
-            parent.insert(position, &separator, &right_child.to_le_bytes())?;
-            parent.bump_version();
-            parent.raise_lsn(lsn);
-            self.pool.mark_dirty(parent_id)?;
-        }
-
-        // The root has no grandparent, so the tree grows a new root that owns
-        // both halves of the old root. Handing the split to the caller would
-        // build a root with a single child and drop the subtree that the old
-        // root used to own.
-        if ancestors.len() == 1 {
-            let left_low_key = parent.key(0)?.to_vec();
-            let right_low_key = {
-                let right_page = new_right_guard.read();
-                right_page.key(0)?.to_vec()
+            let position = match node.find_slot(&separator)? {
+                SlotPosition::Found(slot) => slot,
+                SlotPosition::Absent(slot) => slot,
             };
 
-            self.install_new_root(parent_id, left_low_key, new_right_id, right_low_key, lsn)?;
-            return Ok(());
+            if node.can_fit(separator.len(), CHILD_ID_WIDTH) {
+                steps.push(CascadeStep::Absorb {
+                    node_id,
+                    position,
+                    separator,
+                    child,
+                });
+                break;
+            }
+
+            let entry_cost = Page::tuple_len(separator.len(), CHILD_ID_WIDTH) + SLOT_SIZE;
+            let split = choose_split_point(&node, position, entry_cost)?;
+            let (split_at, entry_goes_right) = split_boundary(split, position);
+
+            // The lowest key of the new page is the separator itself when the
+            // separator is written into it, and the key that the node holds at
+            // the split point otherwise.
+            let up_key = if entry_goes_right && position == split_at {
+                separator.clone()
+            } else {
+                node.key(split_at)?.to_vec()
+            };
+
+            // The lowest key of the left half is the separator when the
+            // separator is written into the node ahead of every other key.
+            let left_low_key = if !entry_goes_right && position == 0 {
+                separator.clone()
+            } else {
+                node.key(0)?.to_vec()
+            };
+
+            drop(node);
+            drop(guard);
+
+            let new_page = self.pool.allocate_page(PageType::Internal)?;
+            let new_page_id = new_page.page_id();
+
+            steps.push(CascadeStep::Split {
+                node_id,
+                position,
+                split_at,
+                entry_goes_right,
+                separator,
+                child,
+                new_page: new_page_id,
+            });
+
+            separator = up_key;
+            child = new_page_id;
+            level -= 1;
+
+            if level == 0 {
+                // The root has no grandparent, so the tree grows a new root
+                // that owns both halves of the old one. Handing the split to
+                // the caller would build a root with a single child and drop
+                // the subtree that the old root used to own.
+                let new_root = self.pool.allocate_page(PageType::Internal)?;
+                steps.push(CascadeStep::NewRoot {
+                    left_id: node_id,
+                    left_low_key,
+                    right_id: new_page_id,
+                    right_low_key: separator,
+                    new_page: new_root.page_id(),
+                });
+                break;
+            }
         }
 
-        self.publish_separator(&ancestors[..ancestors.len() - 1], up_key, new_right_id, lsn)
+        Ok(steps)
     }
 
-    /// Install a new root that owns the two halves of the old root.
+    /// Apply the planned cascade.
     ///
-    /// The low keys are supplied by the caller because the halves are already
-    /// latched there, and taking their latch a second time would deadlock.
-    fn install_new_root(
-        &self,
-        left_id: PageId,
-        left_low_key: Vec<u8>,
-        right_id: PageId,
-        right_low_key: Vec<u8>,
-        lsn: LogSequenceNumber,
-    ) -> SonicResult<()> {
-        let new_root = self.pool.allocate_page(PageType::Internal)?;
-        let new_root_id = new_root.page_id();
+    /// Every page that the cascade needs is already allocated, and every entry
+    /// that the cascade writes fits into the page that receives it, so the
+    /// cascade cannot fail after it has started.
+    fn apply_cascade(&self, steps: &[CascadeStep], lsn: LogSequenceNumber) -> SonicResult<()> {
+        for step in steps {
+            match step {
+                CascadeStep::Absorb {
+                    node_id,
+                    position,
+                    separator,
+                    child,
+                } => {
+                    let guard = self.pool.fetch(*node_id)?;
+                    let mut node = guard.write();
+                    node.insert(*position, separator, &child.to_le_bytes())?;
+                    node.bump_version();
+                    node.raise_lsn(lsn);
+                    self.pool.mark_dirty(*node_id)?;
+                }
+                CascadeStep::Split {
+                    node_id,
+                    position,
+                    split_at,
+                    entry_goes_right,
+                    separator,
+                    child,
+                    new_page,
+                } => {
+                    let guard = self.pool.fetch(*node_id)?;
+                    let mut node = guard.write();
+                    let new_guard = self.pool.fetch(*new_page)?;
+                    let mut installed = new_guard.write();
 
-        {
-            let mut page = new_root.write();
-            page.insert(0, &left_low_key, &left_id.to_le_bytes())?;
-            page.insert(1, &right_low_key, &right_id.to_le_bytes())?;
-            page.bump_version();
-            page.raise_lsn(lsn);
+                    let mut right_page = node.split(*new_page, *split_at)?;
+
+                    if *entry_goes_right {
+                        right_page.insert(
+                            (*position as usize - *split_at as usize) as u16,
+                            separator,
+                            &child.to_le_bytes(),
+                        )?;
+                    } else {
+                        node.insert(*position, separator, &child.to_le_bytes())?;
+                    }
+
+                    right_page.bump_version();
+                    right_page.raise_lsn(lsn);
+                    *installed = right_page;
+
+                    node.bump_version();
+                    node.raise_lsn(lsn);
+
+                    self.pool.mark_dirty(*new_page)?;
+                    self.pool.mark_dirty(*node_id)?;
+                }
+                CascadeStep::NewRoot {
+                    left_id,
+                    left_low_key,
+                    right_id,
+                    right_low_key,
+                    new_page,
+                } => {
+                    let guard = self.pool.fetch(*new_page)?;
+                    let mut page = guard.write();
+                    page.insert(0, left_low_key, &left_id.to_le_bytes())?;
+                    page.insert(1, right_low_key, &right_id.to_le_bytes())?;
+                    page.bump_version();
+                    page.raise_lsn(lsn);
+                    self.pool.mark_dirty(*new_page)?;
+
+                    self.root_page_id.store(*new_page, Ordering::Release);
+                }
+            }
         }
-        self.pool.mark_dirty(new_root_id)?;
-
-        self.root_page_id.store(new_root_id, Ordering::Release);
 
         Ok(())
     }
@@ -480,6 +611,124 @@ fn read_child_id(page: &Page, slot: u16) -> SonicResult<PageId> {
         )));
     }
     Ok(u64::from_le_bytes(payload.try_into().unwrap()))
+}
+
+/// Reject an entry that the tree cannot store.
+///
+/// A tuple that is larger than a page could never be written, and a key that
+/// is larger than an interior page could never be routed to once the tree
+/// grew around it. Both are refused before the entry reaches the tree, because
+/// a write that the tree accepts and cannot carry would leave the tree in a
+/// state that it cannot recover from.
+///
+/// This is the single definition of the limits of an entry. The engine calls
+/// it before the entry reaches the log, and the tree calls it before the
+/// entry reaches a page, so that the two can never disagree about what the
+/// store can hold.
+pub(crate) fn validate_entry(key: &[u8], value: &[u8]) -> SonicResult<()> {
+    if key.len() > MAX_KEY_SIZE {
+        return Err(SonicError::InvalidArgument(format!(
+            "key of {} bytes exceeds the {MAX_KEY_SIZE} byte limit",
+            key.len()
+        )));
+    }
+
+    let payload_len = key.len() + value.len();
+    if payload_len > MAX_TUPLE_PAYLOAD {
+        return Err(SonicError::InvalidArgument(format!(
+            "key and value total {payload_len} bytes, which exceeds the {MAX_TUPLE_PAYLOAD} byte limit"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Whether a tuple fits into a page, crediting the space that the tuple it
+/// replaces occupies.
+fn fits_in_page(page: &Page, key: &[u8], value: &[u8]) -> SonicResult<bool> {
+    match page.find_slot(key)? {
+        SlotPosition::Found(slot) => Ok(page.can_fit_replacing(slot, key.len(), value.len())),
+        SlotPosition::Absent(_) => Ok(page.can_fit(key.len(), value.len())),
+    }
+}
+
+/// Choose the number of entries that stay in the left half of a split.
+///
+/// The split point is chosen by the space that the entries take and not by
+/// their number, because a single entry can fill a page almost completely.
+/// Splitting by number would then place that entry in a half together with
+/// entries that no longer fit into a page.
+///
+/// The result is the number of entries that the left half holds, counted over
+/// the entries of the page together with the entry that is being written.
+fn choose_split_point(page: &Page, position: u16, entry_cost: usize) -> SonicResult<usize> {
+    let count = page.slot_count() as usize;
+
+    let mut costs = Vec::with_capacity(count + 1);
+    costs.push(0usize);
+    let mut running = 0usize;
+    for index in 0..count {
+        running += page.tuple_len_at(index as u16)? + SLOT_SIZE;
+        costs.push(running);
+    }
+
+    let mut combined = Vec::with_capacity(count + 2);
+    for index in 0..=count + 1 {
+        if index <= position as usize {
+            combined.push(costs[index]);
+        } else {
+            combined.push(costs[index - 1] + entry_cost);
+        }
+    }
+
+    let total = combined.len() - 1;
+    let total_cost = combined[total];
+
+    // Both halves have to fit into a page. The half that holds fewer entries
+    // is bounded by the space that the other half leaves, and the half that
+    // holds more is bounded by the space of a page.
+    let mut lowest = 1usize;
+    while lowest < total && total_cost - combined[lowest] > PAGE_CAPACITY {
+        lowest += 1;
+    }
+    let mut highest = total - 1;
+    while highest > lowest && combined[highest] > PAGE_CAPACITY {
+        highest -= 1;
+    }
+
+    // Balance the two halves by the space that they take.
+    let target = total_cost / 2;
+    let mut best = lowest;
+    for candidate in lowest..=highest {
+        if combined[candidate].abs_diff(target) < combined[best].abs_diff(target) {
+            best = candidate;
+        }
+    }
+
+    // A split that cannot leave a page on each side would leave the tree in a
+    // state that it cannot recover from, so the write is refused before the
+    // page is touched.
+    if combined[best] > PAGE_CAPACITY || total_cost - combined[best] > PAGE_CAPACITY {
+        return Err(SonicError::InvalidArgument(
+            "the entries of the page cannot be split into two pages".to_owned(),
+        ));
+    }
+
+    Ok(best)
+}
+
+/// Translate a split point into the boundary of the page and the side that the
+/// new entry belongs to.
+///
+/// The split point counts the entries of the page together with the entry
+/// that is being written. The boundary of the page counts only the entries
+/// that the page already holds.
+fn split_boundary(split: usize, position: u16) -> (u16, bool) {
+    if split <= position as usize {
+        (split as u16, true)
+    } else {
+        ((split - 1) as u16, false)
+    }
 }
 
 fn insert_into_page(page: &mut Page, key: &[u8], value: &[u8]) -> SonicResult<()> {

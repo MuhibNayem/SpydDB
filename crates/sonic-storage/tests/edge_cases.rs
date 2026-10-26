@@ -168,13 +168,38 @@ fn reading_an_out_of_range_slot_is_rejected() {
 }
 
 #[test]
-fn split_at_the_first_and_last_slot_is_rejected() {
+fn split_beyond_the_last_slot_is_rejected() {
     let mut page = leaf();
     page.insert(0, b"a", b"1").unwrap();
     page.insert(1, b"b", b"2").unwrap();
 
-    assert!(page.split(9, 0).is_err());
-    assert!(page.split(9, 2).is_err());
+    assert!(page.split(9, 3).is_err());
+}
+
+#[test]
+fn split_at_the_first_slot_moves_every_entry_to_the_new_page() {
+    let mut page = leaf();
+    page.insert(0, b"a", b"1").unwrap();
+    page.insert(1, b"b", b"2").unwrap();
+
+    let right = page.split(9, 0).unwrap();
+
+    assert_eq!(page.slot_count(), 0);
+    assert_eq!(right.slot_count(), 2);
+    assert_eq!(right.key(0).unwrap(), b"a");
+    assert_eq!(right.key(1).unwrap(), b"b");
+}
+
+#[test]
+fn split_at_the_last_slot_moves_no_entry_to_the_new_page() {
+    let mut page = leaf();
+    page.insert(0, b"a", b"1").unwrap();
+    page.insert(1, b"b", b"2").unwrap();
+
+    let right = page.split(9, 2).unwrap();
+
+    assert_eq!(page.slot_count(), 2);
+    assert_eq!(right.slot_count(), 0);
 }
 
 #[test]
@@ -598,10 +623,10 @@ fn flushing_an_unknown_page_is_a_no_op() {
 
 #[test]
 fn a_read_against_a_page_that_is_rewritten_continuously_still_answers() {
-    // A read descends without holding a latch and verifies afterwards that no
-    // page it visited was rewritten. A writer that rewrites the page faster
-    // than the reader can descend must not keep the reader going forever: the
-    // read either answers or reports the contention, but it always finishes.
+    // A writer that rewrites the page faster than the reader can descend must
+    // not keep the reader going forever, and it must not make the reader fail
+    // either: the key lives in exactly one leaf and the leaf is read under its
+    // own latch, so the reader always has an answer for it.
     let directory = TempDir::new().unwrap();
     let (_pool, tree) = tree_with(&directory.path().join("data.db"), 64);
     let tree = Arc::new(tree);
@@ -619,15 +644,118 @@ fn a_read_against_a_page_that_is_rewritten_continuously_still_answers() {
             match tree.get(b"key") {
                 Ok(Some(value)) => assert_eq!(value, b"value"),
                 Ok(None) => panic!("the key that was written is missing"),
-                Err(sonic_core::SonicError::Storage(
-                    sonic_core::error::StorageError::ReadContention { .. },
-                )) => {}
                 Err(error) => panic!("unexpected error: {error}"),
             }
         }
     });
 
     writer.join().unwrap();
+}
+
+#[test]
+fn a_read_is_not_disturbed_by_a_writer_that_changes_another_key_of_the_same_leaf() {
+    // Every write to any key of a leaf rewrites that leaf, so a writer that
+    // works on one key of a leaf rewrites the leaf of every other key of it.
+    // A reader must not restart because of a write that cannot change its
+    // answer: the key lives in exactly one leaf, and the leaf is read under
+    // its own latch. A reader that restarts here never finishes, because the
+    // writer is queued on the latch of that leaf and takes it the moment the
+    // reader lets go of it.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 64);
+    let tree = Arc::new(tree);
+
+    tree.put(b"read", b"value", 1).unwrap();
+    tree.put(b"other", b"value", 2).unwrap();
+
+    let writer_tree = Arc::clone(&tree);
+    let writer = std::thread::spawn(move || {
+        for index in 0..100_000u64 {
+            writer_tree.put(b"other", b"value", index + 3).unwrap();
+        }
+    });
+
+    with_timeout(Duration::from_secs(60), move || {
+        for _ in 0..5_000 {
+            assert_eq!(tree.get(b"read").unwrap(), Some(b"value".to_vec()));
+        }
+    });
+
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_read_of_a_key_that_does_not_exist_answers_while_the_tree_is_written() {
+    // A read that does not find its key cannot answer from the descent alone,
+    // because a split that is in flight may have moved the key into a sibling
+    // that is not published yet. The read therefore decides under the guard,
+    // and the answer it gives is final even while the tree is being written.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 64);
+    let tree = Arc::new(tree);
+
+    tree.put(b"present", b"value", 1).unwrap();
+
+    let writer_tree = Arc::clone(&tree);
+    let writer = std::thread::spawn(move || {
+        for index in 0..100_000u64 {
+            writer_tree.put(b"other", b"value", index + 2).unwrap();
+        }
+    });
+
+    with_timeout(Duration::from_secs(60), move || {
+        for _ in 0..5_000 {
+            assert_eq!(tree.get(b"absent").unwrap(), None);
+            assert_eq!(tree.get(b"present").unwrap(), Some(b"value".to_vec()));
+        }
+    });
+
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_split_that_cannot_get_its_pages_leaves_the_tree_unchanged() {
+    // A split needs a page for the new sibling and, when the root itself
+    // splits, a page for the new root. A pool with two frames hands out the
+    // first page and refuses the second, so the split fails.
+    //
+    // The split has to fail before it moves a single entry. A split that
+    // moved the entries first and then failed would leave them in a page that
+    // the tree cannot reach, and the keys of those entries would be gone.
+    let directory = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&directory.path().join("data.db"), 2);
+
+    // The leaf is filled until it cannot take another entry, so the entry that
+    // follows splits it into two halves that both hold keys that are already
+    // there.
+    let mut keys = Vec::new();
+    let error = loop {
+        let key = (keys.len() as u32).to_be_bytes();
+        match tree.put(&key, b"v", 1) {
+            Ok(()) => keys.push(key.to_vec()),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        error.to_string().contains("exhausted"),
+        "unexpected error: {error}"
+    );
+    assert!(keys.len() > 1, "the tree was never filled");
+
+    for key in &keys {
+        assert_eq!(
+            tree.get(key).unwrap(),
+            Some(b"v".to_vec()),
+            "the key {key:?} was lost by the failed split"
+        );
+    }
+
+    let scanned = tree.scan(&[], None).unwrap();
+    assert_eq!(
+        scanned.len(),
+        keys.len(),
+        "the scan disagrees with the tree"
+    );
 }
 
 #[test]

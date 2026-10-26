@@ -39,6 +39,32 @@ pub const SLOT_SIZE: usize = 4;
 /// Offset of the first tuple byte within a page.
 pub const DATA_START: usize = PAGE_HEADER_SIZE;
 
+/// Largest tuple that a page can hold on its own.
+///
+/// The data of the tuples sits between the page header and the slot array,
+/// and a page that holds a single tuple still needs a slot for it. A tuple
+/// that is larger than this cannot be stored, not even on an empty page.
+pub const MAX_TUPLE_LEN: usize = PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE;
+
+/// Size of the header that frames every tuple.
+///
+/// The header carries the length of the tuple, so the key and the value are
+/// framed by it and are not the whole of the tuple.
+pub const TUPLE_HEADER_SIZE: usize = 4;
+
+/// Largest key-plus-value payload that fits into a single page tuple.
+///
+/// A tuple is framed by a four byte header followed by the key and the value,
+/// and it has to fit between the page header and the slot array of a page that
+/// already holds one slot.
+pub const MAX_TUPLE_PAYLOAD: usize = MAX_TUPLE_LEN - TUPLE_HEADER_SIZE;
+
+/// Space that a page offers to the tuples it holds.
+///
+/// The data of the tuples and the slots that point at it have to fit between
+/// the page header and the end of the page.
+pub const PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
+
 /// Sentinel stored in the right-link field of the final leaf of a chain.
 pub const NO_RIGHT_LINK: u64 = u64::MAX;
 
@@ -292,9 +318,44 @@ impl Page {
         self.data_end() as usize + tuple_len <= slot_area_start
     }
 
+    /// Whether a tuple of the given dimensions fits in this page when it
+    /// replaces the tuple at `index`.
+    ///
+    /// The space that the replaced tuple occupies is available to the new
+    /// one, so a value that grew does not need a page that holds nothing
+    /// else.
+    pub fn can_fit_replacing(&self, index: u16, key_len: usize, payload_len: usize) -> bool {
+        let count = self.slot_count();
+        if index >= count {
+            return false;
+        }
+
+        let tuple_len = Self::tuple_len(key_len, payload_len);
+        let (_, freed) = self.read_slot(index);
+        let slot_area_start = self.slot_area_start(count as usize);
+        let available = (self.data_end() as usize)
+            .saturating_sub(freed as usize)
+            .saturating_add(tuple_len);
+
+        available <= slot_area_start
+    }
+
+    /// Number of bytes that the tuple at the given slot index occupies.
+    pub fn tuple_len_at(&self, index: u16) -> SonicResult<usize> {
+        let count = self.slot_count();
+        if index >= count {
+            return Err(SonicError::InvalidArgument(format!(
+                "slot index {index} exceeds the slot count {count}"
+            )));
+        }
+
+        let (_, len) = self.read_slot(index);
+        Ok(len as usize)
+    }
+
     /// Total on-disk size of a tuple with the given dimensions.
     pub fn tuple_len(key_len: usize, payload_len: usize) -> usize {
-        4 + key_len + payload_len
+        TUPLE_HEADER_SIZE + key_len + payload_len
     }
 
     fn slot_start(index: u16) -> usize {
@@ -523,9 +584,13 @@ impl Page {
 
     /// Split this page at `split_at`, keeping the leading slots and returning
     /// a new page that carries the trailing slots.
+    ///
+    /// A split index of zero moves every entry into the new page and a split
+    /// index that equals the slot count moves none of them, which is what a
+    /// split of a page that holds a single entry needs.
     pub fn split(&mut self, new_page_id: PageId, split_at: u16) -> SonicResult<Page> {
         let count = self.slot_count();
-        if split_at == 0 || split_at >= count {
+        if split_at > count {
             return Err(SonicError::InvalidArgument(format!(
                 "split index {split_at} is out of range for a page with {count} slots"
             )));
@@ -762,8 +827,33 @@ mod tests {
     fn test_split_rejects_invalid_index() {
         let mut page = leaf();
         page.insert(0, b"a", b"1").unwrap();
-        assert!(page.split(99, 0).is_err());
-        assert!(page.split(99, 1).is_err());
+        assert!(page.split(99, 2).is_err());
+    }
+
+    #[test]
+    fn test_split_moves_every_entry_when_the_index_is_zero() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+
+        let right = page.split(99, 0).unwrap();
+
+        assert_eq!(page.slot_count(), 0);
+        assert_eq!(right.slot_count(), 2);
+        assert_eq!(right.key(0).unwrap(), b"a");
+        assert_eq!(right.key(1).unwrap(), b"b");
+    }
+
+    #[test]
+    fn test_split_moves_no_entry_when_the_index_is_the_slot_count() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+
+        let right = page.split(99, 2).unwrap();
+
+        assert_eq!(page.slot_count(), 2);
+        assert_eq!(right.slot_count(), 0);
     }
 
     #[test]

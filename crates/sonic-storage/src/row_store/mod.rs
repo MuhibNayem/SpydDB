@@ -7,5 +7,5 @@
 pub mod btree;
 pub mod cursor;
 
-pub use btree::BTree;
+pub use btree::{BTree, MAX_KEY_SIZE};
 pub use cursor::Cursor;
