@@ -261,8 +261,6 @@ pub enum UnaryOperator {
 /// A binary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOperator {
-    Or,
-    And,
     Equal,
     NotEqual,
     Less,
@@ -329,6 +327,10 @@ pub enum ExpressionKind {
         operator: UnaryOperator,
         operand: Box<Expression>,
     },
+    /// Operands joined by `and`: at least two, none of them an `and`.
+    And(Vec<Expression>),
+    /// Operands joined by `or`: at least two, none of them an `or`.
+    Or(Vec<Expression>),
     Binary {
         operator: BinaryOperator,
         left: Box<Expression>,

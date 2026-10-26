@@ -77,27 +77,18 @@ fn precedence_binds_and_tighter_than_or_and_product_tighter_than_sum() {
     let OperationKind::Where(condition) = &query.operations[0].kind else {
         panic!()
     };
-    let ExpressionKind::Binary {
-        operator: BinaryOperator::Or,
-        right,
-        ..
-    } = &condition.kind
-    else {
+    let ExpressionKind::Or(either) = &condition.kind else {
         panic!("{condition:?}")
     };
-    let ExpressionKind::Binary {
-        operator: BinaryOperator::And,
-        right,
-        ..
-    } = &right.kind
-    else {
+    assert_eq!(either.len(), 2);
+    let ExpressionKind::And(both) = &either[1].kind else {
         panic!()
     };
     let ExpressionKind::Binary {
         operator: BinaryOperator::Greater,
         left,
         ..
-    } = &right.kind
+    } = &both[1].kind
     else {
         panic!()
     };
@@ -116,6 +107,89 @@ fn precedence_binds_and_tighter_than_or_and_product_tighter_than_sum() {
             ..
         }
     ));
+}
+
+#[test]
+fn not_binds_looser_than_a_comparison_and_minus_tighter_than_a_product() {
+    let query = query("t | where not a == 1 and -b * c > 0");
+    let OperationKind::Where(condition) = &query.operations[0].kind else {
+        panic!()
+    };
+    let ExpressionKind::And(both) = &condition.kind else {
+        panic!()
+    };
+    let ExpressionKind::Unary {
+        operator: UnaryOperator::Not,
+        operand,
+    } = &both[0].kind
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        operand.kind,
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            ..
+        }
+    ));
+    let ExpressionKind::Binary { left, .. } = &both[1].kind else {
+        panic!()
+    };
+    let ExpressionKind::Binary {
+        operator: BinaryOperator::Multiply,
+        left: negated,
+        ..
+    } = &left.kind
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        negated.kind,
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Negate,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn long_chains_of_and_and_or_stay_flat() {
+    let terms: Vec<String> = (0..10_000).map(|i| format!("a == {i}")).collect();
+    let long = query(&format!("t | where {}", terms.join(" or ")));
+    let OperationKind::Where(condition) = &long.operations[0].kind else {
+        panic!()
+    };
+    let ExpressionKind::Or(operands) = &condition.kind else {
+        panic!()
+    };
+    assert_eq!(operands.len(), 10_000);
+
+    let grouped = query("t | where a and (b and c) and d");
+    let OperationKind::Where(condition) = &grouped.operations[0].kind else {
+        panic!()
+    };
+    assert!(matches!(&condition.kind, ExpressionKind::And(operands) if operands.len() == 4));
+}
+
+#[test]
+fn long_chains_of_other_operators_are_refused_without_crashing() {
+    // A chain is parsed by a loop, but it builds a tree as deep as it is
+    // long, and every later stage walks that tree recursively.
+    let handle = std::thread::Builder::new()
+        .stack_size(STACK_BUDGET)
+        .spawn(|| {
+            for chain in [
+                format!("t | where 1{}", " + 1".repeat(40_000)),
+                format!("t | where a{}", "[0]".repeat(30_000)),
+                format!("t | where 1{}", " * 2 - 1".repeat(20_000)),
+            ] {
+                let message = parse(&chain).unwrap_err().to_string();
+                assert!(message.contains("nests deeper"), "{message}");
+                assert!(message.contains("line 1"), "{message}");
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
 }
 
 #[test]
@@ -140,6 +214,7 @@ fn the_developer_operations_parse() {
         "t | extend price * qty as total | omit price, qty | rename total as amount",
         "t | distinct | count",
         "t | distinct region, city",
+        "users | distinct country | count",
         "t | skip 20 | take $limit",
         "t | where id == $1 | set { n: n + 1 } | returning id, n",
         "t | union all u | intersect v | except w",
@@ -168,6 +243,11 @@ fn statements_follow_each_other_with_or_without_semicolons() {
     let script =
         parse("a | take 1; b | take 2\nc | count\nbegin\ncommit transaction\nrollback").unwrap();
     assert_eq!(script.statements.len(), 6);
+    // A bare operation ends where a pipeline starts on the next line.
+    assert_eq!(
+        parse("t | distinct\nu | take 1").unwrap().statements.len(),
+        2
+    );
     assert!(matches!(script.statements[3].kind, StatementKind::Begin));
     assert!(matches!(script.statements[5].kind, StatementKind::Rollback));
     // A collection may still be named like a transaction word.
@@ -210,13 +290,13 @@ fn parameters_are_values_and_never_text() {
     let OperationKind::Where(condition) = &query.operations[0].kind else {
         panic!()
     };
-    let ExpressionKind::Binary { left, right, .. } = &condition.kind else {
+    let ExpressionKind::And(both) = &condition.kind else {
         panic!()
     };
-    let ExpressionKind::Binary { right: name, .. } = &left.kind else {
+    let ExpressionKind::Binary { right: name, .. } = &both[0].kind else {
         panic!()
     };
-    let ExpressionKind::Binary { right: id, .. } = &right.kind else {
+    let ExpressionKind::Binary { right: id, .. } = &both[1].kind else {
         panic!()
     };
     assert_eq!(
@@ -328,11 +408,15 @@ fn deepest_queries() -> Vec<String> {
             " }".repeat(depth)
         ),
         format!("t | where {}1{}", "f(".repeat(depth), ")".repeat(depth)),
-        format!("t | where {}1{}", "x[".repeat(depth), "]".repeat(depth)),
         format!(
             "t | where {}1{}",
-            "(t | where x in ".repeat(depth / 2),
-            ")".repeat(depth / 2)
+            "x[".repeat(depth / 2),
+            "]".repeat(depth / 2)
+        ),
+        format!(
+            "t | where {}1{}",
+            "(t | where x in ".repeat(depth / 3),
+            ")".repeat(depth / 3)
         ),
         format!(
             "t | where {}1{}",
@@ -356,7 +440,13 @@ fn the_deepest_queries_fit_in_a_small_stack() {
         .stack_size(STACK_BUDGET)
         .spawn(|| {
             for text in deepest_queries() {
-                parse(&text).unwrap_or_else(|e| panic!("{e}\nin: {text}"));
+                let script = parse(&text).unwrap_or_else(|e| panic!("{e}\nin: {text}"));
+                // Every later stage walks the tree recursively, as these do.
+                let copy = script.clone();
+                assert_eq!(copy, script);
+                assert!(!format!("{script:?}").is_empty());
+                drop(copy);
+                drop(script);
             }
         })
         .unwrap();

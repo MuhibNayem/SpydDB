@@ -183,16 +183,10 @@ impl Parser<'_> {
 
     /// Run `parse` one level deeper, refusing to go past [`MAX_NESTING`].
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> SonicResult<T>) -> SonicResult<T> {
-        if self.depth >= MAX_NESTING {
-            let span = self.peek().span;
-            return Err(self.error_at(
-                span,
-                format!("the query nests deeper than the {MAX_NESTING} levels that it may"),
-            ));
-        }
-        self.depth += 1;
+        let depth = self.depth;
+        self.charge()?;
         let result = parse(self);
-        self.depth -= 1;
+        self.depth = depth;
         result
     }
 
@@ -1007,6 +1001,7 @@ impl Parser<'_> {
                 | TokenKind::RightBrace
         ) || matches!(self.kind(), TokenKind::Identifier { .. })
             && self.peek_at(1).kind == TokenKind::Pipe
+            && self.on_new_line()
     }
 
     fn rows(&mut self) -> SonicResult<Vec<Expression>> {
@@ -1362,28 +1357,64 @@ impl Parser<'_> {
     }
 
     /// An expression whose operators all bind at least as tightly as `min`.
+    ///
+    /// The loop builds a chain such as `1 + 2 + 3` without recursing, so it
+    /// charges every operator it wraps against the nesting budget: what is
+    /// bounded is the depth of the tree, which every later stage walks
+    /// recursively, and not only the depth of the parser. `and` and `or`
+    /// collect their operands into one flat list instead, which keeps long
+    /// chains of them, as tools generate, cheap and shallow.
     fn binary_expression(&mut self, min: Power) -> SonicResult<Expression> {
+        let depth = self.depth;
+        let result = self.binary_chain(min);
+        self.depth = depth;
+        result
+    }
+
+    fn binary_chain(&mut self, min: Power) -> SonicResult<Expression> {
         let mut left = self.prefix()?;
         let mut compared = false;
         while let Some(power) = self.infix_power()? {
             if power < min {
                 break;
             }
-            if power == Power::Comparison {
-                if compared {
-                    return Err(self.error_at(
-                        self.peek().span,
-                        "comparisons do not chain; join them with `and`",
-                    ));
+            match power {
+                Power::Or | Power::And => {
+                    left = self.logic(left, power)?;
+                    compared = false;
                 }
-                compared = true;
-                left = self.comparison(left)?;
-            } else {
-                left = self.arithmetic_or_logic(left, power)?;
-                compared = false;
+                Power::Comparison => {
+                    if compared {
+                        return Err(self.error_at(
+                            self.peek().span,
+                            "comparisons do not chain; join them with `and`",
+                        ));
+                    }
+                    self.charge()?;
+                    left = self.comparison(left)?;
+                    compared = true;
+                }
+                _ => {
+                    self.charge()?;
+                    left = self.arithmetic(left, power)?;
+                    compared = false;
+                }
             }
         }
         Ok(left)
+    }
+
+    /// Count one more level of the tree against [`MAX_NESTING`]. The caller
+    /// restores the depth when its chain ends.
+    fn charge(&mut self) -> SonicResult<()> {
+        if self.depth >= MAX_NESTING {
+            return Err(self.error_at(
+                self.peek().span,
+                format!("the query nests deeper than the {MAX_NESTING} levels that it may"),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// How tightly the operator at the current token binds, if it is one.
@@ -1417,10 +1448,39 @@ impl Parser<'_> {
         }))
     }
 
-    fn arithmetic_or_logic(&mut self, left: Expression, power: Power) -> SonicResult<Expression> {
+    fn logic(&mut self, left: Expression, power: Power) -> SonicResult<Expression> {
+        let or = power == Power::Or;
+        self.advance();
+        let right = self.binary_expression(power.tighter())?;
+        let span = left.span.to(right.span);
+        // Extend the list of the left operand in place, so that a chain of n
+        // operands costs O(n) and not O(n²).
+        let mut operands = match left.kind {
+            ExpressionKind::Or(operands) if or => operands,
+            ExpressionKind::And(operands) if !or => operands,
+            kind => vec![Expression {
+                kind,
+                span: left.span,
+            }],
+        };
+        match right.kind {
+            ExpressionKind::Or(inner) if or => operands.extend(inner),
+            ExpressionKind::And(inner) if !or => operands.extend(inner),
+            kind => operands.push(Expression {
+                kind,
+                span: right.span,
+            }),
+        }
+        let kind = if or {
+            ExpressionKind::Or(operands)
+        } else {
+            ExpressionKind::And(operands)
+        };
+        Ok(Expression { kind, span })
+    }
+
+    fn arithmetic(&mut self, left: Expression, power: Power) -> SonicResult<Expression> {
         let operator = match self.advance().kind {
-            TokenKind::Keyword(Keyword::Or) => BinaryOperator::Or,
-            TokenKind::Keyword(Keyword::And) => BinaryOperator::And,
             TokenKind::Plus => BinaryOperator::Add,
             TokenKind::Minus => BinaryOperator::Subtract,
             TokenKind::Star => BinaryOperator::Multiply,
@@ -1563,11 +1623,20 @@ impl Parser<'_> {
     }
 
     fn postfix(&mut self) -> SonicResult<Expression> {
+        let depth = self.depth;
+        let result = self.postfix_chain();
+        self.depth = depth;
+        result
+    }
+
+    fn postfix_chain(&mut self) -> SonicResult<Expression> {
         let mut expression = self.primary()?;
         loop {
             if self.at(&TokenKind::Dot) {
                 self.member(&mut expression)?;
             } else if self.at(&TokenKind::LeftBracket) {
+                // Like an operator chain, every index deepens the tree.
+                self.charge()?;
                 expression = self.index(expression)?;
             } else {
                 return Ok(expression);
