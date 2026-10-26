@@ -111,6 +111,11 @@ pub struct IndexSchema {
     pub fields: Vec<u16>,
     pub kind: IndexKind,
     pub unique: bool,
+    /// Set while the index is filled from the rows that exist. An index that
+    /// a crash left building is removed when the database opens; its
+    /// identifier is never handed out again.
+    #[serde(default)]
+    pub building: bool,
 }
 
 /// The entry that describes a collection as a whole.
@@ -466,6 +471,7 @@ impl CollectionSchema {
             fields,
             kind,
             unique: definition.unique,
+            building: false,
         });
         Ok(())
     }

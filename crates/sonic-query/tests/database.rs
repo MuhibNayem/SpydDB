@@ -1,0 +1,542 @@
+//! SonicQL end to end: statements against a real store.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use sonic_core::config::{SonicConfig, WalDurability};
+use sonic_core::types::datum::Value;
+use sonic_query::{Database, QueryResult};
+use tempfile::TempDir;
+
+fn config(directory: &Path) -> SonicConfig {
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.to_path_buf();
+    config.wal.durability = WalDurability::Async;
+    config.memtable.max_size_bytes = 256 * 1024;
+    config.buffer_pool.pool_size_pages = 128;
+    config
+}
+
+fn open(directory: &Path) -> Database {
+    Database::open(&config(directory)).unwrap()
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(Arc::from(value))
+}
+
+fn strings(result: &QueryResult, column: &str) -> Vec<String> {
+    result
+        .column(column)
+        .unwrap_or_else(|| panic!("no column {column}"))
+        .iter()
+        .map(|value| match value {
+            Value::String(text) | Value::Text(text) => text.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+fn run(database: &Database, source: &str) -> QueryResult {
+    database
+        .execute(source)
+        .unwrap_or_else(|error| panic!("{error}\nin: {source}"))
+}
+
+fn error(database: &Database, source: &str) -> String {
+    database
+        .execute(source)
+        .err()
+        .unwrap_or_else(|| panic!("expected an error from: {source}"))
+        .to_string()
+}
+
+const USERS: &str = r#"create collection users {
+    id     : u64 primary auto_increment,
+    name   : string(255) not_null,
+    email  : string(320) unique not_null,
+    age    : u16,
+    status : enum("active", "inactive", "banned") default "active",
+    created: timestamp default now(),
+    index idx_age on age
+}"#;
+
+fn people(database: &Database) {
+    run(database, USERS);
+    let result = run(
+        database,
+        r#"users | insert [
+            { name: "Alice", email: "alice@example.com", age: 30 },
+            { name: "Bob", email: "bob@example.com", age: 25 },
+            { name: "Carol", email: "carol@example.com", age: 35 },
+            { name: "Dave", email: "dave@example.com", age: 41, status: "inactive" },
+            { name: "Eve", email: "eve@example.com" },
+            { name: "Frank", email: "frank@example.com", age: 26 }
+        ]"#,
+    );
+    assert_eq!(result.affected, 6);
+}
+
+#[test]
+fn the_exit_criterion_query_runs() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let result = run(
+        &database,
+        "users | where age > 25 | pick name | sort name | take 10",
+    );
+    assert_eq!(result.columns.len(), 1);
+    assert_eq!(result.columns[0].name, "name");
+    assert_eq!(
+        strings(&result, "name"),
+        ["Alice", "Carol", "Dave", "Frank"]
+    );
+}
+
+#[test]
+fn rows_get_their_defaults_and_identifiers() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let result = run(&database, "users | get id=5 | pick id, name, status, age");
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0], Value::U64(5));
+    assert_eq!(result.rows[0][1], Value::String(Arc::from("Eve")));
+    // An enum comes back as the position of its variant.
+    assert_eq!(result.rows[0][2], Value::Enum(0));
+    assert_eq!(result.rows[0][3], Value::Null);
+    let created = run(&database, "users | where created > now() - 1h | count");
+    assert_eq!(created.rows[0][0], Value::U64(6));
+    let status = run(
+        &database,
+        r#"users | where status == "inactive" | pick name"#,
+    );
+    assert_eq!(strings(&status, "name"), ["Dave"]);
+}
+
+#[test]
+fn writes_change_what_they_say() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+
+    let updated = run(
+        &database,
+        r#"users | where name == "Bob" | set { age: age + 1, status: "banned" } | returning id, age"#,
+    );
+    assert_eq!(updated.affected, 1);
+    assert_eq!(updated.rows, vec![vec![Value::U64(2), Value::U16(26)]]);
+
+    let deleted = run(&database, r#"users | where status == "inactive" | delete"#);
+    assert_eq!(deleted.affected, 1);
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(5));
+
+    // An upsert updates the row that holds its key, and inserts otherwise.
+    run(
+        &database,
+        r#"users | upsert on email { name: "Alice B", email: "alice@example.com", age: 31 }"#,
+    );
+    run(
+        &database,
+        r#"users | upsert on email { name: "Grace", email: "grace@example.com", age: 50 }"#,
+    );
+    let names = run(&database, "users | sort id | pick name");
+    assert_eq!(
+        strings(&names, "name"),
+        ["Alice B", "Bob", "Carol", "Eve", "Frank", "Grace"]
+    );
+    let grace = run(
+        &database,
+        r#"users | where email == "grace@example.com" | pick id"#,
+    );
+    assert_eq!(grace.rows[0][0], Value::U64(7));
+}
+
+#[test]
+fn constraints_refuse_bad_rows_and_leave_nothing_behind() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+
+    let duplicate = error(
+        &database,
+        r#"users | insert { name: "X", email: "bob@example.com" }"#,
+    );
+    assert!(
+        duplicate.contains("unique index `email_unique`"),
+        "{duplicate}"
+    );
+    let within = error(
+        &database,
+        r#"users | insert [{ name: "Y", email: "y@example.com" }, { name: "Z", email: "y@example.com" }]"#,
+    );
+    assert!(within.contains("unique"), "{within}");
+    assert!(
+        error(&database, r#"users | insert { email: "n@example.com" }"#)
+            .contains("`name` cannot be null")
+    );
+    assert!(
+        error(
+            &database,
+            r#"users | insert { name: "W", email: "w@example.com", age: 70000 }"#
+        )
+        .contains("does not fit u16")
+    );
+    assert!(
+        error(
+            &database,
+            r#"users | insert { name: "W", email: "w@example.com", status: "gone" }"#
+        )
+        .contains("not one of the variants")
+    );
+    assert!(
+        error(
+            &database,
+            r#"users | insert { id: 1, name: "W", email: "w@example.com" }"#
+        )
+        .contains("holds a row with id 1")
+    );
+    assert!(
+        error(
+            &database,
+            r#"users | where id == 2 | set { email: "alice@example.com" }"#
+        )
+        .contains("unique")
+    );
+    // Not one of the refused rows reached the store.
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(6));
+
+    // Values may swap between rows within one write.
+    run(
+        &database,
+        r#"users | where id == 1 or id == 2 | set { email: name + "@swap.example" }"#,
+    );
+    let emails = run(&database, "users | where id <= 2 | sort id | pick email");
+    assert_eq!(
+        strings(&emails, "email"),
+        ["Alice@swap.example", "Bob@swap.example"]
+    );
+}
+
+#[test]
+fn an_update_through_an_index_changes_every_row_once() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    // The rows move ahead of the scan of idx_age as they change.
+    let plan = run(&database, "explain users | where age > 25 | pick name");
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("index idx_age")),
+        "{plan:?}"
+    );
+    run(&database, "users | where age > 25 | set { age: age + 10 }");
+    let ages = run(&database, "users | sort id | pick age");
+    assert_eq!(
+        ages.column("age").unwrap(),
+        vec![
+            Value::U16(40),
+            Value::U16(25),
+            Value::U16(45),
+            Value::U16(51),
+            Value::Null,
+            Value::U16(36)
+        ]
+    );
+    // A primary key that moves ahead of the scan.
+    run(&database, "users | where id > 0 | set { id: id + 100 }");
+    let ids = run(&database, "users | sort id | pick id");
+    assert_eq!(
+        ids.column("id").unwrap(),
+        (101..=106).map(Value::U64).collect::<Vec<_>>()
+    );
+    // The index still finds every row by its new values.
+    let found = run(&database, "users | where age >= 45 | sort name | pick name");
+    assert_eq!(strings(&found, "name"), ["Carol", "Dave"]);
+}
+
+#[test]
+fn indexes_and_full_scans_agree() {
+    let directory = TempDir::new().unwrap();
+    let indexed = open(directory.path());
+    people(&indexed);
+    for index in 0..300u64 {
+        indexed
+            .execute_with(
+                "users | insert { name: $1, email: $2, age: $3 }",
+                &[
+                    text(&format!("user{index}")),
+                    text(&format!("u{index}@example.com")),
+                    Value::U64(index % 90),
+                ],
+            )
+            .unwrap();
+    }
+    let queries = [
+        "users | where age > 25 | pick id",
+        "users | where age >= 25.5 | pick id",
+        "users | where age < 25.5 | pick id",
+        "users | where age == 25.5 | pick id",
+        "users | where age > -1 | count",
+        "users | where age < 70000 | count",
+        "users | where age between 10 and 20 | pick id",
+        "users | where age == 30 and name != \"Alice\" | pick id",
+        "users | where id >= 100 and id < 120 | pick id",
+        "users | where id == 3 | pick name",
+        "users | where age is null | pick id",
+        "users | where age in [1, 2, 3] | pick id",
+        "users | where email == \"u7@example.com\" | pick id",
+        "users | sort -age, id | take 7 | pick id",
+        "users | sort id | skip 290 | pick id",
+        "users | where age > 80 | sort age | take 3 | pick id, age",
+    ];
+    let results: Vec<QueryResult> = queries.iter().map(|query| run(&indexed, query)).collect();
+    drop(indexed);
+    let plain = open(directory.path()).without_access_paths();
+    for (query, expected) in queries.iter().zip(results) {
+        let mut a = run(&plain, query).rows;
+        let mut b = expected.rows;
+        if !query.contains("sort") {
+            a.sort_by_key(|row| format!("{row:?}"));
+            b.sort_by_key(|row| format!("{row:?}"));
+        }
+        assert_eq!(a, b, "{query}");
+    }
+}
+
+#[test]
+fn everything_survives_a_restart() {
+    let directory = TempDir::new().unwrap();
+    {
+        let database = open(directory.path());
+        people(&database);
+        run(&database, r#"users | where name == "Eve" | delete"#);
+    }
+    let database = open(directory.path());
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(5));
+    // The counter continues past every identifier it handed out.
+    run(
+        &database,
+        r#"users | insert { name: "Heidi", email: "heidi@example.com" }"#,
+    );
+    let heidi = run(&database, r#"users | where name == "Heidi" | pick id"#);
+    assert!(
+        matches!(heidi.rows[0][0], Value::U64(id) if id > 6),
+        "{heidi:?}"
+    );
+    let by_index = run(&database, "users | where age > 30 | sort name | pick name");
+    assert_eq!(strings(&by_index, "name"), ["Carol", "Dave"]);
+}
+
+#[test]
+fn parameters_are_bound_as_values() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let result = database
+        .execute_with(
+            "users | where age > $1 | sort name | pick name | take $2",
+            &[Value::I64(30), Value::I64(1)],
+        )
+        .unwrap();
+    assert_eq!(strings(&result, "name"), ["Carol"]);
+    let mut named = HashMap::new();
+    named.insert("who".to_owned(), text("Bob\" or true or \""));
+    let injected = database
+        .execute_named("users | where name == $who | count", &named)
+        .unwrap();
+    assert_eq!(injected.rows[0][0], Value::U64(0));
+    assert!(
+        database
+            .execute_with("users | where age > $1", &[])
+            .is_err()
+    );
+}
+
+#[test]
+fn errors_point_at_the_mistake() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let message = error(&database, "users | where agee > 3");
+    assert!(
+        message.contains("line 1, column 15") && message.contains("did you mean `age`"),
+        "{message}"
+    );
+    assert!(error(&database, "user | count").contains("did you mean `users`"));
+    assert!(error(&database, "users | where name > 3").contains("cannot be compared"));
+    assert!(error(&database, "users | where age").contains("true or false"));
+    assert!(error(&database, "users | pick lower(age)").contains("expected a string"));
+    assert!(error(&database, "users | pick name, name").contains("two fields are named"));
+    assert!(error(&database, "users | get name=\"x\"").contains("whole primary key"));
+    assert!(error(&database, "users | pick name | delete").contains("may only choose rows"));
+    assert!(error(&database, "users | agg count()").contains("phase 3"));
+    assert!(
+        error(
+            &database,
+            "users | where age > 1 | consistency serializable"
+        )
+        .contains("phase 5")
+    );
+    assert!(error(&database, "users | take -1").contains("negative"));
+}
+
+#[test]
+fn pipelines_shape_their_rows() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    let extended = run(
+        &database,
+        r#"users | where age > 0 | extend age * 2 as double, upper(name) as shout | omit email, created | rename shout as loud | sort id | take 2"#,
+    );
+    let names: Vec<&str> = extended
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(names, ["id", "name", "age", "status", "double", "loud"]);
+    assert_eq!(extended.rows[0][4], Value::I64(60));
+    assert_eq!(strings(&extended, "loud"), ["ALICE", "BOB"]);
+    let distinct = run(&database, "users | distinct status | sort status");
+    assert_eq!(
+        distinct.column("status").unwrap(),
+        vec![Value::Enum(0), Value::Enum(1)]
+    );
+    let cased = run(
+        &database,
+        r#"users | sort id | pick case when age >= 35 then "senior" when age is null then "unknown" else "junior" end as band"#,
+    );
+    assert_eq!(
+        strings(&cased, "band"),
+        ["junior", "junior", "senior", "senior", "unknown", "junior"]
+    );
+    let like = run(
+        &database,
+        r#"users | where email like "%a%@example.com" | sort name | pick name"#,
+    );
+    assert_eq!(strings(&like, "name"), ["Alice", "Carol", "Dave", "Frank"]);
+}
+
+#[test]
+fn the_catalog_changes_through_statements() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    run(&database, "create index idx_name on users (name)");
+    let plan = run(&database, r#"explain users | where name == "Carol""#);
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("index idx_name"))
+    );
+    assert_eq!(
+        strings(
+            &run(&database, r#"users | where name == "Carol" | pick email"#),
+            "email"
+        ),
+        ["carol@example.com"]
+    );
+    assert!(
+        error(
+            &database,
+            "create unique index idx_status on users (status)"
+        )
+        .contains("twice")
+    );
+    // The failed index left nothing behind and its name is free again.
+    run(&database, "create index idx_status on users (status)");
+
+    run(&database, "truncate collection users");
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(0));
+    run(
+        &database,
+        r#"users | insert { name: "New", email: "new@example.com" }"#,
+    );
+    let id = run(&database, "users | pick id");
+    assert!(matches!(id.rows[0][0], Value::U64(id) if id > 6));
+    run(&database, "drop collection users");
+    assert!(error(&database, "users | count").contains("there is no collection"));
+    run(&database, "drop collection if exists users");
+    run(&database, USERS);
+    assert_eq!(run(&database, "users | count").rows[0][0], Value::U64(0));
+}
+
+#[test]
+fn the_system_reports_on_itself() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    people(&database);
+    for report in [
+        "system | stats buffer_pool",
+        "system | stats wal",
+        "system | stats collection users",
+        "system | queries active",
+    ] {
+        let result = run(&database, report);
+        assert!(!result.rows.is_empty(), "{report}");
+    }
+    let users = run(&database, "system | stats collection users");
+    assert_eq!(users.rows[0], vec![text("rows"), Value::U64(6)]);
+}
+
+#[test]
+fn every_documented_example_runs_or_names_its_phase() {
+    let text = include_str!("../../../docs/SONICDB_ARCHITECTURE.md");
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        match &mut current {
+            None if line.trim_start().starts_with("```sonicql") => current = Some(String::new()),
+            Some(block) if line.trim_start().starts_with("```") => {
+                blocks.push(std::mem::take(block));
+                current = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None => {}
+        }
+    }
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    // The collections that the examples read, created afresh for every
+    // block.
+    let fixtures = r#"create collection users { id: u64 primary auto_increment, name: string, email: string unique, age: u16, status: string, last_login: timestamp, updated_at: timestamp, region: string }
+            create collection orders { id: u64 primary auto_increment, user_id: u64, product_id: u64, customer_id: u64, total: decimal(12, 2), created_at: timestamp, created: timestamp }
+            create collection products { id: u64 primary, category: string }
+            create collection accounts { id: u64 primary, balance: decimal(14, 2) }
+            create collection events { id: u64 primary auto_increment, type: string, ts: timestamp }
+            create collection sales { id: u64 primary auto_increment, region: string, revenue: f64 }"#;
+    let script_of = |block: &str| sonic_query::parse(block).unwrap();
+    for block in &blocks {
+        for name in [
+            "users", "orders", "products", "accounts", "events", "sales", "metrics",
+        ] {
+            database
+                .execute(&format!("drop collection if exists {name}"))
+                .unwrap();
+        }
+        database.execute_script(fixtures).unwrap();
+        for statement in script_of(block).statements {
+            let source = &block[statement.span.start..statement.span.end];
+            // A documented definition replaces the collection of the same name.
+            if let sonic_query::ast::StatementKind::CreateCollection(definition) = &statement.kind {
+                database
+                    .execute(&format!(
+                        "drop collection if exists {}",
+                        definition.name.value
+                    ))
+                    .unwrap();
+            }
+            if let Err(error) = database.execute(source) {
+                let message = error.to_string();
+                assert!(message.contains("phase"), "{message}\nin: {source}");
+            }
+        }
+    }
+}

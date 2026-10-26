@@ -1,0 +1,948 @@
+//! Running a plan: operators that pull rows from the store, one at a time.
+//!
+//! Every operator hands out one row per call, so a query holds only what its
+//! operators need to remember: a scan holds one batch of the store, a filter
+//! nothing, and only a sort or a distinct holds rows, within the memory
+//! budget of the query. A sort under a limit keeps no more than twice the
+//! rows that the limit lets through.
+//!
+//! A scan through an index fetches the row behind every entry and keeps the
+//! row only when the entry is exactly the one that the row has now. A row
+//! that changes while the scan runs can leave a stale entry behind for a
+//! moment, or two entries for one row; neither is ever reported, and no row
+//! is reported twice.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use sonic_core::error::QueryError;
+use sonic_core::types::datum::{DataType, Value};
+use sonic_core::{SonicError, SonicResult};
+use sonic_storage::StorageEngine;
+
+use crate::catalog::{CollectionSchema, IndexSchema, PRIMARY_INDEX, index_prefix, prefix_end};
+use crate::expr::{Context, Expr};
+use crate::keys::{Direction, decode_value, encode_value};
+use crate::plan::{Access, KeyRange, Plan, Scan, SortKey};
+use crate::row::{decode_row, encode_row};
+use crate::types::{Number, coerce, group_key, is_integer_type, sort_order};
+
+/// A row: one value per column.
+pub type Row = Vec<Value>;
+
+/// Rows that a scan reads from the store per batch.
+const SCAN_BATCH: usize = 256;
+
+/// What a running query needs: the store, the values of its parameters and
+/// its clock, and the memory it may hold.
+pub struct Runtime<'a> {
+    pub engine: &'a StorageEngine,
+    pub context: Context<'a>,
+    pub budget: &'a Budget,
+}
+
+/// The memory that a query may hold in rows that it remembers.
+#[derive(Debug)]
+pub struct Budget {
+    limit: usize,
+    used: Cell<usize>,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Budget {
+        Budget {
+            limit,
+            used: Cell::new(0),
+        }
+    }
+
+    /// Account for `bytes` more, refusing to pass the limit.
+    pub fn take(&self, bytes: usize) -> SonicResult<()> {
+        let used = self.used.get().saturating_add(bytes);
+        if used > self.limit {
+            return Err(QueryError::ResourceBudgetExceeded(format!(
+                "the query needs more than the {} MiB of memory that it may hold; narrow it with \
+                 `where`, or sort fewer rows with `take`",
+                self.limit / (1024 * 1024)
+            ))
+            .into());
+        }
+        self.used.set(used);
+        Ok(())
+    }
+
+    pub fn give_back(&self, bytes: usize) {
+        self.used.set(self.used.get().saturating_sub(bytes));
+    }
+}
+
+/// The approximate memory of a row.
+pub fn row_size(row: &[Value]) -> usize {
+    row.iter()
+        .map(|value| {
+            std::mem::size_of::<Value>()
+                + match value {
+                    Value::String(text) | Value::Text(text) => text.len(),
+                    Value::Bytes(bytes) => bytes.len(),
+                    Value::Vector(items) => items.len() * 4,
+                    Value::Json(document) => document.to_string().len(),
+                    _ => 0,
+                }
+        })
+        .sum::<usize>()
+        + std::mem::size_of::<Row>()
+}
+
+/// An operator that produces rows.
+pub trait Operator {
+    fn next(&mut self) -> SonicResult<Option<Row>>;
+}
+
+/// Open `plan` as a tree of operators.
+pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn Operator + 'a>> {
+    Ok(match plan {
+        Plan::Scan(scan) => Box::new(ScanOperator::open(scan, runtime)?),
+        Plan::Values { rows, .. } => Box::new(ValuesOperator { rows: rows.iter() }),
+        Plan::Filter { input, condition } => Box::new(FilterOperator {
+            input: open(input, runtime)?,
+            condition,
+            runtime,
+        }),
+        Plan::Project {
+            input, expressions, ..
+        } => Box::new(ProjectOperator {
+            input: open(input, runtime)?,
+            expressions,
+            runtime,
+        }),
+        Plan::Sort { input, keys, limit } => {
+            let limit = match limit {
+                Some(limit) => Some(count_of(limit, runtime, "take")?),
+                None => None,
+            };
+            Box::new(SortOperator {
+                input: Some(open(input, runtime)?),
+                keys,
+                limit,
+                runtime,
+                sorted: VecDeque::new(),
+                held: 0,
+            })
+        }
+        Plan::Limit { input, skip, take } => {
+            let skip = match skip {
+                Some(skip) => count_of(skip, runtime, "skip")?,
+                None => 0,
+            };
+            let take = match take {
+                Some(take) => Some(count_of(take, runtime, "take")?),
+                None => None,
+            };
+            Box::new(LimitOperator {
+                input: open(input, runtime)?,
+                skip,
+                take,
+            })
+        }
+        Plan::Distinct { input } => Box::new(DistinctOperator {
+            input: open(input, runtime)?,
+            seen: HashSet::new(),
+            runtime,
+            held: 0,
+        }),
+        Plan::Count { input, .. } => Box::new(CountOperator {
+            input: Some(open(input, runtime)?),
+        }),
+    })
+}
+
+/// Run `plan` to the end, collecting its rows.
+pub fn collect(plan: &Plan, runtime: &Runtime<'_>, max_rows: usize) -> SonicResult<Vec<Row>> {
+    let mut operator = open(plan, runtime)?;
+    let mut rows = Vec::new();
+    while let Some(row) = operator.next()? {
+        if rows.len() == max_rows {
+            return Err(QueryError::ResourceBudgetExceeded(format!(
+                "the query returns more than {max_rows} rows; page through it with `take` and `skip`, \
+                 or narrow it with `where`"
+            ))
+            .into());
+        }
+        runtime.budget.take(row_size(&row))?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn count_of(expr: &Expr, runtime: &Runtime<'_>, what: &str) -> SonicResult<usize> {
+    let value = expr.eval(&[], &runtime.context)?;
+    match Number::of(&value) {
+        Some(Number::Integer(count)) if count >= 0 => Ok(count.min(usize::MAX as i128) as usize),
+        _ => Err(QueryError::TypeError(format!(
+            "`{what}` needs a whole number of rows that is not negative"
+        ))
+        .into()),
+    }
+}
+
+// ------------------------------------------------------------------ codec
+
+/// How the rows of a collection are written in the store.
+pub struct RowCodec {
+    pub collection: Arc<CollectionSchema>,
+    /// The live fields, in the order of the columns of a scan.
+    pub fields: Vec<(u16, DataType)>,
+    position_of: HashMap<u16, usize>,
+    /// The positions of the fields of the primary key, in key order.
+    pub key: Vec<usize>,
+}
+
+impl RowCodec {
+    pub fn new(collection: Arc<CollectionSchema>) -> RowCodec {
+        let fields: Vec<(u16, DataType)> = collection
+            .live_fields()
+            .map(|field| (field.id, field.data_type.clone()))
+            .collect();
+        let position_of: HashMap<u16, usize> = fields
+            .iter()
+            .enumerate()
+            .map(|(position, (id, _))| (*id, position))
+            .collect();
+        let key = collection
+            .primary_key
+            .iter()
+            .map(|id| position_of[id])
+            .collect();
+        RowCodec {
+            collection,
+            fields,
+            position_of,
+            key,
+        }
+    }
+
+    pub fn position(&self, id: u16) -> usize {
+        self.position_of[&id]
+    }
+
+    /// The prefix of every row key of the collection.
+    pub fn row_prefix(&self) -> Vec<u8> {
+        index_prefix(self.collection.id, PRIMARY_INDEX)
+    }
+
+    /// Append the encoding of the primary key of `row` to `out`.
+    pub fn encode_primary(&self, out: &mut Vec<u8>, row: &[Value]) -> SonicResult<()> {
+        for &position in &self.key {
+            encode_value(
+                out,
+                &row[position],
+                &self.fields[position].1,
+                Direction::Ascending,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The key under which `row` is stored.
+    pub fn row_key(&self, row: &[Value]) -> SonicResult<Vec<u8>> {
+        let mut key = self.row_prefix();
+        self.encode_primary(&mut key, row)?;
+        Ok(key)
+    }
+
+    /// The value that stores the fields of `row` outside its primary key.
+    pub fn row_value(&self, row: &[Value]) -> SonicResult<Vec<u8>> {
+        let mut fields: Vec<(u16, &DataType, &Value)> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !self.key.contains(position))
+            .map(|(position, (id, data_type))| (*id, data_type, &row[position]))
+            .collect();
+        fields.sort_unstable_by_key(|(id, _, _)| *id);
+        let mut out = Vec::new();
+        encode_row(&mut out, fields)?;
+        Ok(out)
+    }
+
+    /// The entry that `index` holds for `row`.
+    pub fn index_key(&self, index: &IndexSchema, row: &[Value]) -> SonicResult<Vec<u8>> {
+        let mut key = index_prefix(self.collection.id, index.id);
+        for id in &index.fields {
+            let position = self.position(*id);
+            encode_value(
+                &mut key,
+                &row[position],
+                &self.fields[position].1,
+                Direction::Ascending,
+            )?;
+        }
+        self.encode_primary(&mut key, row)?;
+        Ok(key)
+    }
+
+    /// The prefix of the entries of `index` for the values that `row` has
+    /// in the fields of the index.
+    pub fn index_values_prefix(&self, index: &IndexSchema, row: &[Value]) -> SonicResult<Vec<u8>> {
+        let mut key = index_prefix(self.collection.id, index.id);
+        for id in &index.fields {
+            let position = self.position(*id);
+            encode_value(
+                &mut key,
+                &row[position],
+                &self.fields[position].1,
+                Direction::Ascending,
+            )?;
+        }
+        Ok(key)
+    }
+
+    /// The row stored under `key` with `value`.
+    pub fn decode(&self, key: &[u8], value: &[u8]) -> SonicResult<Row> {
+        let mut row = vec![Value::Null; self.fields.len()];
+        let mut rest = key
+            .get(7..)
+            .ok_or_else(|| SonicError::Corruption("a row key is truncated".to_owned()))?;
+        for &position in &self.key {
+            row[position] =
+                decode_value(&mut rest, &self.fields[position].1, Direction::Ascending)?;
+        }
+        if !rest.is_empty() {
+            return Err(SonicError::Corruption(
+                "a row key holds more than its primary key".to_owned(),
+            ));
+        }
+        for (id, field_value) in decode_row(value, self.collection.as_ref())? {
+            // A field that was dropped still has bytes in an old row.
+            if let Some(&position) = self.position_of.get(&id) {
+                row[position] = field_value;
+            }
+        }
+        Ok(row)
+    }
+
+    /// The row key that an entry of `index` points to.
+    pub fn row_key_of_entry(&self, index: &IndexSchema, entry: &[u8]) -> SonicResult<Vec<u8>> {
+        let mut rest = entry
+            .get(7..)
+            .ok_or_else(|| SonicError::Corruption("an index entry is truncated".to_owned()))?;
+        for id in &index.fields {
+            let position = self.position(*id);
+            decode_value(&mut rest, &self.fields[position].1, Direction::Ascending)?;
+        }
+        let mut key = self.row_prefix();
+        key.extend_from_slice(rest);
+        Ok(key)
+    }
+}
+
+// ----------------------------------------------------------------- ranges
+
+/// A bound of a range, converted to the type of its field.
+enum Bound {
+    Value(Value),
+    /// The bound cannot narrow the range, which then reads further.
+    Open,
+    /// No value of the field can satisfy the bound.
+    Empty,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Low,
+    High,
+    Equal,
+}
+
+/// The value of the type of a field that bounds the field's values no more
+/// tightly than `value` does from `side`. The scan checks every row against
+/// its condition, so a bound may always read more than it has to, never less.
+fn bound_of(value: &Value, data_type: &DataType, side: Side) -> Bound {
+    if let Value::Null = value {
+        return Bound::Empty;
+    }
+    if let Ok(exact) = coerce(value, data_type) {
+        // A float that a narrower float rounds may land on either side.
+        if matches!(data_type, DataType::F32 | DataType::F64) {
+            let exact_float = match (Number::of(value), &exact) {
+                (Some(Number::Float(original)), Value::F64(stored)) => original == *stored,
+                (Some(Number::Float(original)), Value::F32(stored)) => {
+                    original == f64::from(*stored)
+                }
+                (Some(Number::Integer(original)), Value::F64(stored)) => {
+                    *stored as i128 == original && stored.abs() < 9.0e15
+                }
+                (Some(Number::Integer(original)), Value::F32(stored)) => {
+                    *stored as i128 == original && stored.abs() < 1.6e7
+                }
+                _ => false,
+            };
+            if !exact_float {
+                return match (side, exact) {
+                    (Side::Equal, _) => Bound::Open,
+                    (Side::Low, Value::F64(float)) => Bound::Value(Value::F64(float.next_down())),
+                    (Side::High, Value::F64(float)) => Bound::Value(Value::F64(float.next_up())),
+                    (Side::Low, Value::F32(float)) => Bound::Value(Value::F32(float.next_down())),
+                    (Side::High, Value::F32(float)) => Bound::Value(Value::F32(float.next_up())),
+                    _ => Bound::Open,
+                };
+            }
+        }
+        return Bound::Value(exact);
+    }
+    let Some(number) = Number::of(value) else {
+        return match (value, data_type) {
+            // A timestamp bounds a date by the day that holds it.
+            (Value::Timestamp(micros), DataType::Date) => {
+                let day = micros.div_euclid(86_400_000_000);
+                let day = if side == Side::High && micros.rem_euclid(86_400_000_000) != 0 {
+                    day + 1
+                } else {
+                    day
+                };
+                match (side, i32::try_from(day)) {
+                    (Side::Equal, _) => Bound::Open,
+                    (_, Ok(day)) => Bound::Value(Value::Date(day)),
+                    _ => Bound::Open,
+                }
+            }
+            _ => Bound::Open,
+        };
+    };
+    if is_integer_type(data_type) {
+        let (low, high) = integer_range(data_type);
+        let float = number.to_f64();
+        let rounded = match (number, side) {
+            (_, Side::Equal) => return Bound::Empty,
+            (Number::Integer(integer), _) => integer,
+            (_, Side::Low) => float.floor().clamp(-1.7e38, 1.7e38) as i128,
+            (_, Side::High) => float.ceil().clamp(-1.7e38, 1.7e38) as i128,
+        };
+        return match side {
+            Side::Low if rounded < low => Bound::Open,
+            Side::Low if rounded > high => Bound::Empty,
+            Side::High if rounded > high => Bound::Open,
+            Side::High if rounded < low => Bound::Empty,
+            _ => coerce(
+                &Value::Decimal {
+                    mantissa: rounded,
+                    scale: 0,
+                },
+                data_type,
+            )
+            .map_or(Bound::Open, Bound::Value),
+        };
+    }
+    if let DataType::Decimal { precision, scale } = data_type {
+        let scaled = number.to_f64() * 10f64.powi(i32::from(*scale));
+        let limit = 10f64.powi(i32::from(*precision));
+        let rounded = match side {
+            Side::Equal => return Bound::Open,
+            Side::Low => scaled.floor(),
+            Side::High => scaled.ceil(),
+        };
+        return match side {
+            Side::Low if rounded <= -limit => Bound::Open,
+            Side::Low if rounded >= limit => Bound::Empty,
+            Side::High if rounded >= limit => Bound::Open,
+            Side::High if rounded <= -limit => Bound::Empty,
+            _ => Bound::Value(Value::Decimal {
+                mantissa: rounded as i128,
+                scale: *scale,
+            }),
+        };
+    }
+    Bound::Open
+}
+
+fn integer_range(data_type: &DataType) -> (i128, i128) {
+    match data_type {
+        DataType::U8 => (0, i128::from(u8::MAX)),
+        DataType::U16 => (0, i128::from(u16::MAX)),
+        DataType::U32 => (0, i128::from(u32::MAX)),
+        DataType::U64 => (0, i128::from(u64::MAX)),
+        DataType::I8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
+        DataType::I16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+        DataType::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        _ => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    }
+}
+
+/// The keys `[start, end)` of a scan; no end means the end of the store.
+type KeySpan = (Vec<u8>, Option<Vec<u8>>);
+
+/// The keys `[start, end)` that a range of the key over `fields` reads,
+/// under `prefix`, or `None` when it reads nothing.
+fn key_bounds(
+    prefix: Vec<u8>,
+    fields: &[DataType],
+    range: &KeyRange,
+    runtime: &Runtime<'_>,
+) -> SonicResult<Option<KeySpan>> {
+    let mut fixed = prefix.clone();
+    let mut used = 0;
+    for (expr, data_type) in range.equal.iter().zip(fields) {
+        match bound_of(&expr.eval(&[], &runtime.context)?, data_type, Side::Equal) {
+            Bound::Value(value) => {
+                encode_value(&mut fixed, &value, data_type, Direction::Ascending)?;
+                used += 1;
+            }
+            Bound::Empty => return Ok(None),
+            Bound::Open => break,
+        }
+    }
+    let mut start = fixed.clone();
+    let mut end = prefix_end(&fixed);
+    // A range of the next field only narrows when every equal field did.
+    if used == range.equal.len()
+        && let Some(data_type) = fields.get(used)
+    {
+        if let Some((expr, inclusive)) = &range.low {
+            match bound_of(&expr.eval(&[], &runtime.context)?, data_type, Side::Low) {
+                Bound::Value(value) => {
+                    let mut bound = fixed.clone();
+                    encode_value(&mut bound, &value, data_type, Direction::Ascending)?;
+                    start = if *inclusive {
+                        bound
+                    } else {
+                        prefix_end(&bound).unwrap_or(bound)
+                    };
+                }
+                Bound::Empty => return Ok(None),
+                Bound::Open => {}
+            }
+        }
+        if let Some((expr, inclusive)) = &range.high {
+            match bound_of(&expr.eval(&[], &runtime.context)?, data_type, Side::High) {
+                Bound::Value(value) => {
+                    let mut bound = fixed.clone();
+                    encode_value(&mut bound, &value, data_type, Direction::Ascending)?;
+                    end = if *inclusive {
+                        prefix_end(&bound)
+                    } else {
+                        Some(bound)
+                    };
+                }
+                Bound::Empty => return Ok(None),
+                Bound::Open => {}
+            }
+        }
+    }
+    if end.as_ref().is_some_and(|end| *end <= start) {
+        return Ok(None);
+    }
+    Ok(Some((start, end)))
+}
+
+// ------------------------------------------------------------------ scans
+
+struct ScanOperator<'a> {
+    runtime: &'a Runtime<'a>,
+    scan: &'a Scan,
+    codec: RowCodec,
+    /// For a scan through an index, the index.
+    index: Option<&'a IndexSchema>,
+    next: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    buffered: VecDeque<(Vec<u8>, Vec<u8>)>,
+}
+
+impl<'a> ScanOperator<'a> {
+    fn open(scan: &'a Scan, runtime: &'a Runtime<'a>) -> SonicResult<ScanOperator<'a>> {
+        let codec = RowCodec::new(Arc::clone(&scan.collection));
+        let (index, bounds) = match &scan.access {
+            Access::Full => {
+                let prefix = codec.row_prefix();
+                let end = prefix_end(&prefix);
+                (None, Some((prefix, end)))
+            }
+            Access::Primary(range) => {
+                let fields: Vec<DataType> = codec
+                    .key
+                    .iter()
+                    .map(|&position| codec.fields[position].1.clone())
+                    .collect();
+                (
+                    None,
+                    key_bounds(codec.row_prefix(), &fields, range, runtime)?,
+                )
+            }
+            Access::Index { index, range } => {
+                let fields: Vec<DataType> = index
+                    .fields
+                    .iter()
+                    .map(|id| codec.fields[codec.position(*id)].1.clone())
+                    .collect();
+                let prefix = index_prefix(scan.collection.id, index.id);
+                (Some(index), key_bounds(prefix, &fields, range, runtime)?)
+            }
+        };
+        let (next, end) = match bounds {
+            Some((start, end)) => (Some(start), end),
+            None => (None, None),
+        };
+        Ok(ScanOperator {
+            runtime,
+            scan,
+            codec,
+            index,
+            next,
+            end,
+            buffered: VecDeque::new(),
+        })
+    }
+
+    fn fill(&mut self) -> SonicResult<bool> {
+        while self.buffered.is_empty() {
+            let Some(start) = self.next.take() else {
+                return Ok(false);
+            };
+            let batch = self
+                .runtime
+                .engine
+                .scan_batch(&start, self.end.as_deref(), SCAN_BATCH)?;
+            self.next = batch.resume;
+            self.buffered.extend(batch.entries);
+        }
+        Ok(true)
+    }
+
+    /// The row behind an index entry, if the entry is the row's own.
+    fn row_of_entry(&self, index: &IndexSchema, entry: &[u8]) -> SonicResult<Option<Row>> {
+        let key = self.codec.row_key_of_entry(index, entry)?;
+        let Some(value) = self.runtime.engine.get(&key)? else {
+            return Ok(None);
+        };
+        let row = self.codec.decode(&key, &value)?;
+        if self.codec.index_key(index, &row)? != entry {
+            return Ok(None);
+        }
+        Ok(Some(row))
+    }
+}
+
+impl Operator for ScanOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        loop {
+            if !self.fill()? {
+                return Ok(None);
+            }
+            let (key, value) = self.buffered.pop_front().expect("filled");
+            let row = match self.index {
+                Some(index) => match self.row_of_entry(index, &key)? {
+                    Some(row) => row,
+                    None => continue,
+                },
+                None => self.codec.decode(&key, &value)?,
+            };
+            if let Some(filter) = &self.scan.filter
+                && !filter.holds(&row, &self.runtime.context)?
+            {
+                continue;
+            }
+            let row = if self.scan.needed.iter().all(|needed| *needed) {
+                row
+            } else {
+                row.into_iter()
+                    .zip(&self.scan.needed)
+                    .map(|(value, needed)| if *needed { value } else { Value::Null })
+                    .collect()
+            };
+            return Ok(Some(row));
+        }
+    }
+}
+
+// -------------------------------------------------------------- operators
+
+struct ValuesOperator<'a> {
+    rows: std::slice::Iter<'a, Row>,
+}
+
+impl Operator for ValuesOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        Ok(self.rows.next().cloned())
+    }
+}
+
+struct FilterOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    condition: &'a Expr,
+    runtime: &'a Runtime<'a>,
+}
+
+impl Operator for FilterOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            if self.condition.holds(&row, &self.runtime.context)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct ProjectOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    expressions: &'a [Expr],
+    runtime: &'a Runtime<'a>,
+}
+
+impl Operator for ProjectOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        let Some(row) = self.input.next()? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(self.expressions.len());
+        for expression in self.expressions {
+            out.push(expression.eval(&row, &self.runtime.context)?);
+        }
+        Ok(Some(out))
+    }
+}
+
+struct SortOperator<'a> {
+    input: Option<Box<dyn Operator + 'a>>,
+    keys: &'a [SortKey],
+    limit: Option<usize>,
+    runtime: &'a Runtime<'a>,
+    sorted: VecDeque<Row>,
+    held: usize,
+}
+
+/// Order two rows by their sort keys, computed in advance.
+pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+    for (key, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
+        let order = match (x, y) {
+            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+            (Value::Null, _) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            (_, Value::Null) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
+            _ => {
+                let order = sort_order(x, y);
+                if key.descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+        };
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+impl SortOperator<'_> {
+    fn sort(&mut self) -> SonicResult<()> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut entries: Vec<(Row, Row)> = Vec::new();
+        let cut =
+            |entries: &mut Vec<(Row, Row)>, limit: usize, budget: &Budget, held: &mut usize| {
+                entries.sort_by(|a, b| compare_keys(self.keys, &a.0, &b.0));
+                for (keys, row) in entries.drain(limit.min(entries.len())..) {
+                    let size = row_size(&keys) + row_size(&row);
+                    budget.give_back(size);
+                    *held -= size;
+                }
+            };
+        while let Some(row) = input.next()? {
+            let mut keys = Vec::with_capacity(self.keys.len());
+            for key in self.keys {
+                keys.push(key.expr.eval(&row, &self.runtime.context)?);
+            }
+            let size = row_size(&keys) + row_size(&row);
+            self.runtime.budget.take(size)?;
+            self.held += size;
+            entries.push((keys, row));
+            if let Some(limit) = self.limit
+                && entries.len() >= limit.saturating_mul(2).max(64)
+            {
+                cut(&mut entries, limit, self.runtime.budget, &mut self.held);
+            }
+        }
+        let limit = self.limit.unwrap_or(usize::MAX);
+        cut(&mut entries, limit, self.runtime.budget, &mut self.held);
+        self.sorted = entries.into_iter().map(|(_, row)| row).collect();
+        Ok(())
+    }
+}
+
+impl Operator for SortOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        self.sort()?;
+        Ok(self.sorted.pop_front())
+    }
+}
+
+impl Drop for SortOperator<'_> {
+    fn drop(&mut self) {
+        self.runtime.budget.give_back(self.held);
+    }
+}
+
+struct LimitOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    skip: usize,
+    take: Option<usize>,
+}
+
+impl Operator for LimitOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        if self.take == Some(0) {
+            return Ok(None);
+        }
+        while self.skip > 0 {
+            if self.input.next()?.is_none() {
+                return Ok(None);
+            }
+            self.skip -= 1;
+        }
+        let row = self.input.next()?;
+        if row.is_some()
+            && let Some(take) = &mut self.take
+        {
+            *take -= 1;
+        }
+        Ok(row)
+    }
+}
+
+struct DistinctOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    seen: HashSet<Vec<u8>>,
+    runtime: &'a Runtime<'a>,
+    held: usize,
+}
+
+impl Operator for DistinctOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            let mut key = Vec::new();
+            for value in &row {
+                group_key(&mut key, value);
+            }
+            if !self.seen.contains(&key) {
+                let size = key.len() + 48;
+                self.runtime.budget.take(size)?;
+                self.held += size;
+                self.seen.insert(key);
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for DistinctOperator<'_> {
+    fn drop(&mut self) {
+        self.runtime.budget.give_back(self.held);
+    }
+}
+
+struct CountOperator<'a> {
+    input: Option<Box<dyn Operator + 'a>>,
+}
+
+impl Operator for CountOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(None);
+        };
+        let mut count = 0u64;
+        while input.next()?.is_some() {
+            count += 1;
+        }
+        Ok(Some(vec![Value::U64(count)]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_widen_and_never_narrow() {
+        let as_value = |bound: Bound| match bound {
+            Bound::Value(value) => Some(value),
+            _ => None,
+        };
+        let u16_ = DataType::U16;
+        // `> 25.5` reads from 25, `< 25.5` up to 26, and `== 25.5` nothing.
+        assert_eq!(
+            as_value(bound_of(&Value::F64(25.5), &u16_, Side::Low)),
+            Some(Value::U16(25))
+        );
+        assert_eq!(
+            as_value(bound_of(&Value::F64(25.5), &u16_, Side::High)),
+            Some(Value::U16(26))
+        );
+        assert!(matches!(
+            bound_of(&Value::F64(25.5), &u16_, Side::Equal),
+            Bound::Empty
+        ));
+        // Out of the range of the field: open on the near side, empty on the far.
+        assert!(matches!(
+            bound_of(&Value::I64(-1), &u16_, Side::Low),
+            Bound::Open
+        ));
+        assert!(matches!(
+            bound_of(&Value::I64(-1), &u16_, Side::High),
+            Bound::Empty
+        ));
+        assert!(matches!(
+            bound_of(&Value::I64(70_000), &u16_, Side::High),
+            Bound::Open
+        ));
+        assert!(matches!(
+            bound_of(&Value::I64(70_000), &u16_, Side::Low),
+            Bound::Empty
+        ));
+        assert!(matches!(
+            bound_of(&Value::Null, &u16_, Side::Low),
+            Bound::Empty
+        ));
+        // An integer that a float cannot hold widens by one step.
+        let huge = Value::I64(9_007_199_254_740_993);
+        let low = as_value(bound_of(&huge, &DataType::F64, Side::Low)).unwrap();
+        assert!(matches!(low, Value::F64(float) if float < 9_007_199_254_740_993.0_f64));
+        // A decimal bound outside the precision of its field.
+        let money = DataType::Decimal {
+            precision: 4,
+            scale: 2,
+        };
+        assert!(matches!(
+            bound_of(&Value::I64(100), &money, Side::Low),
+            Bound::Empty
+        ));
+        assert_eq!(
+            as_value(bound_of(
+                &Value::Decimal {
+                    mantissa: 1_005,
+                    scale: 3
+                },
+                &money,
+                Side::Low
+            )),
+            Some(Value::Decimal {
+                mantissa: 100,
+                scale: 2
+            })
+        );
+    }
+}

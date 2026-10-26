@@ -6,17 +6,23 @@
 //! the planner and the optimizer turn the tree into a plan, and the executor
 //! runs the plan against the storage engine.
 
+pub mod analyzer;
 pub mod ast;
 pub mod catalog;
+pub mod database;
 pub mod diagnostic;
+pub mod exec;
 pub mod expr;
 pub mod keys;
 pub mod lexer;
 pub mod parser;
+pub mod plan;
 pub mod row;
 pub mod token;
 pub mod types;
+pub mod write;
 
+pub use database::{Database, Limits, QueryResult, ResultColumn};
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
 pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};

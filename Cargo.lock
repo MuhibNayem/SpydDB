@@ -719,7 +719,9 @@ dependencies = [
 name = "sonic-query"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "chrono",
+ "parking_lot",
  "serde",
  "serde_json",
  "sonic-core",
