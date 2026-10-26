@@ -350,3 +350,44 @@ fn a_development_configuration_is_always_accepted() {
     };
     assert!(config.validate().is_ok());
 }
+
+// -------------------------------------------------------------------- redaction
+
+#[test]
+fn the_debug_output_of_a_value_never_contains_the_payload() {
+    let secrets = [
+        Value::String("alice@example.com".into()),
+        Value::Text("the quick brown fox".into()),
+        Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef].into()),
+        Value::Json(serde_json::json!({"ssn": "123-45-6789"})),
+    ];
+
+    for value in &secrets {
+        let rendered = format!("{value:?}");
+        for fragment in [
+            "alice@example.com",
+            "the quick brown fox",
+            "123-45-6789",
+            "deadbeef",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "the debug output {rendered} leaked {fragment}"
+            );
+        }
+        assert!(
+            rendered.contains("redacted"),
+            "the debug output {rendered} does not report that it was redacted"
+        );
+    }
+}
+
+#[test]
+fn the_debug_output_of_a_value_still_describes_its_type() {
+    assert_eq!(format!("{:?}", Value::Null), "Null");
+    assert_eq!(format!("{:?}", Value::U64(42)), "U64(42)");
+    assert!(
+        format!("{:?}", Value::String("abc".into())).starts_with("String("),
+        "the debug output does not name the variant"
+    );
+}

@@ -199,7 +199,14 @@ impl fmt::Display for DataType {
 ///
 /// This is the fundamental unit of data flowing through the execution engine.
 /// Heap-allocated variants use `Arc` for cheap cloning across pipeline stages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `Debug` output of a value is deliberately not the value itself. It ends
+/// up in log lines, error messages, and panic payloads, and a database that
+/// prints user data there hands it to every system that collects the log. The
+/// bulk payloads are therefore replaced by their length; the scalars stay
+/// readable because a single number identifies a row far less than a name,
+/// an address, or a document does.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Value {
     /// SQL NULL — absence of a value.
     Null,
@@ -262,6 +269,69 @@ pub enum Value {
 
     /// Enumeration variant index (0-based, resolved via schema).
     Enum(u16),
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("Null"),
+            Value::Bool(value) => f.debug_tuple("Bool").field(value).finish(),
+            Value::U8(value) => f.debug_tuple("U8").field(value).finish(),
+            Value::U16(value) => f.debug_tuple("U16").field(value).finish(),
+            Value::U32(value) => f.debug_tuple("U32").field(value).finish(),
+            Value::U64(value) => f.debug_tuple("U64").field(value).finish(),
+            Value::I8(value) => f.debug_tuple("I8").field(value).finish(),
+            Value::I16(value) => f.debug_tuple("I16").field(value).finish(),
+            Value::I32(value) => f.debug_tuple("I32").field(value).finish(),
+            Value::I64(value) => f.debug_tuple("I64").field(value).finish(),
+            Value::F32(value) => f.debug_tuple("F32").field(value).finish(),
+            Value::F64(value) => f.debug_tuple("F64").field(value).finish(),
+            Value::Decimal { mantissa, scale } => f
+                .debug_struct("Decimal")
+                .field("mantissa", mantissa)
+                .field("scale", scale)
+                .finish(),
+            Value::String(value) => f
+                .debug_tuple("String")
+                .field(&Redacted(value.len()))
+                .finish(),
+            Value::Text(value) => f.debug_tuple("Text").field(&Redacted(value.len())).finish(),
+            Value::Bytes(value) => f
+                .debug_tuple("Bytes")
+                .field(&Redacted(value.len()))
+                .finish(),
+            Value::Timestamp(value) => f.debug_tuple("Timestamp").field(value).finish(),
+            Value::Date(value) => f.debug_tuple("Date").field(value).finish(),
+            Value::Json(value) => f
+                .debug_tuple("Json")
+                .field(&Redacted(payload_length(value)))
+                .finish(),
+            Value::Vector(value) => f
+                .debug_tuple("Vector")
+                .field(&Redacted(value.len()))
+                .finish(),
+            Value::GeoPoint { lat, lng } => f
+                .debug_struct("GeoPoint")
+                .field("lat", lat)
+                .field("lng", lng)
+                .finish(),
+            Value::Enum(value) => f.debug_tuple("Enum").field(value).finish(),
+        }
+    }
+}
+
+/// The length of a JSON payload, used to describe a redacted value.
+fn payload_length(value: &serde_json::Value) -> usize {
+    value.to_string().len()
+}
+
+/// Stands in for a payload in the `Debug` output of a value.
+struct Redacted(usize);
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes redacted>", self.0)
+    }
 }
 
 impl Value {

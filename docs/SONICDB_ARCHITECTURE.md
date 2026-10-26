@@ -482,9 +482,49 @@ Purpose: Sub-millisecond point lookups, OLTP transactions, recent/hot data.
 **B+ Tree Properties**:
 - Fanout: ~500 keys per internal node (16KB pages)
 - Leaf-level linked list for range scans
-- Prefix compression for string keys
-- Suffix truncation in internal nodes
 - Optimistic lock coupling for concurrent traversal
+- Prefix compression, suffix truncation, and the transaction identifier in the
+  tuple header are Phase 2 work; Phase 1 stores the key and the payload in a
+  length-prefixed tuple
+
+**Page header (Phase 1)**:
+
+| Offset | Field | Size | Purpose |
+|---|---|---|---|
+| 0 | `page_id` | 8B | Identity of the page, verified against the slot it was read from |
+| 8 | `page_type` | 1B | Meta, internal, or leaf |
+| 9 | `flags` | 1B | Reserved |
+| 10 | `slot_count` | 2B | Number of slots in the slot array |
+| 12 | `data_end` | 2B | First free byte of the tuple region |
+| 16 | `lsn` | 8B | Log sequence number of the last change to the page |
+| 24 | `checksum` | 4B | CRC32C over the page, verified on read |
+| 28 | `right_link` | 8B | Next leaf in the chain, or the sentinel |
+| 36 | `version` | 8B | Incremented on every mutation; the basis of the optimistic validation |
+| 44 | `magic` | 4B | `SNPG` — the page was written by SonicDB |
+| 48 | `format` | 2B | Version of the page layout |
+
+The magic and the identity check are what make an unwritten page a rejected
+page rather than an empty one. Without them, a page that was never written is
+indistinguishable from an empty page, and an extended or truncated file is
+read as valid storage instead of being reported as damage.
+
+**Concurrency protocol**:
+
+| Path | Latch order | Protocol |
+|---|---|---|
+| Read | None held across the descent | Descend optimistically, then verify the version of every page that was visited. A page that changed underneath the reader invalidates the result and the read is retried |
+| Write that fits | Leaf only | The leaf is latched exclusively and the value is written in place |
+| Write that splits | Leaf, then the ancestor chain from the parent upwards | The split is published under an exclusive **structure guard**, which freezes the shape of the tree for the whole publication |
+
+The structure guard is the part that is easy to get wrong. A writer that
+descends to a leaf and later publishes a separator into its parent can race
+with a concurrent split of that parent: the parent may have been split, and
+the leaf may now be owned by the parent's right sibling, so the separator
+arrives in a page that no longer owns the new child. The subtree below the new
+child then becomes unreachable, and the rows in it are gone. The guard makes
+the shape of the tree stable while a separator travels to the root, so the
+ancestor chain that the writer captured still describes the tree when it is
+used.
 
 ### 4.2 Column Store — Sonic-Column
 
@@ -565,12 +605,34 @@ Record Types:
 
 ### 4.4 Buffer Pool Manager
 
-- **Write-side only** — reads go through mmap
+- **Authoritative page cache** — reads are served from the pool and fall back to the
+  memory mapped region on a miss. The pool is the single place that decides which
+  version of a page the engine sees, so a page cannot be read from the file while a
+  newer version of it is still in memory.
 - **Arena allocator** — pre-allocated 2MB huge pages
-- **Clock-sweep eviction** — O(1) amortized page replacement
-- **Dirty page tracking** — bitmap for efficient flush
+- **Clock-sweep eviction** — O(1) amortized page replacement, with a usage count that
+  grants each frame a second chance before it becomes a candidate
+- **Dirty page tracking** — per frame flag, cleared only when the frame still holds
+  the page that was written back
 - **Pre-fetcher** — sequential scan detection triggers ahead-of-time I/O
 - **No `malloc` in hot path** — all allocations from pre-reserved arenas
+
+> [!NOTE]
+> The original design placed the buffer pool on the write side only and let reads go
+> straight to the mapping. The implementation uses the pool as the authoritative
+> cache instead, because the write-back path and the read path then agree on the
+> contents of every page. A reader that went to the file while a newer version of
+> the page was still in memory would read a value that the engine had already
+> replaced. The change costs one copy on a miss and removes a class of stale-read
+> bugs.
+
+**Frame reuse and the dirty flag.** A frame is only reused after its page has been
+written back, and the dirty flag of a frame is cleared only when the frame *still*
+holds the page that was written and that page has not changed since. Comparing the
+page version alone is not enough: a frame can be evicted and handed to a different
+page while a write-back is in flight, and two different pages can carry the same
+version. Clearing the flag of the wrong page leaves it unwritten, and the store then
+reads a page that was never persisted — silent data loss that only appears at scale.
 
 ### 4.5 Hot/Cold Data Migration
 
@@ -705,6 +767,44 @@ Tuple Version Chain:
 > [!CAUTION]
 > Security is not a layer — it's woven into every stage of query compilation and execution. RLS filters are injected at the optimizer level, not bolted on at the result level.
 
+### 7.0 Threat Model
+
+Security work that is not derived from a threat model produces controls that
+are either missing where they matter or present where they cost nothing.
+SonicDB's threat model is the following, and every control in this section
+traces back to one of these rows.
+
+**Assets, ordered by the damage an attacker does with them:**
+
+| Asset | Why it matters |
+|---|---|
+| Column plaintext and the encryption keys | Irreversible disclosure |
+| Row-level policy decisions | One unauthorized read defeats the isolation model |
+| The audit trail | Its loss defeats detection and forensics after the fact |
+| Availability of the store | A database that stops answering is a failed service |
+| Query results, including their cardinality | A side channel leaks data without ever decrypting a row |
+
+**Adversaries and what each of them can reach:**
+
+| Adversary | Reach | Primary defence |
+|---|---|---|
+| Another tenant of the same instance | The query surface of its own namespace, and indirectly the shared caches | Namespace isolation, tenant-partitioned buffer pool, per-tenant quotas |
+| A local user on the host | The data directory, the log directory, the process memory, the core dump | Owner-only permissions, refusal to start in production, redaction, no plaintext in dumps |
+| A network attacker | The wire | TLS 1.3 without fallback, mutual TLS, certificate pinning |
+| An attacker with a copy of the data directory | The stored bytes, offline and at leisure | Column encryption, keyed blind index, page and log checksums |
+| A crash, a torn write, a full disk, a bad sector | The pages and the log | CRC32C per page and per log record, point-in-time replay, fail-closed audit |
+| A curious or compromised operator | The store files and the logs | Append-only hash-chained audit trail, key hierarchy rooted in a KMS, redacted diagnostics |
+
+**Trust boundaries:** process ↔ filesystem, process ↔ network, tenant ↔ tenant,
+engine ↔ operator. The engine never trusts a byte it did not write itself. A
+page carries its own magic, its own identifier, and its own checksum, so an
+unwritten, misplaced, or damaged page is rejected rather than interpreted.
+
+**Out of scope, stated plainly:** a root attacker on the host, a kernel-level
+attacker, and physical side channels such as cache timing on shared silicon.
+SonicDB does not defend against those, and this document does not pretend that
+it does.
+
 ### 7.1 Row-Level Security (RLS)
 
 **Implementation**: RLS policies compile into filter predicates that are **injected into the query plan** during optimization. This means:
@@ -726,9 +826,50 @@ flowchart LR
 
 **Policy evaluation cost**: ~50ns per policy check (compiled to native Rust closures).
 
+#### 7.1.1 Security-barrier semantics
+
+> [!IMPORTANT]
+> Injecting the policy predicate is not sufficient on its own. If the optimizer is free to evaluate a user-supplied predicate *before* the policy predicate, the engine can disclose the existence of rows the user may not see: the number of rows returned, the time the query took, and the error raised for a type mismatch all become a side channel. This is the same class of bug that PostgreSQL closed with `security_barrier` views, and SonicDB adopts the same model.
+
+The RLS compiler therefore marks every plan node it produces with a
+**security level**, and the optimizer honours three rules:
+
+| Rule | Behaviour |
+|---|---|
+| **Ordering** | A security qual is evaluated *before* any user qual on the same relation. The plan keeps them in separate nodes rather than merging them into one conjunction, so the evaluation order survives optimization. |
+| **No flattening** | A security-barrier subtree is never flattened into its parent, and a user qual is never pushed *below* a security qual on the same relation. |
+| **Leakproof functions only** | Only functions marked `LEAKPROOF` may be evaluated below a security qual. A user-defined function is `LEAKPROOF` only if it is declared so, and a `SECURITY_DEFINER` function never is. |
+
+The equivalent of PostgreSQL's `securityQuals` and `security_level` is a field
+on the plan node:
+
+```rust
+pub enum SecurityLevel {
+    /// The expression may be evaluated below a security qual.
+    Leakproof,
+    /// The expression observes the row and must be evaluated above every
+    /// security qual.
+    Restricted,
+}
+```
+
+A function that can observe a row — a user-defined function, a regex match
+that reports a match count, an external table function — is `Restricted` by
+default and only becomes `Leakproof` through an explicit declaration that the
+operator must audit.
+
+**What this does not fix.** The barrier removes the *ordering* side channel. It
+does not remove the *timing* side channel: an executor that visits more
+partitions takes longer, and an observer with the ability to time queries
+repeatedly can still infer the presence of rows. PostgreSQL has the same
+residual property. The mitigation is operational — rate limits, jitter, and
+not exposing raw timing to untrusted tenants — and it is called out here
+rather than papered over.
+
 ### 7.2 Column-Level Encryption
 
-- **Algorithm**: AES-256-GCM (authenticated encryption)
+- **Algorithm**: AES-256-GCM-SIV (RFC 8452), see §7.2.1 for the reason this is
+  not plain AES-GCM
 - **Key management**: Per-tenant keys, rotatable without re-encryption (envelope encryption)
 - **Where**: Encryption happens in the buffer pool (write path), decryption in the executor (read path, only if authorized)
 - **Key hierarchy**:
@@ -739,6 +880,64 @@ Master Key (HSM / KMS)
        └── Column Key (encrypted by Tenant Key)
             └── Data (encrypted by Column Key)
 ```
+
+#### 7.2.1 Nonce strategy — why GCM-SIV and not GCM
+
+> [!CAUTION]
+> AES-GCM fails catastrophically and silently when a `(key, nonce)` pair is reused. The failure is not "the ciphertext is wrong"; the authentication key is recoverable from two messages that share a nonce. A database that generates nonces with a counter and restarts from zero, or that uses random nonces at a volume above the birthday bound, is one unlucky restart away from leaking its key material. The standard mitigation — deriving the nonce from the key and the plaintext — turns that catastrophic failure into a benign one.
+
+SonicDB uses **AES-256-GCM-SIV** (RFC 8452):
+
+| Property | AES-256-GCM | AES-256-GCM-SIV (RFC 8452) |
+|---|---|---|
+| Nonce reuse | Catastrophic: the authentication key is recoverable | Benign: the derived IV differs, only plaintext equality leaks |
+| Nonce length | 96 bits | 96 bits, but the counter is derived, not chosen freely |
+| Throughput | ~1.5–3 GB/s with AES-NI + CLMUL | ~15% lower than GCM, same instructions |
+| Hardware | AES-NI, CLMUL | AES-NI, CLMUL |
+
+The nonce is **never random per record**. It is derived:
+
+```
+nonce = key_version (16 bits) || tenant_id (32 bits) || counter (48 bits)
+```
+
+- The counter is allocated from a per-`(tenant, column key)` counter that is
+  persisted in the keyring, so a restart never reuses a counter value. This
+  is the property that a purely in-memory counter would lose.
+- The tenant identifier is part of the nonce, so two tenants that happen to
+  use the same counter value still never share a `(key, nonce)` pair.
+- The key version travels with the ciphertext, so a rotation does not require
+  re-encrypting the data: old rows keep their old version and are decrypted
+  with the retired key, which stays available for reads.
+
+The alternative for platforms without AES hardware acceleration is
+**XChaCha20-Poly1305** with a 192-bit nonce, which is random-nonce safe over
+the volume a single tenant can write; and where a stream cipher with
+misuse resistance is required, ChaCha20-Poly1305-PSIV (IACR 2025) provides
+the same property under a standard AEAD interface.
+
+#### 7.2.2 Blind indexing — searching an encrypted column
+
+> [!IMPORTANT]
+> Encryption destroys equality. A column that is encrypted cannot be filtered with `WHERE email = '...'`, cannot join, and cannot back a unique constraint. Without a second, searchable representation of the value, column encryption is unusable for anything but bulk storage — so the obvious "fix" is to store the plaintext next to the ciphertext, which defeats the whole exercise.
+
+SonicDB stores a **keyed blind index** beside the ciphertext:
+
+```
+blind_index = HMAC-SHA256(blind_index_key, tenant_id || column_id || plaintext)
+```
+
+| Property | Decision |
+|---|---|
+| Key | Derived from the tenant key through a dedicated key-derivation step; never the encryption key itself, so that a blind index oracle does not become a decryption oracle |
+| Scope | Bound to `tenant_id` and `column_id`, so the same plaintext produces different indexes in different columns and different tenants |
+| Storage | Stored as a separate column, and matched with a constant-time comparison to avoid a timing oracle on the index itself |
+| Leakage | Equality and frequency only. A caller who can measure match counts can still infer how many rows share a value — the same residual that a plaintext index has, and no more |
+| Salt rotation | A per-tenant salt version can be rotated, which changes every index and requires a background re-index |
+
+A blind index is optional per column. A column that is only ever scanned as a
+range, or that is never filtered, does not need one, and the storage cost of
+an index that nobody queries is not paid.
 
 ### 7.3 Field-Level Masking
 
@@ -769,12 +968,50 @@ Hash chain: H(record_N) = SHA256(H(record_N-1) || record_N)
 - **Configurable retention**: per-policy (e.g., 7 years for compliance)
 - **Queryable**: `audit_log | where user == "alice" and action == "read" | take 100`
 
+#### 7.4.1 Fail-closed audit
+
+> [!CAUTION]
+> An audit log that records failures is worthless for the failures it was supposed to catch. If the engine continues when it cannot write the audit record, then an attacker who can exhaust the disk, fill the log volume, or break the audit sink has silently disabled the audit trail — and they did it by causing the engine to do exactly what it was told.
+
+The audit sink is on the commit path, and the failure modes are:
+
+| Failure | Engine behaviour |
+|---|---|
+| The audit sink cannot be written (disk full, permission denied, broken pipe) | The transaction is **aborted**. The operation is not performed |
+| The audit sink is unavailable (the remote collector is down) | The audit record is written to the local durable log; the transaction proceeds. The local log is the system of record and the remote collector is a replica |
+| The audit hash chain is broken (a record was altered or removed) | The engine refuses to start and reports the break, with the first divergent record identified |
+| The audit log is full and cannot be rotated | Writes that require an audit record are refused. Reads continue |
+
+The engine distinguishes *cannot write* from *cannot deliver*, because only
+the first can be handled by refusing the operation. A remote collector that is
+down must not take the database down with it; a local disk that is full must
+not silently drop the record.
+
 ### 7.5 Multi-Tenant Isolation
 
 - **Namespace isolation**: each tenant's data in separate B+ tree / column segments
 - **Resource quotas**: max memory, max CPU time, max storage per tenant
 - **Cross-tenant queries impossible**: enforced at storage layer, not application
 - **Tenant-aware buffer pool**: prevent one tenant from evicting another's pages
+
+#### 7.5.1 Tenant-partitioned buffer pool
+
+> [!IMPORTANT]
+> A single shared buffer pool gives every tenant the same denial-of-service lever. A tenant that writes enough data evicts the pages of every other tenant, so their working set stops being cached and their latency collapses — a noisy neighbour with no need for a single malformed packet. It is also a small side channel: the cache hit ratio of a request is observable, and a shared pool lets one tenant's access pattern disturb another's timing.
+
+The buffer pool is therefore partitioned:
+
+| Element | Decision |
+|---|---|
+| Shards | One pool shard per tenant, sized from the tenant's quota, plus a shared overflow shard |
+| Eviction | First-come within a shard. A tenant never evicts another tenant's pages |
+| Overflow | A tenant that exceeds its shard borrows from the overflow shard; it may not evict another tenant's pages from it |
+| Saturation | A tenant that cannot get a frame waits for its own shard to free one. It never blocks another tenant's progress |
+| Page tables | Each shard owns its own page table, so a tenant's pages cannot be found, counted, or prefetched through another tenant's index |
+
+The cost is a lower hit rate when the tenants have very different working set
+sizes, which is the correct trade: the isolation is worth more than the
+hit rate, and the per-tenant quota lets an operator trade it back explicitly.
 
 ### 7.6 RBAC + ABAC
 
@@ -805,6 +1042,65 @@ create policy geo_restrict {
 - **SCRAM-SHA-256**: password authentication (no plaintext)
 - **Token-based**: JWT/PASETO for stateless auth
 - **Certificate pinning**: prevent MITM even with compromised CA
+
+### 7.8 Memory Hygiene
+
+> [!CAUTION]
+> Decrypted data that stays in memory is data that has escaped the column. The threat is not the attacker who steals the process memory — that is a lost cause — but the plain ones: the core dump that is written to the disk on a crash, the swap file that holds a copy of the page that was paged out, the log line that prints a value because a `Debug` implementation was derived rather than written, and the heap that returns a decrypted page to the allocator without wiping it.
+
+| Control | Decision | Status |
+|---|---|---|
+| Page buffers | `zeroize` on drop, so a released page does not keep the last row it held in the heap | **Implemented (Phase 1)** |
+| Arena chunks | `zeroize` on release, so a freed arena does not keep the value it stored | **Implemented (Phase 1)** |
+| Value diagnostics | `Value` has a hand-written `Debug` that replaces every bulk payload with its length. The derived implementation printed the plaintext, and a derived `Debug` is exactly the kind of thing that reaches a log line | **Implemented (Phase 1)** |
+| Core dumps | The engine sets `RLIMIT_CORE` to zero in a production deployment, so a crash does not write the plaintext to the disk | Planned (Phase 4) |
+| Swapping | The buffer pool and the arena are `mlock`ed so that decrypted pages cannot be paged out to swap | Planned (Phase 4) |
+| Error messages | No error message, panic payload, or log line carries a value. Errors carry the identifier and the length | **Implemented (Phase 1)** |
+| Keys | Key material is held in a zeroizing buffer and is never formatted | Planned (Phase 4) |
+
+The rule that the rest of the engine follows: **a value is data, and data does
+not go into diagnostics**. The `Debug` implementation of a value is the single
+place where that rule is easiest to break by accident, which is why it is
+hand-written and covered by a test that asserts the payload never appears.
+
+### 7.9 Store Filesystem Permissions
+
+> [!IMPORTANT]
+> A database file that is world-readable hands the entire dataset to every account on the host. The default umask of a service process is frequently `022`, which means that a file created with the ordinary API is world-readable — the encryption in §7.2 protects the columns, but the row keys, the counts, and the metadata are still exposed, and a store that does not use column encryption at all is exposed in full.
+
+The store applies the following policy:
+
+| Object | Mode | Rule |
+|---|---|---|
+| Data directory | `0700` | Created with owner-only permissions; other users cannot enter it |
+| Log directory | `0700` | Same |
+| Data file | `0600` | Created with owner-only permissions |
+| Log segment | `0600` | Same |
+
+In a **production** deployment the engine additionally **refuses to start** when
+a path that already exists is reachable by the group or by other users. It
+does not silently repair the permissions: an operator who deliberately widened
+them, or an attacker who widened them, would both be silently undone by a
+repair, and the operator would never learn that the store had been exposed.
+Refusing to start is the only response that is honest about what happened.
+
+**Implemented (Phase 1).**
+
+### 7.10 Storage Integrity
+
+The storage layer treats every byte it reads as untrusted input, because the
+bytes may have been damaged by the disk, torn by a crash, or replaced by a
+local attacker who has write access to the data directory.
+
+| Control | Decision | Status |
+|---|---|---|
+| Page magic | Every page carries a four byte format magic and a page format version. A page that was never written is not a page | **Implemented (Phase 1)** |
+| Page identity | The identifier stored in a page has to match the slot the page was read from. A page moved to another slot is rejected | **Implemented (Phase 1)** |
+| Page checksum | CRC32C over the page, verified when a page is read from the store and recomputed when it is written back | **Implemented (Phase 1)** |
+| Log checksum | CRC32C per log record, verified during replay | **Implemented (Phase 1)** |
+| Point-in-time replay | The log replay stops at the first record that fails its checksum and keeps every record before it | **Implemented (Phase 1)** |
+| Torn tail | A log that was cut short by a crash is truncated at the first incomplete frame instead of being reported as a corrupt store | **Implemented (Phase 1)** |
+| Metadata magic | The metadata page carries its own magic and format version, so a store written by an incompatible build is rejected instead of being misinterpreted | **Implemented (Phase 1)** |
 
 ---
 
@@ -946,307 +1242,133 @@ system | stats collection users
 
 ## 12. Project Structure
 
+### 12.1 Phase 1 — as implemented
+
 ```
 sonicdb/
 ├── Cargo.toml                          # Workspace root
+├── Cargo.lock
 ├── README.md
-├── LICENSE
+├── LICENSE                             # Apache-2.0
+├── .gitignore
+├── .github/workflows/ci.yml            # Test, clippy, audit, acceptance benchmark
 │
 ├── crates/
-│   ├── sonic-core/                     # Shared types, errors, config
+│   ├── sonic-core/                     # Shared types, errors, configuration
 │   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── types/                  # DataType, Value, ScalarValue
-│   │       │   ├── mod.rs
-│   │       │   ├── datum.rs            # Core datum types
-│   │       │   ├── schema.rs           # Schema, Field, ColumnDef
-│   │       │   └── arrow_interop.rs    # Arrow format integration
-│   │       ├── error.rs                # SonicError enum, Result alias
-│   │       ├── config.rs               # Configuration structs
-│   │       └── util/                   # CRC32C, checksums, hash utils
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── error.rs                # SonicError and its subsystems
+│   │   │   ├── config.rs               # Configuration, environment, validation
+│   │   │   ├── types/
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── datum.rs            # DataType, Value
+│   │   │   │   └── schema.rs           # Schema, Field
+│   │   │   └── util/mod.rs             # Alignment, varint
+│   │   └── tests/edge_cases.rs
 │   │
-│   ├── sonic-storage/                  # Storage engine
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── wal/                    # Write-Ahead Log
-│   │       │   ├── mod.rs
-│   │       │   ├── writer.rs           # WAL append (group commit)
-│   │       │   ├── reader.rs           # WAL replay (recovery)
-│   │       │   ├── segment.rs          # 64MB segment files
-│   │       │   └── record.rs           # WAL record types
-│   │       ├── row_store/              # B+ Tree row store
-│   │       │   ├── mod.rs
-│   │       │   ├── btree.rs            # B+ tree implementation
-│   │       │   ├── page.rs             # Page layout (16KB)
-│   │       │   ├── node.rs             # Internal/leaf nodes
-│   │       │   ├── cursor.rs           # Iterator/cursor
-│   │       │   └── bloom.rs            # Bloom filter per page
-│   │       ├── column_store/           # Columnar storage
-│   │       │   ├── mod.rs
-│   │       │   ├── segment.rs          # Column segment file
-│   │       │   ├── encoding/           # Compression codecs
-│   │       │   │   ├── mod.rs
-│   │       │   │   ├── dictionary.rs
-│   │       │   │   ├── rle.rs
-│   │       │   │   ├── delta.rs
-│   │       │   │   ├── bitpack.rs
-│   │       │   │   └── lz4.rs
-│   │       │   ├── zone_map.rs         # Min/max per segment
-│   │       │   └── writer.rs           # Segment builder
-│   │       ├── buffer_pool/            # Write-path buffer manager
-│   │       │   ├── mod.rs
-│   │       │   ├── pool.rs             # Page pool + clock sweep
-│   │       │   ├── arena.rs            # Arena allocator
-│   │       │   └── prefetch.rs         # Sequential I/O prefetcher
-│   │       ├── mmap/                   # Read-path mmap manager
-│   │       │   ├── mod.rs
-│   │       │   └── region.rs           # mmap region lifecycle
-│   │       ├── memtable/               # In-memory write buffer
-│   │       │   ├── mod.rs
-│   │       │   └── skiplist.rs         # Lock-free skip list
-│   │       ├── migration/              # Hot → cold data mover
-│   │       │   ├── mod.rs
-│   │       │   └── policy.rs           # Time/access-based triggers
-│   │       └── compaction/             # Background compaction
-│   │           ├── mod.rs
-│   │           └── strategy.rs         # Tiered / leveled
-│   │
-│   ├── sonic-query/                    # SonicQL compiler
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── lexer/                  # Tokenizer
-│   │       │   ├── mod.rs
-│   │       │   ├── token.rs            # Token types
-│   │       │   └── scanner.rs          # Character scanner
-│   │       ├── parser/                 # AST builder
-│   │       │   ├── mod.rs
-│   │       │   ├── ast.rs              # AST node types
-│   │       │   ├── expr.rs             # Expression parser
-│   │       │   └── stmt.rs             # Statement parser
-│   │       ├── analyzer/               # Semantic analysis
-│   │       │   ├── mod.rs
-│   │       │   ├── type_check.rs       # Type inference/checking
-│   │       │   ├── resolver.rs         # Name resolution
-│   │       │   └── validator.rs        # Semantic validation
-│   │       ├── planner/                # Query planning
-│   │       │   ├── mod.rs
-│   │       │   ├── logical.rs          # Logical plan nodes
-│   │       │   ├── physical.rs         # Physical plan nodes
-│   │       │   ├── optimizer.rs        # Cost-based optimizer
-│   │       │   ├── statistics.rs       # Cardinality estimation
-│   │       │   └── rules/              # Optimization rules
-│   │       │       ├── mod.rs
-│   │       │       ├── predicate_pushdown.rs
-│   │       │       ├── projection_pushdown.rs
-│   │       │       ├── join_reorder.rs
-│   │       │       └── rls_injection.rs  # Security filter injection
-│   │       └── ir/                     # Intermediate representation
-│   │           ├── mod.rs
-│   │           └── batch_ir.rs         # Vectorized IR
-│   │
-│   ├── sonic-executor/                 # Vectorized execution
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── pipeline/               # Push-based pipeline
-│   │       │   ├── mod.rs
-│   │       │   └── scheduler.rs        # Morsel-driven parallelism
-│   │       ├── operators/              # Physical operators
-│   │       │   ├── mod.rs
-│   │       │   ├── scan.rs             # Table scan (row + col)
-│   │       │   ├── filter.rs           # SIMD-accelerated filter
-│   │       │   ├── project.rs          # Column projection
-│   │       │   ├── hash_join.rs        # Hash join (partitioned)
-│   │       │   ├── merge_join.rs       # Merge join
-│   │       │   ├── nested_loop.rs      # Nested loop join
-│   │       │   ├── hash_aggregate.rs   # Hash-based aggregation
-│   │       │   ├── sort.rs             # pdqsort / external sort
-│   │       │   ├── limit.rs            # Take/skip
-│   │       │   ├── window.rs           # Window functions
-│   │       │   └── union.rs            # Union / intersect
-│   │       ├── simd/                   # SIMD kernels
-│   │       │   ├── mod.rs
-│   │       │   ├── filter_kernel.rs    # Vectorized predicate eval
-│   │       │   ├── aggregate_kernel.rs # Vectorized sum/min/max/avg
-│   │       │   ├── compare_kernel.rs   # Vectorized comparison
-│   │       │   └── hash_kernel.rs      # Vectorized hashing
-│   │       ├── cache/                  # Result cache
-│   │       │   ├── mod.rs
-│   │       │   └── lru.rs              # LRU eviction
-│   │       └── adaptive/              # Runtime plan switching
-│   │           └── mod.rs
-│   │
-│   ├── sonic-txn/                      # Transaction manager
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── mvcc/                   # MVCC implementation
-│   │       │   ├── mod.rs
-│   │       │   ├── version_store.rs    # Version chain management
-│   │       │   ├── timestamp.rs        # Hybrid logical clocks
-│   │       │   └── garbage.rs          # Version GC (epoch-based)
-│   │       ├── isolation/              # Isolation levels
-│   │       │   ├── mod.rs
-│   │       │   ├── serializable.rs     # SSI (Serializable Snapshot)
-│   │       │   ├── snapshot.rs         # Snapshot isolation
-│   │       │   ├── read_committed.rs
-│   │       │   └── eventual.rs
-│   │       └── recovery/               # Crash recovery
-│   │           ├── mod.rs
-│   │           └── checkpoint.rs       # Fuzzy checkpointing
-│   │
-│   ├── sonic-security/                 # Security subsystem
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── rls/                    # Row-Level Security
-│   │       │   ├── mod.rs
-│   │       │   ├── policy.rs           # Policy definition
-│   │       │   ├── compiler.rs         # Policy → filter predicate
-│   │       │   └── evaluator.rs        # Runtime evaluation
-│   │       ├── encryption/             # Column-level encryption
-│   │       │   ├── mod.rs
-│   │       │   ├── aes_gcm.rs          # AES-256-GCM
-│   │       │   ├── key_manager.rs      # Key hierarchy + rotation
-│   │       │   └── envelope.rs         # Envelope encryption
-│   │       ├── masking/                # Field-level masking
-│   │       │   ├── mod.rs
-│   │       │   ├── rules.rs            # Mask type definitions
-│   │       │   └── applicator.rs       # Apply masks in projection
-│   │       ├── audit/                  # Immutable audit log
-│   │       │   ├── mod.rs
-│   │       │   ├── logger.rs           # Append-only log writer
-│   │       │   ├── hasher.rs           # Hash chain (SHA-256)
-│   │       │   └── query.rs            # Audit log querying
-│   │       ├── auth/                   # Authentication
-│   │       │   ├── mod.rs
-│   │       │   ├── scram.rs            # SCRAM-SHA-256
-│   │       │   ├── token.rs            # JWT/PASETO
-│   │       │   └── mtls.rs             # Mutual TLS
-│   │       ├── rbac/                   # Role-Based Access Control
-│   │       │   ├── mod.rs
-│   │       │   ├── role.rs             # Role definitions
-│   │       │   ├── grant.rs            # Permission grants
-│   │       │   └── checker.rs          # Permission evaluation
-│   │       ├── abac/                   # Attribute-Based Access
-│   │       │   ├── mod.rs
-│   │       │   ├── policy.rs           # ABAC policy engine
-│   │       │   └── context.rs          # Session context
-│   │       └── tenant/                 # Multi-tenant isolation
-│   │           ├── mod.rs
-│   │           ├── namespace.rs        # Namespace boundaries
-│   │           └── quota.rs            # Resource quotas
-│   │
-│   ├── sonic-catalog/                  # Schema & metadata
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── schema.rs               # Collection schema
-│   │       ├── index.rs                # Index metadata
-│   │       ├── evolution.rs            # Schema evolution
-│   │       └── bootstrap.rs            # System catalog init
-│   │
-│   ├── sonic-net/                      # Networking
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── protocol/               # SonicWire binary protocol
-│   │       │   ├── mod.rs
-│   │       │   ├── frame.rs            # Frame encoding/decoding
-│   │       │   └── message.rs          # Message types
-│   │       ├── server/                 # TCP/TLS server
-│   │       │   ├── mod.rs
-│   │       │   ├── listener.rs         # Accept loop
-│   │       │   └── handler.rs          # Connection handler
-│   │       ├── grpc/                   # gRPC server (tonic)
-│   │       │   ├── mod.rs
-│   │       │   └── service.rs          # gRPC service impl
-│   │       └── connection/             # Connection management
-│   │           ├── mod.rs
-│   │           └── pool.rs             # Connection pool
-│   │
-│   ├── sonic-distributed/              # Distribution (Phase 2+)
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── raft/                   # Raft consensus
-│   │       ├── sharding/               # Consistent hashing
-│   │       └── coordinator/            # 2PC coordinator
-│   │
-│   ├── sonic-telemetry/                # Observability
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── traces.rs               # OpenTelemetry traces
-│   │       ├── metrics.rs              # Prometheus metrics
-│   │       └── logging.rs              # Structured logging
-│   │
-│   └── sonic-embedded/                 # Embedded library API
+│   └── sonic-storage/                  # Storage engine
 │       ├── Cargo.toml
-│       └── src/
-│           └── lib.rs                  # pub fn open(path) -> SonicDB
+│       ├── src/
+│       │   ├── lib.rs
+│       │   ├── engine.rs               # StorageEngine facade, recovery, flush
+│       │   ├── page.rs                 # 16KB slotted page, header, checksum
+│       │   ├── meta.rs                 # Metadata page, magic, format version
+│       │   ├── security.rs             # Store file permissions
+│       │   ├── wal/
+│       │   │   ├── mod.rs
+│       │   │   ├── record.rs           # Framed records, CRC32C
+│       │   │   ├── segment.rs          # Segment files, torn tail detection
+│       │   │   ├── writer.rs           # Append, group commit, rotation
+│       │   │   └── reader.rs           # Point-in-time replay
+│       │   ├── memtable/
+│       │   │   ├── mod.rs              # Mutable plus immutable queue
+│       │   │   └── skiplist.rs         # Lock-free skip list over an arena
+│       │   ├── row_store/
+│       │   │   ├── mod.rs
+│       │   │   ├── btree.rs            # B+ tree, splits, structure guard
+│       │   │   └── cursor.rs           # Leaf chain iterator
+│       │   ├── buffer_pool/
+│       │   │   ├── mod.rs
+│       │   │   ├── pool.rs             # Frames, CLOCK sweep, dirty tracking
+│       │   │   ├── arena.rs            # Bump allocator, zeroizing release
+│       │   │   └── prefetch.rs         # Sequential read-ahead
+│       │   └── mmap/
+│       │       ├── mod.rs
+│       │       └── region.rs           # Mapping lifecycle, page writes
+│       └── tests/
+│           ├── common/mod.rs           # Deterministic generator, timeouts
+│           ├── edge_cases.rs
+│           ├── properties.rs
+│           └── engine.rs
 │
-├── bins/
-│   ├── sonic-server/                   # Server binary
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       └── main.rs
-│   └── sonic-cli/                      # CLI client (REPL)
-│       ├── Cargo.toml
-│       └── src/
-│           └── main.rs
-│
-├── proto/                              # Protobuf definitions
-│   └── sonic/
-│       └── v1/
-│           ├── service.proto           # gRPC service
-│           ├── query.proto             # Query messages
-│           └── types.proto             # Common types
-│
-├── benches/                            # Benchmarks
+├── benches/                            # Benchmark and acceptance harness
 │   ├── Cargo.toml
-│   └── src/
-│       ├── storage_bench.rs
-│       ├── query_bench.rs
-│       └── e2e_bench.rs
+│   ├── src/
+│   │   ├── lib.rs                      # Options, generator, percentiles
+│   │   ├── storage_bench.rs            # The acceptance scenarios
+│   │   └── main.rs                     # Command line entry point
+│   └── benches/micro.rs                # Criterion component benchmarks
 │
-├── tests/                              # Integration tests
-│   ├── storage_tests.rs
-│   ├── query_tests.rs
-│   ├── security_tests.rs
-│   └── txn_tests.rs
-│
-├── docs/                               # Documentation
-│   ├── sonicql-spec.md                 # Language specification
-│   ├── wire-protocol.md                # Protocol specification
-│   └── security-model.md              # Security architecture
-│
-└── docker/                             # Container configs
-    ├── Dockerfile                      # Multi-stage build
-    └── docker-compose.yml              # Dev/test cluster
+└── docs/
+    └── SONICDB_ARCHITECTURE.md
+```
+
+### 12.2 Planned layout
+
+The remaining crates follow the structure below. The `sonic-query` crate
+carries the SonicQL compiler, the `sonic-security` crate the security
+subsystem, and `sonic-column` the columnar store. The `sonic-query` crate
+carries the security barrier and the leakproof function annotations described
+in §7.1.1, and the `sonic-security` crate carries the GCM-SIV cipher, the
+blind index, and the fail-closed audit sink described in §7.2, §7.2.2, and
+§7.4.1.
+
+```
+crates/
+├── sonic-query/       # Lexer, parser, analyzer, planner, optimizer
+├── sonic-column/      # Segment writer, codecs, zone maps, vectorised scan
+├── sonic-security/    # RLS, encryption, masking, audit, RBAC, authentication
+├── sonic-transaction/ # MVCC, snapshot isolation, SSI, garbage collection
+└── sonic-server/      # SonicWire server, gRPC server, CLI
 ```
 
 ---
 
 ## 13. Phased Roadmap
 
-### Phase 1: Foundation (The Heartbeat)
+### Phase 1: Foundation (The Heartbeat) — **Complete**
 > Build the core storage engine and prove sub-millisecond performance.
 
-| # | Task | Deliverable |
-|---|---|---|
-| 1.1 | Core types & error handling | `sonic-core` crate |
-| 1.2 | WAL implementation | Append, replay, group commit, checksum |
-| 1.3 | MemTable (skip list) | Lock-free concurrent write buffer |
-| 1.4 | B+ Tree row store | Insert, get, range scan, page splits |
-| 1.5 | mmap reader | Zero-copy page reads |
-| 1.6 | Buffer pool (write path) | Arena allocator, clock-sweep eviction |
-| 1.7 | Microbenchmarks | Prove < 500μs point reads |
+| # | Task | Deliverable | Status |
+|---|---|---|---|
+| 1.1 | Core types & error handling | `sonic-core` crate | Done |
+| 1.2 | WAL implementation | Append, replay, group commit, checksum | Done |
+| 1.3 | MemTable (skip list) | Lock-free concurrent write buffer | Done |
+| 1.4 | B+ Tree row store | Insert, get, range scan, page splits | Done |
+| 1.5 | mmap reader | Zero-copy page reads | Done |
+| 1.6 | Buffer pool | Arena allocator, clock-sweep eviction | Done |
+| 1.7 | Microbenchmarks | Prove < 500μs point reads | Done |
 
 **Exit criteria**: `cargo bench` shows p99 point-read latency < 500μs on 1M records.
+
+**Measured**: 1,000,000 records, 200,000 point reads. The hot scenario reaches
+p99 of **11.17µs** and the warm scenario, which reads through the memory
+mapped region, reaches p99 of **16.88µs** — both against a budget of 500µs.
+The full table is in §14.
+
+**What Phase 1 adds beyond the original plan**, because each of these was a
+defect that the plan did not anticipate:
+
+| Addition | Reason |
+|---|---|
+| A structure guard on the B+ tree | A writer could publish a separator into a parent that a concurrent split had already moved the child out of. The subtree became unreachable and the rows in it were lost |
+| A page magic, an identity check, and a verified checksum | A page that was never written was accepted as valid storage instead of being rejected |
+| A page-identity check on the dirty flag of a buffer pool frame | A frame that was handed to another page during a write-back lost its dirty flag, and the page was never persisted |
+| Owner-only permissions on the store files, and a refusal to start in production | The store files were created with the umask of the process, which is commonly world-readable |
+| A redacted `Debug` for `Value` | The derived implementation printed the plaintext into every log line that formatted a value |
+| A tombstone tag on the memtable | An empty value was indistinguishable from a delete |
+| `u32` lengths in the log framing | A `u16` length silently corrupted every value above 64KiB |
 
 ---
 
@@ -1289,18 +1411,25 @@ sonicdb/
 ### Phase 4: The Shield (Security)
 > PostgreSQL-grade security, woven into the engine.
 
-| # | Task | Deliverable |
-|---|---|---|
-| 4.1 | RBAC engine | Roles, grants, permission checks |
-| 4.2 | RLS compiler | Policy → filter predicate injection |
-| 4.3 | Column encryption | AES-256-GCM with key hierarchy |
-| 4.4 | Field masking | Mask rules in projection operators |
-| 4.5 | ABAC policy engine | Attribute-based access evaluation |
-| 4.6 | Immutable audit log | Hash-chained append-only log |
-| 4.7 | Multi-tenant isolation | Namespace separation + quotas |
-| 4.8 | Authentication | SCRAM-SHA-256 + mTLS + token auth |
+| # | Task | Deliverable | Design |
+|---|---|---|---|
+| 4.1 | RBAC engine | Roles, grants, permission checks | |
+| 4.2 | RLS compiler | Policy → filter predicate injection | Security barrier, leakproof functions, §7.1.1 |
+| 4.3 | Column encryption | AES-256-GCM-SIV with key hierarchy | Derived nonces, persisted counters, §7.2.1 |
+| 4.4 | Blind index | Keyed HMAC index beside the ciphertext | Per tenant and per column, §7.2.2 |
+| 4.5 | Field masking | Mask rules in projection operators | |
+| 4.6 | ABAC policy engine | Attribute-based access evaluation | |
+| 4.7 | Immutable audit log | Hash-chained append-only log | Fail-closed on a write failure, §7.4.1 |
+| 4.8 | Multi-tenant isolation | Namespace separation + quotas | Tenant-partitioned buffer pool, §7.5.1 |
+| 4.9 | Authentication | SCRAM-SHA-256 + mTLS + token auth | |
+| 4.10 | Memory hygiene | Core dumps disabled, locked pages, zeroizing keys | §7.8 |
 
 **Exit criteria**: RLS-filtered query on 10M rows adds < 5% overhead vs. unfiltered.
+
+The security work that Phase 1 already delivered is not repeated here: the
+store file permissions and the refusal to start in production (§7.9), the
+page integrity controls (§7.10), and the redacted diagnostics (§7.8) are part
+of the foundation rather than of the shield.
 
 ---
 
@@ -1392,6 +1521,43 @@ sonicdb/
 | Memory (idle, 1M rows) | < 50MB RSS | SQLite: ~30MB |
 | Binary size | < 20MB | SQLite: ~1MB |
 
+### Phase 1 measurement
+
+Measured on an Apple Silicon host, 1,000,000 records of 100 byte values,
+200,000 point reads per scenario. The acceptance harness exits with a
+non-zero status when the ninety-ninth percentile leaves the budget.
+
+| Scenario | p50 | p95 | p99 | p99.9 | max | Buffer pool | Hit rate |
+|---|---|---|---|---|---|---|---|
+| Hot, fully cached | 1.92µs | 9.12µs | 11.17µs | 41.08µs | 537.62µs | 8192 frames | 92.8% |
+| Warm, read through the mapping | 8.17µs | 9.25µs | 16.88µs | 67.29µs | 1.53ms | 3480 frames | 87.3% |
+
+The write phase took 0.89s and the flush of the row store took 2.22s. The
+worst p99 across both scenarios is **16.88µs against a budget of 500µs**, a
+margin of roughly thirty times. The figures move by a few microseconds
+between runs; the margin does not.
+
+Component level numbers from the criterion benchmarks, which isolate the
+parts of the request:
+
+| Component | Time | Note |
+|---|---|---|
+| Slotted page insert | 88ns | Includes the tuple copy and the slot shift |
+| Slotted page lookup | 71ns | Binary search over the slot array |
+| Page checksum | 854ns | CRC32C over 16KiB, hardware accelerated |
+| B+ tree point read | 253ns | The complete descent and the lookup |
+| B+ tree insert | 1.54µs | Includes the descent and the in-page write |
+| Log record encode | 179ns | Framing, CRC32C, and the allocation |
+| Log record decode | 71ns | Framing and the checksum verification |
+| Memtable lookup | 76ns | Lock-free skip list, arena-backed value |
+
+Two of these numbers are worth keeping in mind. The page checksum costs more
+than the lookup it protects, which is why it is computed on writeback and on a
+read from the store, and not on every access to a resident page. And the
+write-back path must never be made durable on its own: an `fsync` per evicted
+page made the tree inserts 55 times slower, and the log can rebuild every
+page that the write-back did not reach.
+
 ### Benchmark Suite
 
 - **Microbenchmarks**: B+ tree ops, WAL append, encoding/decoding, SIMD kernels
@@ -1403,7 +1569,7 @@ sonicdb/
 ---
 
 > [!IMPORTANT]
-> This architecture document is the blueprint. Phase 1 starts with the storage engine foundation — the heartbeat of SonicDB. Every subsequent phase builds on the previous one. No shortcuts, no placeholders, no TODOs.
+> This architecture document is the blueprint. Phase 1 — the storage engine foundation, the heartbeat of SonicDB — is complete and measured against its exit criterion. Every subsequent phase builds on the previous one. No shortcuts, no placeholders, no TODOs.
 
 ---
 

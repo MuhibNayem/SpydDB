@@ -67,8 +67,12 @@ Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
 
 | Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
 | --- | --- | --- | --- | --- | --- |
-| Hot, fully cached | 1.92 µs | 12.25 µs | 58.42 µs | 8192 frames | 92.8% |
-| Warm, read through the memory mapped region | 8.04 µs | 11.33 µs | 83.00 µs | 3480 frames | 87.3% |
+| Hot, fully cached | 1.92 µs | 11.17 µs | 41.08 µs | 8192 frames | 92.8% |
+| Warm, read through the memory mapped region | 8.17 µs | 16.88 µs | 67.29 µs | 3480 frames | 87.3% |
+
+The write phase took 0.89s and the flush into the row store took 2.22s. The
+numbers move by a few microseconds between runs; the margin against the
+budget does not.
 
 Run the acceptance harness with:
 
