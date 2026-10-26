@@ -1514,3 +1514,24 @@ fn damage_in_the_last_segment_stops_the_replay_and_counts_the_records_behind_it(
     assert!(summary.truncated_tail);
     assert_eq!(summary.records_after_damage, 5);
 }
+
+#[test]
+fn sync_makes_the_records_of_the_asynchronous_mode_durable() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Async)).unwrap();
+    for index in 0..10u8 {
+        writer.append(&insert_record(index)).unwrap();
+    }
+
+    // The asynchronous mode acknowledges a record before it is durable.
+    assert_eq!(writer.durable_lsn(), 0);
+
+    writer.sync().unwrap();
+    assert_eq!(writer.durable_lsn(), 10);
+
+    // The records are in the segment, where a recovery reads them.
+    let reader = WalReader::open(dir.path()).unwrap();
+    assert_eq!(reader.replay(1, |_| Ok(())).unwrap().records_replayed, 10);
+
+    writer.close().unwrap();
+}

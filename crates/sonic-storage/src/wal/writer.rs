@@ -55,7 +55,21 @@ struct WalState {
     spare: Vec<u8>,
     pending_lsn: LogSequenceNumber,
     active_first_lsn: LogSequenceNumber,
+
+    /// Sequence number of the last record that was handed to the operating
+    /// system.
     synced_lsn: LogSequenceNumber,
+
+    /// Sequence number of the last record that is durable.
+    ///
+    /// It follows `synced_lsn` in the synchronous durability modes. In the
+    /// asynchronous mode it only moves when [`WalWriter::sync`] forces the log
+    /// to the disk, or when the log is closed.
+    durable_lsn: LogSequenceNumber,
+
+    /// Set when a caller of [`WalWriter::sync`] waits for the log to be forced
+    /// to the disk.
+    sync_requested: bool,
     next_lsn: LogSequenceNumber,
     failure: Option<String>,
     closed: bool,
@@ -121,6 +135,8 @@ impl WalWriter {
                 pending_lsn: next_lsn - 1,
                 active_first_lsn: next_lsn,
                 synced_lsn: next_lsn - 1,
+                durable_lsn: next_lsn - 1,
+                sync_requested: false,
                 next_lsn,
                 failure: None,
                 closed: false,
@@ -209,14 +225,21 @@ impl WalWriter {
         Ok(lsn)
     }
 
-    /// Wait until the record with the given sequence number is durable.
+    /// Wait until the record with the given sequence number has reached the
+    /// configured durability point.
+    ///
+    /// The asynchronous mode does not wait at all; [`WalWriter::sync`] makes
+    /// its records durable.
     pub fn wait_until_durable(&self, lsn: LogSequenceNumber) -> SonicResult<()> {
         if self.durability == WalDurability::Async {
             return Ok(());
         }
+        self.wait_for_durable(lsn)
+    }
 
+    fn wait_for_durable(&self, lsn: LogSequenceNumber) -> SonicResult<()> {
         let mut state = self.shared.state.lock();
-        while state.synced_lsn < lsn {
+        while state.durable_lsn < lsn {
             if let Some(failure) = &state.failure {
                 return Err(SonicError::Storage(StorageError::WalError(failure.clone())));
             }
@@ -234,13 +257,24 @@ impl WalWriter {
         Ok(lsn)
     }
 
-    /// Force every buffered record to durable storage.
+    /// Force every record appended so far to durable storage, in every
+    /// durability mode.
     pub fn sync(&self) -> SonicResult<()> {
         let target = {
-            let state = self.shared.state.lock();
+            let mut state = self.shared.state.lock();
+            if state.durable_lsn >= state.pending_lsn {
+                return Ok(());
+            }
+            state.sync_requested = true;
             state.pending_lsn
         };
-        self.wait_until_durable(target)
+        self.shared.flush_signal.notify_one();
+        self.wait_for_durable(target)
+    }
+
+    /// Sequence number of the last record that is durable.
+    pub fn durable_lsn(&self) -> LogSequenceNumber {
+        self.shared.state.lock().durable_lsn
     }
 
     /// Sequence number of the most recently appended record.
@@ -474,14 +508,15 @@ fn flusher_loop(
     let mut segment_state = segment_state;
 
     loop {
-        let (mut data, target_lsn, first_lsn) = {
+        let (mut data, target_lsn, first_lsn, forced) = {
             let mut state = shared.state.lock();
-            while state.active.is_empty() && !state.closed {
+            while state.active.is_empty() && !state.closed && !state.sync_requested {
                 shared.flush_signal.wait(&mut state);
             }
             if state.active.is_empty() && state.closed {
                 break;
             }
+            let forced = std::mem::take(&mut state.sync_requested);
 
             if durability == WalDurability::Batch && !state.closed {
                 let deadline = Instant::now() + group_commit_interval;
@@ -495,16 +530,17 @@ fn flusher_loop(
             let first_lsn = state.active_first_lsn;
             let mut data = std::mem::take(&mut state.spare);
             std::mem::swap(&mut state.active, &mut data);
-            (data, target_lsn, first_lsn)
+            (data, target_lsn, first_lsn, forced)
         };
 
+        let synchronise = forced || durability != WalDurability::Async;
         let outcome = write_batch(
             &mut segment_state,
             &directory,
             &data,
             first_lsn,
             segment_size,
-            durability,
+            synchronise,
         );
 
         data.clear();
@@ -513,7 +549,12 @@ fn flusher_loop(
             let mut state = shared.state.lock();
             state.spare = data;
             match &outcome {
-                Ok(()) => state.synced_lsn = target_lsn,
+                Ok(()) => {
+                    state.synced_lsn = target_lsn;
+                    if synchronise {
+                        state.durable_lsn = target_lsn;
+                    }
+                }
                 Err(error) => state.failure = Some(error.to_string()),
             }
         }
@@ -524,8 +565,16 @@ fn flusher_loop(
         }
     }
 
+    // The records that the asynchronous mode never synchronised are made
+    // durable when the log closes.
     if let Some(segment) = segment_state {
-        let _ = segment.file.sync_all();
+        let mut state = shared.state.lock();
+        match segment.file.sync_all() {
+            Ok(()) => state.durable_lsn = state.synced_lsn,
+            Err(error) => state.failure = Some(error.to_string()),
+        }
+        drop(state);
+        shared.sync_signal.notify_all();
     }
 }
 
@@ -535,7 +584,7 @@ fn write_batch(
     data: &[u8],
     first_lsn: LogSequenceNumber,
     segment_size: u64,
-    durability: WalDurability,
+    synchronise: bool,
 ) -> SonicResult<()> {
     let segment = match segment_state {
         Some(segment) => segment,
@@ -563,11 +612,8 @@ fn write_batch(
     segment.file.write_all(data)?;
     segment.bytes_written += data.len() as u64;
 
-    match durability {
-        WalDurability::Async => {}
-        WalDurability::Sync | WalDurability::Batch => {
-            segment.file.sync_data()?;
-        }
+    if synchronise {
+        segment.file.sync_data()?;
     }
 
     Ok(())
