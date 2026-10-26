@@ -76,6 +76,13 @@ impl WalReader {
         self.segments.len()
     }
 
+    /// Whether any segment of the log holds a record that verifies.
+    pub fn has_records(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.first_lsn.is_some())
+    }
+
     /// Number of segment files whose header did not verify.
     ///
     /// The identity of such a segment was recovered from the name of its file

@@ -1266,3 +1266,52 @@ fn a_store_that_is_open_cannot_be_opened_a_second_time() {
     let reopened = StorageEngine::open(&config(directory.path())).unwrap();
     assert_eq!(reopened.get(b"key").unwrap().unwrap(), b"value");
 }
+
+#[test]
+fn a_blank_metadata_page_in_a_store_that_holds_data_is_reported_instead_of_replaced() {
+    let directory = TempDir::new().unwrap();
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for index in 0..300u32 {
+            engine.put(&key_of(index), &[0xAB; 64]).unwrap();
+        }
+        engine.flush().unwrap();
+        engine.close().unwrap();
+    }
+
+    let store = directory.path().join("data.db");
+    let mut bytes = std::fs::read(&store).unwrap();
+    bytes[..sonic_storage::page::PAGE_SIZE].fill(0);
+    std::fs::write(&store, &bytes).unwrap();
+
+    let error = match StorageEngine::open(&config(directory.path())) {
+        Ok(engine) => panic!(
+            "a store with a blank metadata page was opened as a new store with {} entries",
+            engine.count().unwrap()
+        ),
+        Err(error) => error,
+    };
+    assert!(matches!(error, sonic_core::SonicError::Corruption(_)));
+
+    // Nothing was discarded: the pages are still in the file.
+    let length = std::fs::metadata(&store).unwrap().len();
+    assert_eq!(length, bytes.len() as u64);
+}
+
+#[test]
+fn an_initialisation_that_was_interrupted_is_started_again() {
+    let directory = TempDir::new().unwrap();
+
+    // An interrupted initialisation leaves a data file whose pages are all
+    // blank, because its first checkpoint never committed, and an empty log.
+    std::fs::write(
+        directory.path().join("data.db"),
+        vec![0u8; 8 * sonic_storage::page::PAGE_SIZE],
+    )
+    .unwrap();
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    assert!(engine.recovery().initialized);
+    engine.put(b"key", b"value").unwrap();
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+}

@@ -445,10 +445,10 @@ impl StorageEngine {
         // them.
         pool.set_staging(Arc::clone(&double_write))?;
 
-        let (mut meta, initialized) = load_or_create_meta(&region, &pool)?;
+        let reader = WalReader::open(&wal_directory)?;
+        let (mut meta, initialized) = load_or_create_meta(&region, &pool, reader.has_records())?;
         let tree = Arc::new(BTree::open(Arc::clone(&pool), meta.root_page_id));
 
-        let reader = WalReader::open(&wal_directory)?;
         let replay_from = meta.last_lsn.saturating_add(1);
         let mut mutations_replayed = 0u64;
         let summary = reader.replay(replay_from, |frame| {
@@ -774,17 +774,40 @@ fn flusher_loop(inner: Arc<EngineInner>) {
 }
 
 /// Load the metadata page of an existing store, or create a new store.
+///
+/// A store is created only when nothing of a store exists yet: every page of
+/// the data file is blank and the log holds no record. That is what a new
+/// directory holds, and what an initialisation leaves behind when it is
+/// interrupted, because nothing can be written before the initialisation has
+/// committed its first checkpoint. A blank metadata page in a store that holds
+/// anything else is damage, and creating a new store over it would discard
+/// every page and every record that the store still holds.
 fn load_or_create_meta(
     region: &MmapRegion,
     pool: &Arc<BufferPool>,
+    log_has_records: bool,
 ) -> SonicResult<(MetaPage, bool)> {
     let blank =
-        region.with_page_bytes(META_PAGE_ID, |bytes| bytes.iter().all(|&byte| byte == 0))?;
+        |page_id| region.with_page_bytes(page_id, |bytes| bytes.iter().all(|&byte| byte == 0));
 
-    if blank {
-        // A store whose initialisation was interrupted leaves the metadata
-        // page empty. Discard the pages that the interrupted attempt allocated
-        // and start from a clean root.
+    if blank(META_PAGE_ID)? {
+        let mut written = log_has_records;
+        for page_id in 1..region.page_count() as u64 {
+            if written {
+                break;
+            }
+            written = !blank(page_id)?;
+        }
+        if written {
+            return Err(SonicError::Corruption(
+                "the metadata page of the store is blank, but the store holds pages or log \
+                 records; refusing to create a new store over them"
+                    .to_owned(),
+            ));
+        }
+
+        // The pages that an interrupted initialisation allocated are blank, so
+        // they are discarded and the store starts from a clean root.
         region.truncate(PAGE_SIZE)?;
 
         let root = pool.allocate_page(PageType::Leaf)?;
