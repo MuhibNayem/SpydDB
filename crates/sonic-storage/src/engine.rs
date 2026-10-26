@@ -848,8 +848,14 @@ fn flusher_loop(inner: Arc<EngineInner>) {
         // configuration allows: the segments can only be released after a
         // checkpoint covers them, and the log bounds both the space on the disk
         // and the time that a recovery needs.
+        //
+        // The flusher freezes only while the queue has room, as a writer
+        // does, so the bound on the frozen memtables holds for the flusher as
+        // well: a memtable that waits is drained first, and the full one is
+        // frozen on the next round.
         let log_too_long = inner.wal.segment_count_estimate() > inner.max_segments;
-        let freeze_full = inner.memtables.should_freeze() || log_too_long;
+        let room = inner.memtables.immutable_count() < inner.max_immutable;
+        let freeze_full = room && (inner.memtables.should_freeze() || log_too_long);
         if inner.memtables.immutable_count() == 0 && !freeze_full {
             continue;
         }
