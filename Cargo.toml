@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "benches",
     "crates/sonic-core",
+    "crates/sonic-query",
     "crates/sonic-storage",
 ]
 

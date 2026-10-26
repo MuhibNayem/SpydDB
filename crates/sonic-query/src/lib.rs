@@ -1,0 +1,13 @@
+//! SonicQL: the query language of SonicDB.
+//!
+//! A query travels through the stages of this crate in order: the lexer
+//! turns its text into tokens, the parser turns the tokens into a syntax
+//! tree, the analyzer resolves names and checks types against the catalog,
+//! the planner and the optimizer turn the tree into a plan, and the executor
+//! runs the plan against the storage engine.
+
+pub mod lexer;
+pub mod token;
+
+pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
+pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};

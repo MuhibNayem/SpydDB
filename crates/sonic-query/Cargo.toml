@@ -1,0 +1,15 @@
+[package]
+name = "sonic-query"
+description = "SonicQL lexer, parser, analyzer, planner, optimizer, and executor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+sonic-storage = { path = "../sonic-storage" }
+
+[dev-dependencies]
+tempfile.workspace = true

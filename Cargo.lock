@@ -716,6 +716,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-query"
+version = "0.1.0"
+dependencies = [
+ "sonic-core",
+ "sonic-storage",
+ "tempfile",
+]
+
+[[package]]
 name = "sonic-storage"
 version = "0.1.0"
 dependencies = [
