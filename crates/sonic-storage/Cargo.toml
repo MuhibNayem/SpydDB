@@ -1,0 +1,25 @@
+[package]
+name = "sonic-storage"
+description = "Durable storage engine for SonicDB"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+crc32c.workspace = true
+xxhash-rust.workspace = true
+parking_lot.workspace = true
+crossbeam-epoch.workspace = true
+crossbeam-skiplist.workspace = true
+crossbeam-utils.workspace = true
+memmap2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

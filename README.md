@@ -1,0 +1,116 @@
+# SonicDB
+
+SonicDB is a storage engine written in Rust for mixed operational workloads. It
+combines a row store with a log-structured write path, and it is built so that
+every committed write survives a crash without being acknowledged before it is
+durable.
+
+The project is organised in phases. This repository currently holds **Phase 1**:
+the storage foundation that every later phase builds on.
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
+| 2 | Transaction manager, MVCC, snapshot isolation | Planned |
+| 3 | Columnar store, compression, vectorised execution | Planned |
+| 4 | Column encryption, key management | Planned |
+| 5 | Row-level security, role-based access control, audit log | Planned |
+
+## Layout
+
+```
+crates/sonic-core      Value model, schema, configuration, error types
+crates/sonic-storage   Write-ahead log, memtable, B+ tree, buffer pool, mmap, engine
+benches                Acceptance harness and criterion microbenchmarks
+docs                   Architecture, security model, and phase roadmap
+```
+
+## Design in one page
+
+**The write path.** A write is staged in the write-ahead log and then published
+to the memtable. Both steps happen under one lock, so the order of records in
+the log is exactly the order in which they become visible. The engine waits for
+the log to become durable *after* the lock is released, which keeps the group
+commit of the log effective: concurrent writers share a single `fsync` instead
+of each paying for their own.
+
+**The flush path.** The background flusher freezes the memtable while holding
+the write lock. Every record that reached the log before the freeze is inside
+the memtable that is being frozen, which makes the flush boundary exact: the
+highest sequence number of the frozen memtable is also the highest sequence
+number that is safely applied to the row store.
+
+**Durability.** The row store pages are written and flushed before the metadata
+page that claims they exist, and the metadata page is written before the log
+segments it covers are released. A crash at any point leaves the store
+recoverable, and a write is only acknowledged after the log record that
+describes it is durable. Page-cache writeback is never made durable on its own,
+because the log can rebuild it.
+
+**The row store.** The B+ tree uses 16 KiB slotted pages with CRC32C page
+checksums. Writers take the leaf latch exclusively and publish a split upward
+under an exclusive structure guard, which keeps the ancestor chain valid while
+a separator travels to the root. Readers descend without holding a latch and
+validate the version of every page they visited.
+
+**The buffer pool.** Pages are cached in frames that are managed by a CLOCK
+sweep. A frame is only reused after its page has been written back, and the
+dirty flag of a frame is only cleared when the frame still holds the page that
+was written.
+
+## Performance
+
+The acceptance criterion of Phase 1 is a ninety-ninth percentile point-read
+latency below 500 microseconds against a store that holds one million records.
+
+Measured on an Apple Silicon host with 1,000,000 records of 100 byte values:
+
+| Scenario | p50 | p99 | p99.9 | Buffer pool | Hit rate |
+| --- | --- | --- | --- | --- | --- |
+| Hot, fully cached | 1.92 µs | 12.25 µs | 58.42 µs | 8192 frames | 92.8% |
+| Warm, read through the memory mapped region | 8.04 µs | 11.33 µs | 83.00 µs | 3480 frames | 87.3% |
+
+Run the acceptance harness with:
+
+```bash
+cargo build --release -p sonic-bench
+./target/release/sonic-bench --records 1000000 --reads 200000
+```
+
+The harness exits with a non-zero status when the ninety-ninth percentile
+leaves the budget. The component level benchmarks live in `cargo bench`:
+
+```bash
+cargo bench -p sonic-bench --bench micro
+```
+
+## Building and testing
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo audit
+```
+
+The test suite covers the happy path and the edges around it: torn log tails,
+crashes between the log and the row store, corrupt pages, oversized values,
+concurrent writers against concurrent flushes, and permission failures on the
+store directory.
+
+## Security
+
+The engine refuses to start a production deployment that is missing a security
+control: row-level security, the audit log, role-based access control, a
+master key, TLS, mutual TLS, synchronous log writes, and synchronous log
+durability. The store creates its directories and files with owner-only
+permissions and refuses to run in production when an existing path is reachable
+by other users.
+
+`docs/SONICDB_ARCHITECTURE.md` holds the full security model, including the
+threat model, the planned column encryption scheme, and the row-level security
+design.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).

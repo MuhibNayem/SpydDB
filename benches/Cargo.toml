@@ -1,0 +1,19 @@
+[package]
+name = "sonic-bench"
+description = "Benchmark and acceptance harness for SonicDB"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+sonic-core = { path = "../crates/sonic-core" }
+sonic-storage = { path = "../crates/sonic-storage" }
+tempfile.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "micro"
+harness = false

@@ -1,0 +1,416 @@
+//! Error types for all SonicDB subsystems.
+//!
+//! [`SonicError`] is the top-level error enum that every crate in the workspace
+//! returns. Subsystem-specific variants carry contextual information for
+//! precise diagnostics and structured logging.
+
+use std::fmt;
+
+/// Convenience type alias used throughout SonicDB.
+pub type SonicResult<T> = Result<T, SonicError>;
+
+/// Top-level error type for all SonicDB operations.
+///
+/// Each variant corresponds to a distinct failure domain. Errors carry enough
+/// context for structured logging without leaking internal implementation details
+/// to end users.
+#[derive(Debug, thiserror::Error)]
+pub enum SonicError {
+    /// I/O error from the underlying filesystem or network.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Data corruption detected (checksum mismatch, invalid format, etc.).
+    #[error("data corruption: {0}")]
+    Corruption(String),
+
+    /// Storage engine error (page full, WAL error, segment error, etc.).
+    #[error("storage error: {0}")]
+    Storage(StorageError),
+
+    /// Query compilation or planning error.
+    #[error("query error: {0}")]
+    Query(QueryError),
+
+    /// Transaction error (conflict, deadlock, isolation violation).
+    #[error("transaction error: {0}")]
+    Transaction(TransactionError),
+
+    /// Security error (authentication failure, authorization denied, etc.).
+    #[error("security error: {0}")]
+    Security(SecurityError),
+
+    /// Schema or catalog error (collection not found, type mismatch, etc.).
+    #[error("schema error: {0}")]
+    Schema(SchemaError),
+
+    /// Configuration error (invalid settings, missing required values).
+    #[error("config error: {0}")]
+    Config(ConfigError),
+
+    /// Invalid argument supplied by the caller.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Resource limit exceeded (memory, connections, tenant quota, etc.).
+    #[error("resource limit exceeded: {0}")]
+    ResourceExhausted(String),
+
+    /// Feature not yet implemented.
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+
+    /// Internal invariant violation (should never happen; indicates a bug).
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+/// Configuration failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// A setting is missing or malformed.
+    Invalid(String),
+
+    /// A production deployment was configured in a way that would silently
+    /// disable a security control.
+    InsecureProduction(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Invalid(message) => write!(f, "invalid configuration: {message}"),
+            ConfigError::InsecureProduction(message) => {
+                write!(f, "insecure production configuration: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Storage engine specific errors.
+#[derive(Debug)]
+pub enum StorageError {
+    /// The target page is full and cannot accept more tuples.
+    PageFull {
+        page_id: crate::PageId,
+        available: usize,
+        required: usize,
+    },
+
+    /// WAL write or replay failure.
+    WalError(String),
+
+    /// WAL checksum mismatch during replay.
+    WalChecksumMismatch {
+        expected: u32,
+        actual: u32,
+        lsn: crate::LogSequenceNumber,
+    },
+
+    /// Requested page was not found in the buffer pool or on disk.
+    PageNotFound(crate::PageId),
+
+    /// Buffer pool is at capacity and all pages are pinned.
+    BufferPoolExhausted { pool_size: usize },
+
+    /// Column segment file is corrupted or has an invalid format.
+    SegmentCorrupted(String),
+
+    /// Key not found in the B+ tree index.
+    KeyNotFound,
+
+    /// Duplicate key violation (insert into unique index).
+    DuplicateKey(String),
+
+    /// MemTable is at capacity and needs flushing.
+    MemTableFull { size_bytes: usize },
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::PageFull {
+                page_id,
+                available,
+                required,
+            } => write!(
+                f,
+                "page {page_id} full: {available} bytes available, {required} required"
+            ),
+            StorageError::WalError(msg) => write!(f, "WAL error: {msg}"),
+            StorageError::WalChecksumMismatch {
+                expected,
+                actual,
+                lsn,
+            } => write!(
+                f,
+                "WAL checksum mismatch at LSN {lsn}: expected 0x{expected:08X}, got 0x{actual:08X}"
+            ),
+            StorageError::PageNotFound(id) => write!(f, "page {id} not found"),
+            StorageError::BufferPoolExhausted { pool_size } => {
+                write!(f, "buffer pool exhausted ({pool_size} pages, all pinned)")
+            }
+            StorageError::SegmentCorrupted(msg) => {
+                write!(f, "column segment corrupted: {msg}")
+            }
+            StorageError::KeyNotFound => write!(f, "key not found"),
+            StorageError::DuplicateKey(key) => write!(f, "duplicate key: {key}"),
+            StorageError::MemTableFull { size_bytes } => {
+                write!(f, "memtable full ({size_bytes} bytes)")
+            }
+        }
+    }
+}
+
+impl From<StorageError> for SonicError {
+    #[inline]
+    fn from(e: StorageError) -> Self {
+        SonicError::Storage(e)
+    }
+}
+
+/// Query compilation and execution errors.
+#[derive(Debug)]
+pub enum QueryError {
+    /// Lexer encountered an invalid or unexpected character.
+    LexerError { position: usize, message: String },
+
+    /// Parser failed to build a valid AST.
+    ParseError { position: usize, message: String },
+
+    /// Semantic analysis found a type mismatch or unresolved reference.
+    TypeError(String),
+
+    /// Referenced collection does not exist.
+    CollectionNotFound(String),
+
+    /// Referenced field does not exist in the schema.
+    FieldNotFound { collection: String, field: String },
+
+    /// Query execution was cancelled (timeout or user request).
+    Cancelled,
+
+    /// Query exceeded its resource budget (memory, time, row count).
+    ResourceBudgetExceeded(String),
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::LexerError { position, message } => {
+                write!(f, "lexer error at position {position}: {message}")
+            }
+            QueryError::ParseError { position, message } => {
+                write!(f, "parse error at position {position}: {message}")
+            }
+            QueryError::TypeError(msg) => write!(f, "type error: {msg}"),
+            QueryError::CollectionNotFound(name) => {
+                write!(f, "collection not found: {name}")
+            }
+            QueryError::FieldNotFound { collection, field } => {
+                write!(f, "field '{field}' not found in collection '{collection}'")
+            }
+            QueryError::Cancelled => write!(f, "query cancelled"),
+            QueryError::ResourceBudgetExceeded(msg) => {
+                write!(f, "resource budget exceeded: {msg}")
+            }
+        }
+    }
+}
+
+impl From<QueryError> for SonicError {
+    #[inline]
+    fn from(e: QueryError) -> Self {
+        SonicError::Query(e)
+    }
+}
+
+/// Transaction subsystem errors.
+#[derive(Debug)]
+pub enum TransactionError {
+    /// Write-write conflict between concurrent transactions.
+    WriteConflict {
+        txn_id: crate::TransactionId,
+        conflicting_txn: crate::TransactionId,
+    },
+
+    /// Transaction was aborted due to serialization failure (SSI).
+    SerializationFailure(crate::TransactionId),
+
+    /// Transaction has already been committed or aborted.
+    AlreadyFinalized(crate::TransactionId),
+
+    /// Deadlock detected between transactions.
+    Deadlock(Vec<crate::TransactionId>),
+
+    /// Transaction timed out waiting for a lock.
+    LockTimeout {
+        txn_id: crate::TransactionId,
+        waited_ms: u64,
+    },
+}
+
+impl fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TransactionError::WriteConflict {
+                txn_id,
+                conflicting_txn,
+            } => write!(
+                f,
+                "write conflict: txn {txn_id} conflicts with txn {conflicting_txn}"
+            ),
+            TransactionError::SerializationFailure(id) => {
+                write!(f, "serialization failure in txn {id}")
+            }
+            TransactionError::AlreadyFinalized(id) => {
+                write!(f, "transaction {id} already committed/aborted")
+            }
+            TransactionError::Deadlock(txns) => {
+                write!(f, "deadlock detected among transactions: {txns:?}")
+            }
+            TransactionError::LockTimeout { txn_id, waited_ms } => {
+                write!(f, "txn {txn_id} timed out after {waited_ms}ms")
+            }
+        }
+    }
+}
+
+impl From<TransactionError> for SonicError {
+    #[inline]
+    fn from(e: TransactionError) -> Self {
+        SonicError::Transaction(e)
+    }
+}
+
+/// Security subsystem errors.
+#[derive(Debug)]
+pub enum SecurityError {
+    /// Authentication failed (bad credentials, expired token, etc.).
+    AuthenticationFailed(String),
+
+    /// The authenticated user lacks permission for the requested operation.
+    PermissionDenied {
+        user: String,
+        action: String,
+        resource: String,
+    },
+
+    /// Row-level security policy denied access to specific rows.
+    RlsPolicyDenied {
+        policy_name: String,
+        collection: String,
+    },
+
+    /// The encryption key for a column could not be found or decrypted.
+    EncryptionKeyNotFound(String),
+
+    /// Tenant isolation boundary was violated.
+    TenantBoundaryViolation {
+        source_tenant: crate::TenantId,
+        target_tenant: crate::TenantId,
+    },
+
+    /// Audit log integrity check failed (tamper detected).
+    AuditIntegrityViolation(String),
+
+    /// TLS handshake or certificate validation error.
+    TlsError(String),
+
+    /// A file or directory of the store is reachable by users other than the
+    /// owner of the store.
+    InsecurePermissions(String),
+}
+
+impl fmt::Display for SecurityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecurityError::AuthenticationFailed(msg) => {
+                write!(f, "authentication failed: {msg}")
+            }
+            SecurityError::PermissionDenied {
+                user,
+                action,
+                resource,
+            } => write!(
+                f,
+                "permission denied: user '{user}' cannot {action} on '{resource}'"
+            ),
+            SecurityError::RlsPolicyDenied {
+                policy_name,
+                collection,
+            } => write!(
+                f,
+                "RLS policy '{policy_name}' denied access to '{collection}'"
+            ),
+            SecurityError::EncryptionKeyNotFound(key_id) => {
+                write!(f, "encryption key not found: {key_id}")
+            }
+            SecurityError::TenantBoundaryViolation {
+                source_tenant,
+                target_tenant,
+            } => write!(
+                f,
+                "tenant boundary violation: tenant {source_tenant} cannot access tenant {target_tenant}"
+            ),
+            SecurityError::AuditIntegrityViolation(msg) => {
+                write!(f, "audit integrity violation: {msg}")
+            }
+            SecurityError::TlsError(msg) => write!(f, "TLS error: {msg}"),
+            SecurityError::InsecurePermissions(msg) => {
+                write!(f, "insecure file permissions: {msg}")
+            }
+        }
+    }
+}
+
+impl From<SecurityError> for SonicError {
+    #[inline]
+    fn from(e: SecurityError) -> Self {
+        SonicError::Security(e)
+    }
+}
+
+/// Schema and catalog errors.
+#[derive(Debug)]
+pub enum SchemaError {
+    /// Collection with the given name already exists.
+    CollectionAlreadyExists(String),
+
+    /// Collection not found.
+    CollectionNotFound(String),
+
+    /// Schema evolution is incompatible (e.g., changing a column type).
+    IncompatibleEvolution(String),
+
+    /// Invalid schema definition (e.g., no primary key, invalid types).
+    InvalidDefinition(String),
+}
+
+impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SchemaError::CollectionAlreadyExists(name) => {
+                write!(f, "collection '{name}' already exists")
+            }
+            SchemaError::CollectionNotFound(name) => {
+                write!(f, "collection '{name}' not found")
+            }
+            SchemaError::IncompatibleEvolution(msg) => {
+                write!(f, "incompatible schema evolution: {msg}")
+            }
+            SchemaError::InvalidDefinition(msg) => {
+                write!(f, "invalid schema definition: {msg}")
+            }
+        }
+    }
+}
+
+impl From<SchemaError> for SonicError {
+    #[inline]
+    fn from(e: SchemaError) -> Self {
+        SonicError::Schema(e)
+    }
+}

@@ -1,0 +1,25 @@
+//! Durable storage engine for SonicDB.
+//!
+//! The engine persists data through a write-ahead log, buffers recent writes
+//! in a lock-free memtable, and materialises them into a B+ tree row store.
+//! Pages are cached in a clock-sweep buffer pool and read through a
+//! memory-mapped region that avoids a syscall per page access.
+
+pub mod buffer_pool;
+pub mod engine;
+pub mod memtable;
+pub mod meta;
+pub mod mmap;
+pub mod page;
+pub mod row_store;
+pub mod security;
+pub mod wal;
+
+pub use buffer_pool::{Arena, BufferPool, PageGuard};
+pub use engine::{EngineStats, MAX_TUPLE_SIZE, RecoveryReport, StorageEngine};
+pub use memtable::{MemTable, MemTables};
+pub use meta::{FILE_MAGIC, FORMAT_VERSION, META_PAGE_ID, MetaPage};
+pub use mmap::MmapRegion;
+pub use page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotEntry, SlotPosition};
+pub use row_store::{BTree, Cursor};
+pub use wal::{Record, RecordType, WalReader, WalWriter};

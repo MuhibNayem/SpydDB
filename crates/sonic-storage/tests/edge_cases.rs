@@ -1,0 +1,1080 @@
+//! Exhaustive edge-case coverage for the storage engine.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::with_timeout;
+use sonic_core::config::{WalConfig, WalDurability};
+use sonic_storage::buffer_pool::BufferPool;
+use sonic_storage::memtable::{MemTables, payload_of};
+use sonic_storage::meta::{META_PAGE_ID, MetaPage};
+use sonic_storage::mmap::MmapRegion;
+use sonic_storage::page::{DATA_START, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotPosition};
+use sonic_storage::row_store::BTree;
+use sonic_storage::wal::{
+    RECORD_HEADER_SIZE, Record, SegmentRead, WalReader, WalWriter, decode_frame,
+};
+use tempfile::TempDir;
+
+fn leaf() -> Page {
+    Page::new(1, PageType::Leaf)
+}
+
+fn wal_config(durability: WalDurability) -> WalConfig {
+    WalConfig {
+        durability,
+        group_commit_interval: Duration::from_millis(1),
+        ..WalConfig::default()
+    }
+}
+
+fn pool_with(path: &std::path::Path, pages: usize) -> Arc<BufferPool> {
+    let region = Arc::new(MmapRegion::open(path).unwrap());
+    Arc::new(BufferPool::new(region, pages))
+}
+
+fn tree_with(path: &std::path::Path, pages: usize) -> (Arc<BufferPool>, BTree) {
+    let pool = pool_with(path, pages);
+    let root = pool.allocate_page(PageType::Leaf).unwrap();
+    let root_id = root.page_id();
+    drop(root);
+    let tree = BTree::open(Arc::clone(&pool), root_id);
+    (pool, tree)
+}
+
+// ---------------------------------------------------------------- page format
+
+#[test]
+fn empty_page_reports_full_capacity() {
+    let page = leaf();
+    assert_eq!(page.slot_count(), 0);
+    assert_eq!(page.data_end() as usize, DATA_START);
+    assert_eq!(page.free_space(), PAGE_SIZE - PAGE_HEADER_SIZE);
+    assert_eq!(
+        page.find_slot(b"anything").unwrap(),
+        SlotPosition::Absent(0)
+    );
+}
+
+#[test]
+fn empty_key_is_accepted() {
+    let mut page = leaf();
+    page.insert(0, b"", b"value").unwrap();
+    assert_eq!(page.key(0).unwrap(), b"");
+    assert_eq!(page.payload(0).unwrap(), b"value");
+    assert_eq!(page.find_slot(b"").unwrap(), SlotPosition::Found(0));
+}
+
+#[test]
+fn empty_value_is_accepted() {
+    let mut page = leaf();
+    page.insert(0, b"key", b"").unwrap();
+    assert_eq!(page.payload(0).unwrap(), b"");
+    assert_eq!(page.slot_count(), 1);
+}
+
+#[test]
+fn key_longer_than_the_field_limit_is_rejected() {
+    let mut page = leaf();
+    let key = vec![b'k'; 65_536];
+    assert!(page.insert(0, &key, b"value").is_err());
+    assert_eq!(page.slot_count(), 0);
+}
+
+#[test]
+fn payload_longer_than_the_field_limit_is_rejected() {
+    let mut page = leaf();
+    let value = vec![b'v'; 65_536];
+    assert!(page.insert(0, b"key", &value).is_err());
+    assert_eq!(page.slot_count(), 0);
+}
+
+#[test]
+fn insert_beyond_the_slot_count_is_rejected() {
+    let mut page = leaf();
+    page.insert(0, b"a", b"1").unwrap();
+    assert!(page.insert(5, b"b", b"2").is_err());
+}
+
+#[test]
+fn find_slot_reports_every_boundary_position() {
+    let mut page = leaf();
+    page.insert(0, b"b", b"1").unwrap();
+    page.insert(1, b"d", b"2").unwrap();
+    page.insert(2, b"f", b"3").unwrap();
+
+    assert_eq!(page.find_slot(b"a").unwrap(), SlotPosition::Absent(0));
+    assert_eq!(page.find_slot(b"b").unwrap(), SlotPosition::Found(0));
+    assert_eq!(page.find_slot(b"c").unwrap(), SlotPosition::Absent(1));
+    assert_eq!(page.find_slot(b"d").unwrap(), SlotPosition::Found(1));
+    assert_eq!(page.find_slot(b"e").unwrap(), SlotPosition::Absent(2));
+    assert_eq!(page.find_slot(b"f").unwrap(), SlotPosition::Found(2));
+    assert_eq!(page.find_slot(b"g").unwrap(), SlotPosition::Absent(3));
+}
+
+#[test]
+fn find_child_on_an_empty_node_returns_zero() {
+    let page = Page::new(1, PageType::Internal);
+    assert_eq!(page.find_child(b"anything").unwrap(), 0);
+}
+
+#[test]
+fn find_child_uses_the_last_separator_not_greater_than_the_key() {
+    let mut page = Page::new(1, PageType::Internal);
+    page.insert(0, b"a", &0u64.to_le_bytes()).unwrap();
+    page.insert(1, b"m", &1u64.to_le_bytes()).unwrap();
+    page.insert(2, b"z", &2u64.to_le_bytes()).unwrap();
+
+    assert_eq!(page.find_child(b"a").unwrap(), 0);
+    assert_eq!(page.find_child(b"l").unwrap(), 0);
+    assert_eq!(page.find_child(b"m").unwrap(), 1);
+    assert_eq!(page.find_child(b"y").unwrap(), 1);
+    assert_eq!(page.find_child(b"z").unwrap(), 2);
+    assert_eq!(page.find_child(b"zz").unwrap(), 2);
+    assert_eq!(page.find_child(b"0").unwrap(), 0);
+}
+
+#[test]
+fn removing_the_only_slot_empties_the_page() {
+    let mut page = leaf();
+    page.insert(0, b"key", b"value").unwrap();
+    page.remove(0).unwrap();
+
+    assert_eq!(page.slot_count(), 0);
+    assert_eq!(page.free_space(), PAGE_SIZE - PAGE_HEADER_SIZE);
+    assert_eq!(page.find_slot(b"key").unwrap(), SlotPosition::Absent(0));
+}
+
+#[test]
+fn removing_from_an_empty_page_is_rejected() {
+    let mut page = leaf();
+    assert!(page.remove(0).is_err());
+}
+
+#[test]
+fn removing_an_out_of_range_slot_is_rejected() {
+    let mut page = leaf();
+    page.insert(0, b"key", b"value").unwrap();
+    assert!(page.remove(1).is_err());
+}
+
+#[test]
+fn reading_an_out_of_range_slot_is_rejected() {
+    let page = leaf();
+    assert!(page.key(0).is_err());
+    assert!(page.payload(0).is_err());
+}
+
+#[test]
+fn split_at_the_first_and_last_slot_is_rejected() {
+    let mut page = leaf();
+    page.insert(0, b"a", b"1").unwrap();
+    page.insert(1, b"b", b"2").unwrap();
+
+    assert!(page.split(9, 0).is_err());
+    assert!(page.split(9, 2).is_err());
+}
+
+#[test]
+fn split_of_a_two_slot_page_keeps_one_entry_on_each_side() {
+    let mut page = leaf();
+    page.insert(0, b"a", b"1").unwrap();
+    page.insert(1, b"b", b"2").unwrap();
+
+    let right = page.split(9, 1).unwrap();
+    assert_eq!(page.slot_count(), 1);
+    assert_eq!(right.slot_count(), 1);
+    assert_eq!(page.key(0).unwrap(), b"a");
+    assert_eq!(right.key(0).unwrap(), b"b");
+}
+
+#[test]
+fn page_version_increments_monotonically() {
+    let mut page = leaf();
+    assert_eq!(page.version(), 0);
+    assert_eq!(page.bump_version(), 1);
+    assert_eq!(page.bump_version(), 2);
+    assert_eq!(page.version(), 2);
+}
+
+#[test]
+fn checksum_detects_every_single_byte_corruption() {
+    let mut page = leaf();
+    for index in 0..16u16 {
+        page.insert(index, format!("k{index}").as_bytes(), b"value")
+            .unwrap();
+    }
+    page.seal();
+    page.verify_checksum().unwrap();
+
+    for offset in 0..PAGE_SIZE {
+        let mut corrupted = Page::from_bytes(page.as_bytes()).unwrap();
+        corrupted.as_bytes_mut()[offset] ^= 0x01;
+        assert!(
+            corrupted.verify_checksum().is_err(),
+            "corruption at byte {offset} was not detected"
+        );
+    }
+}
+
+#[test]
+fn from_bytes_rejects_a_short_buffer() {
+    assert!(Page::from_bytes(&[0u8; PAGE_SIZE - 1]).is_err());
+    assert!(Page::from_bytes(&[0u8; PAGE_SIZE + 1]).is_err());
+    assert!(Page::from_bytes(&[]).is_err());
+}
+
+#[test]
+fn compact_preserves_order_and_content() {
+    let mut page = leaf();
+    for index in 0..20u16 {
+        page.insert(index, format!("k{index:03}").as_bytes(), b"value")
+            .unwrap();
+    }
+    page.remove(5).unwrap();
+    page.remove(0).unwrap();
+
+    assert_eq!(page.slot_count(), 18);
+    for index in 0..18u16 {
+        let expected = if index < 4 {
+            format!("k{:03}", index + 1)
+        } else {
+            format!("k{:03}", index + 2)
+        };
+        assert_eq!(page.key(index).unwrap(), expected.as_bytes());
+    }
+}
+
+// --------------------------------------------------------------- write-ahead log
+
+#[test]
+fn empty_segment_yields_no_records() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    writer.close().unwrap();
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let summary = reader.replay(1, |_| Ok(())).unwrap();
+    assert_eq!(summary.records_replayed, 0);
+}
+
+#[test]
+fn record_with_empty_key_and_value_round_trips() {
+    let record = Record::Insert {
+        key: Vec::new(),
+        value: Vec::new(),
+    };
+    let framed = record.encode(7).unwrap();
+    let decoded = decode_frame(&framed).unwrap();
+    assert_eq!(decoded.lsn, 7);
+    assert_eq!(decoded.record, record);
+}
+
+#[test]
+fn record_with_the_largest_key_round_trips() {
+    let record = Record::Insert {
+        key: vec![b'k'; 65_535],
+        value: vec![b'v'; 65_535],
+    };
+    let framed = record.encode(1).unwrap();
+    assert_eq!(framed.len(), RECORD_HEADER_SIZE + 8 + 65_535 + 65_535);
+    let decoded = decode_frame(&framed).unwrap();
+    assert_eq!(decoded.record, record);
+}
+
+#[test]
+fn oversized_payload_length_is_rejected_without_panicking() {
+    let mut framed = Record::Insert {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    }
+    .encode(1)
+    .unwrap();
+    framed[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    assert!(decode_frame(&framed).is_err());
+}
+
+#[test]
+fn payload_length_longer_than_the_frame_is_rejected() {
+    let mut framed = Record::Insert {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    }
+    .encode(1)
+    .unwrap();
+    framed[0..4].copy_from_slice(&9_999u32.to_le_bytes());
+
+    assert!(decode_frame(&framed).is_err());
+}
+
+#[test]
+fn truncated_frame_is_rejected() {
+    let framed = Record::Insert {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    }
+    .encode(1)
+    .unwrap();
+    assert!(decode_frame(&framed[..framed.len() - 1]).is_err());
+    assert!(decode_frame(&framed[..RECORD_HEADER_SIZE - 1]).is_err());
+}
+
+#[test]
+fn unknown_record_type_is_rejected() {
+    let mut framed = Record::Insert {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    }
+    .encode(1)
+    .unwrap();
+    framed[4] = 0xEE;
+    assert!(decode_frame(&framed).is_err());
+}
+
+#[test]
+fn replay_stops_at_a_corrupt_record_and_keeps_earlier_ones() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    for index in 0..10u8 {
+        writer
+            .append(&Record::Insert {
+                key: vec![index],
+                value: b"v".to_vec(),
+            })
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    let path = dir.path().join("sonic-wal-00000000000000000000.log");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let corrupt_at = bytes.len() - 3;
+    bytes[corrupt_at] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let mut seen = Vec::new();
+    let summary = reader
+        .replay(1, |frame| {
+            seen.push(frame.lsn);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(seen.len(), 9);
+    assert_eq!(summary.records_replayed, 9);
+    assert!(summary.truncated_tail);
+}
+
+#[test]
+fn a_torn_tail_does_not_fail_the_replay() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    writer
+        .append(&Record::Insert {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let path = dir.path().join("sonic-wal-00000000000000000000.log");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0x80, 0x80, 0x80]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let summary = reader.replay(1, |_| Ok(())).unwrap();
+    assert_eq!(summary.records_replayed, 1);
+    assert!(summary.truncated_tail);
+}
+
+#[test]
+fn reopening_the_log_continues_the_sequence_numbers() {
+    let dir = TempDir::new().unwrap();
+    {
+        let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+        writer
+            .append(&Record::Insert {
+                key: b"a".to_vec(),
+                value: b"1".to_vec(),
+            })
+            .unwrap();
+        writer.close().unwrap();
+    }
+
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    let lsn = writer
+        .append(&Record::Insert {
+            key: b"b".to_vec(),
+            value: b"2".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(lsn, 2);
+    writer.close().unwrap();
+}
+
+#[test]
+fn pruning_keeps_segments_that_still_hold_unflushed_records() {
+    let dir = TempDir::new().unwrap();
+    let mut config = wal_config(WalDurability::Sync);
+    config.segment_size = 512;
+
+    let writer = WalWriter::open(dir.path(), &config).unwrap();
+    for index in 0..64u8 {
+        writer
+            .append(&Record::Insert {
+                key: vec![index],
+                value: vec![0xAB; 64],
+            })
+            .unwrap();
+    }
+    let last_lsn = writer.last_lsn();
+    writer.close().unwrap();
+
+    let before = WalReader::open(dir.path()).unwrap().segment_count();
+    let writer = WalWriter::open(dir.path(), &config).unwrap();
+    let removed = writer.prune_flushed(last_lsn).unwrap();
+    let after = WalReader::open(dir.path()).unwrap().segment_count();
+
+    assert!(removed > 0);
+    assert_eq!(after, before - removed);
+}
+
+#[test]
+fn concurrent_appends_all_become_durable() {
+    let dir = TempDir::new().unwrap();
+    let writer = Arc::new(WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap());
+
+    let handles = (0..8u8)
+        .map(|worker| {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                for index in 0..50u8 {
+                    writer
+                        .append(&Record::Insert {
+                            key: vec![worker, index],
+                            value: b"v".to_vec(),
+                        })
+                        .unwrap();
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let reader = WalReader::open(dir.path()).unwrap();
+    let summary = reader.replay(1, |_| Ok(())).unwrap();
+    assert_eq!(summary.records_replayed, 400);
+}
+
+// ----------------------------------------------------------------- buffer pool
+
+#[test]
+fn pool_of_zero_pages_cannot_allocate() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 0);
+    assert!(pool.allocate_page(PageType::Leaf).is_err());
+}
+
+#[test]
+fn pool_of_one_page_recycles_the_frame() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 1);
+
+    let first = pool.allocate_page(PageType::Leaf).unwrap();
+    let first_id = first.page_id();
+    drop(first);
+
+    let second = pool.allocate_page(PageType::Leaf).unwrap();
+    assert_ne!(second.page_id(), first_id);
+}
+
+#[test]
+fn allocating_with_every_frame_pinned_fails_instead_of_blocking() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 2);
+
+    let first = pool.allocate_page(PageType::Leaf).unwrap();
+    let second = pool.allocate_page(PageType::Leaf).unwrap();
+
+    assert!(pool.allocate_page(PageType::Leaf).is_err());
+    drop(first);
+    drop(second);
+}
+
+#[test]
+fn every_allocated_page_reaches_the_disk_despite_concurrent_flushes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+    let region = Arc::new(MmapRegion::open(&path).unwrap());
+    let pool = Arc::new(BufferPool::new(Arc::clone(&region), 64));
+
+    let mut allocated = Vec::new();
+
+    // Every frame starts out holding a modified page, so a flush captures the
+    // whole pool and the write-back takes long enough for the frames to be
+    // handed to other pages while it is in flight.
+    for _ in 0..64 {
+        let guard = pool.allocate_page(PageType::Leaf).unwrap();
+        {
+            let mut page = guard.write();
+            page.insert(0, b"key", b"value").unwrap();
+            page.bump_version();
+        }
+        allocated.push(guard.page_id());
+        drop(guard);
+    }
+
+    let flusher = {
+        let pool = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                pool.flush_all().unwrap();
+            }
+        })
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let pool = Arc::clone(&pool);
+        handles.push(std::thread::spawn(move || {
+            let mut ids = Vec::new();
+            for _ in 0..500 {
+                let guard = pool.allocate_page(PageType::Leaf).unwrap();
+                {
+                    let mut page = guard.write();
+                    page.insert(0, b"key", b"value").unwrap();
+                    page.bump_version();
+                }
+                ids.push(guard.page_id());
+                drop(guard);
+            }
+            ids
+        }));
+    }
+
+    for handle in handles {
+        allocated.extend(handle.join().unwrap());
+    }
+    flusher.join().unwrap();
+
+    pool.flush_all().unwrap();
+
+    for page_id in &allocated {
+        assert!(
+            region.read_page(*page_id).is_ok(),
+            "page {page_id} was never written to the store"
+        );
+    }
+}
+
+#[test]
+fn fetching_a_page_that_was_never_written_fails() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 8);
+    assert!(pool.fetch(999).is_err());
+}
+
+#[test]
+fn flushing_with_no_dirty_pages_is_a_no_op() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 8);
+    pool.flush_all().unwrap();
+    assert_eq!(pool.stats().flushed_pages, 0);
+}
+
+#[test]
+fn flushing_an_unknown_page_is_a_no_op() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 8);
+    pool.flush_page(4242).unwrap();
+    pool.mark_dirty(4242);
+}
+
+#[test]
+fn a_recycled_frame_does_not_leak_the_previous_page() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 1);
+
+    let first = pool.allocate_page(PageType::Leaf).unwrap();
+    {
+        let mut page = first.write();
+        page.insert(0, b"secret", b"value").unwrap();
+    }
+    let first_id = first.page_id();
+    drop(first);
+
+    let second = pool.allocate_page(PageType::Leaf).unwrap();
+    assert_eq!(second.read().slot_count(), 0);
+    assert_ne!(second.page_id(), first_id);
+}
+
+#[test]
+fn a_pinned_frame_is_never_evicted() {
+    let dir = TempDir::new().unwrap();
+    let pool = pool_with(&dir.path().join("data.db"), 2);
+
+    let pinned = pool.allocate_page(PageType::Leaf).unwrap();
+    let pinned_id = pinned.page_id();
+    let other = pool.allocate_page(PageType::Leaf).unwrap();
+    drop(other);
+
+    let third = pool.allocate_page(PageType::Leaf).unwrap();
+    assert_ne!(third.page_id(), pinned_id);
+    drop(pinned);
+    drop(third);
+}
+
+// ------------------------------------------------------------ memory-mapped region
+
+#[test]
+fn reopening_a_store_preserves_its_contents() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+
+    {
+        let region = MmapRegion::open(&path).unwrap();
+        let mut page = Page::new(0, PageType::Leaf);
+        page.insert(0, b"persisted", b"value").unwrap();
+        page.seal();
+        region.write_pages(&[page]).unwrap();
+        region.sync().unwrap();
+    }
+
+    let region = MmapRegion::open(&path).unwrap();
+    let restored = region.read_page(0).unwrap();
+    assert_eq!(restored.key(0).unwrap(), b"persisted");
+}
+
+#[test]
+fn reading_past_the_end_of_the_file_fails() {
+    let dir = TempDir::new().unwrap();
+    let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+    assert!(region.read_page(1).is_err());
+    assert!(region.read_page(u64::MAX).is_err());
+}
+
+#[test]
+fn growing_the_region_exposes_the_new_pages() {
+    let dir = TempDir::new().unwrap();
+    let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+
+    region.grow(PAGE_SIZE * 8).unwrap();
+    assert_eq!(region.page_count(), 8);
+
+    let mut page = Page::new(7, PageType::Leaf);
+    page.insert(0, b"grown", b"value").unwrap();
+    page.seal();
+    region.write_pages(&[page]).unwrap();
+
+    assert_eq!(region.read_page(7).unwrap().key(0).unwrap(), b"grown");
+}
+
+#[test]
+fn a_page_that_was_never_written_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+
+    region.grow(PAGE_SIZE * 4).unwrap();
+
+    for page_id in 1..4 {
+        assert!(
+            region.read_page(page_id).is_err(),
+            "page {page_id} was accepted even though it was never written"
+        );
+    }
+}
+
+#[test]
+fn a_page_that_does_not_carry_the_page_magic_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+    let region = MmapRegion::open(&path).unwrap();
+
+    let mut page = Page::new(0, PageType::Leaf);
+    page.insert(0, b"written", b"value").unwrap();
+    region.write_pages(&[page]).unwrap();
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[44] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let reopened = MmapRegion::open(&path).unwrap();
+    assert!(
+        reopened.read_page(0).is_err(),
+        "a page without the page magic was accepted"
+    );
+}
+
+#[test]
+fn a_page_whose_checksum_does_not_match_its_contents_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+    let region = MmapRegion::open(&path).unwrap();
+
+    let mut page = Page::new(0, PageType::Leaf);
+    page.insert(0, b"written", b"value").unwrap();
+    region.write_pages(&[page]).unwrap();
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[100] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let reopened = MmapRegion::open(&path).unwrap();
+    assert!(
+        reopened.read_page(0).is_err(),
+        "a page with a stale checksum was accepted"
+    );
+}
+
+#[test]
+fn a_page_that_claims_the_wrong_identifier_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+    let region = MmapRegion::open(&path).unwrap();
+
+    region.grow(PAGE_SIZE * 2).unwrap();
+
+    let mut page = Page::new(0, PageType::Leaf);
+    page.insert(0, b"written", b"value").unwrap();
+    region.write_pages(&[page]).unwrap();
+
+    // Move the page into the second slot without touching its header, so the
+    // page is intact but claims the identifier of the first slot.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.copy_within(0..PAGE_SIZE, PAGE_SIZE);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let reopened = MmapRegion::open(&path).unwrap();
+    assert!(
+        reopened.read_page(1).is_err(),
+        "a page stored in the wrong slot was accepted"
+    );
+}
+
+#[test]
+fn reading_a_page_that_was_never_written_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+
+    region.grow(PAGE_SIZE * 8).unwrap();
+    assert!(region.read_page(7).is_err());
+}
+
+#[test]
+fn writing_an_empty_page_batch_is_a_no_op() {
+    let dir = TempDir::new().unwrap();
+    let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+    region.write_pages(&[]).unwrap();
+}
+
+// -------------------------------------------------------------------- memtable
+
+#[test]
+fn memtable_reports_absent_for_an_unknown_key() {
+    let tables = MemTables::new(1 << 20);
+    assert!(tables.get(b"missing").is_none());
+}
+
+#[test]
+fn memtable_delete_of_an_unknown_key_still_writes_a_tombstone() {
+    let tables = MemTables::new(1 << 20);
+    tables.delete(b"missing", 1).unwrap();
+
+    let value = tables.get(b"missing").unwrap();
+    assert!(value.is_empty());
+}
+
+#[test]
+fn memtable_tombstone_over_a_tombstone_stays_deleted() {
+    let tables = MemTables::new(1 << 20);
+    tables.delete(b"key", 1).unwrap();
+    tables.delete(b"key", 2).unwrap();
+
+    assert!(tables.get(b"key").unwrap().is_empty());
+}
+
+#[test]
+fn memtable_freezes_exactly_at_the_budget() {
+    let tables = MemTables::new(9);
+    tables.put(b"key", b"value", 1).unwrap();
+    assert!(tables.should_freeze());
+
+    let tables = MemTables::new(10);
+    tables.put(b"key", b"value", 1).unwrap();
+    assert!(!tables.should_freeze());
+}
+
+#[test]
+fn memtable_stores_a_zero_length_value() {
+    let tables = MemTables::new(1 << 20);
+    tables.put(b"key", b"", 1).unwrap();
+
+    let value = tables.get(b"key").unwrap();
+    assert!(!value.is_empty());
+    assert_eq!(payload_of(&value).unwrap(), b"");
+}
+
+#[test]
+fn memtable_freeze_and_take_preserve_the_newest_version() {
+    let tables = MemTables::new(1 << 20);
+    tables.put(b"key", b"first", 1).unwrap();
+    tables.freeze();
+    tables.put(b"key", b"second", 2).unwrap();
+
+    let oldest = tables.take_oldest().unwrap();
+    assert_eq!(payload_of(&oldest.get(b"key").unwrap()).unwrap(), b"first");
+    assert_eq!(payload_of(&tables.get(b"key").unwrap()).unwrap(), b"second");
+}
+
+// --------------------------------------------------------------------- b+ tree
+
+#[test]
+fn empty_tree_returns_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    assert!(tree.get(b"missing").unwrap().is_none());
+    assert!(!tree.delete(b"missing").unwrap());
+    assert!(tree.scan(b"", None).unwrap().is_empty());
+}
+
+#[test]
+fn single_entry_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    tree.put(b"key", b"value").unwrap();
+    assert_eq!(tree.get(b"key").unwrap().unwrap(), b"value");
+    assert_eq!(tree.scan(b"", None).unwrap().len(), 1);
+}
+
+#[test]
+fn prefix_keys_are_ordered_correctly() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    for key in [b"a".as_slice(), b"ab", b"abc", b"b", b""] {
+        tree.put(key, b"v").unwrap();
+    }
+
+    let entries = tree.scan(b"", None).unwrap();
+    let keys = entries
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        keys,
+        vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            b"b".to_vec()
+        ]
+    );
+}
+
+#[test]
+fn the_root_identifier_changes_when_the_root_splits() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    let initial_root = tree.root_page_id();
+    for index in 0..2_000u32 {
+        tree.put(&index.to_be_bytes(), b"value").unwrap();
+    }
+
+    assert_ne!(tree.root_page_id(), initial_root);
+}
+
+#[test]
+fn scan_with_an_empty_range_returns_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+    for index in 0..100u32 {
+        tree.put(&index.to_be_bytes(), b"value").unwrap();
+    }
+
+    assert!(
+        tree.scan(&10u32.to_be_bytes(), Some(&10u32.to_be_bytes()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn scan_with_inverted_bounds_returns_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+    for index in 0..100u32 {
+        tree.put(&index.to_be_bytes(), b"value").unwrap();
+    }
+
+    let entries = tree
+        .scan(&50u32.to_be_bytes(), Some(&10u32.to_be_bytes()))
+        .unwrap();
+    assert!(entries.is_empty());
+}
+
+#[test]
+fn scan_from_a_key_that_does_not_exist_starts_at_the_next_key() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+    for index in 0..100u32 {
+        tree.put(&index.to_be_bytes(), b"value").unwrap();
+    }
+
+    let entries = tree
+        .scan(&50u32.to_be_bytes(), Some(&55u32.to_be_bytes()))
+        .unwrap();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0].0, 50u32.to_be_bytes());
+}
+
+#[test]
+fn a_zero_length_key_is_stored_and_found() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    tree.put(b"", b"value").unwrap();
+    assert_eq!(tree.get(b"").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn deleting_every_entry_empties_the_tree() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 16);
+
+    for index in 0..500u32 {
+        tree.put(&index.to_be_bytes(), b"value").unwrap();
+    }
+    for index in 0..500u32 {
+        assert!(tree.delete(&index.to_be_bytes()).unwrap());
+    }
+
+    assert!(tree.scan(b"", None).unwrap().is_empty());
+    for index in 0..500u32 {
+        assert!(tree.get(&index.to_be_bytes()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_large_value_is_stored_in_a_split_leaf() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 64);
+
+    let value = vec![b'x'; 8_000];
+    tree.put(b"large", &value).unwrap();
+    assert_eq!(tree.get(b"large").unwrap().unwrap().len(), 8_000);
+}
+
+#[test]
+fn concurrent_readers_and_writers_finish_within_the_budget() {
+    let dir = TempDir::new().unwrap();
+    let (_pool, tree) = tree_with(&dir.path().join("data.db"), 256);
+    let tree = Arc::new(tree);
+
+    with_timeout(Duration::from_secs(60), move || {
+        let mut handles = Vec::new();
+
+        for _reader in 0..4u8 {
+            let tree = Arc::clone(&tree);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..500u32 {
+                    let _ = tree.get(&round.to_be_bytes()).unwrap();
+                }
+            }));
+        }
+
+        for _writer in 0..2u8 {
+            let tree = Arc::clone(&tree);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..1_000u32 {
+                    tree.put(&round.to_be_bytes(), b"value").unwrap();
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_meta_page_is_readable_after_a_flush() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.db");
+
+    let root_id;
+    {
+        let pool = pool_with(&path, 64);
+        let root = pool.allocate_page(PageType::Leaf).unwrap();
+        root_id = root.page_id();
+        drop(root);
+
+        let tree = BTree::open(Arc::clone(&pool), root_id);
+        for index in 0..300u32 {
+            tree.put(&index.to_be_bytes(), b"value").unwrap();
+        }
+        tree.flush().unwrap();
+
+        let meta = MetaPage {
+            root_page_id: tree.root_page_id(),
+            page_count: pool.allocated_pages(),
+            last_lsn: 0,
+        };
+        pool.region().write_pages(&[meta.encode()]).unwrap();
+    }
+
+    let region = MmapRegion::open(&path).unwrap();
+    let meta = MetaPage::decode(&region.read_page(META_PAGE_ID).unwrap()).unwrap();
+    assert!(meta.page_count > 1);
+    assert!(meta.root_page_id > 0);
+}
+
+// ------------------------------------------------------------------- metadata
+
+#[test]
+fn a_meta_page_with_a_damaged_magic_is_rejected() {
+    let mut page = MetaPage::new(1).encode();
+    page.as_bytes_mut()[PAGE_HEADER_SIZE] = 0;
+    assert!(MetaPage::decode(&page).is_err());
+}
+
+#[test]
+fn a_meta_page_with_an_unsupported_version_is_rejected() {
+    let mut page = MetaPage::new(1).encode();
+    page.as_bytes_mut()[PAGE_HEADER_SIZE + 4] = 99;
+    assert!(MetaPage::decode(&page).is_err());
+}
+
+#[test]
+fn a_meta_page_with_the_wrong_type_is_rejected() {
+    let page = Page::new(0, PageType::Leaf);
+    assert!(MetaPage::decode(&page).is_err());
+}
+
+// ------------------------------------------------------------------ segment io
+
+#[test]
+fn a_segment_with_no_records_reports_end_of_segment() {
+    let dir = TempDir::new().unwrap();
+    let writer = WalWriter::open(dir.path(), &wal_config(WalDurability::Sync)).unwrap();
+    writer.close().unwrap();
+
+    let path = dir.path().join("sonic-wal-00000000000000000000.log");
+    let mut reader = sonic_storage::wal::segment::SegmentReader::open(&path).unwrap();
+    assert!(matches!(
+        reader.read_record().unwrap(),
+        SegmentRead::EndOfSegment
+    ));
+}

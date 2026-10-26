@@ -1,0 +1,161 @@
+//! Filesystem permissions for the store.
+//!
+//! The store keeps its data in a memory mapped file and its recovery log in a
+//! directory of segment files. Both hold the same rows, so leaving them
+//! readable by every account on the machine would expose the data to every
+//! local user, and leaving the directories writable by others would allow a
+//! local user to replace a segment or the data file with a file of their own.
+//!
+//! The store therefore creates its directories and files with owner-only
+//! permissions and, in a production deployment, refuses to start when a path
+//! that already exists is reachable by the group or by other users. Refusing
+//! to start is the only safe response: a database that silently accepts
+//! world-readable files gives the operator a guarantee that the data is
+//! protected when it is not.
+
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+
+use sonic_core::error::SecurityError;
+use sonic_core::{SonicError, SonicResult};
+
+/// Permission bits that only the owner of a file may hold.
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Permission bits that only the owner of a directory may hold.
+pub const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
+/// The permission bits of a path, limited to the bits that carry meaning.
+#[cfg(unix)]
+fn permission_bits(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+/// The permission bits of a path on platforms that do not carry them.
+#[cfg(not(unix))]
+fn permission_bits(_metadata: &std::fs::Metadata) -> u32 {
+    PRIVATE_FILE_MODE
+}
+
+/// Create a directory that only the owner can enter.
+///
+/// The mode is applied when the directory is created, so the directory is
+/// never visible to other users even for the duration of the call.
+pub fn create_private_directory(path: &Path) -> SonicResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(PRIVATE_DIRECTORY_MODE);
+    }
+
+    builder.create(path)?;
+    Ok(())
+}
+
+/// Open a file, creating it with owner-only permissions when it is missing.
+pub fn open_private_file(path: &Path) -> SonicResult<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+
+    Ok(options.open(path)?)
+}
+
+/// Refuse to use a directory that the group or other users can reach.
+pub fn ensure_private_directory(path: &Path) -> SonicResult<()> {
+    let metadata = std::fs::metadata(path)?;
+    let bits = permission_bits(&metadata);
+
+    if bits & !PRIVATE_DIRECTORY_MODE != 0 {
+        return Err(SonicError::Security(SecurityError::InsecurePermissions(
+            format!(
+                "directory {} is accessible to the group or to other users (mode {:04o})",
+                path.display(),
+                bits
+            ),
+        )));
+    }
+
+    Ok(())
+}
+
+/// Refuse to use a file that the group or other users can reach.
+pub fn ensure_private_file(path: &Path) -> SonicResult<()> {
+    let metadata = std::fs::metadata(path)?;
+    let bits = permission_bits(&metadata);
+
+    if bits & !PRIVATE_FILE_MODE != 0 {
+        return Err(SonicError::Security(SecurityError::InsecurePermissions(
+            format!(
+                "file {} is accessible to the group or to other users (mode {:04o})",
+                path.display(),
+                bits
+            ),
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_a_private_directory_only_allows_its_owner() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+
+        create_private_directory(&path).unwrap();
+
+        ensure_private_directory(&path).unwrap();
+    }
+
+    #[test]
+    fn test_a_directory_that_others_can_reach_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+        create_private_directory(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ensure_private_directory(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn test_a_private_file_only_allows_its_owner() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.db");
+
+        open_private_file(&path).unwrap();
+
+        ensure_private_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_a_file_that_others_can_read_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.db");
+        open_private_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(ensure_private_file(&path).is_err());
+        }
+    }
+}

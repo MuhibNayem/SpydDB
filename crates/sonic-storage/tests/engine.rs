@@ -1,0 +1,644 @@
+//! Integration tests for the durable storage engine.
+//!
+//! The suite covers the write, read, flush, and recovery paths of the engine
+//! together with the corner cases that a crash can expose: a truncated log
+//! tail, a store that was interrupted during initialisation, and writes that
+//! were still in the log when the process died.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sonic_core::config::{Environment, SonicConfig, WalDurability};
+use sonic_storage::{MAX_TUPLE_SIZE, StorageEngine};
+use tempfile::TempDir;
+
+// ------------------------------------------------------------------ helpers
+
+fn config(data_directory: &Path) -> SonicConfig {
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = data_directory.to_path_buf();
+    config.wal.durability = WalDurability::Sync;
+    config.wal.group_commit_interval = Duration::from_millis(1);
+    config.memtable.max_size_bytes = 1024 * 1024;
+    config.buffer_pool.pool_size_pages = 256;
+    config
+}
+
+fn key_of(index: u32) -> Vec<u8> {
+    index.to_be_bytes().to_vec()
+}
+
+/// Copy a directory tree, producing a point-in-time snapshot of a store.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Path of the single write-ahead log segment in a store directory.
+fn wal_segment(directory: &Path) -> PathBuf {
+    let wal_directory = directory.join("wal");
+    let mut segments = std::fs::read_dir(&wal_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect::<Vec<_>>();
+    segments.sort();
+    assert_eq!(segments.len(), 1, "expected exactly one log segment");
+    segments.remove(0)
+}
+
+// ------------------------------------------------------------- basic access
+
+#[test]
+fn a_written_value_can_be_read_back() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"alpha", b"one").unwrap();
+
+    assert_eq!(engine.get(b"alpha").unwrap().unwrap(), b"one");
+}
+
+#[test]
+fn an_unknown_key_is_absent() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    assert!(engine.get(b"missing").unwrap().is_none());
+    assert!(!engine.contains_key(b"missing").unwrap());
+}
+
+#[test]
+fn a_value_can_be_replaced() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"first").unwrap();
+    engine.put(b"key", b"second").unwrap();
+
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"second");
+}
+
+#[test]
+fn a_deleted_key_disappears() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"value").unwrap();
+    assert!(engine.delete(b"key").unwrap());
+
+    assert!(engine.get(b"key").unwrap().is_none());
+    assert!(!engine.delete(b"key").unwrap());
+}
+
+#[test]
+fn an_empty_value_is_stored_and_read_back() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"").unwrap();
+
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"");
+}
+
+#[test]
+fn an_empty_value_is_not_confused_with_a_deletion() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"value").unwrap();
+    engine.put(b"key", b"").unwrap();
+
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"");
+
+    engine.put(b"other", b"value").unwrap();
+    engine.delete(b"other").unwrap();
+
+    assert!(engine.get(b"other").unwrap().is_none());
+}
+
+#[test]
+fn an_empty_key_is_supported() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"", b"value").unwrap();
+
+    assert_eq!(engine.get(b"").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn a_value_that_does_not_fit_in_a_page_is_rejected() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    let oversized = vec![0xABu8; MAX_TUPLE_SIZE + 1];
+    let error = engine.put(b"key", &oversized).unwrap_err();
+
+    assert!(matches!(error, sonic_core::SonicError::InvalidArgument(_)));
+    assert!(engine.get(b"key").unwrap().is_none());
+}
+
+#[test]
+fn a_value_that_exactly_fits_in_a_page_is_accepted() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    let key = b"key";
+    let largest = vec![0xABu8; MAX_TUPLE_SIZE - key.len()];
+    engine.put(key, &largest).unwrap();
+
+    assert_eq!(engine.get(key).unwrap().unwrap().len(), largest.len());
+}
+
+// -------------------------------------------------------------------- scans
+
+#[test]
+fn a_scan_returns_the_entries_in_key_order() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    for index in (0..100u32).rev() {
+        engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+    }
+
+    let entries = engine.scan(b"", None).unwrap();
+
+    assert_eq!(entries.len(), 100);
+    for (position, (key, value)) in entries.iter().enumerate() {
+        assert_eq!(key, &key_of(position as u32));
+        assert_eq!(value, &(position as u32).to_le_bytes());
+    }
+}
+
+#[test]
+fn a_scan_merges_the_memtable_with_the_row_store() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    for index in 0..50u32 {
+        engine.put(&key_of(index), b"persisted").unwrap();
+    }
+    engine.flush().unwrap();
+
+    for index in 50..100u32 {
+        engine.put(&key_of(index), b"buffered").unwrap();
+    }
+
+    let entries = engine.scan(b"", None).unwrap();
+
+    assert_eq!(entries.len(), 100);
+    assert_eq!(entries[0].1, b"persisted");
+    assert_eq!(entries[99].1, b"buffered");
+}
+
+#[test]
+fn a_scan_hides_a_key_that_was_deleted_after_the_flush() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"kept", b"value").unwrap();
+    engine.put(b"removed", b"value").unwrap();
+    engine.flush().unwrap();
+
+    engine.delete(b"removed").unwrap();
+
+    let entries = engine.scan(b"", None).unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, b"kept");
+}
+
+#[test]
+fn a_scan_reports_the_newest_value_of_a_key_that_was_written_twice() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"old").unwrap();
+    engine.flush().unwrap();
+    engine.put(b"key", b"new").unwrap();
+
+    let entries = engine.scan(b"", None).unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1, b"new");
+}
+
+#[test]
+fn a_scan_respects_its_bounds() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    for index in 0..100u32 {
+        engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+    }
+
+    let entries = engine.scan(&key_of(10), Some(&key_of(20))).unwrap();
+
+    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.first().unwrap().0, key_of(10));
+    assert_eq!(entries.last().unwrap().0, key_of(19));
+}
+
+// ------------------------------------------------------------------ flushing
+
+#[test]
+fn a_flush_moves_the_data_into_the_row_store() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    for index in 0..2_000u32 {
+        engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+    }
+
+    engine.flush().unwrap();
+
+    assert_eq!(engine.stats().immutable_memtables, 0);
+    assert!(engine.stats().flushed_pages > 0);
+
+    for index in 0..2_000u32 {
+        assert_eq!(
+            engine.get(&key_of(index)).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+#[test]
+fn the_background_flusher_moves_the_data_into_the_row_store() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.memtable.max_size_bytes = 64 * 1024;
+
+    let engine = StorageEngine::open(&configuration).unwrap();
+
+    for index in 0..4_000u32 {
+        engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if engine.stats().immutable_memtables == 0 && engine.stats().flushed_pages > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(engine.stats().flushed_pages > 0);
+
+    for index in 0..4_000u32 {
+        assert_eq!(
+            engine.get(&key_of(index)).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------- recovery
+
+#[test]
+fn a_store_survives_a_reopen() {
+    let directory = TempDir::new().unwrap();
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        for index in 0..500u32 {
+            engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+        }
+        engine.close().unwrap();
+    }
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    assert_eq!(engine.recovery().mutations_replayed, 0);
+    for index in 0..500u32 {
+        assert_eq!(
+            engine.get(&key_of(index)).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_before_the_flush_is_recovered_from_the_log() {
+    let directory = TempDir::new().unwrap();
+    let live = directory.path().join("live");
+    let snapshot = directory.path().join("snapshot");
+
+    {
+        let engine = StorageEngine::open(&config(&live)).unwrap();
+        for index in 0..500u32 {
+            engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+        }
+
+        // Snapshot the store while the writes are still only in the log, which
+        // is exactly the state a crash during the flush would leave behind.
+        copy_directory(&live, &snapshot);
+    }
+
+    let engine = StorageEngine::open(&config(&snapshot)).unwrap();
+
+    assert_eq!(engine.recovery().mutations_replayed, 500);
+    for index in 0..500u32 {
+        assert_eq!(
+            engine.get(&key_of(index)).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_after_a_delete_is_recovered_from_the_log() {
+    let directory = TempDir::new().unwrap();
+    let live = directory.path().join("live");
+    let snapshot = directory.path().join("snapshot");
+
+    {
+        let engine = StorageEngine::open(&config(&live)).unwrap();
+        engine.put(b"kept", b"value").unwrap();
+        engine.put(b"removed", b"value").unwrap();
+        engine.delete(b"removed").unwrap();
+
+        copy_directory(&live, &snapshot);
+    }
+
+    let engine = StorageEngine::open(&config(&snapshot)).unwrap();
+
+    assert_eq!(engine.get(b"kept").unwrap().unwrap(), b"value");
+    assert!(engine.get(b"removed").unwrap().is_none());
+}
+
+#[test]
+fn a_torn_log_tail_does_not_hide_the_records_before_it() {
+    let directory = TempDir::new().unwrap();
+    let live = directory.path().join("live");
+    let snapshot = directory.path().join("snapshot");
+
+    {
+        let engine = StorageEngine::open(&config(&live)).unwrap();
+        for index in 0..100u32 {
+            engine.put(&key_of(index), &index.to_le_bytes()).unwrap();
+        }
+
+        copy_directory(&live, &snapshot);
+    }
+
+    // Append a partial frame, which is what a crash in the middle of an
+    // append leaves behind.
+    let segment = wal_segment(&snapshot);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes.extend_from_slice(&[0xAB; 37]);
+    std::fs::write(&segment, &bytes).unwrap();
+
+    let engine = StorageEngine::open(&config(&snapshot)).unwrap();
+
+    assert!(engine.recovery().truncated_tail);
+    for index in 0..100u32 {
+        assert_eq!(
+            engine.get(&key_of(index)).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+#[test]
+fn a_corrupted_metadata_page_is_reported_rather_than_ignored() {
+    let directory = TempDir::new().unwrap();
+
+    {
+        let mut engine = StorageEngine::open(&config(directory.path())).unwrap();
+        engine.put(b"key", b"value").unwrap();
+        engine.close().unwrap();
+    }
+
+    let store_file = directory.path().join("data.db");
+    let mut bytes = std::fs::read(&store_file).unwrap();
+    bytes[64] = b'X';
+    std::fs::write(&store_file, &bytes).unwrap();
+
+    assert!(StorageEngine::open(&config(directory.path())).is_err());
+}
+
+#[test]
+fn a_store_that_was_never_initialised_is_created_on_open() {
+    let directory = TempDir::new().unwrap();
+
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    assert!(engine.recovery().initialized);
+    engine.put(b"key", b"value").unwrap();
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+}
+
+// ------------------------------------------------------------- concurrency
+
+#[test]
+fn concurrent_writers_do_not_lose_a_record() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.memtable.max_size_bytes = 32 * 1024;
+
+    let engine = Arc::new(StorageEngine::open(&configuration).unwrap());
+
+    let mut handles = Vec::new();
+    for worker in 0..8u64 {
+        let engine = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for index in 0..250u64 {
+                let key = (worker * 1_000 + index).to_be_bytes();
+                let value = (worker * 1_000 + index).to_le_bytes();
+                engine.put(&key, &value).unwrap();
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    engine.flush().unwrap();
+
+    for worker in 0..8u64 {
+        for index in 0..250u64 {
+            let key = (worker * 1_000 + index).to_be_bytes();
+            let value = (worker * 1_000 + index).to_le_bytes();
+            assert_eq!(
+                engine.get(&key).unwrap().unwrap(),
+                value,
+                "missing key {worker}/{index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_writers_and_a_flush_agree_on_the_final_state() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.memtable.max_size_bytes = 16 * 1024;
+
+    let engine = Arc::new(StorageEngine::open(&configuration).unwrap());
+
+    let writer = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            for index in 0..4_000u64 {
+                let key = index.to_be_bytes();
+                let value = index.to_le_bytes();
+                engine.put(&key, &value).unwrap();
+            }
+        })
+    };
+
+    for _ in 0..20 {
+        engine.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    writer.join().unwrap();
+    engine.flush().unwrap();
+
+    let expected = 4_000u64;
+    assert_eq!(engine.count().unwrap(), expected);
+
+    for index in 0..expected {
+        assert_eq!(
+            engine.get(&index.to_be_bytes()).unwrap().unwrap(),
+            index.to_le_bytes(),
+            "missing key {index}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_sees_a_write_that_has_not_been_flushed_yet() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+
+    engine.put(b"key", b"value").unwrap();
+
+    assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
+    assert!(engine.stats().memtable_bytes > 0);
+}
+
+// ----------------------------------------------------------------- security
+
+#[test]
+fn a_production_configuration_without_security_controls_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.environment = Environment::Production;
+
+    assert!(StorageEngine::open(&configuration).is_err());
+}
+
+#[test]
+fn a_production_configuration_with_security_controls_is_accepted() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.environment = Environment::Production;
+    configuration.security.rls_enabled = true;
+    configuration.security.audit_enabled = true;
+    configuration.security.rbac_enabled = true;
+    configuration.security.master_key_path = Some("/nonexistent/master.key".to_owned());
+    configuration.network.tls_enabled = true;
+    configuration.network.tls_cert_path = Some("/nonexistent/cert.pem".to_owned());
+    configuration.network.tls_key_path = Some("/nonexistent/key.pem".to_owned());
+    configuration.network.mtls_enabled = true;
+    configuration.network.mtls_ca_path = Some("/nonexistent/ca.pem".to_owned());
+    configuration.storage.sync_writes = true;
+    configuration.wal.durability = WalDurability::Sync;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert!(StorageEngine::open(&configuration).is_ok());
+}
+
+#[test]
+fn the_store_creates_its_files_for_the_owner_only() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let wal_directory = directory.path().join("wal");
+        let data_file = directory.path().join("data.db");
+
+        assert_eq!(
+            mode(&wal_directory),
+            0o700,
+            "the log directory is reachable by other users"
+        );
+        assert_eq!(
+            mode(&data_file),
+            0o600,
+            "the data file is readable by other users"
+        );
+
+        for entry in std::fs::read_dir(&wal_directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                assert_eq!(
+                    mode(&entry.path()),
+                    0o600,
+                    "a log segment is readable by other users"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.environment = Environment::Production;
+    configuration.security.rls_enabled = true;
+    configuration.security.audit_enabled = true;
+    configuration.security.rbac_enabled = true;
+    configuration.security.master_key_path = Some("/nonexistent/master.key".to_owned());
+    configuration.network.tls_enabled = true;
+    configuration.network.tls_cert_path = Some("/nonexistent/cert.pem".to_owned());
+    configuration.network.tls_key_path = Some("/nonexistent/key.pem".to_owned());
+    configuration.network.mtls_enabled = true;
+    configuration.network.mtls_ca_path = Some("/nonexistent/ca.pem".to_owned());
+    configuration.storage.sync_writes = true;
+    configuration.wal.durability = WalDurability::Sync;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    assert!(
+        StorageEngine::open(&configuration).is_err(),
+        "a production store started with a directory that other users can enter"
+    );
+}

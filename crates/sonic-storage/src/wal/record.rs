@@ -1,0 +1,524 @@
+//! Write-ahead log record encoding.
+//!
+//! Every record is framed with a fixed 24-byte header that carries the
+//! payload length, the record type, the log sequence number, and a CRC32C
+//! checksum over the payload. The checksum lets recovery distinguish a
+//! complete record from one that was torn by a crash mid-write.
+
+use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
+
+/// Size of the fixed record header in bytes.
+pub const RECORD_HEADER_SIZE: usize = 24;
+
+const OFFSET_LENGTH: usize = 0;
+const OFFSET_TYPE: usize = 4;
+const OFFSET_LSN: usize = 8;
+const OFFSET_CHECKSUM: usize = 16;
+
+/// Maximum payload size accepted for a single record.
+pub const MAX_PAYLOAD_SIZE: u32 = 256 * 1024 * 1024;
+
+/// Discriminant of a write-ahead log record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecordType {
+    /// Insert a key that is not yet present.
+    Insert = 0x01,
+    /// Update the value of an existing key.
+    Update = 0x02,
+    /// Remove a key.
+    Delete = 0x03,
+    /// Insert or replace the value stored under a key.
+    Put = 0x04,
+    /// Begin a transaction.
+    TransactionBegin = 0x10,
+    /// Commit a transaction.
+    TransactionCommit = 0x11,
+    /// Abort a transaction.
+    TransactionAbort = 0x12,
+    /// Record a flush checkpoint.
+    Checkpoint = 0x20,
+    /// Record a schema definition change.
+    SchemaChange = 0x30,
+}
+
+impl RecordType {
+    /// Decode a record type from its on-disk representation.
+    pub fn from_u8(value: u8) -> SonicResult<Self> {
+        match value {
+            0x01 => Ok(RecordType::Insert),
+            0x02 => Ok(RecordType::Update),
+            0x03 => Ok(RecordType::Delete),
+            0x04 => Ok(RecordType::Put),
+            0x10 => Ok(RecordType::TransactionBegin),
+            0x11 => Ok(RecordType::TransactionCommit),
+            0x12 => Ok(RecordType::TransactionAbort),
+            0x20 => Ok(RecordType::Checkpoint),
+            0x30 => Ok(RecordType::SchemaChange),
+            other => Err(SonicError::Corruption(format!(
+                "unknown WAL record type: 0x{other:02X}"
+            ))),
+        }
+    }
+}
+
+/// A single write-ahead log record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// Insert a key that is not yet present.
+    Insert {
+        /// Key being inserted.
+        key: Vec<u8>,
+        /// Value being inserted.
+        value: Vec<u8>,
+    },
+    /// Update the value of an existing key.
+    Update {
+        /// Key being updated.
+        key: Vec<u8>,
+        /// New value.
+        value: Vec<u8>,
+    },
+    /// Remove a key.
+    Delete {
+        /// Key being removed.
+        key: Vec<u8>,
+    },
+    /// Insert or replace the value stored under a key.
+    Put {
+        /// Key being written.
+        key: Vec<u8>,
+        /// Value being written.
+        value: Vec<u8>,
+    },
+    /// Begin a transaction.
+    TransactionBegin {
+        /// Identifier of the transaction.
+        transaction_id: u64,
+    },
+    /// Commit a transaction.
+    TransactionCommit {
+        /// Identifier of the transaction.
+        transaction_id: u64,
+    },
+    /// Abort a transaction.
+    TransactionAbort {
+        /// Identifier of the transaction.
+        transaction_id: u64,
+    },
+    /// Record a flush checkpoint.
+    Checkpoint {
+        /// Sequence number of the last record included in the checkpoint.
+        checkpoint_lsn: LogSequenceNumber,
+    },
+    /// Record a schema definition change.
+    SchemaChange {
+        /// Identifier of the affected schema.
+        schema_id: u64,
+        /// Serialised schema definition.
+        definition: Vec<u8>,
+    },
+}
+
+impl Record {
+    /// Discriminant of this record.
+    pub fn record_type(&self) -> RecordType {
+        match self {
+            Record::Insert { .. } => RecordType::Insert,
+            Record::Update { .. } => RecordType::Update,
+            Record::Delete { .. } => RecordType::Delete,
+            Record::Put { .. } => RecordType::Put,
+            Record::TransactionBegin { .. } => RecordType::TransactionBegin,
+            Record::TransactionCommit { .. } => RecordType::TransactionCommit,
+            Record::TransactionAbort { .. } => RecordType::TransactionAbort,
+            Record::Checkpoint { .. } => RecordType::Checkpoint,
+            Record::SchemaChange { .. } => RecordType::SchemaChange,
+        }
+    }
+
+    /// Key affected by this record, when it carries one.
+    pub fn key(&self) -> Option<&[u8]> {
+        match self {
+            Record::Insert { key, .. } | Record::Update { key, .. } | Record::Delete { key } => {
+                Some(key)
+            }
+            Record::Put { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Encode this record into a complete framed log record.
+    ///
+    /// Encoding fails when the payload exceeds the maximum record size, because
+    /// a record that cannot be represented on disk must be rejected rather
+    /// than truncated.
+    pub fn encode(&self, lsn: LogSequenceNumber) -> SonicResult<Vec<u8>> {
+        let payload = self.encode_payload()?;
+        if payload.len() > MAX_PAYLOAD_SIZE as usize {
+            return Err(SonicError::InvalidArgument(format!(
+                "write-ahead log record payload of {} bytes exceeds the {MAX_PAYLOAD_SIZE} byte limit",
+                payload.len()
+            )));
+        }
+
+        let mut buffer = Vec::with_capacity(RECORD_HEADER_SIZE + payload.len());
+
+        buffer.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buffer.push(self.record_type() as u8);
+        buffer.push(0);
+        buffer.extend_from_slice(&[0u8; 2]);
+        buffer.extend_from_slice(&lsn.to_le_bytes());
+        buffer.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
+        buffer.extend_from_slice(&[0u8; 4]);
+        buffer.extend_from_slice(&payload);
+
+        Ok(buffer)
+    }
+
+    fn encode_payload(&self) -> SonicResult<Vec<u8>> {
+        let mut payload = Vec::new();
+        match self {
+            Record::Insert { key, value }
+            | Record::Update { key, value }
+            | Record::Put { key, value } => {
+                payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                payload.extend_from_slice(key);
+                payload.extend_from_slice(value);
+            }
+            Record::Delete { key } => {
+                payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                payload.extend_from_slice(key);
+            }
+            Record::TransactionBegin { transaction_id }
+            | Record::TransactionCommit { transaction_id }
+            | Record::TransactionAbort { transaction_id } => {
+                payload.extend_from_slice(&transaction_id.to_le_bytes());
+            }
+            Record::Checkpoint { checkpoint_lsn } => {
+                payload.extend_from_slice(&checkpoint_lsn.to_le_bytes());
+            }
+            Record::SchemaChange {
+                schema_id,
+                definition,
+            } => {
+                payload.extend_from_slice(&schema_id.to_le_bytes());
+                payload.extend_from_slice(&(definition.len() as u32).to_le_bytes());
+                payload.extend_from_slice(definition);
+            }
+        }
+        Ok(payload)
+    }
+
+    /// Decode the payload of a framed record.
+    pub fn decode(record_type: RecordType, payload: &[u8]) -> SonicResult<Record> {
+        match record_type {
+            RecordType::Insert | RecordType::Update | RecordType::Put => {
+                let (key, value) = decode_key_value(payload)?;
+                if record_type == RecordType::Insert {
+                    Ok(Record::Insert { key, value })
+                } else if record_type == RecordType::Update {
+                    Ok(Record::Update { key, value })
+                } else {
+                    Ok(Record::Put { key, value })
+                }
+            }
+            RecordType::Delete => {
+                if payload.len() < 4 {
+                    return Err(SonicError::Corruption("truncated delete payload".into()));
+                }
+                let key_len = read_u32(payload, 0)? as usize;
+                let expected_len = 4usize.checked_add(key_len).ok_or_else(|| {
+                    SonicError::Corruption("key length overflows address space".into())
+                })?;
+                if payload.len() != expected_len {
+                    return Err(SonicError::Corruption(format!(
+                        "WAL delete payload length mismatch: expected {expected_len} bytes, found {}",
+                        payload.len()
+                    )));
+                }
+                let key = payload[4..expected_len].to_vec();
+                Ok(Record::Delete { key })
+            }
+            RecordType::TransactionBegin => {
+                if payload.len() != 8 {
+                    return Err(SonicError::Corruption(
+                        "invalid transaction begin payload size".into(),
+                    ));
+                }
+                Ok(Record::TransactionBegin {
+                    transaction_id: read_u64(payload, 0)?,
+                })
+            }
+            RecordType::TransactionCommit => {
+                if payload.len() != 8 {
+                    return Err(SonicError::Corruption(
+                        "invalid transaction commit payload size".into(),
+                    ));
+                }
+                Ok(Record::TransactionCommit {
+                    transaction_id: read_u64(payload, 0)?,
+                })
+            }
+            RecordType::TransactionAbort => {
+                if payload.len() != 8 {
+                    return Err(SonicError::Corruption(
+                        "invalid transaction abort payload size".into(),
+                    ));
+                }
+                Ok(Record::TransactionAbort {
+                    transaction_id: read_u64(payload, 0)?,
+                })
+            }
+            RecordType::Checkpoint => {
+                if payload.len() != 8 {
+                    return Err(SonicError::Corruption(
+                        "invalid checkpoint payload size".into(),
+                    ));
+                }
+                Ok(Record::Checkpoint {
+                    checkpoint_lsn: read_u64(payload, 0)?,
+                })
+            }
+            RecordType::SchemaChange => {
+                if payload.len() < 12 {
+                    return Err(SonicError::Corruption(
+                        "truncated schema change payload".into(),
+                    ));
+                }
+                let schema_id = read_u64(payload, 0)?;
+                let definition_len = read_u32(payload, 8)? as usize;
+                let expected_len = 12usize.checked_add(definition_len).ok_or_else(|| {
+                    SonicError::Corruption(
+                        "schema definition length overflows address space".into(),
+                    )
+                })?;
+                if payload.len() != expected_len {
+                    return Err(SonicError::Corruption(format!(
+                        "WAL schema change payload length mismatch: expected {expected_len} bytes, found {}",
+                        payload.len()
+                    )));
+                }
+                let definition = payload[12..expected_len].to_vec();
+                Ok(Record::SchemaChange {
+                    schema_id,
+                    definition,
+                })
+            }
+        }
+    }
+}
+
+/// A framed record read back from the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFrame {
+    /// Sequence number assigned when the record was appended.
+    pub lsn: LogSequenceNumber,
+    /// Decoded record body.
+    pub record: Record,
+}
+
+/// Decode a framed record from the bytes returned by the log reader.
+pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
+    if bytes.len() < RECORD_HEADER_SIZE {
+        return Err(SonicError::Corruption(format!(
+            "WAL record shorter than the {RECORD_HEADER_SIZE} byte header"
+        )));
+    }
+
+    let payload_len = read_u32(bytes, OFFSET_LENGTH)? as usize;
+    if payload_len > MAX_PAYLOAD_SIZE as usize {
+        return Err(SonicError::Corruption(format!(
+            "WAL record payload of {payload_len} bytes exceeds the {MAX_PAYLOAD_SIZE} byte limit"
+        )));
+    }
+    if RECORD_HEADER_SIZE + payload_len > bytes.len() {
+        return Err(SonicError::Corruption(format!(
+            "WAL record declares {payload_len} payload bytes but only {} are present",
+            bytes.len().saturating_sub(RECORD_HEADER_SIZE)
+        )));
+    }
+
+    let record_type = RecordType::from_u8(bytes[OFFSET_TYPE])?;
+    let lsn = read_u64(bytes, OFFSET_LSN)?;
+    let expected_crc = read_u32(bytes, OFFSET_CHECKSUM)?;
+    let payload = &bytes[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len];
+
+    let actual_crc = crc32c::crc32c(payload);
+    if actual_crc != expected_crc {
+        return Err(SonicError::Storage(
+            sonic_core::error::StorageError::WalChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+                lsn,
+            },
+        ));
+    }
+
+    Ok(RecordFrame {
+        lsn,
+        record: Record::decode(record_type, payload)?,
+    })
+}
+
+/// Total framed size of a record with the given payload length.
+pub fn framed_size(payload_len: usize) -> usize {
+    RECORD_HEADER_SIZE + payload_len
+}
+
+fn decode_key_value(payload: &[u8]) -> SonicResult<(Vec<u8>, Vec<u8>)> {
+    if payload.len() < 8 {
+        return Err(SonicError::Corruption("truncated key-value payload".into()));
+    }
+    let key_len = read_u32(payload, 0)? as usize;
+    let value_len = read_u32(payload, 4)? as usize;
+    let key_end = 8usize
+        .checked_add(key_len)
+        .ok_or_else(|| SonicError::Corruption("key length overflows address space".into()))?;
+    let total_len = key_end
+        .checked_add(value_len)
+        .ok_or_else(|| SonicError::Corruption("value length overflows address space".into()))?;
+
+    if payload.len() != total_len {
+        return Err(SonicError::Corruption(format!(
+            "WAL record payload length mismatch: expected {total_len} bytes, found {}",
+            payload.len()
+        )));
+    }
+
+    let key = payload[8..key_end].to_vec();
+    let value = payload[key_end..total_len].to_vec();
+    Ok((key, value))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> SonicResult<u32> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|slice| u32::from_le_bytes(slice.try_into().unwrap()))
+        .ok_or_else(|| SonicError::Corruption("truncated WAL payload".into()))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> SonicResult<u64> {
+    bytes
+        .get(offset..offset + 8)
+        .map(|slice| u64::from_le_bytes(slice.try_into().unwrap()))
+        .ok_or_else(|| SonicError::Corruption("truncated WAL payload".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples() -> Vec<Record> {
+        vec![
+            Record::Insert {
+                key: b"alpha".to_vec(),
+                value: b"one".to_vec(),
+            },
+            Record::Update {
+                key: b"alpha".to_vec(),
+                value: b"two".to_vec(),
+            },
+            Record::Delete {
+                key: b"alpha".to_vec(),
+            },
+            Record::Put {
+                key: b"alpha".to_vec(),
+                value: b"three".to_vec(),
+            },
+            Record::TransactionBegin { transaction_id: 7 },
+            Record::TransactionCommit { transaction_id: 7 },
+            Record::TransactionAbort { transaction_id: 7 },
+            Record::Checkpoint { checkpoint_lsn: 99 },
+            Record::SchemaChange {
+                schema_id: 3,
+                definition: b"schema bytes".to_vec(),
+            },
+        ]
+    }
+
+    #[test]
+    fn test_record_roundtrip() {
+        for record in samples() {
+            let framed = record.encode(42).unwrap();
+            let decoded = decode_frame(&framed).unwrap();
+            assert_eq!(decoded.lsn, 42);
+            assert_eq!(decoded.record, record);
+        }
+    }
+
+    #[test]
+    fn test_record_type_matches_discriminant() {
+        for record in samples() {
+            let framed = record.encode(1).unwrap();
+            let raw_type = framed[OFFSET_TYPE];
+            assert_eq!(raw_type, record.record_type() as u8);
+        }
+    }
+
+    #[test]
+    fn test_decode_detects_checksum_corruption() {
+        let mut framed = Record::Put {
+            key: b"alpha".to_vec(),
+            value: b"one".to_vec(),
+        }
+        .encode(1)
+        .unwrap();
+        let last = framed.len() - 1;
+        framed[last] ^= 0xFF;
+        assert!(decode_frame(&framed).is_err());
+    }
+
+    #[test]
+    fn test_decode_rejects_short_frame() {
+        assert!(decode_frame(&[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn test_record_type_from_u8_rejects_unknown() {
+        assert!(RecordType::from_u8(0xEE).is_err());
+    }
+
+    #[test]
+    fn test_key_accessor() {
+        let insert = Record::Insert {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        };
+        assert_eq!(insert.key(), Some(&b"k"[..]));
+        assert!(Record::Checkpoint { checkpoint_lsn: 1 }.key().is_none());
+    }
+
+    #[test]
+    fn test_a_value_larger_than_a_u16_length_round_trips() {
+        let value = vec![0xA5u8; 100_000];
+        let framed = Record::Put {
+            key: b"large".to_vec(),
+            value: value.clone(),
+        }
+        .encode(7)
+        .unwrap();
+
+        let decoded = decode_frame(&framed).unwrap();
+        assert_eq!(
+            decoded.record,
+            Record::Put {
+                key: b"large".to_vec(),
+                value
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_record_beyond_the_payload_limit_is_rejected() {
+        let value = vec![0u8; MAX_PAYLOAD_SIZE as usize + 1];
+        assert!(
+            Record::Put {
+                key: b"k".to_vec(),
+                value,
+            }
+            .encode(1)
+            .is_err()
+        );
+    }
+}

@@ -1,0 +1,19 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Criterion benchmark output
+benches/target/criterion/
+**/criterion/
+
+# Local store data
+/sonicdb_data/
+*.db
+*.db.wal
+/wal/
+
+# Editor and operating system files
+.DS_Store
+.idea/
+.vscode/
+*.swp

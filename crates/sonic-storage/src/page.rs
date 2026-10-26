@@ -1,0 +1,794 @@
+//! On-disk page format for the SonicDB row store.
+//!
+//! Pages are fixed-size slotted pages of 16 KiB. Tuple payloads grow upward
+//! from the end of the page header while the slot array grows downward from
+//! the end of the page, leaving a single contiguous free region in between:
+//!
+//! ```text
+//! ┌───────────────────────────────────────────────────────────┐
+//! │ Page header (64 bytes)                                   │
+//! ├───────────────────────────────────────────────────────────┤
+//! │ Tuple data (grows upward)                                │
+//! │                                                           │
+//! │                   ← free space →                          │
+//! │                                                           │
+//! ├───────────────────────────────────────────────────────────┤
+//! │ Slot array (grows downward)                              │
+//! └───────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! Every slot references a tuple by absolute page offset and length. A tuple
+//! is framed as `[key_len: u16][payload_len: u16][key][payload]`, which keeps
+//! leaf entries and internal separator entries under a single representation.
+
+use std::cmp::Ordering;
+
+use sonic_core::error::StorageError;
+use sonic_core::{PageId, SonicError, SonicResult};
+use zeroize::Zeroize;
+
+/// Size of every on-disk page in bytes.
+pub const PAGE_SIZE: usize = 16_384;
+
+/// Size of the fixed page header in bytes.
+pub const PAGE_HEADER_SIZE: usize = 64;
+
+/// Number of bytes occupied by a single slot in the slot array.
+pub const SLOT_SIZE: usize = 4;
+
+/// Offset of the first tuple byte within a page.
+pub const DATA_START: usize = PAGE_HEADER_SIZE;
+
+/// Sentinel stored in the right-link field of the final leaf of a chain.
+pub const NO_RIGHT_LINK: u64 = u64::MAX;
+
+const OFFSET_PAGE_ID: usize = 0;
+const OFFSET_PAGE_TYPE: usize = 8;
+const OFFSET_FLAGS: usize = 9;
+const OFFSET_SLOT_COUNT: usize = 10;
+const OFFSET_DATA_END: usize = 12;
+const OFFSET_LSN: usize = 16;
+const OFFSET_CHECKSUM: usize = 24;
+const OFFSET_RIGHT_LINK: usize = 28;
+const OFFSET_VERSION: usize = 36;
+const OFFSET_MAGIC: usize = 44;
+const OFFSET_FORMAT: usize = 48;
+
+/// Magic bytes that identify a page as a SonicDB page.
+///
+/// Every page carries the magic in its header. A page that was never written
+/// by SonicDB, or that was written by a build with an incompatible layout, is
+/// rejected instead of being interpreted. Without the magic an unwritten page
+/// is indistinguishable from an empty page and would be accepted as valid
+/// storage.
+pub const PAGE_MAGIC: [u8; 4] = *b"SNPG";
+
+/// Version of the on-disk page layout understood by this build.
+pub const PAGE_FORMAT_VERSION: u16 = 1;
+
+/// Role played by a page within the row store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageType {
+    /// Root metadata page describing the tree.
+    Meta = 0,
+    /// Interior node holding separator keys and child page identifiers.
+    Internal = 1,
+    /// Leaf node holding the actual key/value pairs.
+    Leaf = 2,
+}
+
+impl PageType {
+    /// Decode a page type from its on-disk representation.
+    pub fn from_u8(value: u8) -> SonicResult<Self> {
+        match value {
+            0 => Ok(PageType::Meta),
+            1 => Ok(PageType::Internal),
+            2 => Ok(PageType::Leaf),
+            other => Err(SonicError::Corruption(format!(
+                "unknown page type: {other}"
+            ))),
+        }
+    }
+}
+
+/// Outcome of searching a page for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotPosition {
+    /// A slot with an exactly matching key exists at the given index.
+    Found(u16),
+    /// No slot matches; the key belongs at the given index.
+    Absent(u16),
+}
+
+/// A key/payload pair referenced by a page slot.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotEntry<'a> {
+    /// Separator or payload key.
+    pub key: &'a [u8],
+    /// Opaque payload bytes.
+    pub payload: &'a [u8],
+}
+
+/// A fixed-size slotted page.
+#[derive(Debug, Clone)]
+pub struct Page {
+    bytes: Box<[u8; PAGE_SIZE]>,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.bytes.as_mut_slice().zeroize();
+    }
+}
+
+impl Page {
+    /// Allocate an empty page with the given identifier and role.
+    pub fn new(page_id: PageId, page_type: PageType) -> Self {
+        let mut page = Self {
+            bytes: vec![0u8; PAGE_SIZE].into_boxed_slice().try_into().unwrap(),
+        };
+        page.bytes[OFFSET_PAGE_ID..OFFSET_PAGE_ID + 8].copy_from_slice(&page_id.to_le_bytes());
+        page.bytes[OFFSET_PAGE_TYPE] = page_type as u8;
+        page.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2].copy_from_slice(&0u16.to_le_bytes());
+        page.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+            .copy_from_slice(&(DATA_START as u16).to_le_bytes());
+        page.bytes[OFFSET_RIGHT_LINK..OFFSET_RIGHT_LINK + 8]
+            .copy_from_slice(&NO_RIGHT_LINK.to_le_bytes());
+        page.bytes[OFFSET_MAGIC..OFFSET_MAGIC + 4].copy_from_slice(&PAGE_MAGIC);
+        page.bytes[OFFSET_FORMAT..OFFSET_FORMAT + 2]
+            .copy_from_slice(&PAGE_FORMAT_VERSION.to_le_bytes());
+        page
+    }
+
+    /// Wrap an existing byte buffer as a page.
+    pub fn from_bytes(bytes: &[u8]) -> SonicResult<Self> {
+        if bytes.len() != PAGE_SIZE {
+            return Err(SonicError::Corruption(format!(
+                "page buffer must be {PAGE_SIZE} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let boxed: Box<[u8; PAGE_SIZE]> = bytes.to_vec().into_boxed_slice().try_into().unwrap();
+        let page = Self { bytes: boxed };
+        page.validate()?;
+        Ok(page)
+    }
+
+    /// Borrow the raw bytes backing this page.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Mutably borrow the raw bytes backing this page.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.bytes.as_mut_slice()
+    }
+
+    /// Identifier of this page.
+    pub fn page_id(&self) -> PageId {
+        u64::from_le_bytes(
+            self.bytes[OFFSET_PAGE_ID..OFFSET_PAGE_ID + 8]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Overwrite the identifier of this page.
+    pub fn set_page_id(&mut self, page_id: PageId) {
+        self.bytes[OFFSET_PAGE_ID..OFFSET_PAGE_ID + 8].copy_from_slice(&page_id.to_le_bytes());
+    }
+
+    /// Role played by this page.
+    pub fn page_type(&self) -> SonicResult<PageType> {
+        PageType::from_u8(self.bytes[OFFSET_PAGE_TYPE])
+    }
+
+    /// Flag bits stored in the page header.
+    pub fn flags(&self) -> u8 {
+        self.bytes[OFFSET_FLAGS]
+    }
+
+    /// Overwrite the flag bits stored in the page header.
+    pub fn set_flags(&mut self, flags: u8) {
+        self.bytes[OFFSET_FLAGS] = flags;
+    }
+
+    /// Log sequence number of the last mutation applied to this page.
+    pub fn lsn(&self) -> u64 {
+        u64::from_le_bytes(self.bytes[OFFSET_LSN..OFFSET_LSN + 8].try_into().unwrap())
+    }
+
+    /// Overwrite the log sequence number of this page.
+    pub fn set_lsn(&mut self, lsn: u64) {
+        self.bytes[OFFSET_LSN..OFFSET_LSN + 8].copy_from_slice(&lsn.to_le_bytes());
+    }
+
+    /// Identifier of the next leaf in the chain, or [`NO_RIGHT_LINK`].
+    pub fn right_link(&self) -> u64 {
+        u64::from_le_bytes(
+            self.bytes[OFFSET_RIGHT_LINK..OFFSET_RIGHT_LINK + 8]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Overwrite the identifier of the next leaf in the chain.
+    pub fn set_right_link(&mut self, link: u64) {
+        self.bytes[OFFSET_RIGHT_LINK..OFFSET_RIGHT_LINK + 8].copy_from_slice(&link.to_le_bytes());
+    }
+
+    /// Monotonic version of the page contents.
+    ///
+    /// The version changes whenever the page is modified, which lets readers
+    /// detect that a node they traversed was rewritten underneath them.
+    pub fn version(&self) -> u64 {
+        u64::from_le_bytes(
+            self.bytes[OFFSET_VERSION..OFFSET_VERSION + 8]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Increment the page version and return the new value.
+    pub fn bump_version(&mut self) -> u64 {
+        let version = self.version() + 1;
+        self.bytes[OFFSET_VERSION..OFFSET_VERSION + 8].copy_from_slice(&version.to_le_bytes());
+        version
+    }
+
+    /// Number of slots currently stored in this page.
+    pub fn slot_count(&self) -> u16 {
+        u16::from_le_bytes(
+            self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Offset one past the last byte occupied by tuple data.
+    pub fn data_end(&self) -> u16 {
+        u16::from_le_bytes(
+            self.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Number of bytes that remain available for tuple data and slots.
+    pub fn free_space(&self) -> usize {
+        let slot_area_start = self.slot_area_start(self.slot_count() as usize);
+        slot_area_start.saturating_sub(self.data_end() as usize)
+    }
+
+    /// Whether a tuple of the given dimensions fits in this page.
+    pub fn can_fit(&self, key_len: usize, payload_len: usize) -> bool {
+        let tuple_len = Self::tuple_len(key_len, payload_len);
+        let slot_area_start = self.slot_area_start(self.slot_count() as usize + 1);
+        self.data_end() as usize + tuple_len <= slot_area_start
+    }
+
+    /// Total on-disk size of a tuple with the given dimensions.
+    pub fn tuple_len(key_len: usize, payload_len: usize) -> usize {
+        4 + key_len + payload_len
+    }
+
+    fn slot_start(index: u16) -> usize {
+        PAGE_SIZE.saturating_sub(((index as usize) + 1) * SLOT_SIZE)
+    }
+
+    fn slot_area_start(&self, slots: usize) -> usize {
+        PAGE_SIZE.saturating_sub(slots.saturating_mul(SLOT_SIZE))
+    }
+
+    fn read_slot(&self, index: u16) -> (u16, u16) {
+        let start = Self::slot_start(index);
+        let raw = u32::from_le_bytes(self.bytes[start..start + SLOT_SIZE].try_into().unwrap());
+        ((raw >> 16) as u16, (raw & 0xFFFF) as u16)
+    }
+
+    fn write_slot(&mut self, index: u16, offset: u16, len: u16) {
+        let start = Self::slot_start(index);
+        let raw = ((offset as u32) << 16) | (len as u32);
+        self.bytes[start..start + SLOT_SIZE].copy_from_slice(&raw.to_le_bytes());
+    }
+
+    /// Resolve the byte range that a slot occupies.
+    ///
+    /// The range must lie entirely inside the tuple region of the page. A
+    /// slot that points into the page header or into the slot array is
+    /// rejected, so a damaged page can never expose header bytes as user
+    /// data.
+    fn slot_bounds(&self, index: u16) -> SonicResult<(usize, usize)> {
+        if index >= self.slot_count() {
+            return Err(SonicError::Corruption(format!(
+                "slot {index} is out of range for a page with {} slots",
+                self.slot_count()
+            )));
+        }
+
+        let (offset, len) = self.read_slot(index);
+        let start = offset as usize;
+        let end = start.saturating_add(len as usize);
+
+        if len < 4 || start < DATA_START || end > PAGE_SIZE || end > self.data_end() as usize {
+            return Err(SonicError::Corruption(format!(
+                "slot {index} points outside the tuple region of the page"
+            )));
+        }
+
+        Ok((start, end))
+    }
+
+    /// Key stored at the given slot index.
+    pub fn key(&self, index: u16) -> SonicResult<&[u8]> {
+        let (start, end) = self.slot_bounds(index)?;
+        let len = end - start;
+        let key_len = u16::from_le_bytes(self.bytes[start..start + 2].try_into().unwrap()) as usize;
+        let payload_len =
+            u16::from_le_bytes(self.bytes[start + 2..start + 4].try_into().unwrap()) as usize;
+        if 4 + key_len + payload_len != len {
+            return Err(SonicError::Corruption(format!(
+                "slot {index} declares an inconsistent tuple length"
+            )));
+        }
+        Ok(&self.bytes[start + 4..start + 4 + key_len])
+    }
+
+    /// Payload stored at the given slot index.
+    pub fn payload(&self, index: u16) -> SonicResult<&[u8]> {
+        let (start, end) = self.slot_bounds(index)?;
+        let len = end - start;
+        let key_len = u16::from_le_bytes(self.bytes[start..start + 2].try_into().unwrap()) as usize;
+        let payload_len =
+            u16::from_le_bytes(self.bytes[start + 2..start + 4].try_into().unwrap()) as usize;
+        if 4 + key_len + payload_len != len {
+            return Err(SonicError::Corruption(format!(
+                "slot {index} declares an inconsistent tuple length"
+            )));
+        }
+        Ok(&self.bytes[start + 4 + key_len..end])
+    }
+
+    /// Key and payload stored at the given slot index.
+    pub fn entry(&self, index: u16) -> SonicResult<SlotEntry<'_>> {
+        Ok(SlotEntry {
+            key: self.key(index)?,
+            payload: self.payload(index)?,
+        })
+    }
+
+    /// Locate `key` within this page.
+    pub fn find_slot(&self, key: &[u8]) -> SonicResult<SlotPosition> {
+        let count = self.slot_count() as usize;
+        let (mut low, mut high) = (0usize, count);
+
+        while low < high {
+            let mid = (low + high) / 2;
+            match self.key(mid as u16)?.cmp(key) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Equal => return Ok(SlotPosition::Found(mid as u16)),
+                Ordering::Greater => high = mid,
+            }
+        }
+
+        Ok(SlotPosition::Absent(low as u16))
+    }
+
+    /// Locate the child slot of an interior node that owns `key`.
+    ///
+    /// Interior slots carry the lowest key of their subtree, so the owning
+    /// child is the last slot whose separator is not greater than `key`.
+    pub fn find_child(&self, key: &[u8]) -> SonicResult<u16> {
+        let count = self.slot_count() as usize;
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let (mut low, mut high) = (0usize, count);
+        while low < high {
+            let mid = (low + high) / 2;
+            if self.key(mid as u16)? <= key {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+
+        Ok(if low == 0 { 0 } else { (low - 1) as u16 })
+    }
+
+    /// Insert a key/payload pair at the given slot index.
+    pub fn insert(&mut self, index: u16, key: &[u8], payload: &[u8]) -> SonicResult<()> {
+        if key.len() > u16::MAX as usize || payload.len() > u16::MAX as usize {
+            return Err(SonicError::InvalidArgument(
+                "key or payload exceeds the 65535 byte limit".to_owned(),
+            ));
+        }
+
+        let count = self.slot_count();
+        if index > count {
+            return Err(SonicError::InvalidArgument(format!(
+                "slot index {index} exceeds the slot count {count}"
+            )));
+        }
+
+        let tuple_len = Self::tuple_len(key.len(), payload.len());
+        let data_end = self.data_end() as usize;
+        let slot_area_start = self.slot_area_start(count as usize + 1);
+
+        if data_end + tuple_len > slot_area_start {
+            return Err(SonicError::Storage(StorageError::PageFull {
+                page_id: self.page_id(),
+                available: slot_area_start.saturating_sub(data_end),
+                required: tuple_len,
+            }));
+        }
+
+        let new_data_end = data_end + tuple_len;
+        self.bytes[data_end..data_end + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        self.bytes[data_end + 2..data_end + 4]
+            .copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        self.bytes[data_end + 4..data_end + 4 + key.len()].copy_from_slice(key);
+        self.bytes[data_end + 4 + key.len()..new_data_end].copy_from_slice(payload);
+
+        let source_start = self.slot_area_start(count as usize);
+        let source_end = self.slot_area_start(index as usize);
+        if source_start < source_end {
+            self.bytes
+                .copy_within(source_start..source_end, source_start - SLOT_SIZE);
+        }
+
+        self.write_slot(index, data_end as u16, tuple_len as u16);
+        self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2]
+            .copy_from_slice(&(count + 1).to_le_bytes());
+        self.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+            .copy_from_slice(&(new_data_end as u16).to_le_bytes());
+
+        Ok(())
+    }
+
+    /// Remove the slot at the given index and reclaim the freed tuple space.
+    pub fn remove(&mut self, index: u16) -> SonicResult<()> {
+        let count = self.slot_count();
+        if index >= count {
+            return Err(SonicError::InvalidArgument(format!(
+                "slot index {index} exceeds the slot count {count}"
+            )));
+        }
+
+        let source_start = self.slot_area_start(count as usize);
+        let source_end = self.slot_area_start((index as usize) + 1);
+        if source_start < source_end {
+            self.bytes
+                .copy_within(source_start..source_end, source_start + SLOT_SIZE);
+        }
+
+        self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2]
+            .copy_from_slice(&(count - 1).to_le_bytes());
+
+        self.compact()
+    }
+
+    /// Rewrite the tuple region so that no dead space remains.
+    pub fn compact(&mut self) -> SonicResult<()> {
+        let count = self.slot_count() as usize;
+        let mut data = Vec::with_capacity(self.data_end() as usize - DATA_START);
+        let mut relocated = Vec::with_capacity(count);
+
+        for index in 0..count {
+            let (offset, len) = self.read_slot(index as u16);
+            let start = offset as usize;
+            let end = start + len as usize;
+            data.extend_from_slice(&self.bytes[start..end]);
+            relocated.push((DATA_START + data.len() - len as usize, len));
+        }
+
+        let data_len = data.len();
+        self.bytes[DATA_START..DATA_START + data_len].copy_from_slice(&data);
+
+        for (index, (offset, len)) in relocated.iter().enumerate() {
+            self.write_slot(index as u16, *offset as u16, *len);
+        }
+
+        self.bytes[OFFSET_DATA_END..OFFSET_DATA_END + 2]
+            .copy_from_slice(&((DATA_START + data_len) as u16).to_le_bytes());
+
+        Ok(())
+    }
+
+    /// Split this page at `split_at`, keeping the leading slots and returning
+    /// a new page that carries the trailing slots.
+    pub fn split(&mut self, new_page_id: PageId, split_at: u16) -> SonicResult<Page> {
+        let count = self.slot_count();
+        if split_at == 0 || split_at >= count {
+            return Err(SonicError::InvalidArgument(format!(
+                "split index {split_at} is out of range for a page with {count} slots"
+            )));
+        }
+
+        let page_type = self.page_type()?;
+        let right = Page::new(new_page_id, page_type);
+        let mut right = right;
+
+        for index in split_at..count {
+            let entry = self.entry(index)?;
+            let position = index - split_at;
+            right.insert(position, entry.key, entry.payload)?;
+        }
+
+        self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2]
+            .copy_from_slice(&split_at.to_le_bytes());
+
+        self.compact()?;
+
+        Ok(right)
+    }
+
+    /// Compute the CRC32C checksum of this page.
+    pub fn compute_checksum(&self) -> u32 {
+        let head = crc32c::crc32c(&self.bytes[0..OFFSET_CHECKSUM]);
+        crc32c::crc32c_append(head, &self.bytes[OFFSET_CHECKSUM + 4..PAGE_SIZE])
+    }
+
+    /// Store the current checksum in the page header.
+    pub fn seal(&mut self) {
+        let checksum = self.compute_checksum();
+        self.bytes[OFFSET_CHECKSUM..OFFSET_CHECKSUM + 4].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// Verify that the page header is internally consistent.
+    ///
+    /// A page whose header claims more slots than the page can physically
+    /// hold, or whose tuple region overlaps the slot array, is corrupt. Such a
+    /// page is rejected instead of being interpreted, so that damaged storage
+    /// can never drive an out-of-bounds access.
+    pub fn validate(&self) -> SonicResult<()> {
+        let page_type = PageType::from_u8(self.bytes[OFFSET_PAGE_TYPE])?;
+
+        let magic: [u8; 4] = self.bytes[OFFSET_MAGIC..OFFSET_MAGIC + 4]
+            .try_into()
+            .unwrap();
+        if magic != PAGE_MAGIC {
+            return Err(SonicError::Corruption(format!(
+                "page {} does not carry the SonicDB page magic",
+                self.page_id()
+            )));
+        }
+
+        let format = u16::from_le_bytes(
+            self.bytes[OFFSET_FORMAT..OFFSET_FORMAT + 2]
+                .try_into()
+                .unwrap(),
+        );
+        if format != PAGE_FORMAT_VERSION {
+            return Err(SonicError::Corruption(format!(
+                "page {} uses page format {format}, this build understands {PAGE_FORMAT_VERSION}",
+                self.page_id()
+            )));
+        }
+
+        if self.page_id() == crate::meta::META_PAGE_ID && page_type == PageType::Meta {
+            return Ok(());
+        }
+        if page_type == PageType::Meta {
+            return Err(SonicError::Corruption(format!(
+                "page {} claims to be a metadata page, but only page 0 is metadata",
+                self.page_id()
+            )));
+        }
+
+        let slot_count = self.slot_count() as usize;
+        let data_end = self.data_end() as usize;
+
+        if data_end < DATA_START {
+            return Err(SonicError::Corruption(format!(
+                "page {} has a tuple region that starts before the header",
+                self.page_id()
+            )));
+        }
+
+        if data_end > PAGE_SIZE {
+            return Err(SonicError::Corruption(format!(
+                "page {} has a tuple region that ends past the page",
+                self.page_id()
+            )));
+        }
+
+        let slot_area_start = self.slot_area_start(slot_count);
+        if data_end > slot_area_start {
+            return Err(SonicError::Corruption(format!(
+                "page {} has a tuple region that overlaps the slot array",
+                self.page_id()
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Verify that the stored checksum matches the page contents.
+    pub fn verify_checksum(&self) -> SonicResult<()> {
+        let stored = u32::from_le_bytes(
+            self.bytes[OFFSET_CHECKSUM..OFFSET_CHECKSUM + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let computed = self.compute_checksum();
+        if stored != computed {
+            return Err(SonicError::Corruption(format!(
+                "page {} checksum mismatch: stored 0x{stored:08X}, computed 0x{computed:08X}",
+                self.page_id()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf() -> Page {
+        Page::new(7, PageType::Leaf)
+    }
+
+    #[test]
+    fn test_new_page_initialises_header() {
+        let page = leaf();
+        assert_eq!(page.page_id(), 7);
+        assert_eq!(page.page_type().unwrap(), PageType::Leaf);
+        assert_eq!(page.slot_count(), 0);
+        assert_eq!(page.data_end() as usize, DATA_START);
+        assert_eq!(page.right_link(), NO_RIGHT_LINK);
+        assert_eq!(page.lsn(), 0);
+    }
+
+    #[test]
+    fn test_insert_and_read_back() {
+        let mut page = leaf();
+        page.insert(0, b"alpha", b"one").unwrap();
+        page.insert(1, b"beta", b"two").unwrap();
+        page.insert(2, b"gamma", b"three").unwrap();
+
+        assert_eq!(page.slot_count(), 3);
+        assert_eq!(page.key(0).unwrap(), b"alpha");
+        assert_eq!(page.payload(0).unwrap(), b"one");
+        assert_eq!(page.key(1).unwrap(), b"beta");
+        assert_eq!(page.payload(1).unwrap(), b"two");
+        assert_eq!(page.key(2).unwrap(), b"gamma");
+        assert_eq!(page.payload(2).unwrap(), b"three");
+    }
+
+    #[test]
+    fn test_insert_in_middle_preserves_key_order() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"c", b"3").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+
+        assert_eq!(page.slot_count(), 3);
+        assert_eq!(page.key(0).unwrap(), b"a");
+        assert_eq!(page.key(1).unwrap(), b"b");
+        assert_eq!(page.key(2).unwrap(), b"c");
+        assert_eq!(page.payload(1).unwrap(), b"2");
+    }
+
+    #[test]
+    fn test_find_slot_reports_exact_and_absent() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"c", b"3").unwrap();
+
+        assert_eq!(page.find_slot(b"a").unwrap(), SlotPosition::Found(0));
+        assert_eq!(page.find_slot(b"c").unwrap(), SlotPosition::Found(1));
+        assert_eq!(page.find_slot(b"b").unwrap(), SlotPosition::Absent(1));
+        assert_eq!(page.find_slot(b"z").unwrap(), SlotPosition::Absent(2));
+        assert_eq!(page.find_slot(b"0").unwrap(), SlotPosition::Absent(0));
+    }
+
+    #[test]
+    fn test_find_child_selects_owning_subtree() {
+        let mut page = Page::new(1, PageType::Internal);
+        page.insert(0, b"a", &0u32.to_le_bytes()).unwrap();
+        page.insert(1, b"m", &1u32.to_le_bytes()).unwrap();
+        page.insert(2, b"z", &2u32.to_le_bytes()).unwrap();
+
+        assert_eq!(page.find_child(b"a").unwrap(), 0);
+        assert_eq!(page.find_child(b"b").unwrap(), 0);
+        assert_eq!(page.find_child(b"m").unwrap(), 1);
+        assert_eq!(page.find_child(b"y").unwrap(), 1);
+        assert_eq!(page.find_child(b"z").unwrap(), 2);
+        assert_eq!(page.find_child(b"zz").unwrap(), 2);
+    }
+
+    #[test]
+    fn test_remove_reclaims_space() {
+        let mut page = leaf();
+        for index in 0..10u16 {
+            page.insert(index, format!("k{index:04}").as_bytes(), b"payload")
+                .unwrap();
+        }
+        let before = page.free_space();
+
+        page.remove(3).unwrap();
+        assert_eq!(page.slot_count(), 9);
+        assert_eq!(page.key(3).unwrap(), b"k0004");
+        assert!(page.free_space() > before);
+    }
+
+    #[test]
+    fn test_split_partitions_slots() {
+        let mut page = leaf();
+        for index in 0..10u16 {
+            page.insert(index, format!("k{index:04}").as_bytes(), b"payload")
+                .unwrap();
+        }
+
+        let right = page.split(99, 5).unwrap();
+
+        assert_eq!(page.slot_count(), 5);
+        assert_eq!(right.slot_count(), 5);
+        assert_eq!(right.page_id(), 99);
+        assert_eq!(page.key(4).unwrap(), b"k0004");
+        assert_eq!(right.key(0).unwrap(), b"k0005");
+        assert_eq!(right.key(4).unwrap(), b"k0009");
+    }
+
+    #[test]
+    fn test_split_rejects_invalid_index() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        assert!(page.split(99, 0).is_err());
+        assert!(page.split(99, 1).is_err());
+    }
+
+    #[test]
+    fn test_page_fills_and_reports_full() {
+        let mut page = leaf();
+        let mut inserted = 0usize;
+        loop {
+            let payload = vec![b'x'; 512];
+            if page.insert(inserted as u16, b"key", &payload).is_err() {
+                break;
+            }
+            inserted += 1;
+            assert!(
+                inserted < 100,
+                "page should have filled up well before 100 tuples"
+            );
+        }
+        assert!(inserted > 10);
+        assert_eq!(page.free_space(), page.free_space());
+        assert!(!page.can_fit(3, 512));
+    }
+
+    #[test]
+    fn test_checksum_detects_corruption() {
+        let mut page = leaf();
+        page.insert(0, b"alpha", b"one").unwrap();
+        page.seal();
+        page.verify_checksum().unwrap();
+
+        page.as_bytes_mut()[DATA_START] ^= 0xFF;
+        assert!(page.verify_checksum().is_err());
+    }
+
+    #[test]
+    fn test_bytes_roundtrip_preserves_content() {
+        let mut page = leaf();
+        page.insert(0, b"alpha", b"one").unwrap();
+        page.insert(1, b"beta", b"two").unwrap();
+        page.seal();
+
+        let restored = Page::from_bytes(page.as_bytes()).unwrap();
+        assert_eq!(restored.page_id(), page.page_id());
+        assert_eq!(restored.slot_count(), 2);
+        assert_eq!(restored.key(1).unwrap(), b"beta");
+        restored.verify_checksum().unwrap();
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_wrong_length() {
+        assert!(Page::from_bytes(&[0u8; 100]).is_err());
+    }
+}
