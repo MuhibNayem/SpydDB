@@ -694,6 +694,11 @@ impl BufferPool {
 
     fn evict_one(&self) -> SonicResult<FrameId> {
         let total = self.frames.len();
+        if total == 0 {
+            return Err(SonicError::Storage(StorageError::BufferPoolExhausted {
+                pool_size: 0,
+            }));
+        }
         let mut examined = 0usize;
 
         // The clock hand grants every frame a second chance before it becomes

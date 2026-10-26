@@ -196,6 +196,10 @@ struct EngineInner {
     /// writers are faster than the flusher.
     max_immutable: usize,
 
+    /// Number of log segments after which the flusher checkpoints, so that the
+    /// segments that the checkpoint covers can be released.
+    max_segments: usize,
+
     /// Signals the writers that wait for the flusher that a memtable was
     /// released.
     stall_signal: Condvar,
@@ -234,6 +238,8 @@ impl EngineInner {
             // checkpoint costs.
             if memtable.is_empty() {
                 self.release_oldest();
+                let checkpointed = self.meta.lock().last_lsn;
+                self.wal.prune_flushed(checkpointed)?;
                 continue;
             }
 
@@ -559,6 +565,7 @@ impl StorageEngine {
             flush_signal: Condvar::new(),
             flush_gate: Mutex::new(()),
             max_immutable: config.memtable.max_immutable_count.max(1),
+            max_segments: config.wal.max_segments,
             stall_signal: Condvar::new(),
             stall_gate: Mutex::new(()),
             shutdown: AtomicBool::new(false),
@@ -803,8 +810,13 @@ fn flusher_loop(inner: Arc<EngineInner>) {
 
         // The writers freeze a memtable that outgrew its budget, so the
         // flusher only drains the memtables that are frozen already. A
-        // memtable that filled up while no writer came along is frozen here.
-        let freeze_full = inner.memtables.should_freeze();
+        // memtable that filled up while no writer came along is frozen here,
+        // and so is every memtable once the log holds more segments than the
+        // configuration allows: the segments can only be released after a
+        // checkpoint covers them, and the log bounds both the space on the disk
+        // and the time that a recovery needs.
+        let log_too_long = inner.wal.segment_count_estimate() > inner.max_segments;
+        let freeze_full = inner.memtables.should_freeze() || log_too_long;
         if inner.memtables.immutable_count() == 0 && !freeze_full {
             continue;
         }

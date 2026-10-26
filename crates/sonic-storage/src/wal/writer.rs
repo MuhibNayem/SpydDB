@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,9 @@ pub struct WalWriter {
     shutting_down: AtomicBool,
     flusher: Mutex<Option<JoinHandle<()>>>,
     repair: LogRepair,
+
+    /// Number of segment files of the log, kept without reading the directory.
+    segments: Arc<AtomicUsize>,
 }
 
 impl WalWriter {
@@ -127,6 +130,7 @@ impl WalWriter {
         let (next_lsn, repair) = prepare_log(&segments, minimum_lsn)?;
         let segments = segment::list_segments(directory)?;
         let active = open_active_segment(directory, &segments)?;
+        let segment_files = Arc::new(AtomicUsize::new(segments.len().max(1)));
 
         let shared = Arc::new(Shared {
             state: Mutex::new(WalState {
@@ -153,6 +157,7 @@ impl WalWriter {
             shutting_down: AtomicBool::new(false),
             flusher: Mutex::new(None),
             repair,
+            segments: Arc::clone(&segment_files),
         };
 
         let flusher_shared = Arc::clone(&shared);
@@ -160,6 +165,7 @@ impl WalWriter {
         let flusher_durability = config.durability;
         let flusher_interval = config.group_commit_interval;
         let flusher_segment_size = config.segment_size;
+        let flusher_segments = Arc::clone(&segment_files);
 
         let handle = thread::Builder::new()
             .name("sonic-wal-flusher".into())
@@ -171,6 +177,7 @@ impl WalWriter {
                     flusher_interval,
                     flusher_segment_size,
                     Some(active),
+                    flusher_segments,
                 )
             })?;
         *writer.flusher.lock() = Some(handle);
@@ -294,6 +301,14 @@ impl WalWriter {
         self.shared.state.lock().next_lsn
     }
 
+    /// Number of segment files of the log, as the writer counts them.
+    ///
+    /// The count is kept in memory, so it costs nothing to read. It covers the
+    /// segments that the writer created and released.
+    pub fn segment_count_estimate(&self) -> usize {
+        self.segments.load(Ordering::Acquire)
+    }
+
     /// Number of segment files currently retained in the log directory.
     pub fn segment_count(&self) -> SonicResult<usize> {
         Ok(segment::list_segments(&self.directory)?.len())
@@ -321,6 +336,11 @@ impl WalWriter {
                 removed += 1;
             }
         }
+
+        self.segments.store(
+            segments.len().saturating_sub(removed).max(1),
+            Ordering::Release,
+        );
 
         Ok(removed)
     }
@@ -511,6 +531,7 @@ fn flusher_loop(
     group_commit_interval: Duration,
     segment_size: u64,
     segment_state: Option<ActiveSegment>,
+    segments: Arc<AtomicUsize>,
 ) {
     let mut segment_state = segment_state;
 
@@ -548,6 +569,7 @@ fn flusher_loop(
             first_lsn,
             segment_size,
             synchronise,
+            &segments,
         );
 
         data.clear();
@@ -592,6 +614,7 @@ fn write_batch(
     first_lsn: LogSequenceNumber,
     segment_size: u64,
     synchronise: bool,
+    segments: &AtomicUsize,
 ) -> SonicResult<()> {
     let segment = match segment_state {
         Some(segment) => segment,
@@ -614,6 +637,7 @@ fn write_batch(
             segment_id: next_segment_id,
             bytes_written: SEGMENT_HEADER_SIZE as u64,
         };
+        segments.fetch_add(1, Ordering::AcqRel);
     }
 
     segment.file.write_all(data)?;

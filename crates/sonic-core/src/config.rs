@@ -63,6 +63,8 @@ impl SonicConfig {
     /// database that silently drops its security controls is worse than one
     /// that is unavailable.
     pub fn validate(&self) -> SonicResult<()> {
+        self.validate_storage()?;
+
         if self.environment != Environment::Production {
             return Ok(());
         }
@@ -111,6 +113,94 @@ impl SonicConfig {
     }
 }
 
+/// Smallest buffer pool that the storage engine accepts, in pages.
+///
+/// A split of the tree keeps several pages pinned at once, and a pool that
+/// cannot hold them fails the split, and with it the flush.
+pub const MIN_POOL_SIZE_PAGES: usize = 16;
+
+/// Smallest memtable budget that the storage engine accepts, in bytes.
+///
+/// The budget has to hold the largest entry that the store accepts together
+/// with the framing of the memtable.
+pub const MIN_MEMTABLE_SIZE_BYTES: usize = 16 * 1024;
+
+/// Smallest segment of the write-ahead log that the storage engine accepts,
+/// in bytes.
+pub const MIN_WAL_SEGMENT_SIZE: u64 = 4096;
+
+impl SonicConfig {
+    /// Validate the settings that the storage engine reads, in every
+    /// environment.
+    ///
+    /// A setting that the engine cannot honour is refused instead of being
+    /// ignored: a store that silently ran without the compression or the page
+    /// size that it was configured with would behave differently from what
+    /// its operator was promised.
+    pub fn validate_storage(&self) -> SonicResult<()> {
+        if self.storage.page_size != crate::PAGE_SIZE
+            || self.buffer_pool.page_size != crate::PAGE_SIZE
+        {
+            return Err(invalid(&format!(
+                "the page size must be {} bytes; other page sizes are not supported",
+                crate::PAGE_SIZE
+            )));
+        }
+        if self.storage.direct_io {
+            return Err(invalid("direct I/O is not supported yet"));
+        }
+        if self.buffer_pool.use_huge_pages {
+            return Err(invalid(
+                "huge pages for the buffer pool are not supported yet",
+            ));
+        }
+        if self.wal.compress {
+            return Err(invalid(
+                "compression of the write-ahead log is not supported yet",
+            ));
+        }
+        if self.buffer_pool.pool_size_pages < MIN_POOL_SIZE_PAGES {
+            return Err(invalid(&format!(
+                "the buffer pool needs at least {MIN_POOL_SIZE_PAGES} pages, got {}",
+                self.buffer_pool.pool_size_pages
+            )));
+        }
+        if self.memtable.max_size_bytes < MIN_MEMTABLE_SIZE_BYTES {
+            return Err(invalid(&format!(
+                "the memtable needs a budget of at least {MIN_MEMTABLE_SIZE_BYTES} bytes, got {}",
+                self.memtable.max_size_bytes
+            )));
+        }
+        if self.memtable.max_immutable_count == 0 {
+            return Err(invalid(
+                "at least one frozen memtable has to be allowed to wait for the flusher",
+            ));
+        }
+        if self.wal.segment_size < MIN_WAL_SEGMENT_SIZE {
+            return Err(invalid(&format!(
+                "a log segment needs at least {MIN_WAL_SEGMENT_SIZE} bytes, got {}",
+                self.wal.segment_size
+            )));
+        }
+        if self.wal.max_segments < 2 {
+            return Err(invalid(
+                "the log has to be allowed to keep at least two segments",
+            ));
+        }
+        if !self.storage.sync_writes && self.wal.durability == WalDurability::Sync {
+            return Err(invalid(
+                "synchronous writes are switched off, but the log is configured for synchronous \
+                 durability; choose the batch or the asynchronous durability instead",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(message: &str) -> SonicError {
+    SonicError::Config(ConfigError::Invalid(message.to_owned()))
+}
+
 fn insecure(message: &str) -> SonicError {
     SonicError::Config(ConfigError::InsecureProduction(message.to_owned()))
 }
@@ -128,12 +218,20 @@ pub struct StorageConfig {
     pub direct_io: bool,
 
     /// Background compaction thread count.
+    ///
+    /// Reserved for the compaction of a later phase; Phase 1 does not read it.
     pub compaction_threads: usize,
 
     /// Hot-to-cold migration threshold (data older than this migrates to column store).
+    ///
+    /// Reserved for the migration of Phase 7; Phase 1 does not read it.
     pub hot_cold_threshold: Duration,
 
-    /// Enable fsync after every WAL write (strongest durability).
+    /// Synchronise the log after every write.
+    ///
+    /// It has to agree with [`WalConfig::durability`]: switching it off
+    /// requires the batch or the asynchronous durability, and production
+    /// requires it switched on.
     pub sync_writes: bool,
 }
 
@@ -163,6 +261,8 @@ pub struct BufferPoolConfig {
     pub use_huge_pages: bool,
 
     /// Number of partitions for reducing lock contention.
+    ///
+    /// Reserved; the Phase 1 pool is not partitioned and does not read it.
     pub num_partitions: usize,
 }
 
@@ -192,7 +292,11 @@ pub struct WalConfig {
     /// Group commit window: batch WAL writes within this duration.
     pub group_commit_interval: Duration,
 
-    /// Maximum number of WAL segments to retain before recycling.
+    /// Number of log segments after which the engine checkpoints, so that the
+    /// segments that the checkpoint covers can be released.
+    ///
+    /// The bound limits the space that the log takes on the disk and the time
+    /// that a recovery spends replaying it.
     pub max_segments: usize,
 
     /// Enable WAL compression (LZ4).
@@ -245,6 +349,8 @@ impl Default for MemTableConfig {
 }
 
 /// Transaction manager settings.
+///
+/// Reserved for the transaction manager of Phase 5; Phase 1 does not read them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionConfig {
     /// Default isolation level for new transactions.
@@ -293,6 +399,10 @@ pub enum IsolationLevel {
 }
 
 /// Security subsystem settings.
+///
+/// Phase 1 implements none of these controls. The production check refuses a
+/// configuration that switches one off, but switching one on does not protect
+/// anything until the phase that implements it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
     /// Enable Row-Level Security policy enforcement.
@@ -340,6 +450,8 @@ impl Default for SecurityConfig {
 }
 
 /// Network server settings (client-server mode).
+///
+/// Reserved for the server of Phase 6; Phase 1 does not read them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
     /// Bind address for the SonicWire binary protocol.
@@ -391,6 +503,8 @@ impl Default for NetworkConfig {
 }
 
 /// Observability and telemetry settings.
+///
+/// Reserved for the telemetry of Phase 8; Phase 1 does not read them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
     /// Enable OpenTelemetry trace export.

@@ -1315,3 +1315,65 @@ fn an_initialisation_that_was_interrupted_is_started_again() {
     engine.put(b"key", b"value").unwrap();
     assert_eq!(engine.get(b"key").unwrap().unwrap(), b"value");
 }
+
+// ---------------------------------------------------------- configuration
+
+#[test]
+fn the_flusher_checkpoints_when_the_log_holds_more_segments_than_allowed() {
+    let directory = TempDir::new().unwrap();
+    let mut configuration = config(directory.path());
+    configuration.wal.segment_size = 4096;
+    configuration.wal.max_segments = 4;
+    configuration.memtable.max_size_bytes = 16 * 1024 * 1024;
+    let engine = StorageEngine::open(&configuration).unwrap();
+
+    // Far more log than four segments hold, and far less than the memtable
+    // budget, so only the bound on the segments can start a flush.
+    for index in 0..400u32 {
+        engine.put(&key_of(index), &[0xAB; 200]).unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.stats().wal_segments > 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        engine.stats().wal_segments <= 4,
+        "the log kept {} segments against a bound of 4",
+        engine.stats().wal_segments
+    );
+    for index in 0..400u32 {
+        assert!(engine.get(&key_of(index)).unwrap().is_some());
+    }
+}
+
+#[test]
+fn settings_that_the_engine_cannot_honour_are_refused() {
+    let directory = TempDir::new().unwrap();
+    type Change = fn(&mut SonicConfig);
+    let refused: [(&str, Change); 9] = [
+        ("page size", |c| c.storage.page_size = 4096),
+        ("pool page size", |c| c.buffer_pool.page_size = 8192),
+        ("direct I/O", |c| c.storage.direct_io = true),
+        ("huge pages", |c| c.buffer_pool.use_huge_pages = true),
+        ("log compression", |c| c.wal.compress = true),
+        ("empty pool", |c| c.buffer_pool.pool_size_pages = 0),
+        ("tiny memtable", |c| c.memtable.max_size_bytes = 1024),
+        ("tiny segment", |c| c.wal.segment_size = 512),
+        ("contradictory durability", |c| {
+            c.storage.sync_writes = false
+        }),
+    ];
+
+    for (name, change) in refused {
+        let mut configuration = config(directory.path());
+        change(&mut configuration);
+        assert!(
+            matches!(
+                StorageEngine::open(&configuration),
+                Err(sonic_core::SonicError::Config(_))
+            ),
+            "a configuration with an unsupported {name} was accepted"
+        );
+    }
+}
