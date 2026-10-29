@@ -114,6 +114,54 @@ pub struct Aggregate {
     pub output: sonic_core::types::datum::DataType,
 }
 
+/// What a window function computes for a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// The value of a row before this one, or after it.
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    Aggregate(AggregateFunction),
+}
+
+/// Where a frame of a window starts or ends, relative to the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEdge {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+/// The rows of its partition that a window function sees for a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    /// Whether the edges count rows, or include the peers of the row: the
+    /// rows that the order of the window cannot tell from it.
+    pub rows: bool,
+    pub start: FrameEdge,
+    pub end: FrameEdge,
+}
+
+/// A window function.
+#[derive(Debug, Clone)]
+pub struct WindowFunction {
+    pub kind: WindowKind,
+    /// The value it reads, and for lag and lead the distance and the value
+    /// for a row that is not there.
+    pub arguments: Vec<Expr>,
+    pub partition: Vec<Expr>,
+    pub order: Vec<SortKey>,
+    pub frame: Frame,
+    /// For an aggregate, how it adds.
+    pub output: sonic_core::types::datum::DataType,
+}
+
 /// A query plan.
 #[derive(Debug, Clone)]
 pub enum Plan {
@@ -161,6 +209,12 @@ pub enum Plan {
         aggregates: Vec<Aggregate>,
         columns: Vec<Column>,
     },
+    /// Every input row, with the value of every window function for it.
+    Window {
+        input: Box<Plan>,
+        functions: Vec<WindowFunction>,
+        columns: Vec<Column>,
+    },
     /// The rows of two inputs, matched by a condition over a row of the left
     /// followed by a row of the right.
     Join {
@@ -191,7 +245,8 @@ impl Plan {
             Plan::Values { columns, .. }
             | Plan::Project { columns, .. }
             | Plan::Aggregate { columns, .. }
-            | Plan::Join { columns, .. } => columns,
+            | Plan::Join { columns, .. }
+            | Plan::Window { columns, .. } => columns,
             Plan::SetOperation { left, .. } => left.columns(),
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
@@ -414,6 +469,15 @@ fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
             input: Box::new(rewrite(*input)),
             group,
             aggregates,
+            columns,
+        },
+        Plan::Window {
+            input,
+            functions,
+            columns,
+        } => Plan::Window {
+            input: Box::new(rewrite(*input)),
+            functions,
             columns,
         },
         Plan::Join {
@@ -766,6 +830,21 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             mark_needed(left, on_left);
             mark_needed(right, on_right);
         }
+        Plan::Window {
+            input, functions, ..
+        } => {
+            let width = input.columns().len();
+            let mut read: Vec<usize> = used.into_iter().filter(|&position| position < width).collect();
+            for function in functions.iter() {
+                for expr in function.arguments.iter().chain(&function.partition) {
+                    expr.columns(&mut read);
+                }
+                for key in &function.order {
+                    key.expr.columns(&mut read);
+                }
+            }
+            mark_needed(input, read);
+        }
         // A set operation compares whole rows.
         Plan::SetOperation { left, right, .. } => {
             let width = left.columns().len();
@@ -897,6 +976,12 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
             );
             describe(left, depth + 1, out);
             describe(right, depth + 1, out);
+        }
+        Plan::Window {
+            input, functions, ..
+        } => {
+            let _ = writeln!(out, "{indent}window {} functions", functions.len());
+            describe(input, depth + 1, out);
         }
         Plan::SetOperation {
             left,
