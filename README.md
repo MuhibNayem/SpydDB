@@ -5,13 +5,16 @@ combines a row store with a log-structured write path, and it is built so that
 every committed write survives a crash without being acknowledged before it is
 durable.
 
-The project is organised in phases. This repository currently holds **Phase 1**:
-the storage foundation that every later phase builds on.
+The project is organised in phases. This branch holds **Phase 1** and **Phase
+2**: the storage foundation that every later phase builds on, and the SonicQL
+compiler that sits on top of it. Phase 2 is in progress: the lexer, the parser,
+the analyzer, the planner, the executor, the persisted catalog, and the write
+path are there, while window functions and subqueries are not.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
-| 2 | SonicQL parser, analyzer, planner, and optimizer | Planned |
+| 2 | SonicQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog | **In progress** |
 | 3 | Columnar segments, compression, vectorised execution | Planned |
 | 4 | Role-based access control, row-level security, column encryption, audit log, authentication | Planned |
 | 5 | Transactions, isolation levels, multi-version concurrency control | Planned |
@@ -24,6 +27,7 @@ the storage foundation that every later phase builds on.
 
 ```
 crates/sonic-core      Value model, schema, configuration, error types
+crates/sonic-query     SonicQL lexer, parser, analyzer, planner, executor, catalog
 crates/sonic-storage   Write-ahead log, memtable, B+ tree, buffer pool, mmap, engine
 benches                Acceptance harness and criterion microbenchmarks
 docs                   Architecture, security model, and phase roadmap
@@ -100,6 +104,40 @@ copy of a page, and a page that is read in is registered to its frame before
 it is read, so it is loaded exactly once. The evicted pages are written to the
 staging area in batches and without a synchronisation, because only the commit
 of a checkpoint has to be durable.
+
+## Reading a store
+
+`storage.read_only = true` opens the store for reading. The reader holds the
+store in a shared lock, so that several readers may share it and a writer is
+kept out. It holds no write-ahead log, it never checkpoints, it never repairs
+the store, and it refuses every write with a `StoreIsReadOnly` error. What it
+answers is the store as of its last checkpoint.
+
+A checkpoint that committed before a crash and that the store file has not
+received yet is applied: the reader serves its pages from the staging area,
+and the version of a page decides between the two copies, so a store that
+holds a newer copy of a page still wins. The reader therefore never shows a
+store that is older than the newest complete image of it.
+
+## Limits
+
+`storage.max_bytes` bounds the bytes of the pages that the store holds, and
+`storage.reserve_bytes` keeps free space on the filesystem for the engine's own
+write path. Zero means no limit and no reserve. A write that would break either
+limit is refused before it reaches the log, so that a refused write never
+leaves a record behind that the store will not apply. The refusal names the
+limit that was broken.
+
+The engine makes room before it gives up: it flushes the memtable into the
+tree, so that the deletions it holds release their pages and the free list
+holds them. A store that deleted a lot of data therefore accepts writes that
+it would otherwise refuse. A deletion never grows the store, so it is never
+refused by the limit, while a write that adds a row may need a page of its own.
+
+`EngineStats` reports the footprint of the store: `store_bytes` for the pages
+that the store holds, `store_file_bytes` for the file that holds them, which is
+larger because the engine reserves room in it for growth, and `wal_bytes`,
+`staging_bytes` and `free_bytes` beside them.
 
 ## Performance
 
@@ -186,21 +224,25 @@ already held.
 
 ## Security
 
-The engine refuses to start a production configuration that switches off a
-security control: row-level security, the audit log, role-based access
-control, a master key, TLS, mutual TLS, synchronous log writes, or synchronous
-log durability.
+The engine refuses to start a production configuration that switches off
+row-level security, the audit log, role-based access control, TLS, synchronous
+log writes, or synchronous log durability, and it also refuses to start without
+a TLS certificate and a private key. Mutual TLS is only checked when it is
+switched on, so it is never required, and neither is a master key.
 
 Phase 1 implements the storage controls among them: synchronous log writes and
 durability, owner-only permissions, and the exclusive lock of the store.
-Row-level security, the audit log, access control, column encryption, and TLS
-arrive with Phases 4 to 6. Until then their switches only shape the
-configuration; switching them on does not protect anything yet.
+Row-level security, the audit log, access control, and TLS arrive with Phases 4
+to 6. Until then their switches only shape the configuration; switching them on
+does not protect anything yet. Column encryption arrives with Phase 4 as well,
+and until then a configuration that claims it is refused rather than ignored.
 
 The store creates its directories and files with owner-only permissions, and in
 production it refuses to touch an existing file or directory that the group or
 other users can reach. It takes an exclusive lock on the store before it opens
-any file of it, so a second engine cannot open the same store.
+any file of it, so a second writer cannot open the same store. A store that is
+opened for reading takes the same lock in shared mode, so that readers may
+share it and a writer is kept out.
 
 Every number that the store reads out of a file is treated as an attacker
 supplied number. The metadata page is checked against the size of the file

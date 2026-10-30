@@ -922,6 +922,85 @@ stateDiagram-v2
 - Access-pattern: data with < N reads in last hour → cold
 - Manual: `users | migrate to column where created < now() - 7d`
 
+### 4.7 Read-Only Mode
+
+A store can be opened for reading only. The setting is `storage.read_only`, and
+a store that carries it answers reads and refuses writes.
+
+**The lock of the store is held in shared mode.** A writer changes the shape of
+the tree while it runs, and a reader that walked the tree at the same time
+could reach a page that the writer has already released and given to another
+part of the tree, so a writer and a reader cannot share a store. Several
+readers can share it, because a reader does not change the shape of the tree.
+A writer that opens a store that a reader holds is refused, and a reader that
+opens a store that a writer holds is refused in the same way.
+
+**The reader never writes.** It holds no log, it never checkpoints, it never
+repairs the store, and it opens the store file without the permission to write
+and without growing it. Every write on it is refused with a `StoreIsReadOnly`
+error: a put, a delete, a batch, and an explicit flush.
+
+**What the reader answers is the store as of its last checkpoint.** The
+records that the log holds and that the tree has not received are not applied
+to it, because a reader has no log to replay them from.
+
+**A checkpoint that the store has not received is applied.** A checkpoint that
+committed before a crash and that the store file has not received yet is the
+newest complete image of the store. The reader opens the staging area for
+reading and serves the pages of that checkpoint instead of the pages of the
+store (§4.5), so that it never shows a store that is older than the newest
+complete image of it. The version of a page decides between the two copies,
+exactly as it decides in the recovery of a store that is opened for writing
+(§4.5), so a store that holds a newer copy of a page still wins.
+
+### 4.8 Operating Limits
+
+Two settings bound the size of a store and the space that it leaves on the
+filesystem it lives on. `storage.max_bytes` is the largest the store may hold,
+in bytes, and zero means no limit. `storage.reserve_bytes` is the free space
+that the engine keeps on the filesystem for its own write path, and zero means
+no reserve. The engine needs room for the log, for the copy of the pages that a
+checkpoint stages, and for the pages that the tree adds, and a reserve of at
+least one log segment plus the largest checkpoint is what keeps it able to
+checkpoint.
+
+The limit covers the pages that the store holds. The file that holds them is
+larger, because the engine reserves room in it for the pages that the store
+adds later, and the log and the staging area live beside it and are bounded by
+their own settings.
+
+**The limit is checked before the log.** A write that would break either limit
+is refused before its record reaches the log, so that a refused write never
+leaves a record behind that the store will not apply. A write that was
+refused after it reached the log would either be applied behind the caller's
+back or be lost without the caller knowing. The refusal names the limit that
+was broken. The reserve is not enforced against a filesystem that cannot be
+measured, because a store that cannot measure its filesystem cannot be told
+how much of it is left. The free space of the filesystem is measured at most
+once a second, because the reserve is checked on every write and the
+filesystem does not change fast enough for the check to be worth a system call
+on every write.
+
+**The engine makes room before it gives up.** A write that the limit refuses
+does not always mean that the store is full. The memtable may hold deletions
+that release pages, and the free list only names the pages that the tree has
+released so far. The engine therefore freezes the memtable and applies it to
+the tree before it refuses the write: the deletions release their pages, the
+free list names them, and the write is measured again against the room that is
+left. A store that deleted a lot of data therefore accepts writes that it
+would otherwise refuse.
+
+**A deletion never grows the store.** A write that adds a row may land in a
+leaf that is full and has to be split, so it may need a page of its own, and a
+batch is measured by the number of writes in it that add a row. A write that
+removes a row never needs a page: it may even release one, which the free list
+then holds. A deletion is therefore never refused by the limit.
+
+**The footprint is visible.** `EngineStats` reports `store_bytes` for the pages
+that the store holds, `store_file_bytes` for the file that holds them,
+`wal_bytes`, `staging_bytes` for the staging area, and `free_bytes` for the
+free space of the filesystem.
+
 ---
 
 ## 5. Execution Engine
@@ -1400,6 +1479,9 @@ local attacker who has write access to the data directory.
 | Validated slot directory | The offset and the length of every tuple come out of the page itself, so a page is checked when it is read: every slot has to point inside the tuple region, the keys of the slots have to be in ascending order, and the tuples have to fill the tuple region exactly. A page that contradicts itself is refused instead of being interpreted, because a page whose slots are out of order can answer a read with an entry that does not hold the key that was asked for | **Implemented (Phase 1)** |
 | Bounded compaction | The compaction of a page resolves every slot through the same bounds check that the readers of a slot use, and refuses to write a tuple region that does not fit. A page whose slot directory is damaged is therefore reported instead of being copied out of bounds | **Implemented (Phase 1)** |
 | A total payload reader | A value that is shorter than the header of a memtable value cannot describe a live value, so it carries no payload. The reader of a payload never panics on a value whose length it does not know | **Implemented (Phase 1)** |
+| Read-only mode | A store that is opened for reading holds the lock of the store in shared mode, holds no log, never checkpoints and never repairs the store, and refuses every write with a `StoreIsReadOnly` error. A checkpoint that committed before a crash and that the store has not received is served from the staging area, so that the reader never shows a store that is older than the newest complete image of it | **Implemented (Phase 1)** |
+| A limit on the size of the store | `storage.max_bytes` bounds the bytes of the pages that the store holds, and `storage.reserve_bytes` keeps free space on the filesystem for the write path of the engine. Both are checked before the record of a write reaches the log, so a refused write leaves no record behind. A write that removes a row never needs a page of its own, so it is never refused by the limit | **Implemented (Phase 1)** |
+| Room made before a refusal | The engine applies the memtable to the tree before it refuses a write that the limit of the store refuses, so that the deletions it holds release their pages and the write is measured again | **Implemented (Phase 1)** |
 
 ### 7.11 Penetration Testing
 
@@ -1631,6 +1713,29 @@ sonicdb/
 │   │   │   └── util/mod.rs             # Alignment, varint
 │   │   └── tests/edge_cases.rs
 │   │
+│   ├── sonic-query/                    # SonicQL compiler (Phase 2)
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── token.rs                # Token kinds, keywords, spans
+│   │   │   ├── lexer.rs                # Token stream from SonicQL text
+│   │   │   ├── ast.rs                  # Statements, operations, expressions
+│   │   │   ├── parser.rs               # Syntax tree from the token stream
+│   │   │   ├── analyzer.rs             # Name resolution and type checking
+│   │   │   ├── plan.rs                 # Plan tree, access paths, optimizer
+│   │   │   ├── exec.rs                 # Operators that pull rows from the store
+│   │   │   ├── catalog.rs              # Collection schemas, persisted catalog
+│   │   │   ├── database.rs             # The entry point of the crate
+│   │   │   ├── expr.rs                 # Expressions after analysis, and evaluation
+│   │   │   ├── keys.rs                 # Keys that sort like the values they encode
+│   │   │   ├── row.rs                  # The stored form of a row
+│   │   │   ├── types.rs                # The meaning of values
+│   │   │   ├── write.rs                # Insert, upsert, update, and delete
+│   │   │   └── diagnostic.rs           # Errors that point at the query text
+│   │   └── tests/
+│   │       ├── parser.rs
+│   │       └── database.rs
+│   │
 │   └── sonic-storage/                  # Storage engine
 │       ├── Cargo.toml
 │       ├── src/
@@ -1666,6 +1771,11 @@ sonicdb/
 │           ├── edge_cases.rs
 │           ├── properties.rs
 │           ├── engine.rs
+│           ├── batch.rs                # A batch is one write
+│           ├── crash.rs                # A crash of a real process
+│           ├── scan.rs                 # Bounded scans
+│           ├── read_only.rs            # A store that is opened for reading
+│           ├── quota.rs                # The limits of the store
 │           └── security.rs              # Penetration tests, hostile input
 │
 ├── benches/                            # Benchmark and acceptance harness
@@ -1684,17 +1794,16 @@ sonicdb/
 
 ### 12.2 Planned layout
 
-The remaining crates follow the structure below. The `sonic-query` crate
-carries the SonicQL compiler, the `sonic-security` crate the security
-subsystem, and `sonic-column` the columnar store. The `sonic-query` crate
-carries the security barrier and the leakproof function annotations described
-in §7.1.1, and the `sonic-security` crate carries the GCM-SIV cipher, the
-blind index, and the fail-closed audit sink described in §7.2, §7.2.2, and
-§7.4.1.
+The crates that are not written yet follow the structure below. The
+`sonic-security` crate carries the security subsystem and `sonic-column` the
+columnar store. The `sonic-query` crate exists already and is listed in §12.1;
+it carries the SonicQL compiler, and the security barrier and the leakproof
+function annotations described in §7.1.1 still belong to it. The
+`sonic-security` crate carries the GCM-SIV cipher, the blind index, and the
+fail-closed audit sink described in §7.2, §7.2.2, and §7.4.1.
 
 ```
 crates/
-├── sonic-query/       # Lexer, parser, analyzer, planner, optimizer
 ├── sonic-column/      # Segment writer, codecs, zone maps, vectorised scan
 ├── sonic-security/    # RLS, encryption, masking, audit, RBAC, authentication
 ├── sonic-transaction/ # MVCC, snapshot isolation, SSI, garbage collection
@@ -1768,39 +1877,52 @@ defect that the plan did not anticipate:
 ### Phase 2: The Voice (SonicQL Parser)
 > Give the engine a language.
 
-| # | Task | Deliverable |
-|---|---|---|
-| 2.1 | Lexer / tokenizer | Token stream from SonicQL text |
-| 2.2 | Parser / AST builder | Full SonicQL grammar → AST |
-| 2.3 | Semantic analyzer | Type checking, name resolution |
-| 2.4 | Logical planner | AST → logical plan tree |
-| 2.5 | Physical planner | Logical → physical plan with cost model |
-| 2.6 | Basic optimizer | Predicate pushdown, projection pruning |
+| # | Task | Deliverable | Status |
+|---|---|---|---|
+| 2.1 | Lexer / tokenizer | Token stream from SonicQL text | Done |
+| 2.2 | Parser / AST builder | Full SonicQL grammar → AST | Done |
+| 2.3 | Semantic analyzer | Type checking, name resolution | Done |
+| 2.4 | Logical planner | AST → logical plan tree | Done |
+| 2.5 | Physical planner | Logical → physical plan with cost model | Not done |
+| 2.6 | Basic optimizer | Predicate pushdown, projection pruning | Done |
 
 **Exit criteria**: Parse, plan, and execute `users | where age > 25 | pick name | sort name | take 10`.
+
+The exit criteria are met: the query runs end to end in the tests of the
+`sonic-query` crate. The crate carries a single plan representation, so there
+is no separate physical plan and no cost model, and the access path is chosen
+when the plan is optimized instead (2.5). Window functions and subqueries in
+expressions are refused by the analyzer, which names the phase that will carry
+them, so both belong to Phase 3.
 
 ---
 
 ### Phase 3: The Engine (Vectorized Execution)
 > ClickHouse-class scan performance.
 
-| # | Task | Deliverable |
-|---|---|---|
-| 3.1 | Columnar segment writer | PAX segments with encoding |
-| 3.2 | Compression codecs | Dictionary, RLE, delta, bitpack |
-| 3.3 | Zone maps | Min/max skip for segment pruning |
-| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads |
-| 3.5 | SIMD filter kernels | NEON (ARM) filter/compare/aggregate |
-| 3.6 | Hash join + merge join | Both strategies with cardinality switching |
-| 3.7 | Hash aggregate | Grouped aggregation |
-| 3.8 | Sort operator | pdqsort + external sort |
-| 3.9 | Window functions | rank, row_number, sum-over |
-| 3.10 | Pipeline scheduler | Morsel-driven parallelism |
-| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation |
-| 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking |
-| 3.13 | Geospatial types | `geo_polygon`, containment and distance predicates, R-tree index |
+| # | Task | Deliverable | Status |
+|---|---|---|---|
+| 3.1 | Columnar segment writer | PAX segments with encoding | Not done |
+| 3.2 | Compression codecs | Dictionary, RLE, delta, bitpack | Not done |
+| 3.3 | Zone maps | Min/max skip for segment pruning | Not done |
+| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads | Not done |
+| 3.5 | SIMD filter kernels | NEON (ARM) filter/compare/aggregate | Not done |
+| 3.6 | Hash join + merge join | Both strategies with cardinality switching | Not done |
+| 3.7 | Hash aggregate | Grouped aggregation | Not done |
+| 3.8 | Sort operator | pdqsort + external sort | Not done |
+| 3.9 | Window functions | rank, row_number, sum-over | Not done |
+| 3.10 | Pipeline scheduler | Morsel-driven parallelism | Not done |
+| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation | Not done |
+| 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking | Not done |
+| 3.13 | Geospatial types | `geo_polygon`, containment and distance predicates, R-tree index | Not done |
 
 **Exit criteria**: TPC-H Q1 on 10GB dataset completes in < 2 seconds.
+
+None of the columnar work is written yet, and the crate that carries it does
+not exist. The row engine already matches a join through a hash table and
+groups an aggregation, but the vectorised forms, the merge join, and the
+columnar segments belong to this phase. A window function and a subquery in an
+expression are refused by the analyzer with the phase that will carry them.
 
 ---
 
