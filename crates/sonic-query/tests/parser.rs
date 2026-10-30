@@ -359,6 +359,19 @@ fn nesting_is_bounded() {
 }
 
 #[test]
+fn a_member_path_is_bounded() {
+    // Every member of a path deepens the tree the analyzer walks, so a path
+    // that is not bounded becomes a tree that later stages drop, clone and
+    // print recursively. A path of fifty thousand members fits within the
+    // token limit, so the limit has to be charged here.
+    let deep = format!("t | where j{} == 1", ".x".repeat(MAX_NESTING * 4));
+    assert!(error(&deep).contains("nests deeper"));
+
+    let shallow = format!("t | where j{} == 1", ".x".repeat(20));
+    parse(&shallow).unwrap();
+}
+
+#[test]
 fn spans_cover_their_statement() {
     let source = "a | take 1;\n  b | where x > 2";
     let script = parse(source).unwrap();

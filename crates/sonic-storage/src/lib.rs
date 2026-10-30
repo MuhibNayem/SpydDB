@@ -17,6 +17,7 @@ pub mod security;
 pub mod wal;
 
 pub use buffer_pool::{Arena, BufferPool, PageGuard};
+pub use double_write::{DoubleWriteBuffer, StagedCheckpoint};
 pub use engine::{
     EngineStats, MAX_BATCH_PAYLOAD, MAX_TUPLE_SIZE, RangeIter, RecoveryReport, ScanBatch,
     StorageEngine,

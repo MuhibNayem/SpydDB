@@ -314,6 +314,24 @@ impl WalWriter {
         Ok(segment::list_segments(&self.directory)?.len())
     }
 
+    /// Size of the log on disk, in bytes.
+    ///
+    /// The size is measured from the files of the log, so it covers the
+    /// segments that a reader would have to read. A segment that cannot be
+    /// measured is left out of the total, and a directory that cannot be read
+    /// yields no size at all.
+    pub fn size_bytes(&self) -> u64 {
+        let Ok(segments) = segment::list_segments(&self.directory) else {
+            return 0;
+        };
+
+        segments
+            .iter()
+            .filter_map(|segment| std::fs::metadata(&segment.path).ok())
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
     /// Delete segment files whose records are all covered by `flushed_lsn`.
     ///
     /// A segment may be removed only when the segment that follows it starts
@@ -424,6 +442,12 @@ fn prepare_log(
     if scan.valid_end < last.size_bytes {
         truncate_segment(&last.path, scan.valid_end)?;
         repair.discarded_bytes = last.size_bytes - scan.valid_end;
+        log::warn!(
+            "discarded {} bytes from the tail of the log segment {}, which ended in a torn or \
+             unreadable record",
+            repair.discarded_bytes,
+            last.path.display()
+        );
     }
 
     Ok((next_lsn, repair))

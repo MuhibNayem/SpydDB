@@ -736,6 +736,8 @@ dependencies = [
  "arc-swap",
  "crc32c",
  "crossbeam-skiplist",
+ "libc",
+ "log",
  "memmap2",
  "parking_lot",
  "sonic-core",

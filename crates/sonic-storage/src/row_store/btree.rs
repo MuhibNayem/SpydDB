@@ -86,6 +86,16 @@ const FREE_PAGE_LATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 /// the guard.
 const MAX_UNGUARDED_DEPTH: usize = 64;
 
+/// Deepest descent that the tree may have.
+///
+/// A tree of 16 KiB pages holds a handful of levels, because an entry may take
+/// at most half a page and an interior page holds thousands of children. A
+/// descent that goes deeper than this is not walking a tree but a cycle, which
+/// a damaged page can describe by naming itself as its own child. Every walk
+/// from the root to a leaf is bounded by this, so such a page is reported as
+/// corruption instead of being followed forever.
+const MAX_TREE_DEPTH: usize = 64;
+
 /// A snapshot of which leaf owns which range of keys.
 ///
 /// The interior levels of the tree change only when a split or a merge
@@ -285,6 +295,59 @@ impl BTree {
         *self.free_list.lock()
     }
 
+    /// Verify that the free list is a chain of released pages.
+    ///
+    /// The list is read from the file, and a damaged file can chain a page back
+    /// to itself or to a page that is further down the list. Such a list is
+    /// walked again every time a page is allocated, and it hands out a page
+    /// that the tree still holds. The chain is therefore walked once here, and
+    /// a list that runs in a circle, or that does not hold the number of pages
+    /// it claims, is reported as corruption.
+    ///
+    /// The walk is bounded by the number of pages the list claims, so a list
+    /// that runs in a circle is found without remembering the pages it passed.
+    pub fn validate_free_list(&self) -> SonicResult<()> {
+        let free_list = self.free_list.lock();
+        if free_list.head == NO_FREE_PAGE {
+            return Ok(());
+        }
+
+        let mut page_id = free_list.head;
+        let mut walked = 0u64;
+        while page_id != NO_RIGHT_LINK {
+            if walked >= free_list.count {
+                return Err(SonicError::Corruption(format!(
+                    "the free list holds more than the {} pages it claims, so it runs in a circle",
+                    free_list.count
+                )));
+            }
+            if page_id >= self.pool.allocated_pages() {
+                return Err(SonicError::Corruption(format!(
+                    "the free list names page {page_id}, which the store never allocated"
+                )));
+            }
+
+            let guard = self.pool.fetch(page_id)?;
+            let page = guard.read();
+            if !page.is_freed() {
+                return Err(SonicError::Corruption(format!(
+                    "the free list names page {page_id}, which is not a released page"
+                )));
+            }
+            page_id = page.right_link();
+            walked += 1;
+        }
+
+        if walked != free_list.count {
+            return Err(SonicError::Corruption(format!(
+                "the free list holds {walked} pages, but it claims {}",
+                free_list.count
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Identifier of the current root page.
     pub fn root_page_id(&self) -> PageId {
         self.root_page_id.load(Ordering::Acquire)
@@ -341,7 +404,7 @@ impl BTree {
         }
 
         let _structure = self.structure.read();
-        self.lookup(key, usize::MAX)
+        self.lookup(key, MAX_TREE_DEPTH)
     }
 
     /// Read `key` from the page that the routing snapshot names, or `None`
@@ -388,7 +451,7 @@ impl BTree {
         // recorded without being read.
         let mut height = 0usize;
         let mut node_id = self.root_page_id();
-        loop {
+        for _ in 0..MAX_TREE_DEPTH {
             let guard = self.pool.fetch(node_id)?;
             let page = guard.read();
             match page.page_type()? {
@@ -403,6 +466,11 @@ impl BTree {
                     )));
                 }
             }
+        }
+        if height >= MAX_TREE_DEPTH {
+            return Err(SonicError::Corruption(format!(
+                "the tree is deeper than {MAX_TREE_DEPTH} levels, so a page of it names itself"
+            )));
         }
 
         let record = |routing: &mut Routing, leaf: PageId, low: &[u8]| -> SonicResult<()> {
@@ -503,7 +571,13 @@ impl BTree {
             }
         }
 
-        Ok(None)
+        // The descent ran deeper than the tree can be deep, so the tree holds a
+        // cycle. A reader that did not hold the structure guard treats this as
+        // "not found" and decides again under the guard; a reader that did hold
+        // it reports the corruption.
+        Err(SonicError::Corruption(format!(
+            "the tree is deeper than {max_depth} levels, so a page of it names itself"
+        )))
     }
 
     /// Insert or replace the value stored under `key`.
@@ -935,7 +1009,7 @@ impl BTree {
     fn seek(&self, key: &[u8]) -> SonicResult<crate::row_store::cursor::Cursor<'_>> {
         let mut node_id = self.root_page_id();
 
-        loop {
+        for _ in 0..MAX_TREE_DEPTH {
             let guard = self.pool.fetch(node_id)?;
 
             let page_type = {
@@ -963,6 +1037,10 @@ impl BTree {
                 }
             }
         }
+
+        Err(SonicError::Corruption(format!(
+            "the tree is deeper than {MAX_TREE_DEPTH} levels, so a page of it names itself"
+        )))
     }
 
     /// Walk the leaf chain under the structure guard and describe every step
@@ -1012,7 +1090,7 @@ impl BTree {
         let mut ancestors = Vec::new();
         let mut node_id = self.root_page_id();
 
-        loop {
+        for _ in 0..MAX_TREE_DEPTH {
             let guard = self.pool.fetch(node_id)?;
             let page = guard.read();
 
@@ -1042,6 +1120,10 @@ impl BTree {
                 }
             }
         }
+
+        Err(SonicError::Corruption(format!(
+            "the tree is deeper than {MAX_TREE_DEPTH} levels, so a page of it names itself"
+        )))
     }
 
     /// Plan the cascade that publishes a separator into the ancestor chain.
@@ -1789,6 +1871,77 @@ mod tests {
         assert!(
             matches!(outcome, Err(SonicError::Corruption(_))),
             "a page in use was handed out of the free list: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_page_that_names_itself_as_its_own_child_is_refused() {
+        let (_dir, tree) = tree(64);
+        tree.put(b"key", b"value", 1).unwrap();
+
+        // A damaged file can make an interior page its own child. The page
+        // contradicts nothing that the validator can see, but every walk from
+        // the root to a leaf then goes in a circle, so the walk is bounded and
+        // the tree reports the damage instead of hanging.
+        let root_id = tree.root_page_id();
+        {
+            let guard = tree.pool.fetch(root_id).unwrap();
+            let mut page = guard.write();
+            *page = Page::new(root_id, PageType::Internal);
+            page.insert(0, b"a", &root_id.to_le_bytes()).unwrap();
+            page.seal();
+        }
+
+        let get = tree.get(b"key");
+        match get {
+            Err(SonicError::Corruption(message)) => assert!(
+                message.contains("deeper than"),
+                "the read reported a different damage: {message}"
+            ),
+            other => panic!("a read of a tree that walks in a circle did not report it: {other:?}"),
+        }
+
+        let put = tree.put(b"other", b"value", 2);
+        assert!(
+            matches!(put, Err(SonicError::Corruption(_))),
+            "a write to a tree that walks in a circle did not report it: {put:?}"
+        );
+
+        let scan = tree.scan(b"", None);
+        assert!(
+            matches!(scan, Err(SonicError::Corruption(_))),
+            "a scan of a tree that walks in a circle did not report it: {scan:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_free_list_that_runs_in_a_circle_is_refused() {
+        let (_dir, tree) = tree(64);
+
+        // A released page that names itself as the next page of the list. The
+        // list is walked every time a page is allocated, so a list that runs in
+        // a circle hands out a page that the tree still holds, and the list
+        // that is written into the metadata names a page in use.
+        let page_id = {
+            let guard = tree.pool.allocate_page(PageType::Leaf).unwrap();
+            let page_id = guard.page_id();
+            guard.write().mark_freed(page_id);
+            page_id
+        };
+
+        let forged = BTree::open_with_free_list(
+            Arc::clone(&tree.pool),
+            tree.root_page_id(),
+            FreeList {
+                head: page_id,
+                count: 1,
+            },
+        );
+
+        let outcome = forged.validate_free_list();
+        assert!(
+            matches!(outcome, Err(SonicError::Corruption(_))),
+            "a free list that runs in a circle was accepted: {outcome:?}"
         );
     }
 

@@ -275,6 +275,12 @@ impl DoubleWriteBuffer {
         }
         region.sync()?;
 
+        log::debug!(
+            "checkpointed {} pages into the store at {}",
+            slots,
+            region.path().display()
+        );
+
         let mut state = RwLockUpgradableReadGuard::upgrade(state);
         state.reset()
     }
@@ -367,12 +373,112 @@ impl DoubleWriteBuffer {
 /// whose pages were torn before the commit reached the disk is reported as
 /// uncommitted.
 fn committed_slot_count(state: &Staging, length: u64) -> SonicResult<Option<u64>> {
+    Ok(committed_checkpoint(&state.file, length)?.map(|checkpoint| checkpoint.slots))
+}
+
+/// A committed checkpoint, read from a staging area.
+pub struct StagedCheckpoint {
+    file: File,
+
+    /// The slot of every page of the checkpoint.
+    slots: HashMap<PageId, u64>,
+
+    /// Number of pages of the checkpoint.
+    count: u64,
+}
+
+impl StagedCheckpoint {
+    /// Open the staging area at `path` and read the checkpoint it holds.
+    ///
+    /// The staging area is opened for reading only, so that a store that is
+    /// opened for reading never changes it. The checkpoint is verified in full
+    /// before it is returned: the footer has to match, the length of the file
+    /// has to match the number of pages that the footer names, every page has
+    /// to pass its own checksum, and the digest of those checksums has to
+    /// match the footer. A staging area that holds no committed checkpoint
+    /// yields nothing, and the store file is then the newest image of the
+    /// store.
+    pub fn open(path: &Path) -> SonicResult<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        if length == 0 {
+            return Ok(None);
+        }
+
+        let Some(checkpoint) = committed_checkpoint(&file, length)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(Self {
+            file,
+            slots: checkpoint.pages,
+            count: checkpoint.slots,
+        }))
+    }
+
+    /// The page, when the checkpoint holds it.
+    pub fn page(&self, page_id: PageId) -> SonicResult<Option<Page>> {
+        let Some(&slot) = self.slots.get(&page_id) else {
+            return Ok(None);
+        };
+
+        let mut buffer = vec![0u8; PAGE_SIZE];
+        read_at(&self.file, &mut buffer, slot * PAGE_SIZE as u64)?;
+        let page = Page::from_bytes(&buffer)?;
+        page.verify_checksum()?;
+        Ok(Some(page))
+    }
+
+    /// Number of pages of the checkpoint.
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    /// Number of pages of the checkpoint that the store has not allocated.
+    ///
+    /// A checkpoint that added pages to the store names page identifiers that
+    /// the store file does not reach yet, so the store file is shorter than
+    /// the image that the checkpoint describes.
+    pub fn pages_beyond(&self, allocated: u64) -> u64 {
+        self.slots
+            .keys()
+            .filter(|page_id| **page_id >= allocated)
+            .count() as u64
+    }
+
+    /// Whether the checkpoint holds no page.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// A committed checkpoint, read from a staging area.
+struct CommittedCheckpoint {
+    /// Number of pages of the checkpoint.
+    slots: u64,
+
+    /// The slot of every page of the checkpoint.
+    pages: HashMap<PageId, u64>,
+}
+
+/// Read and verify the committed checkpoint that a staging area holds.
+///
+/// The verification is the same as the one that recovery performs: the footer
+/// has to match, the length of the file has to match the number of pages that
+/// the footer names, every page has to pass its own checksum, and the digest
+/// of those checksums has to match the footer. A checkpoint that fails any of
+/// these is not committed, and the store file is the image of the store.
+fn committed_checkpoint(file: &File, length: u64) -> SonicResult<Option<CommittedCheckpoint>> {
     if length < COMMIT_FOOTER_SIZE as u64 {
         return Ok(None);
     }
 
     let mut footer = [0u8; COMMIT_FOOTER_SIZE];
-    read_at(&state.file, &mut footer, length - COMMIT_FOOTER_SIZE as u64)?;
+    read_at(file, &mut footer, length - COMMIT_FOOTER_SIZE as u64)?;
     let Some((slots, expected_digest)) = decode_footer(&footer) else {
         return Ok(None);
     };
@@ -385,11 +491,15 @@ fn committed_slot_count(state: &Staging, length: u64) -> SonicResult<Option<u64>
     }
 
     let mut checksums = Vec::with_capacity(slots.min(1 << 20) as usize);
+    let mut pages = HashMap::with_capacity(slots.min(1 << 20) as usize);
     let mut buffer = vec![0u8; PAGE_SIZE];
     for slot in 0..slots {
-        read_at(&state.file, &mut buffer, slot * PAGE_SIZE as u64)?;
+        read_at(file, &mut buffer, slot * PAGE_SIZE as u64)?;
         match Page::from_bytes(&buffer) {
-            Ok(page) if page.verify_checksum().is_ok() => checksums.push(page.compute_checksum()),
+            Ok(page) if page.verify_checksum().is_ok() => {
+                checksums.push(page.compute_checksum());
+                pages.insert(page.page_id(), slot);
+            }
             _ => return Ok(None),
         }
     }
@@ -398,7 +508,7 @@ fn committed_slot_count(state: &Staging, length: u64) -> SonicResult<Option<u64>
         return Ok(None);
     }
 
-    Ok(Some(slots))
+    Ok(Some(CommittedCheckpoint { slots, pages }))
 }
 
 /// The digest of the checksums of the staged pages, in slot order.

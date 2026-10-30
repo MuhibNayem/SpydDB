@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use sonic_core::error::StorageError;
 use sonic_core::{PageId, SonicError, SonicResult};
 
-use crate::double_write::DoubleWriteBuffer;
+use crate::double_write::{DoubleWriteBuffer, StagedCheckpoint};
 use crate::mmap::MmapRegion;
 use crate::page::{PAGE_SIZE, Page, PageType};
 
@@ -410,6 +410,15 @@ pub struct BufferPool {
     /// correct for a store that nothing recovers, such as a tree in a test.
     staging: OnceLock<Arc<DoubleWriteBuffer>>,
 
+    /// A checkpoint that the store has not received yet.
+    ///
+    /// A store that is opened for reading finds the checkpoint that committed
+    /// before a crash in the staging area. That checkpoint is the newest
+    /// complete image of the store, so its pages are served instead of the
+    /// store's own. A store that is opened for writing never holds one: its
+    /// recovery copies the checkpoint into the store before the store is read.
+    overlay: OnceLock<Arc<StagedCheckpoint>>,
+
     /// The pages that were evicted and that are waiting for the next write back.
     ///
     /// A page that the pool evicts leaves the pool before it reaches the
@@ -450,6 +459,7 @@ impl BufferPool {
             misses: StripedCounter::new(),
             flushed_pages: AtomicU64::new(0),
             staging: OnceLock::new(),
+            overlay: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             write_back: Mutex::new(()),
         }
@@ -463,6 +473,17 @@ impl BufferPool {
         self.staging
             .set(staging)
             .map_err(|_| SonicError::Internal("the staging area is already installed".to_owned()))
+    }
+
+    /// Install the checkpoint that the store has not received yet.
+    ///
+    /// The pages of the checkpoint are served instead of the store's own, so
+    /// that a store that is opened for reading shows the newest complete image
+    /// of the store and never an older one.
+    pub fn set_overlay(&self, overlay: Arc<StagedCheckpoint>) -> SonicResult<()> {
+        self.overlay.set(overlay).map_err(|_| {
+            SonicError::Internal("the checkpoint overlay is already installed".to_owned())
+        })
     }
 
     /// Fetch a page, loading it from the store when it is not resident.
@@ -623,6 +644,22 @@ impl BufferPool {
     /// A page that was written back since the last checkpoint is in the
     /// staging area, and every other page is in the store.
     fn read_written_page(&self, page_id: PageId) -> SonicResult<Page> {
+        // A checkpoint that the store has not received yet is the newest
+        // complete image of the store, so it is served before anything else.
+        if let Some(overlay) = self.overlay.get()
+            && let Some(page) = overlay.page(page_id)?
+        {
+            // The store may hold a newer copy of the page: the checkpoint that
+            // a crash left behind may have been copied into the store before
+            // the crash, and the store may have been written again since. The
+            // versions decide which of the two is the newer one, exactly as
+            // they decide it in the recovery of a store that is opened for
+            // writing.
+            match self.region.read_page(page_id) {
+                Ok(stored) if stored.version() >= page.version() => return Ok(stored),
+                _ => return Ok(page),
+            }
+        }
         if let Some(staging) = self.staging.get()
             && let Some(page) = staging.read_page(page_id)?
         {

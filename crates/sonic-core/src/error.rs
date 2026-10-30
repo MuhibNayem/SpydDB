@@ -18,7 +18,7 @@ pub type SonicResult<T> = Result<T, SonicError>;
 pub enum SonicError {
     /// I/O error from the underlying filesystem or network.
     #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     /// Data corruption detected (checksum mismatch, invalid format, etc.).
     #[error("data corruption: {0}")]
@@ -115,6 +115,21 @@ pub enum StorageError {
     /// Buffer pool is at capacity and all pages are pinned.
     BufferPoolExhausted { pool_size: usize },
 
+    /// The filesystem has no room left.
+    ///
+    /// A disk that is full is an operational condition that an operator can
+    /// act on, and it is not the same failure as a read error. It is named so
+    /// that a caller can tell the two apart, and so that a store that cannot
+    /// grow is reported as such instead of as a plain I/O error.
+    OutOfDiskSpace { message: String },
+
+    /// The store is open for reading only.
+    ///
+    /// A store that is opened for reading serves the reads of the row store
+    /// and refuses every write. The refusal names the store, so that a caller
+    /// can tell it apart from a write that failed.
+    StoreIsReadOnly,
+
     /// Column segment file is corrupted or has an invalid format.
     SegmentCorrupted(String),
 
@@ -171,6 +186,12 @@ impl fmt::Display for StorageError {
             }
             StorageError::StoreLocked(path) => {
                 write!(f, "the store at {path} is already open in another engine")
+            }
+            StorageError::OutOfDiskSpace { message } => {
+                write!(f, "the filesystem has no room left: {message}")
+            }
+            StorageError::StoreIsReadOnly => {
+                write!(f, "the store is open for reading only")
             }
         }
     }
@@ -424,5 +445,25 @@ impl From<SchemaError> for SonicError {
     #[inline]
     fn from(e: SchemaError) -> Self {
         SonicError::Schema(e)
+    }
+}
+
+impl From<std::io::Error> for SonicError {
+    /// Turn an I/O error into the error that names it.
+    ///
+    /// A filesystem that has no room left is an operational condition that an
+    /// operator can act on: the store has to grow, and nothing else about the
+    /// failure says so. It is named here, so that a caller can tell it apart
+    /// from a read error and report it as what it is.
+    fn from(error: std::io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            return SonicError::Storage(StorageError::OutOfDiskSpace {
+                message: error.to_string(),
+            });
+        }
+        SonicError::Io(error)
     }
 }

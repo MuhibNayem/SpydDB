@@ -33,17 +33,11 @@ pub const PAGE_SIZE: usize = 16_384;
 /// SIMD-friendly column-at-a-time processing.
 pub const VECTOR_BATCH_SIZE: usize = 1_024;
 
-/// WAL segment file size in bytes (64 MiB).
-pub const WAL_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
-
 /// Page header size in bytes.
 pub const PAGE_HEADER_SIZE: usize = 64;
 
-/// Magic bytes identifying SonicDB files.
-pub const SONIC_MAGIC: [u8; 4] = *b"SNDB";
-
-/// Current on-disk format version.
-pub const FORMAT_VERSION: u16 = 3;
+/// WAL segment file size in bytes (64 MiB).
+pub const WAL_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Unique identifier for an on-disk page.
 pub type PageId = u64;

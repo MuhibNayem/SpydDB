@@ -59,6 +59,35 @@ impl MmapRegion {
         Ok(region)
     }
 
+    /// Open the row store file for reading and map it into memory.
+    ///
+    /// The file is opened without the permission to write, and it is not
+    /// grown, so that a store that is opened for reading changes nothing. The
+    /// mapping is read only in any case, so the pages of the store cannot be
+    /// changed through it.
+    pub fn open_read_only(path: &Path) -> SonicResult<Self> {
+        let file = File::open(path)?;
+
+        let existing = file.metadata()?.len() as usize;
+        let initial_len = existing.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        if initial_len == 0 {
+            return Err(SonicError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("the store at {} is empty", path.display()),
+            )));
+        }
+
+        let region = Self {
+            path: path.to_path_buf(),
+            file: Mutex::new(file),
+            inner: RwLock::new(MappedFile { map: None, len: 0 }),
+        };
+
+        region.remap(initial_len)?;
+
+        Ok(region)
+    }
+
     /// Total size of the mapped file in bytes.
     pub fn size_bytes(&self) -> usize {
         self.inner.read().len
@@ -109,14 +138,21 @@ impl MmapRegion {
         let offset = page_index.checked_mul(PAGE_SIZE).ok_or({
             SonicError::Storage(sonic_core::error::StorageError::PageNotFound(page_id))
         })?;
+        // The page identifier comes from the file, so the end of the page is
+        // added with a check: the addition itself can overflow for an
+        // identifier near the largest one, and a store that holds such a
+        // number must be refused rather than panic.
+        let end = offset.checked_add(PAGE_SIZE).ok_or({
+            SonicError::Storage(sonic_core::error::StorageError::PageNotFound(page_id))
+        })?;
 
-        if offset + PAGE_SIZE > inner.len {
+        if end > inner.len {
             return Err(SonicError::Storage(
                 sonic_core::error::StorageError::PageNotFound(page_id),
             ));
         }
 
-        Ok(visit(&map[offset..offset + PAGE_SIZE]))
+        Ok(visit(&map[offset..end]))
     }
 
     /// Write a batch of pages to the file.
@@ -227,6 +263,18 @@ mod tests {
 
         assert_eq!(region.size_bytes(), PAGE_SIZE);
         assert_eq!(region.page_count(), 1);
+    }
+
+    #[test]
+    fn test_a_page_identifier_that_overflows_the_offset_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let region = MmapRegion::open(&dir.path().join("data.db")).unwrap();
+
+        // The identifier comes from the file, so the end of the page is added
+        // with a check. Without it, this identifier overflows the addition and
+        // aborts the process instead of being refused.
+        let page_id = u64::MAX / PAGE_SIZE as u64;
+        assert!(region.read_page(page_id).is_err());
     }
 
     #[test]

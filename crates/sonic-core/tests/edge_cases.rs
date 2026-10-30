@@ -341,6 +341,55 @@ fn a_production_configuration_without_security_controls_is_rejected() {
 }
 
 #[test]
+fn a_configuration_that_claims_column_encryption_is_refused() {
+    use sonic_core::config::SonicConfig;
+
+    // Column encryption is not implemented, and an operator cannot tell from
+    // the outside whether the data on the disk is encrypted. A configuration
+    // that claims it is on is refused, so that the engine never stores
+    // plaintext under a promise that it does not.
+    let mut config = SonicConfig::default();
+    config.security.column_encryption_enabled = true;
+
+    let error = config
+        .validate()
+        .expect_err("a claim of encryption that nothing implements is accepted");
+    assert!(
+        error.to_string().contains("column encryption"),
+        "the configuration was refused for the wrong reason: {error}"
+    );
+
+    // The default configuration does not claim it.
+    assert!(!SonicConfig::default().security.column_encryption_enabled);
+    assert!(SonicConfig::default().validate().is_ok());
+}
+
+#[test]
+fn a_filesystem_that_is_full_is_named_as_such() {
+    use sonic_core::error::{SonicError, StorageError};
+
+    // A disk that is full is an operational condition, and the operator has to
+    // be able to tell it apart from a read error: the store has to grow, and
+    // nothing else about the failure says so.
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    let error = SonicError::from(full);
+    match error {
+        SonicError::Storage(StorageError::OutOfDiskSpace { .. }) => {}
+        other => panic!("a full filesystem was not named: {other:?}"),
+    }
+
+    let quota = std::io::Error::from(std::io::ErrorKind::QuotaExceeded);
+    assert!(matches!(
+        SonicError::from(quota),
+        SonicError::Storage(StorageError::OutOfDiskSpace { .. })
+    ));
+
+    // Every other I/O failure stays an I/O error.
+    let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(SonicError::from(other), SonicError::Io(_)));
+}
+
+#[test]
 fn a_development_configuration_is_always_accepted() {
     use sonic_core::config::{Environment, SonicConfig};
 

@@ -223,6 +223,15 @@ impl Record {
                 payload.extend_from_slice(key);
             }
             Record::Batch { operations } => {
+                // A batch that holds no operation cannot be read back, because
+                // the reader refuses a count of zero. Refusing it here keeps
+                // the two ends of the format in step: a record that the
+                // encoder writes is a record that the decoder reads.
+                if operations.is_empty() {
+                    return Err(SonicError::InvalidArgument(
+                        "a write-ahead log batch holds no operation".to_owned(),
+                    ));
+                }
                 payload.reserve(
                     4 + operations
                         .iter()
@@ -581,6 +590,30 @@ fn read_u64(bytes: &[u8], offset: usize) -> SonicResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_batch_that_holds_no_operation_is_refused() {
+        // The reader refuses a batch that holds no operation, so the writer
+        // refuses one as well: a record that the encoder writes has to be a
+        // record that the decoder reads. A batch that the encoder accepted
+        // would end the log at that record, and every record behind it would
+        // be lost without a word.
+        let empty = Record::Batch {
+            operations: Vec::new(),
+        };
+        assert!(empty.encode(1).is_err());
+
+        let one = Record::Batch {
+            operations: vec![BatchOperation::Put {
+                key: b"key".to_vec(),
+                value: b"value".to_vec(),
+            }],
+        };
+        let encoded = one
+            .encode(1)
+            .expect("a batch with one operation is written");
+        assert!(decode_frame(&encoded).is_ok());
+    }
 
     fn samples() -> Vec<Record> {
         vec![

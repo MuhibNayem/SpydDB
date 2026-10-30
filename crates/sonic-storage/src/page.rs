@@ -28,10 +28,14 @@ use sonic_core::{PageId, SonicError, SonicResult};
 use zeroize::Zeroize;
 
 /// Size of every on-disk page in bytes.
-pub const PAGE_SIZE: usize = 16_384;
+///
+/// The page size is defined once, in the core crate, so that the two cannot
+/// drift apart: a page size that the store and the core disagree about would
+/// have the store writing pages that the core cannot describe.
+pub use sonic_core::PAGE_SIZE;
 
 /// Size of the fixed page header in bytes.
-pub const PAGE_HEADER_SIZE: usize = 64;
+pub use sonic_core::PAGE_HEADER_SIZE;
 
 /// Number of bytes occupied by a single slot in the slot array.
 pub const SLOT_SIZE: usize = 4;
@@ -51,6 +55,12 @@ pub const MAX_TUPLE_LEN: usize = PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE;
 /// The header carries the length of the tuple, so the key and the value are
 /// framed by it and are not the whole of the tuple.
 pub const TUPLE_HEADER_SIZE: usize = 4;
+
+/// Number of words of the coverage bitmap that marks the tuple region.
+///
+/// The bitmap holds one bit per byte of the tuple region, so the whole region
+/// fits in it.
+const COVERAGE_WORDS: usize = (PAGE_SIZE - DATA_START).div_ceil(64);
 
 /// Largest key-plus-value payload that fits into a single page tuple.
 ///
@@ -823,9 +833,24 @@ impl Page {
         let mut previous: Option<&[u8]> = None;
         let mut occupied = 0usize;
 
+        // The bytes that every tuple claims are marked here. The sum of the
+        // tuple lengths alone cannot tell an exact tiling from one that
+        // overlaps in one place and leaves a hole in another, because the two
+        // have the same sum. A byte that two tuples claim is an overlap, and a
+        // page that overlaps itself answers a read with the wrong entry, so it
+        // is refused here instead of being interpreted.
+        let mut covered = [0u64; COVERAGE_WORDS];
+
         for index in 0..count {
             let (start, end, key_len) = self.slot_tuple(index as u16)?;
             occupied += end - start;
+
+            if !mark_covered(&mut covered, start - DATA_START, end - DATA_START) {
+                return Err(SonicError::Corruption(format!(
+                    "the tuples of page {} overlap at slot {index}",
+                    self.page_id()
+                )));
+            }
 
             let key = &self.bytes[start + 4..start + 4 + key_len];
             if let Some(previous) = previous
@@ -865,6 +890,34 @@ impl Page {
         }
         Ok(())
     }
+}
+
+/// Mark the bytes of `[start, end)` in the coverage bitmap.
+///
+/// The bitmap holds one bit per byte of the tuple region, and the bytes are
+/// marked a word at a time so that the cost stays a fraction of the checksum
+/// that the page was already verified with. A byte that is already marked
+/// belongs to two tuples, so the page overlaps itself; the function reports
+/// that and leaves the bitmap untouched, so that the caller can name the slot
+/// that caused it.
+fn mark_covered(covered: &mut [u64], start: usize, end: usize) -> bool {
+    let mut byte = start;
+    while byte < end {
+        let word = byte / 64;
+        let bit = byte % 64;
+        let chunk = (end - byte).min(64 - bit);
+        let mask = if chunk == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << chunk) - 1) << bit
+        };
+        if covered[word] & mask != 0 {
+            return false;
+        }
+        covered[word] |= mask;
+        byte += chunk;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1082,6 +1135,28 @@ mod tests {
         // Two slots that claim the same tuple contradict each other, so the
         // page is refused instead of being interpreted.
         assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn test_a_page_whose_slots_claim_the_same_tuple_is_refused() {
+        let mut page = leaf();
+        page.insert(0, b"a", b"1").unwrap();
+        page.insert(1, b"b", b"2").unwrap();
+        page.insert(2, b"c", b"3").unwrap();
+
+        // The second slot is made to claim the tuple of the first one. The
+        // keys stay in order, because a repeated key does not break the order,
+        // so the overlap is the only thing left that contradicts the page. A
+        // page that is not checked for it answers a read with the wrong entry,
+        // and repeats one entry while it hides another.
+        let (offset, len) = page.read_slot(0);
+        page.write_slot(1, offset, len);
+
+        let error = page.validate().expect_err("the page overlaps itself");
+        assert!(
+            error.to_string().contains("overlap"),
+            "the page was refused for the wrong reason: {error}"
+        );
     }
 
     #[test]

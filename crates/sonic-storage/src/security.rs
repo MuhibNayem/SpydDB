@@ -84,10 +84,54 @@ pub fn lock_store(directory: &Path) -> SonicResult<File> {
     let file = open_private_file(&path)?;
 
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(SonicError::Storage(
-            sonic_core::error::StorageError::StoreLocked(directory.display().to_string()),
-        )),
+        Ok(()) => {
+            log::info!(
+                "the store at {} is locked by this engine",
+                directory.display()
+            );
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            log::warn!(
+                "the store at {} is already open in another engine",
+                directory.display()
+            );
+            Err(SonicError::Storage(
+                sonic_core::error::StorageError::StoreLocked(directory.display().to_string()),
+            ))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Take the shared lock of the store in `directory`.
+///
+/// Readers hold the store in shared, so that they may share it with each
+/// other, and a writer is kept out. A store that a writer holds cannot be read
+/// at the same time: the writer changes the shape of the tree while it runs,
+/// and a reader that walked the tree at the same time could reach a page that
+/// the writer has already released and given to another part of the tree.
+pub fn lock_store_shared(directory: &Path) -> SonicResult<File> {
+    let path = directory.join(LOCK_FILE_NAME);
+    let file = open_private_file(&path)?;
+
+    match file.try_lock_shared() {
+        Ok(()) => {
+            log::info!(
+                "the store at {} is shared with this reader",
+                directory.display()
+            );
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            log::warn!(
+                "the store at {} is held by a writer, so it cannot be read",
+                directory.display()
+            );
+            Err(SonicError::Storage(
+                sonic_core::error::StorageError::StoreLocked(directory.display().to_string()),
+            ))
+        }
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }

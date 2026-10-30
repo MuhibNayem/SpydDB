@@ -29,8 +29,14 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 parking_lot = "0.12"
 crossbeam-skiplist = "0.1"
 
+# Logging
+log = "0.4"
+
 # Memory mapping
 memmap2 = "0.9"
+
+# Operating system calls
+libc = "0.2"
 
 # Lock-free snapshots
 arc-swap = "1"

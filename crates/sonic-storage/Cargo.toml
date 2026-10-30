@@ -10,10 +10,12 @@ rust-version.workspace = true
 [dependencies]
 sonic-core = { path = "../sonic-core" }
 crc32c.workspace = true
+log.workspace = true
 parking_lot.workspace = true
 crossbeam-skiplist.workspace = true
 memmap2.workspace = true
 arc-swap.workspace = true
+libc.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

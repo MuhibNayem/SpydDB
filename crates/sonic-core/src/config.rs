@@ -80,11 +80,10 @@ impl SonicConfig {
                 "role-based access control must be enabled in production",
             ));
         }
-        if self.security.column_encryption_enabled && self.security.master_key_path.is_none() {
-            return Err(insecure(
-                "column encryption is enabled but no master key path is configured",
-            ));
-        }
+        // A master key is not required here, because column encryption is
+        // refused outright by `validate_storage` until it is implemented. A
+        // configuration that asks for encryption is told so instead of being
+        // accepted and ignored.
         if !self.network.tls_enabled {
             return Err(insecure("TLS must be enabled in production"));
         }
@@ -128,6 +127,12 @@ pub const MIN_MEMTABLE_SIZE_BYTES: usize = 16 * 1024;
 /// Smallest segment of the write-ahead log that the storage engine accepts,
 /// in bytes.
 pub const MIN_WAL_SEGMENT_SIZE: u64 = 4096;
+
+/// The smallest a store may be limited to.
+///
+/// A store holds a metadata page, a root page and the pages of its data, so a
+/// limit of a few pages leaves no room for anything.
+pub const MIN_STORE_BYTES: u64 = 16 * crate::PAGE_SIZE as u64;
 
 impl SonicConfig {
     /// Validate the settings that the storage engine reads, in every
@@ -193,6 +198,27 @@ impl SonicConfig {
                  durability; choose the batch or the asynchronous durability instead",
             ));
         }
+        // Column encryption is not implemented yet: it arrives with phase 4 of
+        // SonicDB. A configuration that claims it is on would start an engine
+        // that stores every column in plaintext, which is the one outcome an
+        // operator who asked for encryption cannot detect from the outside.
+        // The claim is refused here instead of being accepted and ignored.
+        if self.security.column_encryption_enabled {
+            return Err(invalid(
+                "column encryption is not implemented yet; it arrives with phase 4 of SonicDB, \
+                 and a store that claims it is on would hold plaintext",
+            ));
+        }
+        // A store that may not grow past a few pages cannot hold anything, so
+        // a limit that small is a mistake in the configuration rather than a
+        // limit an operator meant.
+        if self.storage.max_bytes > 0 && self.storage.max_bytes < MIN_STORE_BYTES {
+            return Err(invalid(&format!(
+                "the store may not grow past {MIN_STORE_BYTES} bytes, so a limit of {} bytes \
+                 leaves no room for anything",
+                self.storage.max_bytes
+            )));
+        }
         Ok(())
     }
 }
@@ -233,6 +259,45 @@ pub struct StorageConfig {
     /// requires the batch or the asynchronous durability, and production
     /// requires it switched on.
     pub sync_writes: bool,
+
+    /// Whether the store is opened for reading only.
+    ///
+    /// A store that is opened for reading holds a shared lock, so that readers
+    /// may share it and a writer is kept out. It serves the reads of the row
+    /// store and refuses every write. It never writes to the log, never
+    /// checkpoints and never repairs the store, so it can open a store that
+    /// sits on a filesystem that no longer accepts writes.
+    ///
+    /// A store that is opened for reading shows the store as of its last
+    /// checkpoint, because the records that the log holds and the tree has not
+    /// received are not applied. A checkpoint that committed before a crash and
+    /// that the store has not received yet IS applied, so that the reader
+    /// never shows a store that is older than the newest complete image of it.
+    pub read_only: bool,
+
+    /// The largest the store may hold, in bytes.
+    ///
+    /// Zero means no limit. A write that would grow the store past this limit
+    /// is refused before it reaches the log, so that the store never holds
+    /// more than the operator allowed for it.
+    ///
+    /// The limit covers the pages that the store holds. The file that holds
+    /// them is larger, because the engine reserves room in it for the pages
+    /// that the store adds later, and the log and the staging area live beside
+    /// it and are bounded by their own settings.
+    pub max_bytes: u64,
+
+    /// The free space the engine keeps on the filesystem for its own write
+    /// path, in bytes.
+    ///
+    /// Zero means no reserve. The engine needs room for the log, for the copy
+    /// of the pages that a checkpoint stages, and for the pages that the tree
+    /// adds. A write that would eat into the reserve is refused, so that the
+    /// engine cannot fill the filesystem of the host it runs on.
+    ///
+    /// A reserve of at least one log segment plus the largest checkpoint is
+    /// what keeps the engine able to checkpoint.
+    pub reserve_bytes: u64,
 }
 
 impl Default for StorageConfig {
@@ -244,6 +309,9 @@ impl Default for StorageConfig {
             compaction_threads: 2,
             hot_cold_threshold: Duration::from_secs(24 * 3600), // 24 hours
             sync_writes: true,
+            read_only: false,
+            max_bytes: 0,
+            reserve_bytes: 0,
         }
     }
 }
@@ -403,6 +471,10 @@ pub enum IsolationLevel {
 /// Phase 1 implements none of these controls. The production check refuses a
 /// configuration that switches one off, but switching one on does not protect
 /// anything until the phase that implements it.
+///
+/// Column encryption is the exception: an operator cannot check whether the
+/// data on the disk is encrypted, so a configuration that claims it is on is
+/// refused outright rather than accepted and ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
     /// Enable Row-Level Security policy enforcement.
@@ -437,7 +509,11 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             rls_enabled: true,
-            column_encryption_enabled: true,
+            // Column encryption is not implemented, and a configuration that
+            // claims it is on would store plaintext. It is off by default and
+            // refused when it is turned on, so that the default configuration
+            // never claims a protection that is not there.
+            column_encryption_enabled: false,
             field_masking_enabled: true,
             audit_enabled: true,
             multi_tenant_enabled: false,

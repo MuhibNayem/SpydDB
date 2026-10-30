@@ -96,6 +96,55 @@ fn the_exit_criterion_query_runs() {
 }
 
 #[test]
+fn a_deep_member_path_is_refused_instead_of_aborting_the_process() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection docs { id: u64 primary, body: json }",
+    );
+
+    // A path of members becomes a tree of member accesses, one level per
+    // segment. Before the path was bounded, a path of twenty thousand
+    // segments overflowed the stack of the thread that analyzed it, and the
+    // process aborted instead of reporting an error.
+    let path = "body".to_string() + &".x".repeat(20_000);
+    let message = error(&database, &format!("docs | where {path} == 1"));
+    assert!(
+        message.contains("nests deeper") || message.contains("json"),
+        "the deep path was refused for the wrong reason: {message}"
+    );
+}
+
+#[test]
+fn a_database_opened_for_reading_serves_the_data_it_holds() {
+    let directory = TempDir::new().unwrap();
+    {
+        let database = open(directory.path());
+        run(
+            &database,
+            "create collection people { id: u64 primary, name: string(64) }",
+        );
+        run(&database, r#"people | insert { id: 1, name: "Ann" }"#);
+    }
+
+    // The store is opened for reading: the catalog and the rows are served,
+    // and every write is refused.
+    let mut reading = config(directory.path());
+    reading.storage.read_only = true;
+    let database = Database::open(&reading).unwrap();
+
+    let result = run(&database, "people | pick name");
+    assert_eq!(strings(&result, "name"), vec!["Ann".to_owned()]);
+
+    let refused = database.execute(r#"people | insert { id: 2, name: "Bob" }"#);
+    assert!(
+        refused.is_err(),
+        "a write on a store that is open for reading was not refused"
+    );
+}
+
+#[test]
 fn rows_get_their_defaults_and_identifiers() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());

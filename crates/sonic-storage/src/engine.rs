@@ -47,23 +47,25 @@
 //! store recoverable, and a write is only acknowledged after the log record
 //! that describes it is durable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
 use crate::buffer_pool::BufferPool;
-use crate::double_write::{DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer, StagingRecovery};
+use crate::double_write::{
+    DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer, StagedCheckpoint, StagingRecovery,
+};
 use crate::memtable::skiplist::lsn_of;
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
 use crate::mmap::MmapRegion;
-use crate::page::{PAGE_SIZE, PageType};
+use crate::page::{PAGE_SIZE, Page, PageType};
 use crate::row_store::btree::validate_entry;
 use crate::row_store::{BTree, FreeList, MAX_ENTRY_PAYLOAD};
 use crate::security;
@@ -71,6 +73,9 @@ use crate::wal::{BatchOperation, LogRepair, MAX_PAYLOAD_SIZE, Record, WalReader,
 
 /// Name of the row store file inside the data directory.
 const DATA_FILE_NAME: &str = "data.db";
+
+/// How long a measurement of the free space of the filesystem is reused.
+const FREE_SPACE_REFRESH: Duration = Duration::from_secs(1);
 
 /// Name of the write-ahead log directory inside the data directory.
 const WAL_DIRECTORY_NAME: &str = "wal";
@@ -172,15 +177,66 @@ pub struct EngineStats {
 
     /// Number of log segment files retained on disk.
     pub wal_segments: usize,
+
+    /// The bytes of the pages that the store holds.
+    ///
+    /// This is the size of the data, and it is what [`StorageConfig::max_bytes`]
+    /// bounds. The file that holds it is larger, because the engine reserves
+    /// room in it for the pages that the store adds later.
+    pub store_bytes: u64,
+
+    /// Size of the store file on disk, in bytes.
+    ///
+    /// The file holds the pages of the store and the room that the engine
+    /// reserves for the pages that it adds later.
+    pub store_file_bytes: u64,
+
+    /// Size of the log on disk, in bytes.
+    pub wal_bytes: u64,
+
+    /// Size of the staging area on disk, in bytes.
+    ///
+    /// The staging area holds the copy of the pages that the next checkpoint
+    /// writes, so it grows with every checkpoint and falls back to nothing
+    /// when the checkpoint commits.
+    pub staging_bytes: u64,
+
+    /// Free space of the filesystem that holds the store, in bytes.
+    ///
+    /// Zero means that the filesystem cannot be measured.
+    pub free_bytes: u64,
 }
 
 /// The shared state of an open engine.
 struct EngineInner {
     pool: Arc<BufferPool>,
     tree: Arc<BTree>,
-    wal: Arc<WalWriter>,
+
+    /// The log of the store.
+    ///
+    /// A store that is opened for reading holds no log: it never writes to
+    /// one, and it never replays one, because the records that a log holds and
+    /// that the tree has not received are not applied to it. The store that a
+    /// reader sees is the store as of its last checkpoint.
+    wal: Option<Arc<WalWriter>>,
     memtables: Arc<MemTables>,
     meta: Mutex<MetaPage>,
+
+    /// The largest the store file may grow to, in bytes. Zero means no limit.
+    max_bytes: u64,
+
+    /// The free space the engine keeps on the filesystem, in bytes. Zero means
+    /// no reserve.
+    reserve_bytes: u64,
+
+    /// The directory that holds the store, where the free space is measured.
+    data_directory: PathBuf,
+
+    /// The staging area that the checkpoints of the store are written into.
+    ///
+    /// A store that is opened for reading holds no staging area of its own: it
+    /// reads the checkpoint of a crash instead of writing one.
+    staging: Option<Arc<DoubleWriteBuffer>>,
 
     /// Serialises the position in the log with the publication of a write.
     ///
@@ -223,11 +279,39 @@ struct EngineInner {
     /// that the log and the row store agree.
     failed: AtomicBool,
 
+    /// Whether the background flusher is still running.
+    ///
+    /// A flusher that stops without reporting a failure would leave the engine
+    /// accepting writes that the row store never receives, and every writer
+    /// would wait for a flusher that is gone. The flag is set when the thread
+    /// starts and cleared when it ends, however it ends, and a writer that
+    /// finds it cleared is told that the engine is out of service.
+    flusher_alive: AtomicBool,
+
+    /// The free space of the filesystem, and when it was measured.
+    ///
+    /// The reserve is checked on every write, and the filesystem does not
+    /// change fast enough for the check to be worth a system call on every
+    /// write. The measurement is reused for a moment. A cache that holds
+    /// nothing means that the filesystem has not been measured yet, which is
+    /// not the same as a filesystem whose space cannot be measured.
+    free_space: Mutex<Option<(Instant, Option<u64>)>>,
+
     /// Description of the failure that took the engine out of service.
     failure: Mutex<Option<String>>,
 }
 
 impl EngineInner {
+    /// The log of the store.
+    ///
+    /// A store that is opened for reading holds no log, and every write on it
+    /// is refused before it reaches one.
+    fn wal(&self) -> SonicResult<&Arc<WalWriter>> {
+        self.wal.as_ref().ok_or(SonicError::Storage(
+            sonic_core::error::StorageError::StoreIsReadOnly,
+        ))
+    }
+
     /// Move the frozen memtables into the row store, and with `everything` the
     /// mutable memtable as well.
     fn flush_once(&self, everything: bool) -> SonicResult<()> {
@@ -248,7 +332,7 @@ impl EngineInner {
             if memtable.is_empty() {
                 self.release_oldest();
                 let checkpointed = self.meta.lock().last_lsn;
-                self.wal.prune_flushed(checkpointed)?;
+                self.wal()?.prune_flushed(checkpointed)?;
                 continue;
             }
 
@@ -260,7 +344,7 @@ impl EngineInner {
             // write anyway would make it durable behind its back. The
             // asynchronous mode acknowledges writes before they are durable by
             // definition, and its store may run ahead of its log.
-            self.wal.wait_until_durable(applied_lsn)?;
+            self.wal()?.wait_until_durable(applied_lsn)?;
 
             // The row store is updated in the order of the keys, which is the
             // order of the skip list. Consecutive entries then land in the
@@ -307,10 +391,10 @@ impl EngineInner {
             // left empty, and reads descend through the tree instead.
             let _ = self.tree.refresh_routing();
 
-            self.wal.append(&Record::Checkpoint {
+            self.wal()?.append(&Record::Checkpoint {
                 checkpoint_lsn: applied_lsn,
             })?;
-            self.wal.prune_flushed(applied_lsn)?;
+            self.wal()?.prune_flushed(applied_lsn)?;
 
             // The memtable is released only after the whole flush succeeded.
             // A flush that failed keeps the memtable, so that the entries that
@@ -371,6 +455,7 @@ impl EngineInner {
 
     /// Record a background failure and take the engine out of service.
     fn record_failure(&self, error: &SonicError) {
+        log::error!("the storage engine is out of service: {error}");
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -410,29 +495,177 @@ impl EngineInner {
         record: &Record,
         apply: impl FnOnce(LogSequenceNumber) -> SonicResult<()>,
     ) -> SonicResult<()> {
+        // The quota is checked before the record reaches the log, so that a
+        // write that is refused never leaves a record behind that the store
+        // will not apply. A write that is refused after it reached the log
+        // would either be applied behind the caller's back or be lost
+        // without the caller knowing.
+        self.check_quota(writes_of(record))?;
+
         let lsn = {
             let _guard = self.admit_write()?;
             let lsn = self
-                .wal
+                .wal()?
                 .stage(record)
                 .inspect_err(|error| self.record_failure(error))?;
             apply(lsn).inspect_err(|error| self.record_failure(error))?;
             lsn
         };
 
-        self.wal
+        self.wal()?
             .wait_until_durable(lsn)
             .inspect_err(|error| self.record_failure(error))
     }
 
+    /// Refuse a write that would grow the store past its limit.
+    ///
+    /// The engine makes room before it gives up: the memtable may hold
+    /// deletions that release pages, and the free list only names the pages
+    /// that the tree has released so far. A checkpoint moves the deletions of
+    /// the memtable into the tree, and the pages they release join the free
+    /// list.
+    fn check_quota(&self, writes: u64) -> SonicResult<()> {
+        if self.max_bytes == 0 && self.reserve_bytes == 0 {
+            return Ok(());
+        }
+
+        if let Err(error) = self.quota_headroom(writes) {
+            // The memtable may hold deletions that release pages, and the free
+            // list only names the pages that the tree has released so far. A
+            // checkpoint moves the deletions of the memtable into the tree. A
+            // memtable that holds nothing cannot release a page, so the
+            // checkpoint is skipped rather than repeated for every write that
+            // the limit refuses.
+            if self.memtables.arena_bytes() > 0
+                && let Err(reclaim) = self.reclaim_space()
+            {
+                log::warn!(
+                    "the store could not make room for a write that its limit refuses: {reclaim}"
+                );
+                return Err(error);
+            }
+            return self.quota_headroom(writes);
+        }
+
+        Ok(())
+    }
+
+    /// The room that the store has for `writes` more writes.
+    ///
+    /// Every write may need a page of its own, because every write may land
+    /// in a leaf that is full and has to be split. The pages that the tree
+    /// released are used before the store grows, so they come off the count
+    /// first.
+    fn quota_headroom(&self, writes: u64) -> SonicResult<()> {
+        let pages = self.pool.allocated_pages();
+        let free = self.tree.free_list().count;
+        let needed = writes.saturating_sub(free);
+        let projected = pages
+            .saturating_add(needed)
+            .saturating_mul(PAGE_SIZE as u64);
+
+        if self.max_bytes > 0 && projected > self.max_bytes {
+            return Err(SonicError::Storage(
+                sonic_core::error::StorageError::OutOfDiskSpace {
+                    message: format!(
+                        "the write would grow the store to {projected} bytes, which is past the \
+                         limit of {} bytes; delete data or raise the limit",
+                        self.max_bytes
+                    ),
+                },
+            ));
+        }
+
+        if self.reserve_bytes > 0 {
+            let Some(available) = self.filesystem_free_space()? else {
+                log::warn!(
+                    "the free space of {} cannot be measured, so the reserve of {} bytes is not \
+                     enforced",
+                    self.data_directory.display(),
+                    self.reserve_bytes
+                );
+                return Ok(());
+            };
+
+            let wanted = self
+                .reserve_bytes
+                .saturating_add(needed.saturating_mul(PAGE_SIZE as u64));
+            if available < wanted {
+                return Err(SonicError::Storage(
+                    sonic_core::error::StorageError::OutOfDiskSpace {
+                        message: format!(
+                            "the filesystem of {} has {available} bytes left, and the engine \
+                             keeps a reserve of {} bytes for its own write path",
+                            self.data_directory.display(),
+                            self.reserve_bytes
+                        ),
+                    },
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Make room for a write that the limit of the store refuses.
+    ///
+    /// The memtable is frozen and applied to the tree, so that the deletions
+    /// it holds release their pages and the free list names them. A failure
+    /// leaves the memtable where it was, so that a later flush still applies
+    /// it.
+    fn reclaim_space(&self) -> SonicResult<()> {
+        self.flush_once(true)
+    }
+
+    /// Size of the staging area on disk, in bytes.
+    fn staging_bytes(&self) -> u64 {
+        self.staging
+            .as_ref()
+            .and_then(|staging| staging.len().ok())
+            .unwrap_or(0)
+    }
+
+    /// The free space of the filesystem that holds the store.
+    ///
+    /// The measurement is reused for a moment, because the reserve is checked
+    /// on every write and the filesystem does not change fast enough for the
+    /// check to be worth a system call on every write.
+    fn filesystem_free_space(&self) -> SonicResult<Option<u64>> {
+        let mut cache = self.free_space.lock();
+        if let Some((measured_at, space)) = *cache
+            && measured_at.elapsed() < FREE_SPACE_REFRESH
+        {
+            return Ok(space);
+        }
+
+        let measured = filesystem_free_bytes(&self.data_directory)?;
+        *cache = Some((Instant::now(), measured));
+        Ok(measured)
+    }
+
     /// Reject a write when the engine is no longer able to serve it.
     fn ensure_serviceable(&self) -> SonicResult<()> {
+        if self.wal.is_none() {
+            return Err(SonicError::Storage(
+                sonic_core::error::StorageError::StoreIsReadOnly,
+            ));
+        }
         if self.shutdown.load(Ordering::Acquire) {
             let reason = self
                 .failure
                 .lock()
                 .clone()
                 .unwrap_or_else(|| "the engine is shutting down".to_owned());
+            return Err(SonicError::Internal(format!(
+                "the storage engine is not accepting writes: {reason}"
+            )));
+        }
+        if !self.flusher_alive.load(Ordering::Acquire) {
+            let reason = self
+                .failure
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "the background flusher is gone".to_owned());
             return Err(SonicError::Internal(format!(
                 "the storage engine is not accepting writes: {reason}"
             )));
@@ -456,6 +689,13 @@ pub struct StorageEngine {
     /// recovery would then restore over the store.
     closed: bool,
 
+    /// Whether the store was opened for reading only.
+    ///
+    /// A store that is opened for reading serves the reads of the row store
+    /// and refuses every write. The flag lets the refusal name the reason,
+    /// instead of reporting a failure of the log that the store does not have.
+    read_only: bool,
+
     /// The exclusive lock of the store, released when the engine is dropped.
     ///
     /// The field is declared last so that it is dropped last, after the drop
@@ -466,8 +706,18 @@ pub struct StorageEngine {
 impl StorageEngine {
     /// Open the store described by `config`, running recovery when the store
     /// already holds data.
+    ///
+    /// A configuration that asks for a store that is read only opens the store
+    /// for reading: the store holds a shared lock, so that readers may share
+    /// it and a writer is kept out, it never writes to the log, and it never
+    /// checkpoints. The reads it answers are the store as of its last
+    /// checkpoint.
     pub fn open(config: &SonicConfig) -> SonicResult<Self> {
         config.validate()?;
+
+        if config.storage.read_only {
+            return Self::open_read_only(config);
+        }
 
         let data_directory = config.storage.data_dir.clone();
         security::create_private_directory(&data_directory)?;
@@ -528,6 +778,7 @@ impl StorageEngine {
 
         let reader = WalReader::open(&wal_directory)?;
         let (mut meta, initialized) = load_or_create_meta(&region, &pool, reader.has_records())?;
+        let pages_in_the_store = pool.allocated_pages();
         let tree = Arc::new(BTree::open_with_free_list(
             Arc::clone(&pool),
             meta.root_page_id,
@@ -536,6 +787,11 @@ impl StorageEngine {
                 count: meta.free_count,
             },
         ));
+        // The free list is read from the file, and a damaged file can chain it
+        // back to itself. It is verified before anything is allocated from it,
+        // so that a store that cannot be trusted is refused at the open rather
+        // than when a page is handed out.
+        tree.validate_free_list()?;
 
         let replay_from = meta.last_lsn.saturating_add(1);
         let mut mutations_replayed = 0u64;
@@ -606,9 +862,13 @@ impl StorageEngine {
         let inner = Arc::new(EngineInner {
             pool,
             tree,
-            wal,
+            wal: Some(wal),
             memtables,
             meta: Mutex::new(meta),
+            staging: Some(Arc::clone(&double_write)),
+            max_bytes: config.storage.max_bytes,
+            reserve_bytes: config.storage.reserve_bytes,
+            data_directory: data_directory.clone(),
             write_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             flush_signal: Condvar::new(),
@@ -619,6 +879,8 @@ impl StorageEngine {
             stall_gate: Mutex::new(()),
             shutdown: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            flusher_alive: AtomicBool::new(true),
+            free_space: Mutex::new(None),
             failure: Mutex::new(None),
         });
 
@@ -626,6 +888,14 @@ impl StorageEngine {
             let inner = Arc::clone(&inner);
             move || flusher_loop(inner)
         })?;
+
+        log::info!(
+            "opened the store at {}: {} records replayed, {} pages, the log reached sequence {}",
+            data_directory.display(),
+            mutations_replayed,
+            pages_in_the_store,
+            summary.last_lsn,
+        );
 
         Ok(Self {
             inner,
@@ -640,6 +910,150 @@ impl StorageEngine {
                 staging,
             },
             closed: false,
+            read_only: false,
+            _lock: lock,
+        })
+    }
+
+    /// Open the store for reading.
+    ///
+    /// The store holds a shared lock, so that readers may share it and a
+    /// writer is kept out: a writer changes the shape of the tree while it
+    /// runs, and a reader that walked the tree at the same time could reach a
+    /// page that the writer has already released and given to another part of
+    /// the tree.
+    ///
+    /// The reader never writes: it holds no log, it never checkpoints, and it
+    /// never repairs the store. What it answers is the store as of its last
+    /// checkpoint, because the records that the log holds and that the tree
+    /// has not received are not applied to it.
+    ///
+    /// A checkpoint that committed before a crash and that the store has not
+    /// received yet IS applied: the reader serves its pages instead of the
+    /// store's own, so that it never shows a store that is older than the
+    /// newest complete image of it.
+    fn open_read_only(config: &SonicConfig) -> SonicResult<Self> {
+        let data_directory = config.storage.data_dir.clone();
+        if !data_directory.exists() {
+            return Err(SonicError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "the store at {} does not exist, so it cannot be opened for reading",
+                    data_directory.display()
+                ),
+            )));
+        }
+
+        let data_file = data_directory.join(DATA_FILE_NAME);
+        let staging_file = data_directory.join(DOUBLE_WRITE_FILE_NAME);
+        let lock_file = data_directory.join(security::LOCK_FILE_NAME);
+
+        // A store that is read in production still has to be private: the
+        // reader would otherwise show the data of the store to everyone that
+        // can reach it.
+        if config.environment == Environment::Production {
+            security::ensure_private_directory(&data_directory)?;
+            for path in [&data_file, &staging_file, &lock_file] {
+                if path.exists() {
+                    security::ensure_private_file(path)?;
+                }
+            }
+        }
+
+        let lock = security::lock_store_shared(&data_directory)?;
+
+        let region = Arc::new(MmapRegion::open_read_only(&data_file)?);
+        let pool = Arc::new(BufferPool::new(
+            Arc::clone(&region),
+            config.buffer_pool.pool_size_pages,
+        ));
+
+        // The staging area may hold a checkpoint that committed before a crash
+        // and that the store has not received. It is the newest complete image
+        // of the store, so its pages are served instead of the store's own.
+        let overlay = StagedCheckpoint::open(&staging_file)?.map(Arc::new);
+        if let Some(overlay) = &overlay {
+            log::info!(
+                "the store at {} is behind by a checkpoint of {} pages that the staging area holds",
+                data_directory.display(),
+                overlay.len()
+            );
+            pool.set_overlay(Arc::clone(overlay))?;
+        }
+
+        let meta = read_meta_page(&region, overlay.as_deref())?;
+        let meta = MetaPage::decode(&meta)?;
+        let allocated = region.page_count() as u64;
+        let extra = overlay
+            .as_ref()
+            .map(|overlay| overlay.pages_beyond(allocated))
+            .unwrap_or(0);
+        meta.validate(region.size_bytes() as u64 + extra * PAGE_SIZE as u64)?;
+        pool.restore_page_id_counter(meta.page_count)?;
+
+        let tree = Arc::new(BTree::open_with_free_list(
+            Arc::clone(&pool),
+            meta.root_page_id,
+            FreeList {
+                head: meta.free_head,
+                count: meta.free_count,
+            },
+        ));
+        tree.validate_free_list()?;
+
+        // A store whose interior pages cannot be read still opens: the reads
+        // that cross a damaged page report it, and the others answer.
+        let _ = tree.refresh_routing();
+
+        let memtables = Arc::new(MemTables::new(config.memtable.max_size_bytes));
+        let last_lsn = meta.last_lsn;
+
+        let inner = Arc::new(EngineInner {
+            pool,
+            tree,
+            wal: None,
+            memtables,
+            meta: Mutex::new(meta),
+            staging: None,
+            max_bytes: config.storage.max_bytes,
+            reserve_bytes: config.storage.reserve_bytes,
+            data_directory: data_directory.clone(),
+            write_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
+            flush_signal: Condvar::new(),
+            flush_gate: Mutex::new(()),
+            max_immutable: config.memtable.max_immutable_count.max(1),
+            max_segments: config.wal.max_segments,
+            stall_signal: Condvar::new(),
+            stall_gate: Mutex::new(()),
+            shutdown: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            flusher_alive: AtomicBool::new(true),
+            free_space: Mutex::new(None),
+            failure: Mutex::new(None),
+        });
+
+        log::info!(
+            "opened the store at {} for reading: {} pages, the log reached sequence {}",
+            data_directory.display(),
+            meta.page_count,
+            meta.last_lsn,
+        );
+
+        Ok(Self {
+            inner,
+            flusher: None,
+            recovery: RecoveryReport {
+                initialized: false,
+                mutations_replayed: 0,
+                last_replayed_lsn: last_lsn,
+                truncated_tail: false,
+                log_records_after_damage: 0,
+                log_repair: LogRepair::default(),
+                staging: StagingRecovery::default(),
+            },
+            closed: false,
+            read_only: true,
             _lock: lock,
         })
     }
@@ -926,7 +1340,12 @@ impl StorageEngine {
     /// The row store needs nothing here: it only changes through a committed
     /// checkpoint, and every write behind the last checkpoint is in the log.
     pub fn sync(&self) -> SonicResult<()> {
-        self.inner.wal.sync()
+        // A store that is opened for reading holds no log, and it has nothing
+        // to make durable: it never wrote anything.
+        match &self.inner.wal {
+            Some(wal) => wal.sync(),
+            None => Ok(()),
+        }
     }
 
     /// Flush every buffered write, stop the background flusher, and close the
@@ -951,8 +1370,14 @@ impl StorageEngine {
             })?;
         }
 
+        // A store that is opened for reading holds no log and has nothing to
+        // flush.
+        if self.inner.wal.is_none() {
+            return Ok(());
+        }
+
         self.inner.flush_once(true)?;
-        self.inner.wal.close()
+        self.inner.wal()?.close()
     }
 
     /// Outcome of the recovery pass that ran when the store was opened.
@@ -973,14 +1398,47 @@ impl StorageEngine {
             free_pages: self.inner.tree.free_list().count,
             memtable_bytes: self.inner.memtables.arena_bytes(),
             immutable_memtables: self.inner.memtables.immutable_count(),
-            last_lsn: self.inner.wal.last_lsn(),
-            wal_segments: self.inner.wal.segment_count().unwrap_or(0),
+            // A store that is opened for reading holds no log, so the sequence
+            // number it reports is the one of its last checkpoint.
+            last_lsn: self
+                .inner
+                .wal
+                .as_ref()
+                .map(|wal| wal.last_lsn())
+                .unwrap_or_else(|| self.inner.meta.lock().last_lsn),
+            wal_segments: self
+                .inner
+                .wal
+                .as_ref()
+                .and_then(|wal| wal.segment_count().ok())
+                .unwrap_or(0),
+            store_bytes: self.inner.pool.allocated_pages() * PAGE_SIZE as u64,
+            store_file_bytes: self.inner.pool.region().size_bytes() as u64,
+            wal_bytes: self
+                .inner
+                .wal
+                .as_ref()
+                .map(|wal| wal.size_bytes())
+                .unwrap_or(0),
+            staging_bytes: self.inner.staging_bytes(),
+            free_bytes: filesystem_free_bytes(&self.inner.data_directory)
+                .ok()
+                .flatten()
+                .unwrap_or(0),
         }
     }
 
     /// Description of the failure that took the engine out of service.
     pub fn failure(&self) -> Option<String> {
         self.inner.failure.lock().clone()
+    }
+
+    /// Whether the store was opened for reading only.
+    ///
+    /// A store that is opened for reading serves the reads of the row store
+    /// and refuses every write.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Whether the engine is still able to serve writes.
@@ -1046,6 +1504,33 @@ impl Iterator for RangeIter<'_> {
 
 /// Run the background flusher until the engine is shut down.
 fn flusher_loop(inner: Arc<EngineInner>) {
+    // A panic in the flusher would end the thread without the engine noticing.
+    // The engine would go on accepting writes that the row store never
+    // receives, and every writer would wait for a flusher that is gone. The
+    // panic is caught here and the engine is taken out of service, so that the
+    // failure is reported instead of stalling the writers.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+        let inner = Arc::clone(&inner);
+        move || flusher_run(inner)
+    }));
+
+    inner.flusher_alive.store(false, Ordering::Release);
+
+    if let Err(payload) = outcome {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "the thread was stopped".to_owned());
+        log::error!("the background flusher thread panicked: {detail}");
+        inner.record_failure(&SonicError::Internal(format!(
+            "the background flusher thread panicked: {detail}"
+        )));
+    }
+}
+
+/// The work of the background flusher.
+fn flusher_run(inner: Arc<EngineInner>) {
     loop {
         {
             let mut guard = inner.flush_gate.lock();
@@ -1068,11 +1553,20 @@ fn flusher_loop(inner: Arc<EngineInner>) {
         // does, so the bound on the frozen memtables holds for the flusher as
         // well: a memtable that waits is drained first, and the full one is
         // frozen on the next round.
-        let log_too_long = inner.wal.segment_count_estimate() > inner.max_segments;
+        let log_too_long = inner
+            .wal
+            .as_ref()
+            .map(|wal| wal.segment_count_estimate() > inner.max_segments)
+            .unwrap_or(false);
         let room = inner.memtables.immutable_count() < inner.max_immutable;
         let freeze_full = room && (inner.memtables.should_freeze() || log_too_long);
         if inner.memtables.immutable_count() == 0 && !freeze_full {
             continue;
+        }
+
+        #[cfg(test)]
+        if PANIC_FLUSHER.swap(false, Ordering::AcqRel) {
+            panic!("the background flusher was told to panic by a test");
         }
 
         if let Err(error) = inner.flush_once(freeze_full) {
@@ -1081,6 +1575,14 @@ fn flusher_loop(inner: Arc<EngineInner>) {
         }
     }
 }
+
+/// Set by a test to make the background flusher panic.
+///
+/// The panic has to happen inside the thread that flushes, because that is the
+/// thread whose death the engine has to notice. The test uses it to exercise
+/// the way the engine reports a flusher that is gone.
+#[cfg(test)]
+pub(crate) static PANIC_FLUSHER: AtomicBool = AtomicBool::new(false);
 
 /// Load the metadata page of an existing store, or create a new store.
 ///
@@ -1133,12 +1635,69 @@ fn load_or_create_meta(
         return Ok((meta, true));
     }
 
-    let page = region.read_page(META_PAGE_ID)?;
+    let page = read_meta_page(region, None)?;
     let meta = MetaPage::decode(&page)?;
     meta.validate(region.size_bytes() as u64)?;
     pool.restore_page_id_counter(meta.page_count)?;
 
     Ok((meta, false))
+}
+
+/// The metadata page of the store.
+///
+/// The metadata is part of every checkpoint, so a checkpoint that the store
+/// has not received yet holds the newer metadata. The reader of such a store
+/// takes it from the checkpoint, so that it never shows a store that is older
+/// than the newest complete image of it.
+fn read_meta_page(region: &MmapRegion, overlay: Option<&StagedCheckpoint>) -> SonicResult<Page> {
+    if let Some(overlay) = overlay
+        && let Some(page) = overlay.page(META_PAGE_ID)?
+    {
+        return Ok(page);
+    }
+    region.read_page(META_PAGE_ID)
+}
+
+/// The number of writes of a record that may need a page of their own.
+///
+/// A write that adds a row may land in a leaf that is full and has to be
+/// split, so it may need a page of its own. A write that removes a row never
+/// does: it may even release a page, which the free list then holds.
+fn writes_of(record: &Record) -> u64 {
+    match record {
+        Record::Batch { operations } => operations
+            .iter()
+            .filter(|operation| matches!(operation, BatchOperation::Put { .. }))
+            .count() as u64,
+        Record::Put { .. } | Record::Insert { .. } | Record::Update { .. } => 1,
+        _ => 0,
+    }
+}
+
+/// The free space of the filesystem that holds `directory`, in bytes.
+///
+/// The store has to know how much room the filesystem has, because the log,
+/// the staging area and the store itself all live on it. A filesystem that
+/// cannot be asked is reported as having no known limit, so that a store that
+/// runs on one is not refused for a space it cannot measure.
+fn filesystem_free_bytes(directory: &Path) -> SonicResult<Option<u64>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+        .map_err(|_| SonicError::Internal("the path of the store holds a null byte".to_owned()))?;
+
+    // SAFETY: the statistics are written by the call, and the path is a valid
+    // null terminated string that outlives the call. `statvfs` fills the
+    // structure it is given, and the structure outlives the call.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        return Ok(None);
+    }
+
+    // The blocks that are left for an unprivileged user are the ones that the
+    // engine can use. The blocks that are reserved for the root are not.
+    let block = stats.f_bsize as u64;
+    Ok(Some((stats.f_bavail as u64).saturating_mul(block)))
 }
 
 /// The directory that holds the row store and the write-ahead log.
@@ -1151,6 +1710,45 @@ mod tests {
     use super::*;
     use sonic_core::config::WalDurability;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_flusher_that_panics_takes_the_engine_out_of_service() {
+        let directory = TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        config.buffer_pool.pool_size_pages = 16;
+        config.memtable.max_size_bytes = 16 * 1024;
+        let engine = StorageEngine::open(&config).unwrap();
+
+        // The flusher is told to panic while it flushes. Before the engine
+        // noticed a flusher that died, it went on accepting writes that the
+        // row store never received, and every writer that filled the memtable
+        // waited for a flusher that was gone.
+        PANIC_FLUSHER.store(true, Ordering::Release);
+
+        let value = vec![0x5A; 256];
+        let mut refused = None;
+        for index in 0..4_000u32 {
+            let key = index.to_be_bytes();
+            if let Err(error) = engine.put(&key, &value) {
+                refused = Some(error);
+                break;
+            }
+        }
+
+        assert!(
+            refused.is_some(),
+            "the engine went on accepting writes after its flusher died"
+        );
+        let failure = engine
+            .failure()
+            .expect("the failure that took the engine out of service");
+        assert!(
+            failure.contains("flusher"),
+            "the engine reported a different failure: {failure}"
+        );
+        assert!(!engine.is_serviceable());
+    }
 
     #[test]
     fn rounds_of_writes_and_deletes_keep_the_tree_intact_behind_the_engine() {
@@ -1370,6 +1968,8 @@ mod tests {
         engine
             .inner
             .wal
+            .as_ref()
+            .expect("a store that is open for writing holds a log")
             .inject_failure("injected failure of the disk");
 
         assert!(
