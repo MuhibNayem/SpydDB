@@ -192,6 +192,18 @@ pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn
             unmatched: None,
             held: 0,
         }),
+        Plan::Window { .. } => {
+            // The analyzer refuses a window function, because window functions
+            // arrive with phase 3 of SonicDB. The variant exists so that the
+            // phase that builds one has a place to put it, and this arm
+            // refuses it as well, so that a plan that carries one is reported
+            // rather than silently ignored.
+            return Err(QueryError::TypeError(
+                "a window function is not available yet; it arrives with phase 3 of SonicDB"
+                    .to_owned(),
+            )
+            .into());
+        }
         Plan::SetOperation {
             left,
             right,

@@ -834,7 +834,10 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             input, functions, ..
         } => {
             let width = input.columns().len();
-            let mut read: Vec<usize> = used.into_iter().filter(|&position| position < width).collect();
+            let mut read: Vec<usize> = used
+                .into_iter()
+                .filter(|&position| position < width)
+                .collect();
             for function in functions.iter() {
                 for expr in function.arguments.iter().chain(&function.partition) {
                     expr.columns(&mut read);

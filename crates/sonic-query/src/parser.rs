@@ -291,9 +291,9 @@ impl Parser<'_> {
             // Without a `;`, the next statement starts on a line of its own,
             // so that a stray word, as in `pick name email`, is an error and
             // not a statement.
-            if !self.at(&TokenKind::End)
-                && !self.at(&TokenKind::Semicolon)
-                && !(self.starts_statement() && self.on_new_line())
+            if !(self.at(&TokenKind::End)
+                || self.at(&TokenKind::Semicolon)
+                || (self.starts_statement() && self.on_new_line()))
             {
                 return self.unexpected("`|`, `;`, or a new statement on a line of its own");
             }
@@ -1650,6 +1650,11 @@ impl Parser<'_> {
         let mut expression = self.primary()?;
         loop {
             if self.at(&TokenKind::Dot) {
+                // Like an index, every member deepens the tree: the analyzer
+                // turns a path into one level of member access per segment, and
+                // a path that is not bounded becomes a tree that later stages
+                // walk, clone and drop recursively.
+                self.charge()?;
                 self.member(&mut expression)?;
             } else if self.at(&TokenKind::LeftBracket) {
                 // Like an operator chain, every index deepens the tree.
