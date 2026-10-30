@@ -48,7 +48,12 @@ fn slotted_page(c: &mut Criterion) {
         b.iter(|| {
             let mut page = Page::new(1, PageType::Leaf);
             for index in (0..PAGE_ENTRIES).rev() {
-                let key = (index.wrapping_mul(2_654_435_761) % PAGE_ENTRIES).to_be_bytes();
+                // The multiply is exact in sixty-four bits: the multiplier is
+                // coprime with the number of entries, so the keys of the page
+                // are a permutation of the range and every key is inserted
+                // once. A multiply that wraps in thirty-two bits collides,
+                // and the page holds the same key twice.
+                let key = ((u64::from(index) * 2_654_435_761) % PAGE_ENTRIES as u64).to_be_bytes();
                 // A page keeps its keys in order, so a random key goes to the
                 // position that the search finds for it.
                 let position = match page.find_slot(&key).unwrap() {
@@ -108,9 +113,14 @@ fn btree(c: &mut Criterion) {
     let mut group = c.benchmark_group("btree");
 
     group.bench_function("point_read", |b| {
+        let mut index = 0u32;
         b.iter(|| {
-            let index = (black_box(1u32) * 2_654_435_761) % 5_000;
-            black_box(tree.get(&index.to_be_bytes()).unwrap())
+            index = (index + 1) % 5_000;
+            // The multiplier is coprime with the modulus, so the keys of one
+            // cycle are a permutation of the range and every key is read once
+            // per cycle.
+            let key = ((u64::from(index) * 2_654_435_761) % 5_000) as u32;
+            black_box(tree.get(&key.to_be_bytes()).unwrap())
         })
     });
 
@@ -193,9 +203,13 @@ fn memtable_value(c: &mut Criterion) {
     }
 
     c.bench_function("memtable_lookup", |b| {
+        let mut index = 0u32;
         b.iter(|| {
-            let index = (black_box(1u32) * 2_654_435_761) % 1_000;
-            let found = table.get(&index.to_be_bytes());
+            index = (index + 1) % 1_000;
+            // The same permutation as in the tree benchmark, so every key of
+            // the table is read once per cycle.
+            let key = ((u64::from(index) * 2_654_435_761) % 1_000) as u32;
+            let found = table.get(&key.to_be_bytes());
             black_box(found.map(|value| payload_of(&value).map(<[u8]>::len)))
         })
     });
