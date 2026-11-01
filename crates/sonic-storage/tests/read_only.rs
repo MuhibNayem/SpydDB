@@ -165,6 +165,60 @@ fn page_holding(directory: &Path, value: &[u8]) -> (Vec<u8>, usize, usize) {
 }
 
 #[test]
+fn a_reader_serves_a_checkpoint_that_names_pages_the_file_does_not_hold() {
+    let (directory, _config) = store_with_one_key();
+    let data_file = directory.path().join("data.db");
+
+    // A checkpoint that added a page stages the page and a metadata page whose
+    // page count names it, but a crash before the copy into the store leaves
+    // the file one page short. The checkpoint is still the newest complete
+    // image, so the reader has to open it instead of refusing the page count.
+    let region = sonic_storage::MmapRegion::open(&data_file).unwrap();
+    let allocated = region.page_count() as u64;
+    let meta = sonic_storage::MetaPage::decode(&region.read_page(0).unwrap()).unwrap();
+
+    let mut extra = Page::new(allocated, sonic_storage::PageType::Leaf);
+    extra.insert(0, b"extra", b"value").unwrap();
+    extra.bump_version();
+    extra.seal();
+
+    let forged = sonic_storage::MetaPage {
+        page_count: allocated + 1,
+        version: meta.version + 1,
+        ..meta
+    };
+
+    let staging = DoubleWriteBuffer::open(&directory.path().join("doublewrite.db")).unwrap();
+    staging.stage(&[extra, forged.encode()]).unwrap();
+    staging.commit().unwrap();
+
+    let reader = StorageEngine::open(&reading(directory.path())).unwrap();
+    assert_eq!(reader.get(b"key").unwrap().as_deref(), Some(VALUE));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_opens_a_store_that_only_its_owner_may_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, _config) = store_with_one_key();
+    let lock = directory.path().join("LOCK");
+
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let opened = StorageEngine::open(&reading(directory.path()));
+
+    // Restore the permissions before the assertion, so a failure still lets
+    // the temporary directory remove itself.
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let reader = opened.expect("a reader needed the permission to write to open the store");
+    assert_eq!(reader.get(b"key").unwrap().as_deref(), Some(VALUE));
+}
+
+#[test]
 fn a_reader_serves_the_checkpoint_that_the_store_has_not_received() {
     let (directory, config) = store_with_one_key();
 

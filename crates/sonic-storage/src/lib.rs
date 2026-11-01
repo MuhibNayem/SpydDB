@@ -7,6 +7,7 @@
 
 pub mod buffer_pool;
 pub mod double_write;
+pub mod encryption;
 pub mod engine;
 pub mod memtable;
 pub mod meta;

@@ -222,11 +222,20 @@ pub enum QueryError {
     /// Referenced field does not exist in the schema.
     FieldNotFound { collection: String, field: String },
 
+    /// A statement failed while it was executing.
+    Execution(String),
+
     /// Query execution was cancelled (timeout or user request).
     Cancelled,
 
     /// Query exceeded its resource budget (memory, time, row count).
     ResourceBudgetExceeded(String),
+
+    /// The session is not allowed to perform the statement.
+    PermissionDenied(String),
+
+    /// A transaction's write set conflicts with a newer committed version.
+    SerializationConflict(String),
 }
 
 impl fmt::Display for QueryError {
@@ -245,9 +254,14 @@ impl fmt::Display for QueryError {
             QueryError::FieldNotFound { collection, field } => {
                 write!(f, "field '{field}' not found in collection '{collection}'")
             }
+            QueryError::Execution(msg) => write!(f, "query execution failed: {msg}"),
             QueryError::Cancelled => write!(f, "query cancelled"),
             QueryError::ResourceBudgetExceeded(msg) => {
                 write!(f, "resource budget exceeded: {msg}")
+            }
+            QueryError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            QueryError::SerializationConflict(msg) => {
+                write!(f, "serialization conflict: {msg}")
             }
         }
     }

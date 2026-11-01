@@ -11,7 +11,9 @@ use sonic_storage::buffer_pool::BufferPool;
 use sonic_storage::memtable::{MemTables, payload_of};
 use sonic_storage::meta::{META_PAGE_ID, MetaPage};
 use sonic_storage::mmap::MmapRegion;
-use sonic_storage::page::{DATA_START, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotPosition};
+use sonic_storage::page::{
+    DATA_START, PAGE_CAPACITY, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType, SlotPosition,
+};
 use sonic_storage::row_store::BTree;
 use sonic_storage::wal::{
     RECORD_HEADER_SIZE, Record, SEGMENT_HEADER_SIZE, SegmentRead, WalReader, WalWriter,
@@ -52,7 +54,7 @@ fn empty_page_reports_full_capacity() {
     let page = leaf();
     assert_eq!(page.slot_count(), 0);
     assert_eq!(page.data_end() as usize, DATA_START);
-    assert_eq!(page.free_space(), PAGE_SIZE - PAGE_HEADER_SIZE);
+    assert_eq!(page.free_space(), PAGE_CAPACITY);
     assert_eq!(
         page.find_slot(b"anything").unwrap(),
         SlotPosition::Absent(0)
@@ -144,7 +146,7 @@ fn removing_the_only_slot_empties_the_page() {
     page.remove(0).unwrap();
 
     assert_eq!(page.slot_count(), 0);
-    assert_eq!(page.free_space(), PAGE_SIZE - PAGE_HEADER_SIZE);
+    assert_eq!(page.free_space(), PAGE_CAPACITY);
     assert_eq!(page.find_slot(b"key").unwrap(), SlotPosition::Absent(0));
 }
 

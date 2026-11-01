@@ -173,11 +173,11 @@ impl MemTable {
 
     /// Collect the entries in the order of the log.
     ///
-    /// The skip list is ordered by key, but the row store is updated in the
-    /// order of the log. The log sequence number that a page carries has to
-    /// describe the newest change that the page holds, and a page that is
-    /// updated out of order would carry a number that is older than one of the
-    /// changes that it already holds.
+    /// This is a diagnostic ordering. A flush applies the entries in key
+    /// order, which is the order that the skip list already has; a page raises
+    /// its log sequence number to the newest change that it receives, so the
+    /// order in which the changes arrive does not make that number older or
+    /// newer than the changes that the page holds.
     pub fn entries_in_log_order(&self) -> Vec<(LogSequenceNumber, Vec<u8>, MemValue)> {
         let mut entries = self
             .iter()

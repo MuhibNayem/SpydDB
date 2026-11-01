@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
-use super::record::{RECORD_HEADER_SIZE, decode_frame, framed_size};
+use super::record::{RECORD_HEADER_SIZE, decode_frame_lsn, framed_size};
 
 /// Size of the fixed segment header in bytes.
 pub const SEGMENT_HEADER_SIZE: usize = 512;
@@ -420,8 +420,8 @@ fn first_record_lsn(path: &Path) -> SonicResult<Option<LogSequenceNumber>> {
     let mut reader = SegmentReader::open(path)?;
 
     match reader.read_record()? {
-        SegmentRead::Record(frame) => match decode_frame(&frame) {
-            Ok(decoded) => Ok(Some(decoded.lsn)),
+        SegmentRead::Record(frame) => match decode_frame_lsn(&frame) {
+            Ok(lsn) => Ok(Some(lsn)),
             Err(_) => Ok(None),
         },
         SegmentRead::EndOfSegment | SegmentRead::TornTail => Ok(None),
@@ -492,7 +492,7 @@ impl SegmentReader {
         }
 
         let payload_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-        if payload_len > super::record::MAX_PAYLOAD_SIZE as usize {
+        if payload_len > super::record::MAX_FRAME_PAYLOAD_SIZE as usize {
             return Ok(SegmentRead::TornTail);
         }
         let total = framed_size(payload_len);

@@ -80,10 +80,9 @@ impl SonicConfig {
                 "role-based access control must be enabled in production",
             ));
         }
-        // A master key is not required here, because column encryption is
-        // refused outright by `validate_storage` until it is implemented. A
-        // configuration that asks for encryption is told so instead of being
-        // accepted and ignored.
+        // A keyring is required only when column encryption is switched on;
+        // `validate_storage` refuses that configuration when the path is
+        // missing, so encryption is never silently accepted and ignored.
         if !self.network.tls_enabled {
             return Err(insecure("TLS must be enabled in production"));
         }
@@ -117,6 +116,20 @@ impl SonicConfig {
 /// A split of the tree keeps several pages pinned at once, and a pool that
 /// cannot hold them fails the split, and with it the flush.
 pub const MIN_POOL_SIZE_PAGES: usize = 16;
+
+/// Largest buffer pool that the storage engine accepts, in pages.
+///
+/// The bound keeps a mistyped setting from reserving an address range that the
+/// process cannot back. It is 64 GiB at a page size of 16 KiB; a store that
+/// needs more asks for it by changing the constant rather than by silently
+/// starting with a pool that fails under its first write.
+pub const MAX_POOL_SIZE_PAGES: usize = 1 << 22;
+
+/// Largest number of frozen memtables that a writer may wait behind.
+pub const MAX_IMMUTABLE_MEMTABLES: usize = 1 << 20;
+
+/// Largest number of log segments that a log may keep.
+pub const MAX_WAL_SEGMENTS: usize = 1 << 20;
 
 /// Smallest memtable budget that the storage engine accepts, in bytes.
 ///
@@ -170,6 +183,12 @@ impl SonicConfig {
                 self.buffer_pool.pool_size_pages
             )));
         }
+        if self.buffer_pool.pool_size_pages > MAX_POOL_SIZE_PAGES {
+            return Err(invalid(&format!(
+                "the buffer pool holds at most {MAX_POOL_SIZE_PAGES} pages, got {}",
+                self.buffer_pool.pool_size_pages
+            )));
+        }
         if self.memtable.max_size_bytes < MIN_MEMTABLE_SIZE_BYTES {
             return Err(invalid(&format!(
                 "the memtable needs a budget of at least {MIN_MEMTABLE_SIZE_BYTES} bytes, got {}",
@@ -180,6 +199,12 @@ impl SonicConfig {
             return Err(invalid(
                 "at least one frozen memtable has to be allowed to wait for the flusher",
             ));
+        }
+        if self.memtable.max_immutable_count > MAX_IMMUTABLE_MEMTABLES {
+            return Err(invalid(&format!(
+                "at most {MAX_IMMUTABLE_MEMTABLES} frozen memtables may wait for the flusher, got {}",
+                self.memtable.max_immutable_count
+            )));
         }
         if self.wal.segment_size < MIN_WAL_SEGMENT_SIZE {
             return Err(invalid(&format!(
@@ -192,21 +217,21 @@ impl SonicConfig {
                 "the log has to be allowed to keep at least two segments",
             ));
         }
+        if self.wal.max_segments > MAX_WAL_SEGMENTS {
+            return Err(invalid(&format!(
+                "the log keeps at most {MAX_WAL_SEGMENTS} segments, got {}",
+                self.wal.max_segments
+            )));
+        }
         if !self.storage.sync_writes && self.wal.durability == WalDurability::Sync {
             return Err(invalid(
                 "synchronous writes are switched off, but the log is configured for synchronous \
                  durability; choose the batch or the asynchronous durability instead",
             ));
         }
-        // Column encryption is not implemented yet: it arrives with phase 4 of
-        // SonicDB. A configuration that claims it is on would start an engine
-        // that stores every column in plaintext, which is the one outcome an
-        // operator who asked for encryption cannot detect from the outside.
-        // The claim is refused here instead of being accepted and ignored.
-        if self.security.column_encryption_enabled {
+        if self.security.column_encryption_enabled && self.security.master_key_path.is_none() {
             return Err(invalid(
-                "column encryption is not implemented yet; it arrives with phase 4 of SonicDB, \
-                 and a store that claims it is on would hold plaintext",
+                "column encryption is enabled but no keyring path is configured",
             ));
         }
         // A store that may not grow past a few pages cannot hold anything, so
@@ -298,6 +323,30 @@ pub struct StorageConfig {
     /// A reserve of at least one log segment plus the largest checkpoint is
     /// what keeps the engine able to checkpoint.
     pub reserve_bytes: u64,
+
+    /// Require the process memory to be locked with `mlockall`.
+    ///
+    /// When true, a host whose memlock limit cannot cover the process refuses
+    /// to open the database instead of silently allowing pages to swap.
+    #[serde(default)]
+    pub lock_memory: bool,
+
+    /// Path to the 32-byte storage encryption key.
+    ///
+    /// When set, pages, write-ahead log payloads, and the double-write
+    /// staging area are encrypted with AES-256-GCM-SIV. The key file is not
+    /// stored in the data directory. A store opened without the key cannot
+    /// read encrypted contents, and a wrong key fails authentication.
+    #[serde(default)]
+    pub encryption_key_path: Option<PathBuf>,
+
+    /// Old storage keys retained for decryption during a rotation pass.
+    ///
+    /// These keys never encrypt new data. They are needed while pages, log
+    /// segments, or a committed staging area still carry ciphertext from the
+    /// previous active key.
+    #[serde(default)]
+    pub encryption_old_key_paths: Vec<PathBuf>,
 }
 
 impl Default for StorageConfig {
@@ -312,6 +361,9 @@ impl Default for StorageConfig {
             read_only: false,
             max_bytes: 0,
             reserve_bytes: 0,
+            lock_memory: false,
+            encryption_key_path: None,
+            encryption_old_key_paths: Vec::new(),
         }
     }
 }
@@ -492,6 +544,14 @@ pub struct SecurityConfig {
     /// Enable multi-tenant namespace isolation.
     pub multi_tenant_enabled: bool,
 
+    /// Maximum stored bytes per tenant, or zero for no limit.
+    #[serde(default)]
+    pub tenant_max_bytes: u64,
+
+    /// Maximum rows per tenant, or zero for no limit.
+    #[serde(default)]
+    pub tenant_max_rows: u64,
+
     /// Enable RBAC.
     pub rbac_enabled: bool,
 
@@ -517,6 +577,8 @@ impl Default for SecurityConfig {
             field_masking_enabled: true,
             audit_enabled: true,
             multi_tenant_enabled: false,
+            tenant_max_bytes: 0,
+            tenant_max_rows: 0,
             rbac_enabled: true,
             abac_enabled: false,
             master_key_path: None,
@@ -630,6 +692,21 @@ mod tests {
             config.transaction.default_isolation,
             IsolationLevel::Snapshot
         );
+    }
+
+    #[test]
+    fn settings_above_their_upper_bound_are_refused() {
+        let mut config = SonicConfig::default();
+        config.buffer_pool.pool_size_pages = MAX_POOL_SIZE_PAGES + 1;
+        assert!(config.validate_storage().is_err());
+
+        let mut config = SonicConfig::default();
+        config.memtable.max_immutable_count = MAX_IMMUTABLE_MEMTABLES + 1;
+        assert!(config.validate_storage().is_err());
+
+        let mut config = SonicConfig::default();
+        config.wal.max_segments = MAX_WAL_SEGMENTS + 1;
+        assert!(config.validate_storage().is_err());
     }
 
     #[test]

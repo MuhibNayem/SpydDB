@@ -20,10 +20,11 @@ use sonic_core::config::{WalConfig, WalDurability};
 use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
-use super::record::{Record, decode_frame};
+use super::record::{Record, decode_frame_lsn};
 use super::segment::{
     self, HeaderTrust, SEGMENT_HEADER_SIZE, SegmentHeader, SegmentInfo, SegmentRead, SegmentReader,
 };
+use crate::encryption::StorageCipher;
 
 /// Buffer size used when draining the log to the operating system.
 const FLUSH_BUFFER_SIZE: usize = 64 * 1024;
@@ -96,6 +97,9 @@ pub struct WalWriter {
 
     /// Number of segment files of the log, kept without reading the directory.
     segments: Arc<AtomicUsize>,
+
+    /// Storage key used for every payload appended by this writer.
+    cipher: Option<Arc<StorageCipher>>,
 }
 
 impl WalWriter {
@@ -111,6 +115,15 @@ impl WalWriter {
         Self::open_with_minimum_lsn(directory, config, 0)
     }
 
+    /// Open a write-ahead log with storage encryption enabled.
+    pub fn open_with_cipher(
+        directory: &Path,
+        config: &WalConfig,
+        cipher: Option<Arc<StorageCipher>>,
+    ) -> SonicResult<Self> {
+        Self::open_with_minimum_lsn_and_cipher(directory, config, 0, cipher)
+    }
+
     /// Open a write-ahead log whose sequence numbers must not fall below
     /// `minimum_lsn`.
     ///
@@ -123,6 +136,16 @@ impl WalWriter {
         directory: &Path,
         config: &WalConfig,
         minimum_lsn: LogSequenceNumber,
+    ) -> SonicResult<Self> {
+        Self::open_with_minimum_lsn_and_cipher(directory, config, minimum_lsn, None)
+    }
+
+    /// Open a write-ahead log with a sequence floor and storage encryption.
+    pub fn open_with_minimum_lsn_and_cipher(
+        directory: &Path,
+        config: &WalConfig,
+        minimum_lsn: LogSequenceNumber,
+        cipher: Option<Arc<StorageCipher>>,
     ) -> SonicResult<Self> {
         crate::security::create_private_directory(directory)?;
 
@@ -158,6 +181,7 @@ impl WalWriter {
             flusher: Mutex::new(None),
             repair,
             segments: Arc::clone(&segment_files),
+            cipher,
         };
 
         let flusher_shared = Arc::clone(&shared);
@@ -216,7 +240,10 @@ impl WalWriter {
             // record that cannot be encoded therefore leaves no hole in the
             // sequence, and the first sequence number of the buffer still
             // names a record that is really in the log.
-            let encoded = record.encode(lsn)?;
+            let encoded = match &self.cipher {
+                Some(cipher) => record.encode_encrypted(lsn, cipher)?,
+                None => record.encode(lsn)?,
+            };
 
             state.next_lsn += 1;
             if state.active.is_empty() {
@@ -307,6 +334,11 @@ impl WalWriter {
     /// segments that the writer created and released.
     pub fn segment_count_estimate(&self) -> usize {
         self.segments.load(Ordering::Acquire)
+    }
+
+    /// Directory that holds the log segments.
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     /// Number of segment files currently retained in the log directory.
@@ -473,10 +505,10 @@ fn scan_segment(path: &Path) -> SonicResult<SegmentScan> {
     let mut last_valid_lsn = None;
 
     while let SegmentRead::Record(frame) = reader.read_record()? {
-        match decode_frame(&frame) {
-            Ok(decoded) => {
+        match decode_frame_lsn(&frame) {
+            Ok(lsn) => {
                 valid_end += frame.len() as u64;
-                last_valid_lsn = Some(decoded.lsn);
+                last_valid_lsn = Some(lsn);
             }
             Err(_) => break,
         }

@@ -344,20 +344,20 @@ fn a_production_configuration_without_security_controls_is_rejected() {
 fn a_configuration_that_claims_column_encryption_is_refused() {
     use sonic_core::config::SonicConfig;
 
-    // Column encryption is not implemented, and an operator cannot tell from
-    // the outside whether the data on the disk is encrypted. A configuration
-    // that claims it is on is refused, so that the engine never stores
-    // plaintext under a promise that it does not.
+    // Encryption now needs a keyring path. A switch with no key source is
+    // refused rather than silently storing plaintext.
     let mut config = SonicConfig::default();
     config.security.column_encryption_enabled = true;
 
     let error = config
         .validate()
-        .expect_err("a claim of encryption that nothing implements is accepted");
+        .expect_err("encryption without a keyring must be refused");
     assert!(
         error.to_string().contains("column encryption"),
         "the configuration was refused for the wrong reason: {error}"
     );
+    config.security.master_key_path = Some("/tmp/keyring.json".to_owned());
+    assert!(config.validate().is_ok());
 
     // The default configuration does not claim it.
     assert!(!SonicConfig::default().security.column_encryption_enabled);

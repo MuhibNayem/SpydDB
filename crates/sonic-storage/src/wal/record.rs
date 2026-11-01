@@ -14,6 +14,8 @@
 
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
+use crate::encryption::StorageCipher;
+
 /// Size of the fixed record header in bytes.
 pub const RECORD_HEADER_SIZE: usize = 24;
 
@@ -21,6 +23,15 @@ const OFFSET_LENGTH: usize = 0;
 const OFFSET_TYPE: usize = 4;
 const OFFSET_LSN: usize = 8;
 const OFFSET_CHECKSUM: usize = 16;
+
+/// Header byte that marks an encrypted payload.
+///
+/// The byte lies in the reserved part of the header, so the length, type,
+/// sequence number, and checksum keep their positions.
+const OFFSET_FLAGS: usize = 5;
+
+/// Flag value for a payload encrypted with the storage key.
+pub const RECORD_FLAG_ENCRYPTED: u8 = 0x01;
 
 /// Number of leading header bytes that the checksum covers.
 ///
@@ -34,6 +45,9 @@ const CHECKSUMMED_HEADER_SIZE: usize = OFFSET_CHECKSUM;
 /// reader to allocate, because the reader has to allocate the frame before it
 /// can verify the checksum that covers the length.
 pub const MAX_PAYLOAD_SIZE: u32 = 1024 * 1024;
+
+/// Largest framed payload, including the AEAD tag of an encrypted record.
+pub const MAX_FRAME_PAYLOAD_SIZE: u32 = MAX_PAYLOAD_SIZE + 16;
 
 /// Discriminant of a write-ahead log record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,23 +196,52 @@ impl Record {
     /// a record that cannot be represented on disk must be rejected rather
     /// than truncated.
     pub fn encode(&self, lsn: LogSequenceNumber) -> SonicResult<Vec<u8>> {
-        let payload = self.encode_payload()?;
-        if payload.len() > MAX_PAYLOAD_SIZE as usize {
+        self.encode_inner(lsn, None)
+    }
+
+    /// Encode this record with an encrypted payload.
+    ///
+    /// The length in the header is the ciphertext length, which includes the
+    /// 16-byte authentication tag. The checksum covers the ciphertext, so a
+    /// reader can reject a torn frame before it asks the cipher to decrypt it.
+    pub fn encode_encrypted(
+        &self,
+        lsn: LogSequenceNumber,
+        cipher: &StorageCipher,
+    ) -> SonicResult<Vec<u8>> {
+        self.encode_inner(lsn, Some(cipher))
+    }
+
+    fn encode_inner(
+        &self,
+        lsn: LogSequenceNumber,
+        cipher: Option<&StorageCipher>,
+    ) -> SonicResult<Vec<u8>> {
+        let plaintext = self.encode_payload()?;
+        if plaintext.len() > MAX_PAYLOAD_SIZE as usize {
             return Err(SonicError::InvalidArgument(format!(
                 "write-ahead log record payload of {} bytes exceeds the {MAX_PAYLOAD_SIZE} byte limit",
-                payload.len()
+                plaintext.len()
             )));
         }
 
+        let (payload, flags) = match cipher {
+            Some(cipher) => (
+                cipher
+                    .encrypt_wal(lsn, self.record_type() as u8, &plaintext)?
+                    .0,
+                RECORD_FLAG_ENCRYPTED,
+            ),
+            None => (plaintext, 0),
+        };
         let mut buffer = Vec::with_capacity(RECORD_HEADER_SIZE + payload.len());
 
         buffer.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buffer.push(self.record_type() as u8);
-        buffer.push(0);
+        buffer.push(flags);
         buffer.extend_from_slice(&[0u8; 2]);
         buffer.extend_from_slice(&lsn.to_le_bytes());
-        buffer.extend_from_slice(&[0u8; 4]);
-        buffer.extend_from_slice(&[0u8; 4]);
+        buffer.extend_from_slice(&[0u8; 8]);
         buffer.extend_from_slice(&payload);
 
         let checksum = frame_checksum(&buffer, payload.len());
@@ -487,6 +530,14 @@ pub struct RecordFrame {
 
 /// Decode a framed record from the bytes returned by the log reader.
 pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
+    decode_frame_with_cipher(bytes, None)
+}
+
+/// Decode a framed record, decrypting its payload when it is encrypted.
+pub fn decode_frame_with_cipher(
+    bytes: &[u8],
+    cipher: Option<&StorageCipher>,
+) -> SonicResult<RecordFrame> {
     if bytes.len() < RECORD_HEADER_SIZE {
         return Err(SonicError::Corruption(format!(
             "WAL record shorter than the {RECORD_HEADER_SIZE} byte header"
@@ -494,7 +545,7 @@ pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
     }
 
     let payload_len = read_u32(bytes, OFFSET_LENGTH)? as usize;
-    if payload_len > MAX_PAYLOAD_SIZE as usize {
+    if payload_len > MAX_FRAME_PAYLOAD_SIZE as usize {
         return Err(SonicError::Corruption(format!(
             "WAL record payload of {payload_len} bytes exceeds the {MAX_PAYLOAD_SIZE} byte limit"
         )));
@@ -523,11 +574,70 @@ pub fn decode_frame(bytes: &[u8]) -> SonicResult<RecordFrame> {
     }
 
     let record_type = record_type?;
+    let encrypted = bytes[OFFSET_FLAGS] & RECORD_FLAG_ENCRYPTED != 0;
+    let record = if encrypted {
+        let cipher = cipher.ok_or_else(|| {
+            SonicError::Corruption(format!(
+                "write-ahead log record {lsn} is encrypted, but no storage key was supplied"
+            ))
+        })?;
+        let plaintext = cipher.decrypt_wal(lsn, record_type as u8, payload)?;
+        if plaintext.len() > MAX_PAYLOAD_SIZE as usize {
+            return Err(SonicError::Corruption(format!(
+                "decrypted write-ahead log record {lsn} exceeds the payload limit"
+            )));
+        }
+        Record::decode(record_type, &plaintext)?
+    } else if bytes[OFFSET_FLAGS] != 0 {
+        return Err(SonicError::Corruption(format!(
+            "write-ahead log record {lsn} has unknown flags 0x{:02X}",
+            bytes[OFFSET_FLAGS]
+        )));
+    } else {
+        Record::decode(record_type, payload)?
+    };
 
-    Ok(RecordFrame {
-        lsn,
-        record: Record::decode(record_type, payload)?,
-    })
+    Ok(RecordFrame { lsn, record })
+}
+
+/// Decode and verify the header of a frame without touching its payload.
+///
+/// Segment discovery and tail repair use this to recover the sequence number
+/// of an encrypted record without needing the storage key. The checksum still
+/// covers the ciphertext, so a torn or damaged frame is rejected here.
+pub fn decode_frame_lsn(bytes: &[u8]) -> SonicResult<LogSequenceNumber> {
+    if bytes.len() < RECORD_HEADER_SIZE {
+        return Err(SonicError::Corruption(payload_error(
+            "record shorter than the header",
+        )));
+    }
+    let payload_len = read_u32(bytes, OFFSET_LENGTH)? as usize;
+    if payload_len > MAX_FRAME_PAYLOAD_SIZE as usize {
+        return Err(SonicError::Corruption(format!(
+            "WAL record payload of {payload_len} bytes exceeds the limit"
+        )));
+    }
+    if RECORD_HEADER_SIZE + payload_len > bytes.len() {
+        return Err(SonicError::Corruption(
+            "WAL record is shorter than its declared payload".to_owned(),
+        ));
+    }
+    let expected_crc = read_u32(bytes, OFFSET_CHECKSUM)?;
+    let actual_crc = frame_checksum(bytes, payload_len);
+    if actual_crc != expected_crc {
+        return Err(SonicError::Storage(
+            sonic_core::error::StorageError::WalChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+                lsn: read_u64(bytes, OFFSET_LSN)?,
+            },
+        ));
+    }
+    read_u64(bytes, OFFSET_LSN)
+}
+
+fn payload_error(message: &str) -> String {
+    format!("WAL record: {message}")
 }
 
 /// Compute the checksum of a framed record.

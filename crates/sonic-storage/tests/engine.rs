@@ -40,7 +40,10 @@ fn copy_directory(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_directory(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), &target).unwrap();
+            let mut input = std::fs::File::open(entry.path()).unwrap();
+            let mut output = std::fs::File::create(&target).unwrap();
+            std::io::copy(&mut input, &mut output).unwrap();
+            output.sync_all().unwrap();
         }
     }
 }

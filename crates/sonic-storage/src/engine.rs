@@ -23,15 +23,16 @@
 //! sequence number of the frozen memtable is also the highest sequence number
 //! that is safely applied to the row store.
 //!
-//! The frozen memtable is applied to the row store in the order of the log.
-//! The skip list that holds the memtable is ordered by key, so the entries
-//! are sorted by the sequence number that they carry before they are written
-//! into the tree. The order matters because the sequence number that a page
-//! records has to describe the newest change that the page holds.
+//! The frozen memtable is applied to the row store in the order of its keys.
+//! The skip list that holds the memtable is already ordered that way, which
+//! keeps the writes of nearby keys in the same page and lets the buffer pool
+//! reuse that page. The order does not change the outcome: a memtable holds
+//! one entry per key, and a page raises its sequence number to the newest
+//! change that it receives, whatever order the changes arrive in.
 //!
-//! The order in which a flush makes progress is therefore the order of the
-//! log, and a recovery that replays the log produces exactly the state that
-//! the row store had before the crash.
+//! A recovery that replays the log produces exactly the state that the row
+//! store had before the crash, because every acknowledged record is in the
+//! frozen memtable that the checkpoint covers.
 //!
 //! # Durability rules
 //!
@@ -61,6 +62,7 @@ use crate::buffer_pool::BufferPool;
 use crate::double_write::{
     DOUBLE_WRITE_FILE_NAME, DoubleWriteBuffer, StagedCheckpoint, StagingRecovery,
 };
+use crate::encryption::StorageCipher;
 use crate::memtable::skiplist::lsn_of;
 use crate::memtable::{MemTables, payload_of};
 use crate::meta::{META_PAGE_ID, MetaPage};
@@ -180,8 +182,9 @@ pub struct EngineStats {
 
     /// The bytes of the pages that the store holds.
     ///
-    /// This is the size of the data, and it is what [`StorageConfig::max_bytes`]
-    /// bounds. The file that holds it is larger, because the engine reserves
+    /// This is the size of the data, and it is what
+    /// [`sonic_core::config::StorageConfig::max_bytes`] bounds. The file that
+    /// holds it is larger, because the engine reserves
     /// room in it for the pages that the store adds later.
     pub store_bytes: u64,
 
@@ -237,6 +240,12 @@ struct EngineInner {
     /// A store that is opened for reading holds no staging area of its own: it
     /// reads the checkpoint of a crash instead of writing one.
     staging: Option<Arc<DoubleWriteBuffer>>,
+
+    /// Storage key set shared by the page store, staging area, and log.
+    ///
+    /// Rotation changes the active key in this set in place, so every writer
+    /// that already holds a clone starts using the new key.
+    cipher: Option<Arc<StorageCipher>>,
 
     /// Serialises the position in the log with the publication of a write.
     ///
@@ -713,7 +722,28 @@ impl StorageEngine {
     /// checkpoints. The reads it answers are the store as of its last
     /// checkpoint.
     pub fn open(config: &SonicConfig) -> SonicResult<Self> {
+        Self::open_inner(config, None)
+    }
+
+    /// Open the store and replay the archived log only through `target_lsn`.
+    ///
+    /// This is the recovery primitive used by a point-in-time restore. It
+    /// still validates the store, repairs a torn tail, and checkpoints the
+    /// records that were applied; records after the target stay unapplied.
+    pub fn open_until(config: &SonicConfig, target_lsn: LogSequenceNumber) -> SonicResult<Self> {
+        Self::open_inner(config, Some(target_lsn))
+    }
+
+    fn open_inner(
+        config: &SonicConfig,
+        replay_limit: Option<LogSequenceNumber>,
+    ) -> SonicResult<Self> {
         config.validate()?;
+        let cipher = load_cipher(config)?;
+        security::disable_core_dumps()?;
+        if config.storage.lock_memory {
+            security::lock_process_memory()?;
+        }
 
         if config.storage.read_only {
             return Self::open_read_only(config);
@@ -757,7 +787,7 @@ impl StorageEngine {
         // held for as long as the engine lives.
         let lock = security::lock_store(&data_directory)?;
 
-        let region = Arc::new(MmapRegion::open(&data_file)?);
+        let region = Arc::new(MmapRegion::open_with_cipher(&data_file, cipher.clone())?);
         let pool = Arc::new(BufferPool::new(
             Arc::clone(&region),
             config.buffer_pool.pool_size_pages,
@@ -768,7 +798,10 @@ impl StorageEngine {
         // checkpoint was being copied, and pages that no checkpoint committed
         // are discarded. That happens before the metadata is read, because
         // the metadata is part of every checkpoint.
-        let double_write = Arc::new(DoubleWriteBuffer::open(&staging_file)?);
+        let double_write = Arc::new(DoubleWriteBuffer::open_with_cipher(
+            &staging_file,
+            cipher.clone(),
+        )?);
         let staging = double_write.repair(&region)?;
 
         // The pool never writes a page to the store on its own. The pages it
@@ -776,7 +809,7 @@ impl StorageEngine {
         // them.
         pool.set_staging(Arc::clone(&double_write))?;
 
-        let reader = WalReader::open(&wal_directory)?;
+        let reader = WalReader::open_with_cipher(&wal_directory, cipher.clone())?;
         let (mut meta, initialized) = load_or_create_meta(&region, &pool, reader.has_records())?;
         let pages_in_the_store = pool.allocated_pages();
         let tree = Arc::new(BTree::open_with_free_list(
@@ -795,7 +828,7 @@ impl StorageEngine {
 
         let replay_from = meta.last_lsn.saturating_add(1);
         let mut mutations_replayed = 0u64;
-        let summary = reader.replay(replay_from, |frame| {
+        let summary = reader.replay_until(replay_from, replay_limit, |frame| {
             match &frame.record {
                 Record::Put { key, value }
                 | Record::Insert { key, value }
@@ -846,10 +879,11 @@ impl StorageEngine {
         // that cross a damaged page report it, and the others answer.
         let _ = tree.refresh_routing();
 
-        let wal = Arc::new(WalWriter::open_with_minimum_lsn(
+        let wal = Arc::new(WalWriter::open_with_minimum_lsn_and_cipher(
             &wal_directory,
             &config.wal,
             meta.last_lsn,
+            cipher.clone(),
         )?);
         let log_repair = wal.repair();
 
@@ -866,6 +900,7 @@ impl StorageEngine {
             memtables,
             meta: Mutex::new(meta),
             staging: Some(Arc::clone(&double_write)),
+            cipher,
             max_bytes: config.storage.max_bytes,
             reserve_bytes: config.storage.reserve_bytes,
             data_directory: data_directory.clone(),
@@ -933,6 +968,7 @@ impl StorageEngine {
     /// store's own, so that it never shows a store that is older than the
     /// newest complete image of it.
     fn open_read_only(config: &SonicConfig) -> SonicResult<Self> {
+        let cipher = load_cipher(config)?;
         let data_directory = config.storage.data_dir.clone();
         if !data_directory.exists() {
             return Err(SonicError::Io(std::io::Error::new(
@@ -962,7 +998,10 @@ impl StorageEngine {
 
         let lock = security::lock_store_shared(&data_directory)?;
 
-        let region = Arc::new(MmapRegion::open_read_only(&data_file)?);
+        let region = Arc::new(MmapRegion::open_read_only_with_cipher(
+            &data_file,
+            cipher.clone(),
+        )?);
         let pool = Arc::new(BufferPool::new(
             Arc::clone(&region),
             config.buffer_pool.pool_size_pages,
@@ -971,7 +1010,8 @@ impl StorageEngine {
         // The staging area may hold a checkpoint that committed before a crash
         // and that the store has not received. It is the newest complete image
         // of the store, so its pages are served instead of the store's own.
-        let overlay = StagedCheckpoint::open(&staging_file)?.map(Arc::new);
+        let overlay =
+            StagedCheckpoint::open_with_cipher(&staging_file, cipher.clone())?.map(Arc::new);
         if let Some(overlay) = &overlay {
             log::info!(
                 "the store at {} is behind by a checkpoint of {} pages that the staging area holds",
@@ -989,7 +1029,14 @@ impl StorageEngine {
             .map(|overlay| overlay.pages_beyond(allocated))
             .unwrap_or(0);
         meta.validate(region.size_bytes() as u64 + extra * PAGE_SIZE as u64)?;
-        pool.restore_page_id_counter(meta.page_count)?;
+        // The capacity is the one that the image describes, not the one that
+        // the file has received: a committed checkpoint that the store has
+        // not received yet is the newest complete image, and it names pages
+        // that the file does not hold.
+        pool.restore_page_id_counter_with_capacity(
+            meta.page_count,
+            allocated.saturating_add(extra),
+        )?;
 
         let tree = Arc::new(BTree::open_with_free_list(
             Arc::clone(&pool),
@@ -1015,6 +1062,7 @@ impl StorageEngine {
             memtables,
             meta: Mutex::new(meta),
             staging: None,
+            cipher,
             max_bytes: config.storage.max_bytes,
             reserve_bytes: config.storage.reserve_bytes,
             data_directory: data_directory.clone(),
@@ -1385,6 +1433,207 @@ impl StorageEngine {
         self.recovery
     }
 
+    /// Retire old storage keys after proving no ciphertext needs them.
+    ///
+    /// The check scans every page and every WAL record with an active-only
+    /// cipher, and refuses if the staging area is not empty. A single old
+    /// ciphertext keeps the old keys in place. The caller still has to remove
+    /// the key files from `storage.encryption_old_key_paths` after this
+    /// returns.
+    pub fn retire_old_storage_keys(&self) -> SonicResult<usize> {
+        if self.read_only {
+            return Err(SonicError::Storage(
+                sonic_core::error::StorageError::StoreIsReadOnly,
+            ));
+        }
+        self.inner.ensure_serviceable()?;
+        self.flush()?;
+
+        let _flush_guard = self.inner.flush_lock.lock();
+        let _write_guard = self.inner.write_lock.lock();
+
+        let cipher = self.inner.cipher.as_ref().ok_or_else(|| {
+            SonicError::Internal("storage encryption is not configured".to_owned())
+        })?;
+
+        let page_cipher = Arc::new(cipher.active_only());
+        let pages = self.inner.pool.allocated_pages();
+        let region = MmapRegion::open_read_only_with_cipher(
+            self.inner.pool.region().path(),
+            Some(page_cipher),
+        )?;
+        for page_id in 0..pages {
+            region.read_page(page_id)?;
+        }
+
+        let wal_directory = self.inner.wal()?.directory().to_path_buf();
+        let wal_cipher = Arc::new(cipher.active_only());
+        let reader = WalReader::open_with_cipher(&wal_directory, Some(wal_cipher))?;
+        reader.verify_cipher()?;
+
+        if let Some(staging) = &self.inner.staging
+            && !staging.is_empty()?
+        {
+            return Err(SonicError::Internal(
+                "the staging area still holds ciphertext; checkpoint it before retiring keys"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(cipher.retire_old_keys())
+    }
+
+    /// The directory that holds this store.
+    pub fn data_directory(&self) -> &Path {
+        &self.inner.data_directory
+    }
+
+    /// Rebuild every logical key into a new store directory.
+    ///
+    /// This is a logical copy for moving an unencrypted v2 store to a new
+    /// storage key or rebuilding a store from its current key-value set. The
+    /// source is read through its normal snapshot path; the destination is a
+    /// fresh v2 store, so no source page layout is reused.
+    ///
+    /// The destination must be new or empty. It is not swapped into place
+    /// automatically: the caller checks it and moves it after closing both
+    /// stores. The log is not copied, because every key is applied through the
+    /// destination's write path.
+    pub fn rebuild_into(&self, destination: &Path, config: &SonicConfig) -> SonicResult<u64> {
+        if config.storage.data_dir != destination {
+            return Err(SonicError::InvalidArgument(
+                "the destination configuration must name the destination directory".to_owned(),
+            ));
+        }
+        if destination.exists() {
+            let mut entries = std::fs::read_dir(destination)?;
+            if entries.next().is_some() {
+                return Err(SonicError::InvalidArgument(format!(
+                    "the rebuild destination {} is not empty",
+                    destination.display()
+                )));
+            }
+        }
+        if destination.starts_with(self.data_directory())
+            || self.data_directory().starts_with(destination)
+        {
+            return Err(SonicError::InvalidArgument(
+                "the rebuild destination cannot contain or be inside the source".to_owned(),
+            ));
+        }
+
+        let mut destination_engine = StorageEngine::open(config)?;
+        let mut copied = 0u64;
+        let mut resume: Option<Vec<u8>> = None;
+        loop {
+            let batch = self.scan_batch(resume.as_deref().unwrap_or(b""), None, 128)?;
+            if batch.entries.is_empty() {
+                match batch.resume {
+                    Some(next) => {
+                        resume = Some(next);
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            for (key, value) in &batch.entries {
+                destination_engine.put(key, value)?;
+                copied += 1;
+            }
+            match batch.resume {
+                Some(next) => resume = Some(next),
+                None => break,
+            }
+        }
+        destination_engine.flush()?;
+        destination_engine.close()?;
+        Ok(copied)
+    }
+
+    /// Rotate to the key stored in `path`.
+    pub fn rotate_storage_key_from_file(&self, path: &Path) -> SonicResult<u64> {
+        let cipher = StorageCipher::load(path)?;
+        self.rotate_storage_key(cipher.active_key())
+    }
+
+    /// Remove the closed log after a full checkpoint.
+    ///
+    /// This is deliberately callable only after [`StorageEngine::close`] has
+    /// flushed every memtable and checkpointed the metadata. The log is then
+    /// redundant and can be discarded before reopening the store with a
+    /// rotated key. A store that was not closed cleanly keeps its log.
+    pub fn purge_closed_wal(&mut self) -> SonicResult<()> {
+        if !self.closed {
+            return Err(SonicError::Internal(
+                "the log can only be purged after the engine has been closed".to_owned(),
+            ));
+        }
+        let directory = self.inner.wal()?.directory().to_path_buf();
+        if !directory.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-encrypt every page with the new active storage key.
+    ///
+    /// The caller must persist the new key file and keep the previous active
+    /// key in `storage.encryption_old_key_paths` until every page and log
+    /// segment has been rewritten. The pass is crash-safe: pages are rewritten
+    /// through the double-write staging area in bounded batches, and a crash
+    /// leaves a readable mixture of old and new ciphertext because both keys
+    /// are retained in the key set.
+    ///
+    /// The log is not rewritten. New log records use the new key immediately,
+    /// while old segments remain readable through the retained keys.
+    pub fn rotate_storage_key(&self, new_key: [u8; 32]) -> SonicResult<u64> {
+        if self.read_only {
+            return Err(SonicError::Storage(
+                sonic_core::error::StorageError::StoreIsReadOnly,
+            ));
+        }
+        self.inner.ensure_serviceable()?;
+        self.flush()?;
+
+        // Stop writers and checkpoints for the pass. The flush lock also
+        // keeps the background flusher from checkpointing a page while it is
+        // being rewritten.
+        let _flush_guard = self.inner.flush_lock.lock();
+        let _write_guard = self.inner.write_lock.lock();
+
+        let cipher = self.inner.cipher.as_ref().ok_or_else(|| {
+            SonicError::Internal("storage encryption is not configured".to_owned())
+        })?;
+        let staging = self
+            .inner
+            .staging
+            .as_ref()
+            .ok_or_else(|| SonicError::Internal("the store has no staging area".to_owned()))?;
+        let region = self.inner.pool.region();
+
+        cipher.rotate(new_key);
+
+        let pages = self.inner.pool.allocated_pages();
+        let mut batch = Vec::with_capacity(128);
+        let mut rewritten = 0u64;
+        for page_id in 0..pages {
+            batch.push(region.read_page(page_id)?);
+            if batch.len() == 128 || page_id + 1 == pages {
+                staging.checkpoint(region, &batch)?;
+                rewritten += batch.len() as u64;
+                batch.clear();
+            }
+        }
+
+        Ok(rewritten)
+    }
+
     /// Snapshot of the engine counters.
     pub fn stats(&self) -> EngineStats {
         let pool_stats = self.inner.pool.stats();
@@ -1651,9 +1900,17 @@ fn load_or_create_meta(
 /// than the newest complete image of it.
 fn read_meta_page(region: &MmapRegion, overlay: Option<&StagedCheckpoint>) -> SonicResult<Page> {
     if let Some(overlay) = overlay
-        && let Some(page) = overlay.page(META_PAGE_ID)?
+        && let Some(staged) = overlay.page(META_PAGE_ID)?
     {
-        return Ok(page);
+        // The metadata page is part of every checkpoint, so it is ordered the
+        // same way as every other page: the copy with the higher version is
+        // the newer one. A store that has received a later checkpoint, or the
+        // copy of this one, keeps its own metadata instead of being rolled
+        // back to an older root and free list.
+        return match region.read_page(META_PAGE_ID) {
+            Ok(stored) if stored.version() >= staged.version() => Ok(stored),
+            _ => Ok(staged),
+        };
     }
     region.read_page(META_PAGE_ID)
 }
@@ -1680,6 +1937,7 @@ fn writes_of(record: &Record) -> u64 {
 /// the staging area and the store itself all live on it. A filesystem that
 /// cannot be asked is reported as having no known limit, so that a store that
 /// runs on one is not refused for a space it cannot measure.
+#[cfg(unix)]
 fn filesystem_free_bytes(directory: &Path) -> SonicResult<Option<u64>> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -1700,9 +1958,29 @@ fn filesystem_free_bytes(directory: &Path) -> SonicResult<Option<u64>> {
     Ok(Some((stats.f_bavail as u64).saturating_mul(block)))
 }
 
+/// A filesystem whose free space this build cannot ask about.
+///
+/// A platform without `statvfs` reports an unknown free space rather than a
+/// number that it cannot justify. The reserve is then not enforced, which is
+/// the same rule that a filesystem that cannot be measured follows on Unix.
+#[cfg(not(unix))]
+fn filesystem_free_bytes(_directory: &Path) -> SonicResult<Option<u64>> {
+    Ok(None)
+}
+
 /// The directory that holds the row store and the write-ahead log.
 pub fn data_directory(config: &SonicConfig) -> PathBuf {
     config.storage.data_dir.clone()
+}
+
+fn load_cipher(config: &SonicConfig) -> SonicResult<Option<Arc<StorageCipher>>> {
+    match &config.storage.encryption_key_path {
+        Some(path) => Ok(Some(Arc::new(StorageCipher::load_with_old(
+            path,
+            &config.storage.encryption_old_key_paths,
+        )?))),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

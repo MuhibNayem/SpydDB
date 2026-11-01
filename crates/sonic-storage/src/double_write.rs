@@ -46,12 +46,14 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use sonic_core::{PageId, SonicError, SonicResult};
 
+use crate::encryption::StorageCipher;
 use crate::mmap::MmapRegion;
-use crate::page::{PAGE_SIZE, Page};
+use crate::page::{PAGE_FLAG_ENCRYPTED, PAGE_SIZE, Page};
 
 /// Name of the staging file inside the data directory.
 pub const DOUBLE_WRITE_FILE_NAME: &str = "doublewrite.db";
@@ -85,6 +87,7 @@ pub struct StagingRecovery {
 
 struct Staging {
     file: File,
+    cipher: Option<Arc<StorageCipher>>,
 
     /// The slot and the version of the copy of every staged page.
     index: HashMap<PageId, (u64, u64)>,
@@ -114,6 +117,9 @@ impl Staging {
 
         for page in pages {
             let mut sealed = page.clone();
+            if self.cipher.is_some() {
+                sealed.set_flags(sealed.flags() | PAGE_FLAG_ENCRYPTED);
+            }
             sealed.seal();
             let page_id = sealed.page_id();
             let version = sealed.version();
@@ -135,7 +141,11 @@ impl Staging {
                 None => self.slot_count(),
             };
 
-            write_at(&self.file, sealed.as_bytes(), slot * PAGE_SIZE as u64)?;
+            let bytes = match &self.cipher {
+                Some(cipher) => cipher.encrypt_page(&sealed)?,
+                None => sealed.as_bytes().to_vec(),
+            };
+            write_at(&self.file, &bytes, slot * PAGE_SIZE as u64)?;
 
             let checksum = sealed.compute_checksum();
             if slot == self.slot_count() {
@@ -159,7 +169,16 @@ impl Staging {
     fn read_slot(&self, slot: u64) -> SonicResult<Page> {
         let mut buffer = vec![0u8; PAGE_SIZE];
         read_at(&self.file, &mut buffer, slot * PAGE_SIZE as u64)?;
-        let page = Page::from_bytes(&buffer)?;
+        let page = if crate::encryption::page_is_encrypted(&buffer) {
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                SonicError::Corruption(
+                    "a staged page is encrypted, but no storage key was supplied".to_owned(),
+                )
+            })?;
+            cipher.decrypt_page(&buffer)?
+        } else {
+            Page::from_bytes(&buffer)?
+        };
         page.verify_checksum()?;
         Ok(page)
     }
@@ -198,6 +217,11 @@ impl DoubleWriteBuffer {
     /// A staging area that holds pages has to be recovered with
     /// [`DoubleWriteBuffer::repair`] before a page can be staged into it.
     pub fn open(path: &Path) -> SonicResult<Self> {
+        Self::open_with_cipher(path, None)
+    }
+
+    /// Open the staging area with storage encryption enabled.
+    pub fn open_with_cipher(path: &Path, cipher: Option<Arc<StorageCipher>>) -> SonicResult<Self> {
         let file = crate::security::open_private_file(path)?;
         let ready = file.metadata()?.len() == 0;
 
@@ -205,6 +229,7 @@ impl DoubleWriteBuffer {
             path: path.to_path_buf(),
             state: RwLock::new(Staging {
                 file,
+                cipher,
                 index: HashMap::new(),
                 checksums: Vec::new(),
                 ready,
@@ -373,7 +398,10 @@ impl DoubleWriteBuffer {
 /// whose pages were torn before the commit reached the disk is reported as
 /// uncommitted.
 fn committed_slot_count(state: &Staging, length: u64) -> SonicResult<Option<u64>> {
-    Ok(committed_checkpoint(&state.file, length)?.map(|checkpoint| checkpoint.slots))
+    Ok(
+        committed_checkpoint(&state.file, length, state.cipher.as_deref())?
+            .map(|checkpoint| checkpoint.slots),
+    )
 }
 
 /// A committed checkpoint, read from a staging area.
@@ -385,6 +413,9 @@ pub struct StagedCheckpoint {
 
     /// Number of pages of the checkpoint.
     count: u64,
+
+    /// Storage key used to decrypt the staged pages.
+    cipher: Option<Arc<StorageCipher>>,
 }
 
 impl StagedCheckpoint {
@@ -399,6 +430,14 @@ impl StagedCheckpoint {
     /// yields nothing, and the store file is then the newest image of the
     /// store.
     pub fn open(path: &Path) -> SonicResult<Option<Self>> {
+        Self::open_with_cipher(path, None)
+    }
+
+    /// Read a committed checkpoint with storage encryption enabled.
+    pub fn open_with_cipher(
+        path: &Path,
+        cipher: Option<Arc<StorageCipher>>,
+    ) -> SonicResult<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -409,7 +448,7 @@ impl StagedCheckpoint {
             return Ok(None);
         }
 
-        let Some(checkpoint) = committed_checkpoint(&file, length)? else {
+        let Some(checkpoint) = committed_checkpoint(&file, length, cipher.as_deref())? else {
             return Ok(None);
         };
 
@@ -417,6 +456,7 @@ impl StagedCheckpoint {
             file,
             slots: checkpoint.pages,
             count: checkpoint.slots,
+            cipher,
         }))
     }
 
@@ -428,7 +468,16 @@ impl StagedCheckpoint {
 
         let mut buffer = vec![0u8; PAGE_SIZE];
         read_at(&self.file, &mut buffer, slot * PAGE_SIZE as u64)?;
-        let page = Page::from_bytes(&buffer)?;
+        let page = if crate::encryption::page_is_encrypted(&buffer) {
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                SonicError::Corruption(
+                    "a staged checkpoint is encrypted, but no storage key was supplied".to_owned(),
+                )
+            })?;
+            cipher.decrypt_page(&buffer)?
+        } else {
+            Page::from_bytes(&buffer)?
+        };
         page.verify_checksum()?;
         Ok(Some(page))
     }
@@ -472,7 +521,11 @@ struct CommittedCheckpoint {
 /// the footer names, every page has to pass its own checksum, and the digest
 /// of those checksums has to match the footer. A checkpoint that fails any of
 /// these is not committed, and the store file is the image of the store.
-fn committed_checkpoint(file: &File, length: u64) -> SonicResult<Option<CommittedCheckpoint>> {
+fn committed_checkpoint(
+    file: &File,
+    length: u64,
+    cipher: Option<&StorageCipher>,
+) -> SonicResult<Option<CommittedCheckpoint>> {
     if length < COMMIT_FOOTER_SIZE as u64 {
         return Ok(None);
     }
@@ -495,7 +548,15 @@ fn committed_checkpoint(file: &File, length: u64) -> SonicResult<Option<Committe
     let mut buffer = vec![0u8; PAGE_SIZE];
     for slot in 0..slots {
         read_at(file, &mut buffer, slot * PAGE_SIZE as u64)?;
-        match Page::from_bytes(&buffer) {
+        let page = if crate::encryption::page_is_encrypted(&buffer) {
+            match cipher {
+                Some(cipher) => cipher.decrypt_page(&buffer),
+                None => return Ok(None),
+            }
+        } else {
+            Page::from_bytes(&buffer)
+        };
+        match page {
             Ok(page) if page.verify_checksum().is_ok() => {
                 checksums.push(page.compute_checksum());
                 pages.insert(page.page_id(), slot);

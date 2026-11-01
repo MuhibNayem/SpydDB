@@ -815,6 +815,35 @@ impl Hash for Value {
     }
 }
 
+/// Write a decimal without a power of ten that could overflow.
+///
+/// The digits of the mantissa are placed around the decimal point, so the sign
+/// of a value between -1 and 0 is kept and a scale that no power of ten fits
+/// into an `i128` still prints.
+fn write_decimal(f: &mut fmt::Formatter<'_>, mantissa: i128, scale: u8) -> fmt::Result {
+    let digits = mantissa.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+
+    if mantissa < 0 {
+        f.write_str("-")?;
+    }
+    if scale == 0 {
+        return f.write_str(&digits);
+    }
+    if digits.len() <= scale {
+        f.write_str("0.")?;
+        for _ in 0..scale - digits.len() {
+            f.write_str("0")?;
+        }
+        return f.write_str(&digits);
+    }
+
+    let split = digits.len() - scale;
+    f.write_str(&digits[..split])?;
+    f.write_str(".")?;
+    f.write_str(&digits[split..])
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -830,31 +859,35 @@ impl fmt::Display for Value {
             Value::I64(v) => write!(f, "{v}"),
             Value::F32(v) => write!(f, "{v}"),
             Value::F64(v) => write!(f, "{v}"),
-            Value::Decimal { mantissa, scale } => {
-                if *scale == 0 {
-                    write!(f, "{mantissa}")
-                } else {
-                    let divisor = 10i128.pow(*scale as u32);
-                    let whole = mantissa / divisor;
-                    let frac = (mantissa % divisor).unsigned_abs();
-                    write!(f, "{whole}.{frac:0>width$}", width = *scale as usize)
-                }
-            }
+            Value::Decimal { mantissa, scale } => write_decimal(f, *mantissa, *scale),
             Value::String(v) | Value::Text(v) => write!(f, "{v}"),
             Value::Bytes(v) => write!(f, "<{} bytes>", v.len()),
             Value::Timestamp(us) => {
-                let secs = us / 1_000_000;
-                let nanos = ((us % 1_000_000) * 1000) as u32;
-                if let Some(dt) = chrono::DateTime::from_timestamp(secs, nanos) {
+                // The microseconds are signed. Deriving seconds and a
+                // nanosecond remainder with division and remainder rounds
+                // toward zero, which turns an instant before the epoch into a
+                // negative remainder and a nanosecond count that no timestamp
+                // accepts. The conversion handles the sign, so every instant
+                // that the type can hold is printable.
+                if let Some(dt) = chrono::DateTime::from_timestamp_micros(*us) {
                     write!(f, "{}", dt.format("%Y-%m-%dT%H:%M:%S%.6fZ"))
                 } else {
                     write!(f, "INVALID_TS({us})")
                 }
             }
             Value::Date(days) => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                let date = epoch + chrono::Days::new(*days as u64);
-                write!(f, "{date}")
+                // A date before the epoch is a negative number of days. Adding
+                // it through `Days`, which counts an unsigned number of days,
+                // makes chrono reject the addition and panic; the signed
+                // duration is checked so an unrepresentable date is reported
+                // instead of aborting the process.
+                let date = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).and_then(|epoch| {
+                    epoch.checked_add_signed(chrono::Duration::days(i64::from(*days)))
+                });
+                match date {
+                    Some(date) => write!(f, "{date}"),
+                    None => write!(f, "INVALID_DATE({days})"),
+                }
             }
             Value::Json(v) => write!(f, "{v}"),
             Value::Vector(v) => {
@@ -983,5 +1016,68 @@ mod tests {
     #[test]
     fn test_decode_unknown_tag() {
         assert!(Value::decode(&[0xFF]).is_err());
+    }
+
+    #[test]
+    fn test_a_negative_decimal_keeps_its_sign_below_one() {
+        assert_eq!(
+            Value::Decimal {
+                mantissa: -5,
+                scale: 2
+            }
+            .to_string(),
+            "-0.05"
+        );
+        assert_eq!(
+            Value::Decimal {
+                mantissa: -105,
+                scale: 2
+            }
+            .to_string(),
+            "-1.05"
+        );
+        assert_eq!(
+            Value::Decimal {
+                mantissa: 5,
+                scale: 3
+            }
+            .to_string(),
+            "0.005"
+        );
+    }
+
+    #[test]
+    fn test_a_decimal_of_any_scale_is_printable() {
+        let expected = format!("0.{}5", "0".repeat(39));
+        assert_eq!(
+            Value::Decimal {
+                mantissa: 5,
+                scale: 40
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_an_instant_before_the_epoch_is_printable() {
+        assert_eq!(
+            Value::Timestamp(-1).to_string(),
+            "1969-12-31T23:59:59.999999Z"
+        );
+        assert_eq!(
+            Value::Timestamp(-1_500_000).to_string(),
+            "1969-12-31T23:59:58.500000Z"
+        );
+    }
+
+    #[test]
+    fn test_a_date_before_the_epoch_is_printable_and_never_panics() {
+        assert_eq!(Value::Date(-1).to_string(), "1969-12-31");
+        assert!(
+            Value::Date(i32::MIN)
+                .to_string()
+                .starts_with("INVALID_DATE(")
+        );
     }
 }

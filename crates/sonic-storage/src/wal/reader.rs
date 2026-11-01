@@ -23,12 +23,14 @@
 //! damaged is rejected instead of being interpreted.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sonic_core::error::StorageError;
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
-use super::record::{Record, RecordFrame, decode_frame};
+use super::record::{Record, RecordFrame, decode_frame_lsn, decode_frame_with_cipher};
 use super::segment::{self, HeaderTrust, SegmentInfo};
+use crate::encryption::StorageCipher;
 
 /// Outcome of a replay pass over the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,15 +61,25 @@ const RESYNC_LSN_WINDOW: u64 = 1 << 20;
 pub struct WalReader {
     directory: PathBuf,
     segments: Vec<SegmentInfo>,
+    cipher: Option<Arc<StorageCipher>>,
 }
 
 impl WalReader {
     /// Open the log stored in `directory` and index its segments.
     pub fn open(directory: &Path) -> SonicResult<Self> {
+        Self::open_with_cipher(directory, None)
+    }
+
+    /// Open the log with storage encryption enabled.
+    pub fn open_with_cipher(
+        directory: &Path,
+        cipher: Option<Arc<StorageCipher>>,
+    ) -> SonicResult<Self> {
         let segments = segment::list_segments(directory)?;
         Ok(Self {
             directory: directory.to_path_buf(),
             segments,
+            cipher,
         })
     }
 
@@ -102,7 +114,7 @@ impl WalReader {
         for info in &self.segments {
             let mut reader = segment::SegmentReader::open(&info.path)?;
             while let segment::SegmentRead::Record(frame) = reader.read_record()? {
-                let decoded = match decode_frame(&frame) {
+                let decoded = match decode_frame_with_cipher(&frame, self.cipher.as_deref()) {
                     Ok(decoded) => decoded,
                     Err(_) => break,
                 };
@@ -122,9 +134,22 @@ impl WalReader {
     /// the first record of the last segment that does not verify. Damage in
     /// any other segment, and a gap in the sequence numbers, are reported as
     /// corruption.
-    pub fn replay<F>(
+    pub fn replay<F>(&self, from_lsn: LogSequenceNumber, handler: F) -> SonicResult<ReplaySummary>
+    where
+        F: FnMut(&RecordFrame) -> SonicResult<()>,
+    {
+        self.replay_until(from_lsn, None, handler)
+    }
+
+    /// Replay through `to_lsn`, or every record when `to_lsn` is `None`.
+    ///
+    /// A restore uses this to stop at a point-in-time target without applying
+    /// records that were committed later. The summary's `last_lsn` is the
+    /// last record actually applied, not the last record in the archive.
+    pub fn replay_until<F>(
         &self,
         from_lsn: LogSequenceNumber,
+        to_lsn: Option<LogSequenceNumber>,
         mut handler: F,
     ) -> SonicResult<ReplaySummary>
     where
@@ -153,7 +178,7 @@ impl WalReader {
                 let decoded = if frame.is_empty() {
                     Err(())
                 } else {
-                    match decode_frame(&frame) {
+                    match decode_frame_with_cipher(&frame, self.cipher.as_deref()) {
                         Ok(decoded) => Ok(decoded),
                         Err(SonicError::Storage(StorageError::WalChecksumMismatch { .. })) => {
                             Err(())
@@ -183,6 +208,9 @@ impl WalReader {
                 if decoded.lsn < from_lsn {
                     continue;
                 }
+                if to_lsn.is_some_and(|limit| decoded.lsn > limit) {
+                    return Ok(summary);
+                }
 
                 let expected = if summary.records_replayed == 0 {
                     from_lsn
@@ -205,6 +233,23 @@ impl WalReader {
         }
 
         Ok(summary)
+    }
+
+    /// Verify that every record in the log can be decoded with the configured
+    /// cipher, without enforcing sequence continuity.
+    ///
+    /// This is the retirement check: a reader constructed with an active-only
+    /// cipher fails here when any segment still needs a retained old key.
+    pub fn verify_cipher(&self) -> SonicResult<u64> {
+        let mut records = 0u64;
+        for info in &self.segments {
+            let mut reader = segment::SegmentReader::open(&info.path)?;
+            while let segment::SegmentRead::Record(frame) = reader.read_record()? {
+                decode_frame_with_cipher(&frame, self.cipher.as_deref())?;
+                records += 1;
+            }
+        }
+        Ok(records)
     }
 
     /// Directory that holds the log segments.
@@ -237,9 +282,9 @@ fn count_records_after(
 
         if lsn > after
             && lsn <= after.saturating_add(RESYNC_LSN_WINDOW)
-            && payload_len <= super::record::MAX_PAYLOAD_SIZE as usize
+            && payload_len <= super::record::MAX_FRAME_PAYLOAD_SIZE as usize
             && end <= bytes.len()
-            && decode_frame(&bytes[offset..end]).is_ok()
+            && decode_frame_lsn(&bytes[offset..end]).is_ok()
         {
             found += 1;
             offset = end;

@@ -18,6 +18,7 @@ pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 struct Chunk {
     bytes: Box<[UnsafeCell<u8>]>,
+    locked: bool,
 }
 
 // SAFETY: the arena hands out disjoint byte ranges and writes to a range only
@@ -28,6 +29,9 @@ unsafe impl Sync for Chunk {}
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        if self.locked {
+            crate::security::unlock_memory(self.bytes.as_ptr() as *const u8, self.bytes.len());
+        }
         for cell in &self.bytes {
             // SAFETY: the chunk is being destroyed and no reference to its
             // bytes can outlive it, so each cell is written exclusively.
@@ -41,9 +45,9 @@ impl Chunk {
     fn with_capacity(len: usize) -> Self {
         let mut bytes = Vec::with_capacity(len);
         bytes.resize_with(len, || UnsafeCell::new(0u8));
-        Self {
-            bytes: bytes.into_boxed_slice(),
-        }
+        let bytes = bytes.into_boxed_slice();
+        let locked = crate::security::lock_memory(bytes.as_ptr() as *const u8, bytes.len()).is_ok();
+        Self { bytes, locked }
     }
 
     fn len(&self) -> usize {

@@ -70,6 +70,125 @@ pub fn open_private_file(path: &Path) -> SonicResult<File> {
     Ok(options.open(path)?)
 }
 
+/// Disable core dumps for the process.
+///
+/// A core file can contain decrypted pages, keys, and query text. The database
+/// disables them before it opens any data, so a later crash cannot write that
+/// memory to disk. The call is process-wide and idempotent.
+#[cfg(unix)]
+pub fn disable_core_dumps() -> SonicResult<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer names a valid process limit structure for the
+    // duration of the call, and setrlimit does not retain it.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+        return Err(SonicError::Security(SecurityError::InsecurePermissions(
+            format!(
+                "core dumps cannot be disabled: {}",
+                std::io::Error::last_os_error()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn disable_core_dumps() -> SonicResult<()> {
+    Ok(())
+}
+
+/// Lock all current and future process memory.
+///
+/// Used only when the operator explicitly requires it. A failure is fatal for
+/// the open: a database that silently allows decrypted pages to reach swap is
+/// not the database the configuration promised.
+#[cfg(unix)]
+pub fn lock_process_memory() -> SonicResult<()> {
+    // SAFETY: mlockall changes process-wide limits only and retains no
+    // pointers.
+    if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
+        return Err(SonicError::Security(SecurityError::InsecurePermissions(
+            format!(
+                "process memory cannot be locked: {}",
+                std::io::Error::last_os_error()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn lock_process_memory() -> SonicResult<()> {
+    Err(SonicError::Security(SecurityError::InsecurePermissions(
+        "locking process memory is not supported on this platform".to_owned(),
+    )))
+}
+
+/// Lock a mapped or heap region so that it cannot be written to swap.
+///
+/// The operating system may reject the call when the memlock limit is too
+/// small. Callers decide whether that is fatal for their deployment.
+#[cfg(unix)]
+pub fn lock_memory(pointer: *const u8, length: usize) -> SonicResult<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    // SAFETY: the caller guarantees that the range is mapped and remains
+    // mapped for the duration of the call.
+    if unsafe { libc::mlock(pointer.cast(), length) } != 0 {
+        return Err(SonicError::Security(SecurityError::InsecurePermissions(
+            format!(
+                "memory cannot be locked: {}",
+                std::io::Error::last_os_error()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn lock_memory(_pointer: *const u8, _length: usize) -> SonicResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn unlock_memory(pointer: *const u8, length: usize) {
+    if length > 0 {
+        // SAFETY: the range was locked by this process and is still mapped
+        // when the caller invokes this.
+        unsafe {
+            libc::munlock(pointer.cast(), length);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn unlock_memory(_pointer: *const u8, _length: usize) {}
+
+/// Flush dirty pages of a memory mapping to the file.
+///
+/// This is separate from `fsync`: an `fsync` of the descriptor does not
+/// necessarily flush dirty mapped pages, and a backup copied from the file
+/// would then miss them.
+#[cfg(unix)]
+pub fn sync_memory(pointer: *const u8, length: usize) -> SonicResult<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    // SAFETY: the caller guarantees that the range is mapped and writable.
+    if unsafe { libc::msync(pointer.cast_mut().cast(), length, libc::MS_SYNC) } != 0 {
+        return Err(SonicError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn sync_memory(_pointer: *const u8, _length: usize) -> SonicResult<()> {
+    Ok(())
+}
+
 /// Name of the file whose lock marks a store as open.
 pub const LOCK_FILE_NAME: &str = "LOCK";
 
@@ -113,7 +232,17 @@ pub fn lock_store(directory: &Path) -> SonicResult<File> {
 /// the writer has already released and given to another part of the tree.
 pub fn lock_store_shared(directory: &Path) -> SonicResult<File> {
     let path = directory.join(LOCK_FILE_NAME);
-    let file = open_private_file(&path)?;
+
+    // A reader must not need the permission to write in order to read. The
+    // lock file of a store that already exists is opened read only, so a store
+    // that sits on a filesystem that no longer accepts writes stays readable.
+    // Only a store that has no lock file yet needs one to be created, which is
+    // the one case in which the directory has to be writable.
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => open_private_file(&path)?,
+        Err(error) => return Err(error.into()),
+    };
 
     match file.try_lock_shared() {
         Ok(()) => {
@@ -176,6 +305,19 @@ pub fn ensure_private_file(path: &Path) -> SonicResult<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dumps_are_disabled() {
+        disable_core_dumps().unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: the pointer names a valid limit structure.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!(limit.rlim_cur, 0);
+    }
 
     #[test]
     fn test_a_private_directory_only_allows_its_owner() {

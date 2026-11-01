@@ -881,12 +881,26 @@ impl BufferPool {
     /// store has, and a counter beyond it would place the pages that follow
     /// at an offset that no page can represent.
     pub fn restore_page_id_counter(&self, next_page_id: PageId) -> SonicResult<()> {
-        let pages = self.region.size_bytes() / PAGE_SIZE;
-        let capacity = u64::try_from(pages).unwrap_or(u64::MAX);
+        let capacity = (self.region.size_bytes() / PAGE_SIZE) as u64;
+        self.restore_page_id_counter_with_capacity(next_page_id, capacity)
+    }
 
+    /// Restore the page identifier counter against an explicit capacity.
+    ///
+    /// A reader that serves a checkpoint from the staging area can address
+    /// pages that the store file does not hold yet. The checkpoint is the
+    /// newest complete image of the store, so it is the ground truth for how
+    /// many pages the store has, even when the file has not received the copy
+    /// of those pages. The caller passes the capacity that the image
+    /// describes; the file alone would refuse it.
+    pub fn restore_page_id_counter_with_capacity(
+        &self,
+        next_page_id: PageId,
+        capacity: u64,
+    ) -> SonicResult<()> {
         if next_page_id > capacity {
             return Err(SonicError::Corruption(format!(
-                "the metadata names the page identifier {next_page_id}, but the file holds only {capacity} pages"
+                "the metadata names the page identifier {next_page_id}, but the store holds only {capacity} pages"
             )));
         }
 

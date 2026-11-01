@@ -14,6 +14,8 @@
 //! │                                                           │
 //! ├───────────────────────────────────────────────────────────┤
 //! │ Slot array (grows downward)                              │
+//! ├───────────────────────────────────────────────────────────┤
+//! │ Encryption trailer (32 bytes)                            │
 //! └───────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -43,12 +45,24 @@ pub const SLOT_SIZE: usize = 4;
 /// Offset of the first tuple byte within a page.
 pub const DATA_START: usize = PAGE_HEADER_SIZE;
 
+/// Bytes at the end of every page reserved for the authenticated-encryption
+/// trailer.
+///
+/// The trailer holds a 12-byte nonce and a 16-byte authentication tag. The
+/// remaining four bytes are reserved and must be zero. Reserving the trailer
+/// in the page format keeps ciphertext the same size as the plaintext page;
+/// an in-place AEAD that appended its tag would otherwise not fit.
+pub const PAGE_TRAILER_SIZE: usize = 32;
+
+/// One past the last byte that tuple data or slots may occupy.
+pub const PAGE_USABLE_END: usize = PAGE_SIZE - PAGE_TRAILER_SIZE;
+
 /// Largest tuple that a page can hold on its own.
 ///
 /// The data of the tuples sits between the page header and the slot array,
 /// and a page that holds a single tuple still needs a slot for it. A tuple
 /// that is larger than this cannot be stored, not even on an empty page.
-pub const MAX_TUPLE_LEN: usize = PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE;
+pub const MAX_TUPLE_LEN: usize = PAGE_USABLE_END - PAGE_HEADER_SIZE - SLOT_SIZE;
 
 /// Size of the header that frames every tuple.
 ///
@@ -73,7 +87,7 @@ pub const MAX_TUPLE_PAYLOAD: usize = MAX_TUPLE_LEN - TUPLE_HEADER_SIZE;
 ///
 /// The data of the tuples and the slots that point at it have to fit between
 /// the page header and the end of the page.
-pub const PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
+pub const PAGE_CAPACITY: usize = PAGE_USABLE_END - PAGE_HEADER_SIZE;
 
 /// Sentinel stored in the right-link field of the final leaf of a chain.
 pub const NO_RIGHT_LINK: u64 = u64::MAX;
@@ -84,6 +98,13 @@ pub const NO_RIGHT_LINK: u64 = u64::MAX;
 /// the free list. A reader that reaches one has followed a link that was
 /// valid before the page was released, and has to look again.
 pub const PAGE_FLAG_FREED: u8 = 0x01;
+
+/// Flag of a page whose tuple region and slot array are encrypted.
+///
+/// The header stays in the clear because the store has to find the page
+/// identifier and the trailer before it can decrypt anything. The trailer
+/// carries the nonce and the authentication tag.
+pub const PAGE_FLAG_ENCRYPTED: u8 = 0x02;
 
 const OFFSET_PAGE_ID: usize = 0;
 const OFFSET_PAGE_TYPE: usize = 8;
@@ -107,7 +128,7 @@ const OFFSET_FORMAT: usize = 48;
 pub const PAGE_MAGIC: [u8; 4] = *b"SNPG";
 
 /// Version of the on-disk page layout understood by this build.
-pub const PAGE_FORMAT_VERSION: u16 = 1;
+pub const PAGE_FORMAT_VERSION: u16 = 2;
 
 /// Role played by a page within the row store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +246,15 @@ impl Page {
     /// Role played by this page.
     pub fn page_type(&self) -> SonicResult<PageType> {
         PageType::from_u8(self.bytes[OFFSET_PAGE_TYPE])
+    }
+
+    /// On-disk format version of this page.
+    pub fn format_version(&self) -> u16 {
+        u16::from_le_bytes(
+            self.bytes[OFFSET_FORMAT..OFFSET_FORMAT + 2]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     /// Flag bits stored in the page header.
@@ -389,22 +419,22 @@ impl Page {
         TUPLE_HEADER_SIZE + key_len + payload_len
     }
 
-    fn slot_start(index: u16) -> usize {
-        PAGE_SIZE.saturating_sub(((index as usize) + 1) * SLOT_SIZE)
+    fn slot_start(&self, index: u16) -> usize {
+        PAGE_USABLE_END.saturating_sub(((index as usize) + 1) * SLOT_SIZE)
     }
 
     fn slot_area_start(&self, slots: usize) -> usize {
-        PAGE_SIZE.saturating_sub(slots.saturating_mul(SLOT_SIZE))
+        PAGE_USABLE_END.saturating_sub(slots.saturating_mul(SLOT_SIZE))
     }
 
     fn read_slot(&self, index: u16) -> (u16, u16) {
-        let start = Self::slot_start(index);
+        let start = self.slot_start(index);
         let raw = u32::from_le_bytes(self.bytes[start..start + SLOT_SIZE].try_into().unwrap());
         ((raw >> 16) as u16, (raw & 0xFFFF) as u16)
     }
 
     fn write_slot(&mut self, index: u16, offset: u16, len: u16) {
-        let start = Self::slot_start(index);
+        let start = self.slot_start(index);
         let raw = ((offset as u32) << 16) | (len as u32);
         self.bytes[start..start + SLOT_SIZE].copy_from_slice(&raw.to_le_bytes());
     }
@@ -790,9 +820,9 @@ impl Page {
             )));
         }
 
-        if data_end > PAGE_SIZE {
+        if data_end > PAGE_USABLE_END {
             return Err(SonicError::Corruption(format!(
-                "page {} has a tuple region that ends past the page",
+                "page {} has a tuple region that ends past the usable page",
                 self.page_id()
             )));
         }

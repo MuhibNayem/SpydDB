@@ -9,16 +9,26 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
 use sonic_core::{PageId, SonicError, SonicResult};
 
-use crate::page::{PAGE_SIZE, Page};
+use crate::encryption::StorageCipher;
+use crate::page::{PAGE_FLAG_ENCRYPTED, PAGE_SIZE, Page};
 
 struct MappedFile {
     map: Option<Mmap>,
     len: usize,
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if let Some(map) = &self.map {
+            crate::security::unlock_memory(map.as_ptr(), map.len());
+        }
+    }
 }
 
 /// A memory-mapped view over the row store file.
@@ -26,6 +36,7 @@ pub struct MmapRegion {
     path: PathBuf,
     file: Mutex<File>,
     inner: RwLock<MappedFile>,
+    cipher: Option<Arc<StorageCipher>>,
 }
 
 impl MmapRegion {
@@ -34,6 +45,11 @@ impl MmapRegion {
     /// The file is grown to at least one page so that the mapping is never
     /// empty.
     pub fn open(path: &Path) -> SonicResult<Self> {
+        Self::open_with_cipher(path, None)
+    }
+
+    /// Open or create the row store file with storage encryption enabled.
+    pub fn open_with_cipher(path: &Path, cipher: Option<Arc<StorageCipher>>) -> SonicResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -52,6 +68,7 @@ impl MmapRegion {
             path: path.to_path_buf(),
             file: Mutex::new(file),
             inner: RwLock::new(MappedFile { map: None, len: 0 }),
+            cipher,
         };
 
         region.remap(initial_len)?;
@@ -66,6 +83,14 @@ impl MmapRegion {
     /// mapping is read only in any case, so the pages of the store cannot be
     /// changed through it.
     pub fn open_read_only(path: &Path) -> SonicResult<Self> {
+        Self::open_read_only_with_cipher(path, None)
+    }
+
+    /// Open a read-only mapping with storage encryption enabled.
+    pub fn open_read_only_with_cipher(
+        path: &Path,
+        cipher: Option<Arc<StorageCipher>>,
+    ) -> SonicResult<Self> {
         let file = File::open(path)?;
 
         let existing = file.metadata()?.len() as usize;
@@ -81,6 +106,7 @@ impl MmapRegion {
             path: path.to_path_buf(),
             file: Mutex::new(file),
             inner: RwLock::new(MappedFile { map: None, len: 0 }),
+            cipher,
         };
 
         region.remap(initial_len)?;
@@ -152,7 +178,17 @@ impl MmapRegion {
             ));
         }
 
-        Ok(visit(&map[offset..end]))
+        let raw = &map[offset..end];
+        if crate::encryption::page_is_encrypted(raw) {
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                SonicError::Corruption(format!(
+                    "page {page_id} is encrypted, but no storage key was supplied"
+                ))
+            })?;
+            let page = cipher.decrypt_page(raw)?;
+            return Ok(visit(page.as_bytes()));
+        }
+        Ok(visit(raw))
     }
 
     /// Write a batch of pages to the file.
@@ -192,9 +228,21 @@ impl MmapRegion {
                     })
                 })?;
             let mut sealed = page.clone();
-            sealed.seal();
+            let encrypted = if let Some(cipher) = &self.cipher {
+                sealed.set_flags(sealed.flags() | PAGE_FLAG_ENCRYPTED);
+                sealed.seal();
+                cipher.encrypt_page(&sealed)?
+            } else {
+                if sealed.flags() & PAGE_FLAG_ENCRYPTED != 0 {
+                    return Err(SonicError::Internal(
+                        "an encrypted page cannot be written without a storage key".to_owned(),
+                    ));
+                }
+                sealed.seal();
+                sealed.as_bytes().to_vec()
+            };
             file.seek(SeekFrom::Start(offset))?;
-            file.write_all(sealed.as_bytes())?;
+            file.write_all(&encrypted)?;
         }
 
         if sync {
@@ -205,7 +253,18 @@ impl MmapRegion {
     }
 
     /// Flush buffered file data to durable storage.
+    ///
+    /// The mapping is flushed before the file descriptor: an `fsync` of the
+    /// descriptor does not flush dirty pages that belong to a memory mapping
+    /// on every platform, and a backup copied from the file would otherwise
+    /// miss them.
     pub fn sync(&self) -> SonicResult<()> {
+        {
+            let inner = self.inner.read();
+            if let Some(map) = &inner.map {
+                crate::security::sync_memory(map.as_ptr(), map.len())?;
+            }
+        }
         let file = self.file.lock();
         file.sync_all()?;
         Ok(())
@@ -243,7 +302,14 @@ impl MmapRegion {
         // SAFETY: the mapping is rebuilt while the write lock is held, so no
         // reader can hold a reference into the previous mapping. The file is
         // only ever mutated through this type.
-        inner.map = Some(unsafe { Mmap::map(&*file)? });
+        if let Some(previous) = &inner.map {
+            crate::security::unlock_memory(previous.as_ptr(), previous.len());
+        }
+        let map = unsafe { Mmap::map(&*file)? };
+        if let Err(error) = crate::security::lock_memory(map.as_ptr(), map.len()) {
+            log::warn!("the row store mapping could not be locked: {error}");
+        }
+        inner.map = Some(map);
         inner.len = new_len;
 
         Ok(())
