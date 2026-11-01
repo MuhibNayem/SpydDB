@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "sonic-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sonic-query = { path = "../crates/sonic-query" }
+sonic-server = { path = "../crates/sonic-server" }
+
+[[bin]]
+name = "parser"
+path = "fuzz_targets/parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
