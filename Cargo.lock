@@ -1023,6 +1023,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-cli"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sonic-core",
+ "sonic-query",
+ "sonic-server",
+ "sonic-storage",
+ "tempfile",
+]
+
+[[package]]
 name = "sonic-core"
 version = "0.1.0"
 dependencies = [

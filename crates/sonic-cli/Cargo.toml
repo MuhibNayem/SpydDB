@@ -1,0 +1,22 @@
+[package]
+name = "sonic-cli"
+description = "SonicWire command-line client with token authentication and TLS"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+sonic-query = { path = "../sonic-query" }
+sonic-storage = { path = "../sonic-storage" }
+sonic-server = { path = "../sonic-server" }
+parking_lot.workspace = true
+serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = "0.13"
