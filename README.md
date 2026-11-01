@@ -7,21 +7,148 @@ durable.
 
 The project is organised in phases. This branch holds **Phase 1** and **Phase
 2**: the storage foundation that every later phase builds on, and the SonicQL
-compiler that sits on top of it. Phase 2 is in progress: the lexer, the parser,
-the analyzer, the planner, the executor, the persisted catalog, and the write
-path are there, while window functions and subqueries are not.
+compiler that sits on top of it. Phase 2 carries the lexer, the parser, the
+analyzer, the planner and optimizer, the executor, the persisted catalog, the
+write path, window functions, and uncorrelated subqueries. Correlated
+subqueries and a cost-based physical planner remain future work.
+
+## Check the database now
+
+The one-shot CLI can open a local data directory directly, without a server:
+
+```sh
+cargo run -p sonic-cli --bin sonic-cli -- \
+  --embedded --data ./sonic-data \
+  --query 'create collection demo { id: u64 primary, name: string(40) }'
+
+cargo run -p sonic-cli --bin sonic-cli -- \
+  --embedded --data ./sonic-data \
+  --query 'demo | insert [{ id: 1, name: "Ada" }, { id: 2, name: "Grace" }]'
+
+cargo run -p sonic-cli --bin sonic-cli -- \
+  --embedded --data ./sonic-data \
+  --query 'demo | sort id | pick id, name'
+```
+
+Each invocation opens and closes the store; the data directory persists
+between commands. The embedded mode uses the trusted system session, so use
+`Database::execute_as` and the server path for untrusted callers.
+
+## Run the standalone server
+
+Build and start the binary from a JSON configuration:
+
+```sh
+cargo build --release -p sonic-server --bin sonic-server
+./target/release/sonic-server --config examples/server.json --check
+./target/release/sonic-server --config examples/server.json
+```
+
+The configuration includes `data_dir`, `bind_address`, `port`,
+`metrics_bind`, `max_connections`, `tls`, `tokens`, `scram`, and an optional
+`bootstrap_role`. A non-loopback bind without TLS is refused. The binary
+provisions a missing bootstrap role, then drains on `SIGINT` or `SIGTERM`.
+
+For password authentication, generate a stored SCRAM verifier and put the
+resulting JSON object in the `scram` array:
+
+```sh
+printf '%s\n' "$SONIC_PASSWORD" | \
+  ./target/release/sonic-server --hash-password alice --iterations 600000
+```
+
+The password never appears in the configuration. Prefer TLS or a loopback
+bind; a token or SCRAM secret in a shared file is still a secret to protect.
+
+The Compose stack and a local certificate generator live in `docker/`. The
+wire contract is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the
+stable client surface is that protocol and `sonic-cli`. The server has no
+gRPC endpoint yet.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
-| 2 | SonicQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog | **In progress** |
-| 3 | Columnar segments, compression, vectorised execution | Planned |
-| 4 | Role-based access control, row-level security, column encryption, audit log, authentication | Planned |
-| 5 | Transactions, isolation levels, multi-version concurrency control | Planned |
-| 6 | SonicWire protocol, gRPC server, command line interface | Planned |
-| 7 | Hot and cold data migration | Planned |
-| 8 | OpenTelemetry, built-in diagnostics | Planned |
-| 9 | Distribution | Future |
+| 2 | SonicQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog, window functions, uncorrelated subqueries | **Complete** |
+| 3 | Columnar segments, compression, vectorised and spill-capable execution, full-text and geospatial indexes | In progress: immutable columnar segments with dictionary encoding, pointer-based MVCC, batched segment scans, schema evolution, segment GC, and external sort spill; zone maps, SIMD kernels, columnar aggregates/joins, parallel scheduler, full-text, and geospatial pending |
+| 4 | RBAC, row-level security, column encryption, audit, authentication, tenant quotas, independent penetration testing | In progress: RBAC/RLS/audit, token and SCRAM auth, TLS/mTLS, server admission quotas, AES-256-GCM-SIV column encryption, keyed blind indexes, collection-wide masking, ABAC session attributes; physical tenant namespaces with per-tenant byte/row quotas and overrides, role-targeted masks, and independent penetration testing pending |
+| 5 | Transactions, isolation levels, MVCC, online backup/restore, point-in-time recovery | In progress: persistent MVCC snapshots, conflict validation, version collection, checkpoint barrier, live backup, automatic WAL archive refresh, exact-LSN replay, logical sequence/timestamp PITR with retention floor, transactional DDL with a private catalog overlay and catalog-generation conflict detection, versioned catalog images for PITR rewind, serialization-graph SSI for explicit and autocommit writes; RPO/RTO measurement and separate-host drills pending |
+| 6 | SonicWire, gRPC, CLI, TLS, cancellation/timeouts, hot configuration reload, graceful drain | In progress: standalone server binary and JSON config, SonicWire TCP, token and SCRAM authentication, TLS 1.3/mTLS, cancellation, credential reload, drain, interactive CLI, client pool, per-tenant admission/rate limits; gRPC pending |
+| 7 | Hot/cold migration, retention, downsampling, continuous aggregates | Planned |
+| 8 | OpenTelemetry, diagnostics, soak/chaos testing, SLOs/runbooks, upgrade/rollback, cross-platform release qualification | In progress: Prometheus metrics, health/readiness, JSON tracing spans, Grafana dashboard template, SLO/runbook and load-ceiling templates, heavy soak; OTLP export, published ceiling, upgrade automation, cross-platform qualification pending |
+| 9 | Distribution, automatic failover, disaster recovery | Future |
+
+A phase status is not a production certificate. Enterprise readiness also
+requires the evidence gates in the architecture roadmap: security and an
+independent penetration test, transaction verification, tested backup/PITR,
+network operations and cancellation, capacity/soak results, SLOs and runbooks,
+upgrade/rollback qualification, cross-platform CI, HA failover drills, and
+disaster-recovery drills.
+
+## Embedded security spine
+
+The Phase 4 spine is implemented behind `Database::execute_as`:
+
+```rust
+let session = Session::new("alice", ["reader"]);
+database.execute_as(&session, "docs | where tenant == 1 | count")?;
+```
+
+Roles and privileges are persisted in the catalog and are deny-by-default; a
+matching `deny` wins over a grant. Row policies are compiled into a separate
+security predicate that the scan evaluates before the user predicate; policies
+can read `row.<field>` and `session.user`, `session.user_id`, `session.tenant`,
+`session.role`, and `session.roles`. A secured scan does not use a
+user-chosen access path. Session statements are written to a durable, SHA-256
+hash-chained `audit.log`; a broken chain refuses to open.
+
+The direct `execute` family uses the unrestricted system session and is meant
+for trusted embedding code and tests. A service must use `execute_as` with an
+authenticated principal. Token and SCRAM-SHA-256 authentication, TLS/mTLS,
+per-tenant server admission limits, and the audit chain are implemented.
+A durable AES-256-GCM-SIV keyring with crash-safe bulk rotation and
+authenticated value envelopes is implemented, and `encrypted` fields are
+stored with encrypted row tags and decrypted after reads. Encrypted fields can use keyed HMAC blind
+indexes for equality and uniqueness; range, prefix, window, and sort access over
+an encrypted field is refused. Policies
+can mask fields before the user predicate and projection, and policies can read
+typed ABAC session attributes, tenant-bound AAD, role-targeted masks, per-tenant
+byte/row and query limits, and core-dump suppression with best-effort locked
+pages. Remaining Phase 4 work is buffer-pool partitioning and the independent
+penetration test. A developer-first attack-surface
+suite and fuzz targets live in `crates/sonic-server/tests/security.rs` and
+`fuzz/`; they are not a substitute for an independent penetration test.
+
+## Enterprise test suite
+
+`crates/sonic-query/tests/enterprise.rs` contains the real-world and fault
+suites:
+
+- A multi-tenant SaaS workflow with RBAC, RLS, joins, windows, scalar
+  subqueries, tenant-isolated updates, audit records, and reopen recovery.
+- Flash-sale hot-key contention with an exact oversell invariant.
+- Duplicate-purchase retries with a unique buyer constraint.
+- Festival traffic spikes with concurrent readers and tenant isolation.
+- Concurrent bounded load and a multi-day-style heavy soak (explicit
+  `--ignored`).
+- Live backup beside writers, restore verification, and atomic-write
+  consistency.
+- Child-process kills during individual writes and during a flash sale,
+  followed by WAL recovery and stock-invariant checks.
+- Boundary values, nulls, overflow, invalid types, uniqueness, not-null,
+  policy denial, backup, and empty-window/aggregate behavior.
+
+`crates/sonic-query/tests/transactions.rs` separately covers commit,
+rollback, read-your-writes, concurrent snapshots, write-write conflicts,
+write-skew rejection, version collection, failed-statement rollback,
+transactional create/alter/drop/truncate/index DDL, catalog-generation
+conflicts, catalog rewind with PITR, serialization-graph range antidependencies, catalog-and-row crash atomicity, checkpoint barrier, atomic commit
+across a process kill, sequence/timestamp PITR restores, restore-floor refusal,
+a multi-row PITR load restore, and a 1,000-row transaction.
+
+```sh
+cargo test -p sonic-query --test enterprise -- --test-threads=1
+cargo test -p sonic-query --test enterprise -- --ignored --test-threads=1
+```
 
 ## Layout
 
@@ -51,8 +178,11 @@ the write lock and hands it to the background flusher. Every record that reached
 the memtable that is being frozen, which makes the flush boundary exact: the
 highest sequence number of the frozen memtable is also the highest sequence
 number that is safely applied to the row store. The frozen memtable is applied
-to the tree in the order of the log, so the sequence number that a page
-records is the newest change that the page holds.
+to the tree in the order of its keys, which keeps the writes of nearby keys in
+the same page and lets the buffer pool reuse that page. The order does not
+change the outcome: a memtable holds one entry per key, and a page raises its
+sequence number to the newest change that it receives, whatever order the
+changes arrive in.
 
 **Durability.** A write is only acknowledged after the log record that
 describes it is durable, and the store file changes only through a committed
@@ -232,10 +362,22 @@ switched on, so it is never required, and neither is a master key.
 
 Phase 1 implements the storage controls among them: synchronous log writes and
 durability, owner-only permissions, and the exclusive lock of the store.
-Row-level security, the audit log, access control, and TLS arrive with Phases 4
-to 6. Until then their switches only shape the configuration; switching them on
-does not protect anything yet. Column encryption arrives with Phase 4 as well,
-and until then a configuration that claims it is refused rather than ignored.
+Row-level security, the audit log, access control, TLS, column encryption, and
+storage encryption are implemented. `column_encryption_enabled` requires a
+keyring path and is refused when the keyring is missing rather than ignored.
+Storage encryption is enabled with `storage.encryption_key_path`; for a store
+created with the key it encrypts pages, WAL payloads, and the double-write
+staging area, and a wrong or missing key fails the open. Existing unencrypted
+pages and WAL segments are not retroactively encrypted. Page format v2 is the
+only page format this build reads or writes; v1 stores must be exported with a
+v1-capable build before upgrading. Logical rebuild, page rotation, WAL purge
+after checkpoint, and verified old-key retirement are implemented through
+`StorageEngine` and the CLI `--rotate-storage --retire-storage-keys` and
+`--rebuild-to` paths. Old WAL segments remain readable through
+`storage.encryption_old_key_paths` until the purge and retirement scan
+succeed. Retained external backups still need the old key. The remaining
+production gap is operator evidence and independent assessment. See
+[docs/STORAGE_ENCRYPTION.md](./docs/STORAGE_ENCRYPTION.md).
 
 The store creates its directories and files with owner-only permissions, and in
 production it refuses to touch an existing file or directory that the group or

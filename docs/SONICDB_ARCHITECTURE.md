@@ -308,8 +308,8 @@ policy user_data_isolation on users {
   filter: session.user_id == row.owner_id
        or session.role in ["admin", "superadmin"]
   
-  -- Mask SSN for non-admin roles
-  mask ssn: "***-**-" + right(row.ssn, 4)
+  -- Mask names for non-admin roles
+  mask name: "***"
     for role("viewer", "analyst")
   
   -- Mask email for external roles
@@ -493,7 +493,7 @@ Purpose: Sub-millisecond point lookups, OLTP transactions, recent/hot data.
 |---|---|---|---|
 | 0 | `page_id` | 8B | Identity of the page, verified against the slot it was read from |
 | 8 | `page_type` | 1B | Meta, internal, or leaf |
-| 9 | `flags` | 1B | Reserved |
+| 9 | `flags` | 1B | Reserved, except the bit that marks a page released to the free list |
 | 10 | `slot_count` | 2B | Number of slots in the slot array |
 | 12 | `data_end` | 2B | First free byte of the tuple region |
 | 16 | `lsn` | 8B | Log sequence number of the newest change that the page holds |
@@ -541,10 +541,12 @@ region does not hold, and it is refused.
 the newest mutation whose effect the page holds, and it never moves backwards:
 a change that carries an older number leaves the page as it is, because the
 page already holds something newer. The row store is updated in the order of
-the log — the entries of a memtable are sorted by the number that they carry
-before they are written into the tree — so the number of a page is exact
-rather than an approximation. The metadata page carries the number that it
-describes, and the metadata page has a version of its own for the same reason
+the keys of the frozen memtable, which keeps the writes of nearby keys in the
+same page and lets the buffer pool reuse it. The order does not change the
+outcome: a memtable holds one entry per key, and a page raises its sequence
+number to the newest change that it receives, whatever order the changes arrive
+in. The metadata page carries the number that it describes, and the metadata
+page has a version of its own for the same reason
 that the other pages have one: two copies of the metadata page have to be
 orderable, because a recovery decides between them.
 
@@ -710,6 +712,8 @@ Record Types:
   INSERT  = 0x01
   UPDATE  = 0x02
   DELETE  = 0x03
+  PUT     = 0x04
+  BATCH   = 0x05
   TXN_BEGIN = 0x10
   TXN_COMMIT = 0x11
   TXN_ABORT  = 0x12
@@ -718,12 +722,11 @@ Record Types:
 ```
 
 **Every record carries a checksum over its own header and its payload.** The
-checksum is verified *before* the type and the length of the record are
-looked at. A record whose header was damaged therefore ends the replay of its
-segment instead of aborting it: the reader never interprets a length or a type
-out of bytes that it has not verified. The largest payload that a record may
-carry is one mebibyte; a value that does not fit is refused before it reaches
-the log.
+checksum covers the length, the type, the sequence number, and the payload, and
+it is verified before the payload is decoded. A record whose header was damaged
+therefore fails validation instead of being interpreted. The largest payload
+that a record may carry is one mebibyte; a value that does not fit is refused
+before it reaches the log.
 
 **The header of a segment is checksummed as well, and it can be rebuilt.** The
 identity of a segment comes from its file name, and the sequence number of its
@@ -742,11 +745,15 @@ last record of the log that verifies, and it never falls below the sequence
 number that the metadata page records, so a record that was already applied is
 never handed out a second time.
 
-**The replay is per segment.** A segment is replayed up to its first record
-that does not verify, and the segments behind it are still replayed. A gap in
-the sequence numbers that the replay reports is acceptable for a log that
-records logical changes, and stopping the whole replay at the first damaged
-segment would throw away every record that came after it.
+**The replay is a contiguous prefix.** A record is replayed only when its
+sequence number is exactly one after the record before it. Damage at the end of
+the last segment is the remains of an append that a crash interrupted: the
+replay stops there, and the records that verify behind the damage are counted
+in the recovery report, because a power loss can keep a later record of the
+last, unacknowledged batch and lose an earlier one. Damage in any other
+segment, or a gap between two sequence numbers, means that acknowledged records
+were lost; the store refuses to open instead of applying the records behind the
+gap.
 
 **Durability Modes** (tunable per-query):
 - `sync`: fsync every commit (strongest, ~200μs latency on NVMe)
@@ -1151,9 +1158,9 @@ traces back to one of these rows.
 | Adversary | Reach | Primary defence |
 |---|---|---|
 | Another tenant of the same instance | The query surface of its own namespace, and indirectly the shared caches | Namespace isolation, tenant-partitioned buffer pool, per-tenant quotas |
-| A local user on the host | The data directory, the log directory, the process memory, the core dump | Owner-only permissions, refusal to start in production, redaction, no plaintext in dumps |
+| A local user on the host | The data directory, the log directory, the process memory, the core dump | Owner-only permissions, storage encryption, refusal to start in production, redaction, no plaintext in dumps |
 | A network attacker | The wire | TLS 1.3 without fallback, mutual TLS, certificate pinning |
-| An attacker with a copy of the data directory | The stored bytes, offline and at leisure | Column encryption, keyed blind index, page and log checksums |
+| An attacker with a copy of the data directory | The stored bytes, offline and at leisure | Storage encryption, column encryption, keyed blind index, page and log checksums |
 | A crash, a torn write, a full disk, a bad sector | The pages and the log | CRC32C per page and per log record, point-in-time replay, fail-closed audit |
 | A curious or compromised operator | The store files and the logs | Append-only hash-chained audit trail, key hierarchy rooted in a KMS, redacted diagnostics |
 
@@ -1192,6 +1199,17 @@ flowchart LR
 
 > [!IMPORTANT]
 > Injecting the policy predicate is not sufficient on its own. If the optimizer is free to evaluate a user-supplied predicate *before* the policy predicate, the engine can disclose the existence of rows the user may not see: the number of rows returned, the time the query took, and the error raised for a type mismatch all become a side channel. This is the same class of bug that PostgreSQL closed with `security_barrier` views, and SonicDB adopts the same model.
+
+**Current implementation status.** The embedded spine implements persisted
+roles and grants, deny-by-default enforcement through `Database::execute_as`,
+row filters and deny predicates, and a separate scan-level security predicate
+evaluated before user conditions. Policies can read `row.<field>` and the
+`session` fields `user`, `user_id`, `tenant`, `role`, and `roles`. A secured
+scan deliberately uses a full scan rather than a user-chosen index, so an
+index probe cannot reveal whether a hidden row exists. Per-role policy
+targeting, masking, encryption, ABAC, automatic multi-tenant isolation, and
+authentication remain open work; unsupported policy items are refused rather
+than ignored.
 
 The RLS compiler therefore marks every plan node it produces with a
 **security level**, and the optimizer honours three rules:
@@ -1349,6 +1367,13 @@ the first can be handled by refusing the operation. A remote collector that is
 down must not take the database down with it; a local disk that is full must
 not silently drop the record.
 
+**Current implementation status.** The embedded sink is a local append-only
+`audit.log` with a SHA-256 hash chain verified from the beginning on open.
+Session statements write a `started` record before dispatch and a terminal
+record after it, and an unreadable or broken chain refuses the statement. The
+atomic coupling of the audit record and the data commit, a remote replica,
+retention, and queryable audit views remain open Phase 4 work.
+
 ### 7.5 Multi-Tenant Isolation
 
 - **Namespace isolation**: each tenant's data in separate B+ tree / column segments
@@ -1415,8 +1440,8 @@ create policy geo_restrict {
 | Page buffers | `zeroize` on drop, so a released page does not keep the last row it held in the heap | **Implemented (Phase 1)** |
 | Arena chunks | `zeroize` on release, so a freed arena does not keep the value it stored | **Implemented (Phase 1)** |
 | Value diagnostics | `Value` has a hand-written `Debug` that replaces every bulk payload with its length. The derived implementation printed the plaintext, and a derived `Debug` is exactly the kind of thing that reaches a log line | **Implemented (Phase 1)** |
-| Core dumps | The engine sets `RLIMIT_CORE` to zero in a production deployment, so a crash does not write the plaintext to the disk | Planned (Phase 4) |
-| Swapping | The buffer pool and the arena are `mlock`ed so that decrypted pages cannot be paged out to swap | Planned (Phase 4) |
+| Core dumps | On Unix, the engine sets `RLIMIT_CORE` to zero before opening data, so a crash does not write decrypted pages or keys to disk | **Implemented (Phase 4, Unix)** |
+| Swapping | The row-store mapping and memtable arena chunks attempt `mlock` on Unix; failure is logged because the host memlock limit is an operator setting | **Implemented (Phase 4, best effort)** |
 | Error messages | No error message, panic payload, or log line carries a value. Errors carry the identifier and the length | **Implemented (Phase 1)** |
 | Keys | Key material is held in a zeroizing buffer and is never formatted | Planned (Phase 4) |
 
@@ -1460,15 +1485,15 @@ local attacker who has write access to the data directory.
 | Page magic | Every page carries a four byte format magic and a page format version. A page that was never written is not a page | **Implemented (Phase 1)** |
 | Page identity | The identifier stored in a page has to match the slot the page was read from. A page moved to another slot is rejected | **Implemented (Phase 1)** |
 | Page checksum | CRC32C over the page, verified when a page is read from the store and recomputed when it is written back | **Implemented (Phase 1)** |
-| Log record checksum | CRC32C over the header and the payload of every record, verified during replay. The checksum is verified before the type and the length of the record are read, so a damaged header ends the segment instead of being interpreted | **Implemented (Phase 1)** |
+| Log record checksum | CRC32C over the header and the payload of every record, verified during replay before the payload is decoded. The length, type, and sequence number are covered by the checksum, so a damaged header fails validation instead of being interpreted | **Implemented (Phase 1)** |
 | Log segment checksum | CRC32C over the header of every segment. A damaged header is rebuilt from the identity of the file name and the first record that verifies, so that damage to the header does not hide the records | **Implemented (Phase 1)** |
-| Point-in-time replay | The log replay stops at the first record that fails its checksum and keeps every record before it. The replay is per segment, so a damaged segment does not throw away the records behind it | **Implemented (Phase 1)** |
+| Point-in-time replay | The log replay is a contiguous prefix from the checkpoint. Damage at the tail of the last segment stops the replay and keeps every record before it; damage in any other segment, or a gap in the sequence numbers, refuses the open instead of applying records behind the damage | **Implemented (Phase 1)** |
 | Torn tail | A log that was cut short by a crash is truncated at the first incomplete frame when the log is opened, instead of being reported as a corrupt store | **Implemented (Phase 1)** |
 | Log repair report | The bytes that were discarded, the headers that were recovered and the headers that were rewritten are reported through the recovery report | **Implemented (Phase 1)** |
 | Sequence number floor | The writer never hands out a sequence number that the metadata page has already recorded, so a record that was already applied is never applied twice | **Implemented (Phase 1)** |
 | Metadata magic | The metadata page carries its own magic and format version, so a store written by an incompatible build is rejected instead of being misinterpreted | **Implemented (Phase 1)** |
 | Double write buffer | Every page is copied into a staging area and made durable before it reaches the store, so a page that a power loss tore is restored instead of making the store unopenable. The eviction path stages as well | **Implemented (Phase 1)** |
-| Append only staging area | Staging a page appends it and never empties the area, so the eviction of a page cannot destroy the staged batch of a flush. A page that is staged more than once is harmless, because the newest version of a page is the one that is restored | **Implemented (Phase 1)** |
+| Staging slots | Every page has one slot in the staging area, and a slot is only replaced by a newer version of its page. The area is emptied only after the store is durable and the checkpoint has committed, and a crash before that leaves the committed checkpoint for recovery to copy again | **Implemented (Phase 1)** |
 | Monotonic page version | The version of a page orders the copy in the store against the copy in the staging area, so a leftover staging area cannot roll the store back to an older state | **Implemented (Phase 1)** |
 | Bounded key size | A key that the tree could never route, and a tuple that no page could hold, are refused before the entry reaches the log, so a write that the tree cannot store never reaches it | **Implemented (Phase 1)** |
 | Atomic split | Every page that a split needs is allocated before the first entry moves, so a split that fails leaves the tree exactly as it was instead of stranding entries in a page that the tree cannot reach | **Implemented (Phase 1)** |
@@ -1479,8 +1504,13 @@ local attacker who has write access to the data directory.
 | Validated slot directory | The offset and the length of every tuple come out of the page itself, so a page is checked when it is read: every slot has to point inside the tuple region, the keys of the slots have to be in ascending order, and the tuples have to fill the tuple region exactly. A page that contradicts itself is refused instead of being interpreted, because a page whose slots are out of order can answer a read with an entry that does not hold the key that was asked for | **Implemented (Phase 1)** |
 | Bounded compaction | The compaction of a page resolves every slot through the same bounds check that the readers of a slot use, and refuses to write a tuple region that does not fit. A page whose slot directory is damaged is therefore reported instead of being copied out of bounds | **Implemented (Phase 1)** |
 | A total payload reader | A value that is shorter than the header of a memtable value cannot describe a live value, so it carries no payload. The reader of a payload never panics on a value whose length it does not know | **Implemented (Phase 1)** |
-| Read-only mode | A store that is opened for reading holds the lock of the store in shared mode, holds no log, never checkpoints and never repairs the store, and refuses every write with a `StoreIsReadOnly` error. A checkpoint that committed before a crash and that the store has not received is served from the staging area, so that the reader never shows a store that is older than the newest complete image of it | **Implemented (Phase 1)** |
+| Read-only mode | A store that is opened for reading holds the lock of the store in shared mode, opens that lock without the permission to write, holds no log, never checkpoints and never repairs the store, and refuses every write with a `StoreIsReadOnly` error. A checkpoint that committed before a crash and that the store has not received is served from the staging area, including pages beyond the current file, so that the reader never shows a store that is older than the newest complete image of it | **Implemented (Phase 1)** |
 | A limit on the size of the store | `storage.max_bytes` bounds the bytes of the pages that the store holds, and `storage.reserve_bytes` keeps free space on the filesystem for the write path of the engine. Both are checked before the record of a write reaches the log, so a refused write leaves no record behind. A write that removes a row never needs a page of its own, so it is never refused by the limit | **Implemented (Phase 1)** |
+| An atomic write | A write of the query language is one record of the log, so a crash keeps either every row of it or none. A write whose rows do not fit in one record is refused rather than split, because the batches of a split write are durable one after the other, and a failure in a later one would leave the earlier ones applied while the statement reported a failure | **Implemented (Phase 2)** |
+| The room of a collection that is gone | A collection that is truncated or dropped, and an index that is dropped or left unfinished by a crash, leaves its rows and its entries behind otherwise, and they hold the room of the store for as long as the store lives. The catalog change and a pending-reclaim marker are one atomic write, and the marker is cleared only after the data is removed. A crash between the change and the removal is finished on the next open by a scan that runs only when the marker is set, so a healthy store does not read its data on open. A checkpoint then merges the leaves that became empty, so the pages they held join the free list and a later write reuses them | **Implemented (Phase 2)** |
+| A parameter that meets a column | A parameter takes the type of the column that it is compared with, and its value is converted to that type before the statement runs. A value of the wrong type is refused with the name of the parameter, instead of comparing a number with the text of a number and quietly matching nothing. A parameter used as a condition, as the pattern of `like`, or as an operand of arithmetic is checked at run time as well, so a wrong shape is an error rather than a null that matches nothing | **Implemented (Phase 2)** |
+| An uncorrelated subquery | `in (subquery)`, `exists (subquery)`, and a value subquery are resolved once, before the outer plan runs, into a set, a boolean, or a literal. The subquery may not read a field of the outer row; a correlated reference is reported instead of being executed per row. A value subquery that returns more than one row is refused, and a set subquery is bounded by the query memory limit | **Implemented (Phase 2)** |
+| Window functions | `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value`, and the aggregates over a window are computed per partition with ROWS or RANGE frames. A RANGE frame may move by a numeric, date, or timestamp offset and needs exactly one order field; a null order value sees its peers. Additive aggregates use prefix sums and `min`/`max` use a segment tree, so a frame costs one subtraction or a logarithmic number of comparisons rather than a walk over every row it covers | **Implemented (Phase 2)** |
 | Room made before a refusal | The engine applies the memtable to the tree before it refuses a write that the limit of the store refuses, so that the deletions it holds release their pages and the write is measured again | **Implemented (Phase 1)** |
 
 ### 7.11 Penetration Testing
@@ -1883,17 +1913,19 @@ defect that the plan did not anticipate:
 | 2.2 | Parser / AST builder | Full SonicQL grammar → AST | Done |
 | 2.3 | Semantic analyzer | Type checking, name resolution | Done |
 | 2.4 | Logical planner | AST → logical plan tree | Done |
-| 2.5 | Physical planner | Logical → physical plan with cost model | Not done |
-| 2.6 | Basic optimizer | Predicate pushdown, projection pruning | Done |
+| 2.5 | Physical planner | Logical → physical plan with cost model | Folded into access-path selection |
+| 2.6 | Basic optimizer | Predicate pushdown, projection pruning, index-prefix ranges, projection-aware decoding | Done |
 
 **Exit criteria**: Parse, plan, and execute `users | where age > 25 | pick name | sort name | take 10`.
 
 The exit criteria are met: the query runs end to end in the tests of the
-`sonic-query` crate. The crate carries a single plan representation, so there
-is no separate physical plan and no cost model, and the access path is chosen
-when the plan is optimized instead (2.5). Window functions and subqueries in
-expressions are refused by the analyzer, which names the phase that will carry
-them, so both belong to Phase 3.
+`sonic-query` crate. The crate carries a single plan representation, so task
+2.5 is folded into the optimizer: the access path is chosen from the key ranges
+that a condition pins, the uniqueness of an index, and a literal prefix of a
+`like`, rather than from a separate cost model. Window functions are computed
+per partition with bounded frames; `in (subquery)`, `exists`, and value
+subqueries are resolved once before the outer plan runs. Correlated subqueries
+and a full cost-based planner remain future work.
 
 ---
 
@@ -1902,27 +1934,36 @@ them, so both belong to Phase 3.
 
 | # | Task | Deliverable | Status |
 |---|---|---|---|
-| 3.1 | Columnar segment writer | PAX segments with encoding | Not done |
-| 3.2 | Compression codecs | Dictionary, RLE, delta, bitpack | Not done |
+| 3.1 | Columnar segment writer | PAX segments with encoding | Partial: immutable segments for all-column collections |
+| 3.2 | Compression codecs | Dictionary, RLE, delta, bitpack | Partial: dictionary encoding; other codecs pending |
 | 3.3 | Zone maps | Min/max skip for segment pruning | Not done |
-| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads | Not done |
+| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads | Partial: batched segment reads, no SIMD kernels |
 | 3.5 | SIMD filter kernels | NEON (ARM) filter/compare/aggregate | Not done |
 | 3.6 | Hash join + merge join | Both strategies with cardinality switching | Not done |
 | 3.7 | Hash aggregate | Grouped aggregation | Not done |
-| 3.8 | Sort operator | pdqsort + external sort | Not done |
-| 3.9 | Window functions | rank, row_number, sum-over | Not done |
+| 3.8 | Sort operator | pdqsort + external sort | Partial: row sort and external spill |
+| 3.9 | Window functions | rank, row_number, sum-over | Done (row engine) |
 | 3.10 | Pipeline scheduler | Morsel-driven parallelism | Not done |
-| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation | Not done |
+| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation | Done (uncorrelated, row engine) |
 | 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking | Not done |
 | 3.13 | Geospatial types | `geo_polygon`, containment and distance predicates, R-tree index | Not done |
+| 3.14 | Spilling execution | External sort, hash aggregate, window and subquery working sets that spill within a configured disk budget | In progress: external sort spills sorted runs and streams the merge |
 
 **Exit criteria**: TPC-H Q1 on 10GB dataset completes in < 2 seconds.
 
-None of the columnar work is written yet, and the crate that carries it does
-not exist. The row engine already matches a join through a hash table and
-groups an aggregation, but the vectorised forms, the merge join, and the
-columnar segments belong to this phase. A window function and a subquery in an
-expression are refused by the analyzer with the phase that will carry them.
+Immutable columnar segments are now written for collections that declare every
+field with `store column`. A primary-key row entry is a versioned pointer to a
+segment and ordinal; a segment scan checks pointer visibility at the snapshot,
+so updates, deletes, snapshot reads, PITR, and schema evolution remain correct
+without rewriting a segment. Segments carry null bitmaps, offset tables,
+dictionary encoding, per-field encryption, and a CRC32C. Obsolete segments are
+removed by the version collector. External sort still spills sorted runs to
+private temporary files and merges them as a stream when the query memory
+budget is exhausted. Still open in this phase: zone maps and pruning, SIMD and
+batched filter/aggregate kernels, columnar hash and merge joins, the parallel
+scheduler, hash/window/subquery spilling, full-text, and geospatial indexing.
+The row engine already groups an aggregation, computes window functions over
+bounded frames, and resolves uncorrelated subqueries.
 
 ---
 
@@ -1938,11 +1979,22 @@ expression are refused by the analyzer with the phase that will carry them.
 | 4.5 | Field masking | Mask rules in projection operators | |
 | 4.6 | ABAC policy engine | Attribute-based access evaluation | |
 | 4.7 | Immutable audit log | Hash-chained append-only log | Fail-closed on a write failure, §7.4.1 |
-| 4.8 | Multi-tenant isolation | Namespace separation + quotas | Tenant-partitioned buffer pool, §7.5.1 |
+| 4.8 | Multi-tenant isolation and quotas | Namespace separation, tenant-partitioned buffer pool, per-tenant CPU/memory/connection/query quotas | §7.5.1 |
 | 4.9 | Authentication | SCRAM-SHA-256 + mTLS + token auth | |
 | 4.10 | Memory hygiene | Core dumps disabled, locked pages, zeroizing keys | §7.8 |
+| 4.11 | Compliance evidence and independent penetration test | Threat model, SBOM, external penetration-test report, remediated findings, and a repeatable compliance evidence pack | §7.11 |
 
-**Exit criteria**: RLS-filtered query on 10M rows adds < 5% overhead vs. unfiltered.
+**Exit criteria**: RLS-filtered query on 10M rows adds < 5% overhead vs. unfiltered; the external penetration test has no open critical or high findings.
+
+**Implemented spine:** persisted role/privilege definitions (4.1), row filters
+and deny predicates using `row` and `session` context injected before user
+predicates (4.2, partial), AES-256-GCM-SIV column encryption (4.3), keyed HMAC
+blind indexes for encrypted equality fields (4.4), collection-wide field
+masking before user predicates (4.5, no role targeting), typed ABAC session
+attributes (4.6), and a durable SHA-256 hash-chained local audit sink (4.7,
+partial), role-targeted masking and per-tenant quota overrides (4.5/4.8).
+Open: tenant partitioning of the buffer pool, password/TLS rotation runbooks,
+and the independent compliance and penetration-test evidence.
 
 The security work that Phase 1 already delivered is not repeated here: the
 store file permissions and the refusal to start in production (§7.9), the
@@ -1963,8 +2015,44 @@ of the foundation rather than of the shield.
 | 5.5 | Eventual consistency | Relaxed reads for analytics |
 | 5.6 | Crash recovery | WAL replay, redo/undo |
 | 5.7 | Garbage collection | Epoch-based version reclamation |
+| 5.8 | Online backup and restore | Consistent snapshot without stopping writers, restore verification, checksum and catalog validation |
+| 5.9 | Point-in-time recovery | WAL archive, restore to an LSN or timestamp, reported RPO/RTO, and a tested restore drill |
 
-**Exit criteria**: ACID compliance verified with Jepsen-style testing.
+**Exit criteria**: ACID compliance verified with Jepsen-style testing; a backup can be restored to a point in time on a separate host and passes the full verification suite.
+
+**Implemented subset:** data values now carry persistent version chains tagged
+with a durable commit sequence. `Database::begin` opens a snapshot; reads see
+that snapshot plus the transaction's own overlay, commits validate both the
+write set and the read set, and a write-write or read-write conflict returns a
+serialisation error. `Database::collect_versions` reclaims versions below the
+current horizon while preserving the newest old version and all newer ones.
+Commit is one atomic storage batch; rollback and crash-before-commit discard
+the overlay. Catalog changes are transactional too: a transaction reads a
+private catalog clone, writes DDL entries into the overlay, and commits the
+catalog and its rows in the same atomic batch. A catalog generation captured
+at begin detects a concurrent schema change; one side aborts instead of
+merging two histories. The serialization graph records point reads, range reads, and writes; it
+aborts a committing transaction when committed rw-antidependencies form a
+cycle, including phantom rows covered only by a range. Active-transaction
+edges are retained and checked when that transaction commits. Autocommit
+writes take the same overlay and graph path, with a latest-snapshot,
+collection-locked one-statement view. The durable version-store conflict check
+remains the restart-safe backstop. Catalog images are written with every
+DDL commit and keyed by the exact commit sequence, so logical PITR reinstalls
+the catalog that matches the restored data. A baseline image covers targets
+before the first DDL. `Database::backup_to` writes a manifest
+with the backup sequence, time, and retention floor. `Database::restore_to`
+reads the archived version chains and rewinds data to a requested sequence or
+timestamp, rejecting targets beyond the backup or below the collection floor.
+`Database::checkpoint` takes the exclusive backup guard, so it waits for every
+open transaction and cannot persist an uncommitted overlay.
+`Database::archive_wal_to` copies a consistent WAL prefix and a manifest;
+`Database::start_wal_archiver` refreshes it on a configured interval; and
+`Database::restore_to_lsn` opens a base backup with a replay limit, applies
+only records through the target LSN, checkpoints the result, and discards the
+remaining WAL. The tests cover full and intermediate LSN boundaries and the
+background archive path.
+RPO/RTO measurement and separate-host restore drills remain open work.
 
 ---
 
@@ -1979,8 +2067,26 @@ of the foundation rather than of the shield.
 | 6.4 | Connection pooling | Bounded pool with backpressure |
 | 6.5 | gRPC server (tonic) | Protobuf service definition |
 | 6.6 | CLI client (REPL) | Interactive query shell |
+| 6.7 | Query lifecycle control | Server-side cancellation, per-query deadline/timeout, resource accounting, and a clean error for a cancelled statement |
+| 6.8 | Hot configuration reload | Validate and apply limits, quotas, logging, and security settings without closing the store or losing an acknowledged write |
+| 6.9 | Graceful drain and shutdown | Refuse new work, drain in-flight statements, checkpoint safely, and bound the shutdown deadline |
 
-**Exit criteria**: Remote client achieves < 1ms round-trip for point queries on localhost.
+**Exit criteria**: Remote client achieves < 1ms round-trip for point queries on localhost; a cancelled or timed-out query releases its memory and a rolling configuration change and graceful restart lose no acknowledged write.
+
+**Implemented subset:** `sonic-server` provides the SonicWire frame codec
+(magic, length, CRC32C), a bounded TCP listener, token authentication mapped
+to engine roles, TLS 1.3 through rustls, optional mutual TLS against a
+configured CA, SCRAM-SHA-256 password authentication with stored verifiers,
+connection-scoped query cancellation backed by the executor's cooperative
+token, credential reload, per-tenant connection/query quotas, a per-peer
+authentication failure limiter, and graceful drain with active-request
+tracking. A standalone `sonic-server` binary loads JSON configuration,
+provisions an optional bootstrap role, and drains on SIGINT/SIGTERM. The
+`sonic-cli` crate provides a one-shot and interactive client with token
+authentication, CA-verified TLS, numbered parameters, tabular output, a
+connection-string parser, and a lazy client pool. The wire contract is in
+`docs/PROTOCOL.md`. The executor checks cancellation and deadlines at scan,
+row materialisation, and write loops. gRPC remains open work.
 
 ---
 
@@ -1996,6 +2102,8 @@ of the foundation rather than of the shield.
 | 7.5 | Time-series features | Retention policies, downsampling |
 | 7.6 | Continuous aggregates | `create continuous agg`, incremental refresh on a schedule |
 
+**Exit criteria**: retention removes eligible rows without blocking writers, downsampling is idempotent across restarts, and a continuous aggregate refreshes incrementally and agrees with a full recomputation.
+
 ---
 
 ### Phase 8: The Eyes (Observability)
@@ -2008,6 +2116,23 @@ of the foundation rather than of the shield.
 | 8.3 | Structured logging | JSON logging with trace context |
 | 8.4 | System diagnostics | `explain analyze`, `system stats` |
 | 8.5 | Dashboard templates | Grafana dashboards |
+| 8.6 | Soak, load, and chaos testing | Reproducible multi-day soak, load ceilings, crash/disk-loss/clock/network fault injection, and published recovery reports |
+| 8.7 | SLOs, alerts, and runbooks | Service-level objectives, alert thresholds, backup/restore/failover runbooks, and operator drills |
+| 8.8 | Upgrade and rollback qualification | Version-compatible on-disk format, upgrade rehearsal, rollback limits, and a tested restore path |
+| 8.9 | Cross-platform release qualification | Linux, macOS, and Windows builds tested in CI, documented minimum versions, and reproducible release artefacts |
+
+**Exit criteria**: a multi-day soak and fault-injection campaign shows no memory, handle, or disk leak; every SLO has an alert and a runbook; an upgrade and rollback rehearsal succeeds; and release artefacts are built and tested on every supported platform.
+
+**Implemented subset:** `sonic-server` exposes a loopback-only health and
+metrics listener with `/healthz`, `/readyz`, and a Prometheus text endpoint.
+The counters cover accepted and active connections, authentication failures,
+rejected frames, queries, failures, cancellations, frame bytes, and a fixed
+query-latency histogram. `ServerHandle::drain` flips readiness to 503 while
+in-flight work finishes; `shutdown` then stops the metrics listener. The
+initial SLOs, alert examples, drain procedure, TLS rotation, backup/PITR, and
+incident runbook are in `docs/OPERATIONS.md`. OpenTelemetry traces, dashboard
+templates, upgrade/rollback drills, and cross-platform qualification remain
+open work.
 
 ---
 
@@ -2022,6 +2147,31 @@ of the foundation rather than of the shield.
 | 9.4 | Cross-shard queries | Distributed query execution |
 | 9.5 | 2PC coordinator | Distributed transactions |
 | 9.6 | Gossip protocol | Membership + failure detection |
+| 9.7 | Automatic failover | Leader election, fencing, client redirection, and bounded unavailability with a tested failure matrix |
+| 9.8 | Disaster recovery | Cross-site backup/restore, documented RPO/RTO, split-brain prevention, and scheduled recovery drills |
+
+**Exit criteria**: killing the leader under load produces automatic failover within the documented bound, no acknowledged write is lost, a fenced old leader cannot serve writes, and a cross-site restore meets its documented RPO/RTO.
+
+### Enterprise readiness gates
+
+Completing a phase is necessary, not sufficient: a phase status is not a
+production certificate. An enterprise-readiness claim requires every gate
+below to be evidenced by a reproducible report, and the current branch only
+claims the foundation and the Phase 2 row.
+
+| Gate | Phase | Evidence required |
+|---|---|---|
+| Security controls | 4 | RBAC, RLS, encryption, audit, authentication, tenant quotas, and no open critical or high findings in the independent penetration test |
+| Transaction guarantees | 5 | Jepsen-style isolation and crash tests with the reported consistency model |
+| Backup and recovery | 5 | Restore of a consistent backup and a PITR restore on a separate host, with measured RPO/RTO and a verification suite |
+| Network and operations | 6 | TLS, authentication, cancellation/timeouts, hot configuration reload, graceful drain, and a no-loss rolling restart |
+| Scale and capacity | 3, 8 | Capacity limits with spilling and parallel execution, load tests at the documented ceiling, and a multi-day soak |
+| Observability and response | 8 | Metrics, traces, SLOs, alert thresholds, runbooks, and completed operator drills |
+| Upgrade and rollback | 8 | Rehearsed version upgrade, documented rollback limits, and a tested restore path |
+| Cross-platform qualification | 8 | Linux, macOS, and Windows builds tested in CI with reproducible release artefacts |
+| High availability | 9 | Automated failover, fencing, split-brain prevention, and a tested failure matrix |
+| Disaster recovery | 9 | Cross-site restore and scheduled drills with documented RPO/RTO |
+| Compliance evidence | 4 | Threat model, SBOM, audit evidence, penetration-test report, and closed remediation actions |
 
 ---
 
