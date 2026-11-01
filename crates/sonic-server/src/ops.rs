@@ -1,0 +1,126 @@
+//! Loopback-only health and metrics HTTP endpoints.
+//!
+//! The endpoint speaks only HTTP/1.1 `GET` and closes every connection after
+//! one response. It is not a query surface: `/healthz`, `/readyz`, and
+//! `/metrics` are the complete route table. Readiness turns false as soon as
+//! the server begins draining, while liveness and metrics remain available
+//! until the listener is stopped.
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use sonic_core::{SonicError, SonicResult as Result};
+
+use crate::metrics::Metrics;
+
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+
+pub(crate) fn start(
+    address: &str,
+    metrics: Arc<Metrics>,
+    draining: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+) -> Result<(SocketAddr, JoinHandle<()>)> {
+    let address = address
+        .to_socket_addrs()
+        .map_err(|error| {
+            SonicError::InvalidArgument(format!("the metrics address is invalid: {error}"))
+        })?
+        .next()
+        .ok_or_else(|| {
+            SonicError::InvalidArgument("the metrics address resolves to nothing".to_owned())
+        })?;
+    if !address.ip().is_loopback() {
+        return Err(SonicError::InvalidArgument(
+            "the metrics endpoint must bind to a loopback address".to_owned(),
+        ));
+    }
+    let listener = TcpListener::bind(address).map_err(SonicError::Io)?;
+    listener.set_nonblocking(true).map_err(SonicError::Io)?;
+    let address = listener.local_addr().map_err(SonicError::Io)?;
+    let thread = thread::Builder::new()
+        .name("sonicwire-metrics".to_owned())
+        .spawn(move || accept_loop(listener, metrics, draining, running))
+        .map_err(|error| {
+            SonicError::Internal(format!("the metrics listener cannot start: {error}"))
+        })?;
+    Ok((address, thread))
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    metrics: Arc<Metrics>,
+    draining: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+) {
+    while running.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = serve(stream, &metrics, &draining);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, metrics: &Metrics, draining: &AtomicBool) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if request.len() > MAX_REQUEST_BYTES {
+            return respond(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "request too large",
+            );
+        }
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let request = String::from_utf8_lossy(&request);
+    let mut line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let method = line.next().unwrap_or_default();
+    let path = line.next().unwrap_or_default();
+    if method != "GET" {
+        return respond(&mut stream, 405, "Method Not Allowed", "GET only");
+    }
+    match path {
+        "/healthz" => respond(&mut stream, 200, "OK", "ok\n"),
+        "/readyz" if draining.load(Ordering::Acquire) => {
+            respond(&mut stream, 503, "Service Unavailable", "draining\n")
+        }
+        "/readyz" => respond(&mut stream, 200, "OK", "ready\n"),
+        "/metrics" => respond(&mut stream, 200, "OK", &metrics.exposition()),
+        _ => respond(&mut stream, 404, "Not Found", "not found\n"),
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}

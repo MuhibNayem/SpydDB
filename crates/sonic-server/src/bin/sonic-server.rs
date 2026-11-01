@@ -1,0 +1,189 @@
+//! The standalone SonicDB server.
+//!
+//! Start it with a JSON configuration:
+//!
+//! ```sh
+//! sonic-server --config /etc/sonic/server.json
+//! ```
+//!
+//! The process validates the configuration, opens the store, optionally
+//! provisions a bootstrap role, starts the listener and metrics endpoint, and
+//! drains gracefully on SIGINT or SIGTERM.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use sonic_core::SonicResult;
+use sonic_query::Database;
+use sonic_server::{ScramVerifier, Server, ServerFileConfig};
+
+struct Arguments {
+    config: Option<PathBuf>,
+    check: bool,
+    hash_password: Option<String>,
+    iterations: u32,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sonic-server: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> SonicResult<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .init();
+    let arguments = arguments()?;
+    if let Some(user) = arguments.hash_password {
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password)?;
+        let password = password.trim_end_matches(['\r', '\n']);
+        if password.is_empty() {
+            return Err(sonic_core::SonicError::InvalidArgument(
+                "the password cannot be empty".to_owned(),
+            ));
+        }
+        let verifier = ScramVerifier::new_password(password, arguments.iterations)?;
+        let value = serde_json::json!({ "user": user, "verifier": verifier });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| {
+                sonic_core::SonicError::Internal(format!(
+                    "the SCRAM verifier cannot be printed: {error}"
+                ))
+            })?
+        );
+        return Ok(());
+    }
+    let configuration = ServerFileConfig::load(arguments.config.as_deref().ok_or_else(|| {
+        sonic_core::SonicError::InvalidArgument("--config is required".to_owned())
+    })?)?;
+    if arguments.check {
+        println!("configuration is valid");
+        return Ok(());
+    }
+    let engine = configuration.engine_config();
+    let database = Arc::new(Database::open(&engine)?);
+    for quota in &configuration.tenant_quotas {
+        database.set_tenant_quota(quota.tenant, quota.max_bytes, quota.max_rows);
+        database.set_tenant_query_limits(
+            quota.tenant,
+            quota.max_query_memory,
+            quota.max_query_time_millis,
+            quota.max_result_rows,
+        );
+    }
+    if let Some(role) = &configuration.bootstrap_role {
+        bootstrap(&database, role)?;
+    }
+    let _archiver = configuration
+        .wal_archive_dir
+        .as_ref()
+        .map(|directory| {
+            database.start_wal_archiver(
+                directory.clone(),
+                Duration::from_secs(configuration.wal_archive_interval_secs),
+            )
+        })
+        .transpose()?;
+    let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
+    println!("SonicWire listening on {}", server.address());
+    if let Some(metrics) = server.metrics_address() {
+        println!("health and metrics on http://{metrics}");
+    }
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    if let Some(signal) = signals.forever().next() {
+        println!("received signal {signal}; draining");
+        server.drain();
+        let started = std::time::Instant::now();
+        while server.active_requests() > 0 && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.shutdown();
+    }
+    Ok(())
+}
+
+fn bootstrap(database: &Database, role: &str) -> SonicResult<()> {
+    let catalog = database.catalog();
+    if catalog.security().roles.contains_key(role) {
+        return Ok(());
+    }
+    database.execute(&format!(
+        "create role {role} {{ grant all on database(*) }}"
+    ))?;
+    eprintln!("created bootstrap role `{role}`");
+    Ok(())
+}
+
+fn arguments() -> SonicResult<Arguments> {
+    let mut arguments = std::env::args().skip(1);
+    let mut config = None;
+    let mut check = false;
+    let mut hash_password = None;
+    let mut iterations = 600_000u32;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--config" | "-c" => {
+                config = Some(PathBuf::from(arguments.next().ok_or_else(|| {
+                    sonic_core::SonicError::InvalidArgument("--config needs a file path".to_owned())
+                })?));
+            }
+            "--check" => check = true,
+            "--hash-password" => {
+                hash_password = Some(arguments.next().ok_or_else(|| {
+                    sonic_core::SonicError::InvalidArgument(
+                        "--hash-password needs a user name".to_owned(),
+                    )
+                })?);
+            }
+            "--iterations" => {
+                iterations = arguments
+                    .next()
+                    .ok_or_else(|| {
+                        sonic_core::SonicError::InvalidArgument(
+                            "--iterations needs a number".to_owned(),
+                        )
+                    })?
+                    .parse()
+                    .map_err(|_| {
+                        sonic_core::SonicError::InvalidArgument(
+                            "--iterations must be a number".to_owned(),
+                        )
+                    })?;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: sonic-server --config FILE [--check]\n\
+                     or:    sonic-server --hash-password USER [--iterations N] < password.txt\n\
+                     The JSON file contains data_dir, bind_address, port, metrics_bind,\n\
+                     max_connections, tls, tokens, scram, and optional bootstrap_role."
+                );
+                std::process::exit(0);
+            }
+            other => {
+                return Err(sonic_core::SonicError::InvalidArgument(format!(
+                    "unknown option `{other}`"
+                )));
+            }
+        }
+    }
+    Ok(Arguments {
+        config,
+        check,
+        hash_password,
+        iterations,
+    })
+}

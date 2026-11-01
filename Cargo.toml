@@ -4,6 +4,7 @@ members = [
     "benches",
     "crates/sonic-core",
     "crates/sonic-query",
+    "crates/sonic-server",
     "crates/sonic-storage",
 ]
 

@@ -1,0 +1,29 @@
+[package]
+name = "sonic-server"
+description = "SonicWire TCP server, authentication, TLS, cancellation, and lifecycle control"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+sonic-query = { path = "../sonic-query" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+crc32c.workspace = true
+parking_lot.workspace = true
+base64 = "0.22"
+getrandom = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+signal-hook = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = "0.13"
+crc32c.workspace = true
