@@ -17,3 +17,18 @@ benches/target/criterion/
 .idea/
 .vscode/
 *.swp
+
+# Local agent tool configuration
+/.commandcode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Node dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Generated development certificates and the keys that go with them
+/docker/tls/
