@@ -1,0 +1,21 @@
+{
+  "data_dir": "/var/lib/sonic/data",
+  "bind_address": "0.0.0.0",
+  "port": 5433,
+  "metrics_bind": "127.0.0.1:9090",
+  "max_connections": 256,
+  "wal_archive_dir": "/var/lib/sonic/wal-archive",
+  "wal_archive_interval_secs": 5,
+  "tls": {
+    "certificate": "/etc/sonic/tls/server.crt",
+    "private_key": "/etc/sonic/tls/server.key"
+  },
+  "tokens": [
+    {
+      "token": "replace-this-token-from-a-secret-manager",
+      "user": "admin",
+      "roles": ["admin"]
+    }
+  ],
+  "bootstrap_role": "admin"
+}

@@ -1,0 +1,17 @@
+{
+  "data_dir": "./sonic-data",
+  "bind_address": "127.0.0.1",
+  "port": 5433,
+  "metrics_bind": "127.0.0.1:9090",
+  "max_connections": 64,
+  "wal_archive_dir": "./sonic-wal-archive",
+  "wal_archive_interval_secs": 5,
+  "tokens": [
+    {
+      "token": "dev-token-change-me",
+      "user": "dev",
+      "roles": ["admin"]
+    }
+  ],
+  "bootstrap_role": "admin"
+}

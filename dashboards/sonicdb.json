@@ -1,0 +1,56 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Query rate",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {"expr": "sum(rate(sonic_queries_total[5m]))", "legendFormat": "queries/s"},
+        {"expr": "sum(rate(sonic_queries_failed_total[5m]))", "legendFormat": "errors/s"}
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Query latency",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {"expr": "histogram_quantile(0.95, sum(rate(sonic_query_latency_seconds_bucket[5m])) by (le))", "legendFormat": "p95"},
+        {"expr": "histogram_quantile(0.99, sum(rate(sonic_query_latency_seconds_bucket[5m])) by (le))", "legendFormat": "p99"}
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Active connections",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 8},
+      "targets": [{"expr": "sonic_active_connections"}]
+    },
+    {
+      "type": "stat",
+      "title": "Authentication failures (5m)",
+      "gridPos": {"h": 6, "w": 6, "x": 6, "y": 8},
+      "targets": [{"expr": "increase(sonic_authentication_failures_total[5m])"}]
+    },
+    {
+      "type": "stat",
+      "title": "Frames rejected (5m)",
+      "gridPos": {"h": 6, "w": 6, "x": 12, "y": 8},
+      "targets": [{"expr": "increase(sonic_frames_rejected_total[5m])"}]
+    },
+    {
+      "type": "stat",
+      "title": "Cancellations (5m)",
+      "gridPos": {"h": 6, "w": 6, "x": 18, "y": 8},
+      "targets": [{"expr": "increase(sonic_queries_cancelled_total[5m])"}]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["sonicdb"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "title": "SonicDB single-node",
+  "uid": "sonicdb-single-node",
+  "version": 1
+}

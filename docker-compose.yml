@@ -1,0 +1,22 @@
+services:
+  sonic:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sonicdb/server:local
+    restart: unless-stopped
+    ports:
+      - "5433:5433"
+    volumes:
+      - sonic-data:/var/lib/sonic
+      - ./docker/tls:/etc/sonic/tls:ro
+      - ./docker/server.json.example:/etc/sonic/server.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/readyz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    stop_grace_period: 30s
+
+volumes:
+  sonic-data:
