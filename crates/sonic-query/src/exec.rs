@@ -14,20 +14,28 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
+use crate::store::Store;
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::{DataType, Value};
 use sonic_core::{SonicError, SonicResult};
-use sonic_storage::StorageEngine;
 
 use crate::catalog::{CollectionSchema, IndexSchema, PRIMARY_INDEX, index_prefix, prefix_end};
+use crate::columnar;
+use crate::encryption::Keyring;
 use crate::expr::{Context, Expr};
-use crate::keys::{Direction, decode_value, encode_value};
+use crate::keys::{Direction, decode_value, encode_text_prefix, encode_value};
 use crate::plan::{
     Access, Aggregate, AggregateFunction, JoinKind, KeyRange, Plan, Scan, SetOperator, SortKey,
 };
-use crate::row::{decode_row, encode_row};
+use crate::row::{ROW_FORMAT, decode_row_with_keys, encode_field, encryption_aad, write_varint};
 use crate::types::{Number, coerce, group_key, is_integer_type, sort_order};
 
 /// A row: one value per column.
@@ -36,12 +44,117 @@ pub type Row = Vec<Value>;
 /// Rows that a scan reads from the store per batch.
 const SCAN_BATCH: usize = 256;
 
+/// A sorted run that was moved out of memory.
+struct SpillArea {
+    directory: PathBuf,
+    next: u64,
+}
+
+static SPILL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl SpillArea {
+    fn new() -> SonicResult<SpillArea> {
+        let sequence = SPILL_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let directory = std::env::temp_dir().join(format!(
+            "sonicdb-spill-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
+        sonic_storage::security::create_private_directory(&directory)?;
+        Ok(SpillArea { directory, next: 0 })
+    }
+
+    fn writer(&mut self) -> SonicResult<(PathBuf, BufWriter<File>)> {
+        self.next = self.next.saturating_add(1);
+        let path = self.directory.join(format!("run-{}", self.next));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                SonicError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("the sort spill file cannot be created: {error}"),
+                ))
+            })?;
+        Ok((path, BufWriter::new(file)))
+    }
+}
+
+impl Drop for SpillArea {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RunRecord {
+    keys: Vec<Value>,
+    row: Row,
+}
+
+struct Run {
+    reader: BufReader<File>,
+    current: Option<RunRecord>,
+}
+
+impl Run {
+    fn open(path: &Path) -> SonicResult<Run> {
+        let file = File::open(path).map_err(|error| {
+            SonicError::Io(std::io::Error::new(
+                error.kind(),
+                format!("the sort spill run cannot be opened: {error}"),
+            ))
+        })?;
+        let mut run = Run {
+            reader: BufReader::new(file),
+            current: None,
+        };
+        run.advance()?;
+        Ok(run)
+    }
+
+    fn advance(&mut self) -> SonicResult<()> {
+        let mut length = [0u8; 4];
+        match self.reader.read_exact(&mut length) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.current = None;
+                return Ok(());
+            }
+            Err(error) => return Err(SonicError::Io(error)),
+        }
+        let length = u32::from_le_bytes(length) as usize;
+        if length > 64 * 1024 * 1024 {
+            return Err(SonicError::Corruption(
+                "a sort spill record is larger than the spill bound".to_owned(),
+            ));
+        }
+        let mut body = vec![0u8; length];
+        self.reader.read_exact(&mut body).map_err(SonicError::Io)?;
+        let record = serde_json::from_slice(&body).map_err(|error| {
+            SonicError::Corruption(format!("a sort spill record is damaged: {error}"))
+        })?;
+        self.current = Some(record);
+        Ok(())
+    }
+}
+
 /// What a running query needs: the store, the values of its parameters and
 /// its clock, and the memory it may hold.
 pub struct Runtime<'a> {
-    pub engine: &'a StorageEngine,
+    pub engine: &'a dyn Store,
     pub context: Context<'a>,
     pub budget: &'a Budget,
+    pub keyring: Option<Arc<Keyring>>,
+    /// The tenant namespace of the session, when multi-tenancy is enabled.
+    pub tenant: Option<u64>,
+    /// Per-tenant storage limits, zero meaning unlimited.
+    pub tenant_max_bytes: u64,
+    pub tenant_max_rows: u64,
 }
 
 /// The memory that a query may hold in rows that it remembers.
@@ -49,6 +162,8 @@ pub struct Runtime<'a> {
 pub struct Budget {
     limit: usize,
     used: Cell<usize>,
+    deadline: Cell<Option<std::time::Instant>>,
+    cancellation: Option<crate::CancellationToken>,
 }
 
 impl Budget {
@@ -56,11 +171,39 @@ impl Budget {
         Budget {
             limit,
             used: Cell::new(0),
+            deadline: Cell::new(None),
+            cancellation: None,
         }
+    }
+
+    /// Stop the statement at `deadline`, if one is set.
+    pub fn set_deadline(&self, deadline: Option<std::time::Instant>) {
+        self.deadline.set(deadline);
+    }
+
+    /// Attach the token that asks this statement to stop.
+    pub fn set_cancellation(&mut self, cancellation: Option<crate::CancellationToken>) {
+        self.cancellation = cancellation;
+    }
+
+    /// Refuse the statement if its deadline has passed or it was cancelled.
+    pub fn check_deadline(&self) -> SonicResult<()> {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.check()?;
+        }
+        if self
+            .deadline
+            .get()
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(QueryError::Cancelled.into());
+        }
+        Ok(())
     }
 
     /// Account for `bytes` more, refusing to pass the limit.
     pub fn take(&self, bytes: usize) -> SonicResult<()> {
+        self.check_deadline()?;
         let used = self.used.get().saturating_add(bytes);
         if used > self.limit {
             return Err(QueryError::ResourceBudgetExceeded(format!(
@@ -129,6 +272,10 @@ pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn
                 limit,
                 runtime,
                 sorted: VecDeque::new(),
+                runs: Vec::new(),
+                spill: None,
+                initialized: false,
+                emitted: 0,
                 held: 0,
             })
         }
@@ -192,18 +339,9 @@ pub fn open<'a>(plan: &'a Plan, runtime: &'a Runtime<'a>) -> SonicResult<Box<dyn
             unmatched: None,
             held: 0,
         }),
-        Plan::Window { .. } => {
-            // The analyzer refuses a window function, because window functions
-            // arrive with phase 3 of SonicDB. The variant exists so that the
-            // phase that builds one has a place to put it, and this arm
-            // refuses it as well, so that a plan that carries one is reported
-            // rather than silently ignored.
-            return Err(QueryError::TypeError(
-                "a window function is not available yet; it arrives with phase 3 of SonicDB"
-                    .to_owned(),
-            )
-            .into());
-        }
+        Plan::Window {
+            input, functions, ..
+        } => crate::window::open(open(input, runtime)?, functions, runtime),
         Plan::SetOperation {
             left,
             right,
@@ -226,6 +364,7 @@ pub fn collect(plan: &Plan, runtime: &Runtime<'_>, max_rows: usize) -> SonicResu
     let mut operator = open(plan, runtime)?;
     let mut rows = Vec::new();
     while let Some(row) = operator.next()? {
+        runtime.budget.check_deadline()?;
         if rows.len() == max_rows {
             return Err(QueryError::ResourceBudgetExceeded(format!(
                 "the query returns more than {max_rows} rows; page through it with `take` and `skip`, \
@@ -263,6 +402,11 @@ pub struct RowCodec {
     /// For every position, the value that a row written before the field was
     /// added holds there.
     missing: Vec<Value>,
+    /// Whether each position is stored in an encrypted envelope.
+    encrypted: Vec<bool>,
+    keyring: Option<Arc<Keyring>>,
+    /// The tenant whose row and index namespace this codec addresses.
+    tenant: Option<u64>,
 }
 
 impl RowCodec {
@@ -285,12 +429,42 @@ impl RowCodec {
             .live_fields()
             .map(|field| field.missing.clone().unwrap_or(Value::Null))
             .collect();
+        let encrypted = collection
+            .live_fields()
+            .map(|field| field.encrypted)
+            .collect();
         RowCodec {
             collection,
             fields,
             position_of,
             key,
             missing,
+            encrypted,
+            keyring: None,
+            tenant: None,
+        }
+    }
+
+    /// Attach the keyring used for encrypted fields.
+    pub fn with_keyring(mut self, keyring: Option<Arc<Keyring>>) -> RowCodec {
+        self.keyring = keyring;
+        self
+    }
+
+    /// Address the row and index namespace of `tenant`.
+    pub fn with_tenant(mut self, tenant: Option<u64>) -> RowCodec {
+        self.tenant = tenant;
+        self
+    }
+
+    pub fn tenant(&self) -> Option<u64> {
+        self.tenant
+    }
+
+    fn index_prefix(&self, index: u16) -> Vec<u8> {
+        match self.tenant {
+            Some(tenant) => crate::catalog::tenant_index_prefix(tenant, self.collection.id, index),
+            None => index_prefix(self.collection.id, index),
         }
     }
 
@@ -298,9 +472,66 @@ impl RowCodec {
         self.position_of[&id]
     }
 
+    /// Whether this collection is stored in columnar segments.
+    pub fn is_columnar(&self) -> bool {
+        self.collection.uses_column_store()
+    }
+
+    /// The layout that a segment of this collection is encoded with.
+    pub(crate) fn columnar_layout(&self) -> columnar::Layout<'_> {
+        columnar::Layout {
+            collection: self.collection.id,
+            fields: &self.fields,
+            encrypted: &self.encrypted,
+            missing: &self.missing,
+            tenant: self.tenant,
+            keyring: self.keyring.as_deref(),
+        }
+    }
+
+    /// Decode a stored row, following a columnar pointer when the value is
+    /// one. The pointer and the segment are separate versioned values, so a
+    /// historical snapshot can see the pointer and segment that belong to it.
+    pub fn decode_stored(
+        &self,
+        store: &dyn Store,
+        key: &[u8],
+        value: &[u8],
+        needed: Option<&[bool]>,
+    ) -> SonicResult<Row> {
+        let Some(pointer) = columnar::decode_pointer(value) else {
+            return self.decode_selected(key, value, needed);
+        };
+        let segment = store
+            .get(&columnar::segment_key(
+                self.tenant,
+                self.collection.id,
+                pointer.segment,
+            ))?
+            .ok_or_else(|| {
+                SonicError::Corruption(
+                    "a columnar pointer names a segment that does not exist".to_owned(),
+                )
+            })?;
+        let mut row = columnar::decode_row(&self.columnar_layout(), &segment, pointer.ordinal)?;
+        if self.row_key(&row)? != key {
+            return Err(SonicError::Corruption(
+                "a columnar pointer names a row with a different primary key".to_owned(),
+            ));
+        }
+        if let Some(needed) = needed {
+            for (position, needed) in needed.iter().enumerate() {
+                if !needed && !self.key.contains(&position) {
+                    row[position] = Value::Null;
+                }
+            }
+        }
+        Ok(row)
+    }
+
     /// The prefix of every row key of the collection.
     pub fn row_prefix(&self) -> Vec<u8> {
-        index_prefix(self.collection.id, PRIMARY_INDEX)
+        self.index_prefix(PRIMARY_INDEX)
     }
 
     /// Append the encoding of the primary key of `row` to `out`.
@@ -327,7 +558,7 @@ impl RowCodec {
     pub fn row_value(&self, row: &[Value]) -> SonicResult<Vec<u8>> {
         // A null is written out only where leaving it out would read as the
         // value of rows older than the field.
-        let mut fields: Vec<(u16, &DataType, &Value, bool)> = self
+        let mut fields: Vec<(u16, &DataType, &Value, bool, usize)> = self
             .fields
             .iter()
             .enumerate()
@@ -338,52 +569,122 @@ impl RowCodec {
                     data_type,
                     &row[position],
                     !matches!(self.missing[position], Value::Null),
+                    position,
                 )
             })
             .collect();
-        fields.sort_unstable_by_key(|(id, _, _, _)| *id);
-        let mut out = Vec::new();
-        encode_row(&mut out, fields)?;
+        fields.sort_unstable_by_key(|(id, _, _, _, _)| *id);
+        let mut out = vec![ROW_FORMAT];
+        for (id, data_type, value, keep_null, position) in fields {
+            if matches!(value, Value::Null) {
+                if keep_null {
+                    write_varint(&mut out, (u64::from(id) << 1) | 1);
+                }
+                continue;
+            }
+            if self.encrypted[position] {
+                let keyring = self.keyring.as_ref().ok_or_else(|| {
+                    SonicError::InvalidArgument(
+                        "an encrypted field cannot be written without a keyring".to_owned(),
+                    )
+                })?;
+                let mut plaintext = Vec::new();
+                encode_field(&mut plaintext, value, data_type)?;
+                let ciphertext = keyring.encrypt(
+                    &plaintext,
+                    &encryption_aad(self.tenant, self.collection.id, id),
+                )?;
+                write_varint(&mut out, (u64::from(id) << 1) | (1 << 63));
+                write_varint(&mut out, ciphertext.len() as u64);
+                out.extend_from_slice(&ciphertext);
+            } else {
+                write_varint(&mut out, u64::from(id) << 1);
+                encode_field(&mut out, value, data_type)?;
+            }
+        }
         Ok(out)
     }
 
     /// The entry that `index` holds for `row`.
     pub fn index_key(&self, index: &IndexSchema, row: &[Value]) -> SonicResult<Vec<u8>> {
-        let mut key = index_prefix(self.collection.id, index.id);
+        let mut key = self.index_prefix(index.id);
         for id in &index.fields {
             let position = self.position(*id);
-            encode_value(
-                &mut key,
-                &row[position],
-                &self.fields[position].1,
-                Direction::Ascending,
-            )?;
+            if index.kind == crate::catalog::IndexKind::Blind {
+                self.append_blind_token(&mut key, *id, &row[position])?;
+            } else {
+                encode_value(
+                    &mut key,
+                    &row[position],
+                    &self.fields[position].1,
+                    Direction::Ascending,
+                )?;
+            }
         }
         self.encode_primary(&mut key, row)?;
         Ok(key)
     }
 
+    fn append_blind_token(&self, out: &mut Vec<u8>, id: u16, value: &Value) -> SonicResult<()> {
+        let keyring = self.keyring.as_ref().ok_or_else(|| {
+            SonicError::InvalidArgument(
+                "a blind index cannot be written without a keyring".to_owned(),
+            )
+        })?;
+        let position = self.position(id);
+        let mut plaintext = Vec::new();
+        encode_value(
+            &mut plaintext,
+            value,
+            &self.fields[position].1,
+            Direction::Ascending,
+        )?;
+        out.extend_from_slice(
+            &keyring.blind(&plaintext, &crate::row::blind_aad(self.collection.id, id)),
+        );
+        Ok(())
+    }
+
     /// The prefix of the entries of `index` for the values that `row` has
     /// in the fields of the index.
     pub fn index_values_prefix(&self, index: &IndexSchema, row: &[Value]) -> SonicResult<Vec<u8>> {
-        let mut key = index_prefix(self.collection.id, index.id);
+        let mut key = self.index_prefix(index.id);
         for id in &index.fields {
             let position = self.position(*id);
-            encode_value(
-                &mut key,
-                &row[position],
-                &self.fields[position].1,
-                Direction::Ascending,
-            )?;
+            if index.kind == crate::catalog::IndexKind::Blind {
+                self.append_blind_token(&mut key, *id, &row[position])?;
+            } else {
+                encode_value(
+                    &mut key,
+                    &row[position],
+                    &self.fields[position].1,
+                    Direction::Ascending,
+                )?;
+            }
         }
         Ok(key)
     }
 
     /// The row stored under `key` with `value`.
     pub fn decode(&self, key: &[u8], value: &[u8]) -> SonicResult<Row> {
+        self.decode_selected(key, value, None)
+    }
+
+    /// The row stored under `key`, reading only the live columns that
+    /// `needed` selects.
+    ///
+    /// The key always holds every primary-key field, and those fields are
+    /// small; the value is where a document, a text, or a vector lives, and a
+    /// scan that does not read one of them does not have to pay for it.
+    pub fn decode_selected(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        needed: Option<&[bool]>,
+    ) -> SonicResult<Row> {
         let mut row = self.missing.clone();
         let mut rest = key
-            .get(7..)
+            .get(self.row_prefix().len()..)
             .ok_or_else(|| SonicError::Corruption("a row key is truncated".to_owned()))?;
         for &position in &self.key {
             row[position] =
@@ -394,7 +695,25 @@ impl RowCodec {
                 "a row key holds more than its primary key".to_owned(),
             ));
         }
-        for (id, field_value) in decode_row(value, self.collection.as_ref())? {
+        let needed_field = |id: u16| -> bool {
+            match needed {
+                None => true,
+                Some(needed) => self
+                    .position_of
+                    .get(&id)
+                    .and_then(|position| needed.get(*position))
+                    .copied()
+                    .unwrap_or(false),
+            }
+        };
+        for (id, field_value) in decode_row_with_keys(
+            value,
+            self.collection.as_ref(),
+            needed_field,
+            self.keyring.as_deref(),
+            self.collection.id,
+            self.tenant,
+        )? {
             // A field that was dropped still has bytes in an old row.
             if let Some(&position) = self.position_of.get(&id) {
                 row[position] = field_value;
@@ -406,11 +725,20 @@ impl RowCodec {
     /// The row key that an entry of `index` points to.
     pub fn row_key_of_entry(&self, index: &IndexSchema, entry: &[u8]) -> SonicResult<Vec<u8>> {
         let mut rest = entry
-            .get(7..)
+            .get(self.index_prefix(index.id).len()..)
             .ok_or_else(|| SonicError::Corruption("an index entry is truncated".to_owned()))?;
         for id in &index.fields {
-            let position = self.position(*id);
-            decode_value(&mut rest, &self.fields[position].1, Direction::Ascending)?;
+            if index.kind == crate::catalog::IndexKind::Blind {
+                if rest.len() < 32 {
+                    return Err(SonicError::Corruption(
+                        "a blind index entry is truncated".to_owned(),
+                    ));
+                }
+                rest = &rest[32..];
+            } else {
+                let position = self.position(*id);
+                decode_value(&mut rest, &self.fields[position].1, Direction::Ascending)?;
+            }
         }
         let mut key = self.row_prefix();
         key.extend_from_slice(rest);
@@ -621,13 +949,39 @@ type KeySpan = (Vec<u8>, Option<Vec<u8>>);
 /// under `prefix`, or `None` when it reads nothing.
 fn key_bounds(
     prefix: Vec<u8>,
-    fields: &[DataType],
+    fields: &[(u16, DataType)],
     range: &KeyRange,
     runtime: &Runtime<'_>,
+    blind: bool,
+    collection_id: u32,
 ) -> SonicResult<Option<KeySpan>> {
     let mut fixed = prefix.clone();
+    if blind {
+        if range.equal.len() != fields.len()
+            || range.prefix.is_some()
+            || range.low.is_some()
+            || range.high.is_some()
+        {
+            return Ok(None);
+        }
+        let keyring = runtime.keyring.as_ref().ok_or_else(|| {
+            sonic_core::SonicError::InvalidArgument(
+                "a blind index cannot be read without a keyring".to_owned(),
+            )
+        })?;
+        for (expr, (id, data_type)) in range.equal.iter().zip(fields) {
+            let value = expr.eval(&[], &runtime.context)?;
+            let mut plaintext = Vec::new();
+            encode_value(&mut plaintext, &value, data_type, Direction::Ascending)?;
+            fixed.extend_from_slice(
+                &keyring.blind(&plaintext, &crate::row::blind_aad(collection_id, *id)),
+            );
+        }
+        let end = prefix_end(&fixed);
+        return Ok(Some((fixed, end)));
+    }
     let mut used = 0;
-    for (expr, data_type) in range.equal.iter().zip(fields) {
+    for (expr, (_, data_type)) in range.equal.iter().zip(fields) {
         match bound_of(&expr.eval(&[], &runtime.context)?, data_type, Side::Equal) {
             Bound::Value(value) => {
                 encode_value(&mut fixed, &value, data_type, Direction::Ascending)?;
@@ -637,11 +991,30 @@ fn key_bounds(
             Bound::Open => break,
         }
     }
+    // A text prefix narrows the next field before any range of it, and it is
+    // the only bound that a `like` can contribute. The scan still checks the
+    // pattern on every row, so the range may be wider than the matches.
+    if used == range.equal.len()
+        && let Some(prefix) = &range.prefix
+        && matches!(
+            fields.get(used).map(|(_, data_type)| data_type),
+            Some(DataType::String { .. } | DataType::Text)
+        )
+    {
+        let mut start = fixed.clone();
+        encode_text_prefix(&mut start, prefix);
+        let end = prefix_end(&start);
+        if end.as_ref().is_some_and(|end| *end <= start) {
+            return Ok(None);
+        }
+        return Ok(Some((start, end)));
+    }
+
     let mut start = fixed.clone();
     let mut end = prefix_end(&fixed);
     // A range of the next field only narrows when every equal field did.
     if used == range.equal.len()
-        && let Some(data_type) = fields.get(used)
+        && let Some((_, data_type)) = fields.get(used)
     {
         if let Some((expr, inclusive)) = &range.low {
             match bound_of(&expr.eval(&[], &runtime.context)?, data_type, Side::Low) {
@@ -688,14 +1061,26 @@ struct ScanOperator<'a> {
     codec: RowCodec,
     /// For a scan through an index, the index.
     index: Option<&'a IndexSchema>,
+    /// The columns that a full or primary-key scan has to decode. An index
+    /// scan decodes every column, because it recomputes the index entry from
+    /// the row to reject an entry that a concurrent write left behind.
+    decode_needed: Option<Vec<bool>>,
     next: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     buffered: VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// A full scan of a columnar collection walks segments, not the row
+    /// pointers, and decodes each column block once.
+    columnar: bool,
+    segment_next: Option<Vec<u8>>,
+    segment_end: Option<Vec<u8>>,
+    segment_rows: VecDeque<Row>,
 }
 
 impl<'a> ScanOperator<'a> {
     fn open(scan: &'a Scan, runtime: &'a Runtime<'a>) -> SonicResult<ScanOperator<'a>> {
-        let codec = RowCodec::new(Arc::clone(&scan.collection));
+        let codec = RowCodec::new(Arc::clone(&scan.collection))
+            .with_keyring(runtime.keyring.clone())
+            .with_tenant(runtime.tenant);
         let (index, bounds) = match &scan.access {
             Access::Full => {
                 let prefix = codec.row_prefix();
@@ -703,38 +1088,62 @@ impl<'a> ScanOperator<'a> {
                 (None, Some((prefix, end)))
             }
             Access::Primary(range) => {
-                let fields: Vec<DataType> = codec
+                let fields: Vec<(u16, DataType)> = codec
                     .key
                     .iter()
-                    .map(|&position| codec.fields[position].1.clone())
+                    .map(|&position| (codec.fields[position].0, codec.fields[position].1.clone()))
                     .collect();
                 (
                     None,
-                    key_bounds(codec.row_prefix(), &fields, range, runtime)?,
+                    key_bounds(codec.row_prefix(), &fields, range, runtime, false, 0)?,
                 )
             }
             Access::Index { index, range } => {
-                let fields: Vec<DataType> = index
+                let fields: Vec<(u16, DataType)> = index
                     .fields
                     .iter()
-                    .map(|id| codec.fields[codec.position(*id)].1.clone())
+                    .map(|id| (*id, codec.fields[codec.position(*id)].1.clone()))
                     .collect();
-                let prefix = index_prefix(scan.collection.id, index.id);
-                (Some(index), key_bounds(prefix, &fields, range, runtime)?)
+                let prefix = codec.index_prefix(index.id);
+                (
+                    Some(index),
+                    key_bounds(
+                        prefix,
+                        &fields,
+                        range,
+                        runtime,
+                        index.kind == crate::catalog::IndexKind::Blind,
+                        scan.collection.id,
+                    )?,
+                )
             }
         };
-        let (next, end) = match bounds {
-            Some((start, end)) => (Some(start), end),
-            None => (None, None),
+        let columnar = codec.is_columnar() && matches!(scan.access, Access::Full);
+        let (next, end, segment_next, segment_end) = if columnar {
+            let prefix = columnar::collection_prefix(codec.tenant(), scan.collection.id);
+            let end = prefix_end(&prefix);
+            (None, None, Some(prefix), end)
+        } else {
+            let (next, end) = match bounds {
+                Some((start, end)) => (Some(start), end),
+                None => (None, None),
+            };
+            (next, end, None, None)
         };
+        let decode_needed = index.is_none().then(|| scan.needed.clone());
         Ok(ScanOperator {
             runtime,
             scan,
             codec,
             index,
+            decode_needed,
             next,
             end,
             buffered: VecDeque::new(),
+            columnar,
+            segment_next,
+            segment_end,
+            segment_rows: VecDeque::new(),
         })
     }
 
@@ -753,13 +1162,75 @@ impl<'a> ScanOperator<'a> {
         Ok(true)
     }
 
+    /// Read one batch of segments and turn their visible rows into a row
+    /// queue. A row is visible only when the current pointer value still
+    /// names its segment position: that check supplies deletes, updates, and
+    /// historical snapshots without rewriting an immutable segment.
+    fn fill_columnar(&mut self) -> SonicResult<bool> {
+        while self.segment_rows.is_empty() {
+            let Some(start) = self.segment_next.take() else {
+                return Ok(false);
+            };
+            let batch = self
+                .runtime
+                .engine
+                .scan_batch(&start, self.segment_end.as_deref(), 16)?;
+            self.segment_next = batch.resume;
+            let layout = self.codec.columnar_layout();
+            for (key, value) in batch.entries {
+                let segment = columnar::segment_number(&key)?;
+                let rows = columnar::decode(&layout, &value)?;
+                for (ordinal, row) in rows.into_iter().enumerate() {
+                    let pointer = columnar::encode_pointer(columnar::Pointer {
+                        segment,
+                        ordinal: ordinal as u32,
+                    });
+                    let row_key = self.codec.row_key(&row)?;
+                    if self.runtime.engine.get(&row_key)?.as_deref() == Some(pointer.as_slice()) {
+                        self.segment_rows.push_back(row);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Apply the security predicate, masks, and the user predicate to a
+    /// decoded row, then clear the columns that the plan does not need.
+    fn accept(&self, mut row: Row) -> SonicResult<Option<Row>> {
+        if let Some(filter) = &self.scan.security_filter
+            && !filter.holds(&row, &self.runtime.context)?
+        {
+            return Ok(None);
+        }
+        for (position, mask) in &self.scan.masks {
+            row[*position] = mask.eval(&row, &self.runtime.context)?;
+        }
+        if let Some(filter) = &self.scan.filter
+            && !filter.holds(&row, &self.runtime.context)?
+        {
+            return Ok(None);
+        }
+        if self.scan.needed.iter().all(|needed| *needed) {
+            return Ok(Some(row));
+        }
+        Ok(Some(
+            row.into_iter()
+                .zip(&self.scan.needed)
+                .map(|(value, needed)| if *needed { value } else { Value::Null })
+                .collect(),
+        ))
+    }
+
     /// The row behind an index entry, if the entry is the row's own.
     fn row_of_entry(&self, index: &IndexSchema, entry: &[u8]) -> SonicResult<Option<Row>> {
         let key = self.codec.row_key_of_entry(index, entry)?;
         let Some(value) = self.runtime.engine.get(&key)? else {
             return Ok(None);
         };
-        let row = self.codec.decode(&key, &value)?;
+        let row = self
+            .codec
+            .decode_stored(self.runtime.engine, &key, &value, None)?;
         if self.codec.index_key(index, &row)? != entry {
             return Ok(None);
         }
@@ -769,7 +1240,20 @@ impl<'a> ScanOperator<'a> {
 
 impl Operator for ScanOperator<'_> {
     fn next(&mut self) -> SonicResult<Option<Row>> {
+        self.runtime.budget.check_deadline()?;
         loop {
+            if self.columnar {
+                if let Some(row) = self.segment_rows.pop_front() {
+                    if let Some(row) = self.accept(row)? {
+                        return Ok(Some(row));
+                    }
+                    continue;
+                }
+                if !self.fill_columnar()? {
+                    return Ok(None);
+                }
+                continue;
+            }
             if !self.fill()? {
                 return Ok(None);
             }
@@ -779,22 +1263,16 @@ impl Operator for ScanOperator<'_> {
                     Some(row) => row,
                     None => continue,
                 },
-                None => self.codec.decode(&key, &value)?,
+                None => self.codec.decode_stored(
+                    self.runtime.engine,
+                    &key,
+                    &value,
+                    self.decode_needed.as_deref(),
+                )?,
             };
-            if let Some(filter) = &self.scan.filter
-                && !filter.holds(&row, &self.runtime.context)?
-            {
-                continue;
+            if let Some(row) = self.accept(row)? {
+                return Ok(Some(row));
             }
-            let row = if self.scan.needed.iter().all(|needed| *needed) {
-                row
-            } else {
-                row.into_iter()
-                    .zip(&self.scan.needed)
-                    .map(|(value, needed)| if *needed { value } else { Value::Null })
-                    .collect()
-            };
-            return Ok(Some(row));
         }
     }
 }
@@ -853,6 +1331,10 @@ struct SortOperator<'a> {
     limit: Option<usize>,
     runtime: &'a Runtime<'a>,
     sorted: VecDeque<Row>,
+    runs: Vec<Run>,
+    spill: Option<SpillArea>,
+    initialized: bool,
+    emitted: usize,
     held: usize,
 }
 
@@ -893,45 +1375,138 @@ pub fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> std::cmp::Ord
 
 impl SortOperator<'_> {
     fn sort(&mut self) -> SonicResult<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        self.initialized = true;
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
         let mut entries: Vec<(Row, Row)> = Vec::new();
-        let cut =
-            |entries: &mut Vec<(Row, Row)>, limit: usize, budget: &Budget, held: &mut usize| {
-                entries.sort_by(|a, b| compare_keys(self.keys, &a.0, &b.0));
-                for (keys, row) in entries.drain(limit.min(entries.len())..) {
-                    let size = row_size(&keys) + row_size(&row);
-                    budget.give_back(size);
-                    *held -= size;
-                }
-            };
         while let Some(row) = input.next()? {
             let mut keys = Vec::with_capacity(self.keys.len());
             for key in self.keys {
                 keys.push(key.expr.eval(&row, &self.runtime.context)?);
             }
             let size = row_size(&keys) + row_size(&row);
-            self.runtime.budget.take(size)?;
+            if let Err(error) = self.runtime.budget.take(size) {
+                if entries.is_empty() {
+                    return Err(error);
+                }
+                if !matches!(
+                    &error,
+                    SonicError::Query(QueryError::ResourceBudgetExceeded(_))
+                ) {
+                    return Err(error);
+                }
+                self.spill_entries(&mut entries)?;
+                self.runtime.budget.take(size)?;
+            }
             self.held += size;
             entries.push((keys, row));
-            if let Some(limit) = self.limit
-                && entries.len() >= limit.saturating_mul(2).max(64)
-            {
-                cut(&mut entries, limit, self.runtime.budget, &mut self.held);
+        }
+        if !self.runs.is_empty() {
+            if !entries.is_empty() {
+                self.spill_entries(&mut entries)?;
+            }
+            return Ok(());
+        }
+        entries.sort_by(|a, b| compare_keys(self.keys, &a.0, &b.0));
+        if let Some(limit) = self.limit {
+            for (keys, row) in entries.drain(limit.min(entries.len())..) {
+                let size = row_size(&keys) + row_size(&row);
+                self.runtime.budget.give_back(size);
+                self.held -= size;
             }
         }
-        let limit = self.limit.unwrap_or(usize::MAX);
-        cut(&mut entries, limit, self.runtime.budget, &mut self.held);
+        // The sort keys are no longer needed after the comparison. Release
+        // their budget now so that a result set can be collected while the
+        // sorted rows are still being returned.
+        for (keys, _) in &entries {
+            let size = row_size(keys);
+            self.runtime.budget.give_back(size);
+            self.held -= size;
+        }
         self.sorted = entries.into_iter().map(|(_, row)| row).collect();
         Ok(())
+    }
+
+    fn spill_entries(&mut self, entries: &mut Vec<(Row, Row)>) -> SonicResult<()> {
+        entries.sort_by(|a, b| compare_keys(self.keys, &a.0, &b.0));
+        if self.spill.is_none() {
+            self.spill = Some(SpillArea::new()?);
+        }
+        let area = self.spill.as_mut().expect("the spill area was created");
+        let (path, mut writer) = area.writer()?;
+        for (keys, row) in entries.drain(..) {
+            let size = row_size(&keys) + row_size(&row);
+            let body = serde_json::to_vec(&RunRecord { keys, row }).map_err(|error| {
+                SonicError::Internal(format!("a sort spill record cannot be encoded: {error}"))
+            })?;
+            writer
+                .write_all(&(body.len() as u32).to_le_bytes())
+                .and_then(|()| writer.write_all(&body))
+                .map_err(SonicError::Io)?;
+            self.runtime.budget.give_back(size);
+            self.held -= size;
+        }
+        writer.flush().map_err(SonicError::Io)?;
+        drop(writer);
+        self.runs.push(Run::open(&path)?);
+        Ok(())
+    }
+
+    fn next_merge(&mut self) -> SonicResult<Option<Row>> {
+        let mut best: Option<usize> = None;
+        for (index, run) in self.runs.iter().enumerate() {
+            let Some(record) = &run.current else {
+                continue;
+            };
+            match best {
+                None => best = Some(index),
+                Some(chosen) => {
+                    let chosen_record = self.runs[chosen]
+                        .current
+                        .as_ref()
+                        .expect("the chosen run has a record");
+                    if compare_keys(self.keys, &record.keys, &chosen_record.keys)
+                        == std::cmp::Ordering::Less
+                    {
+                        best = Some(index);
+                    }
+                }
+            }
+        }
+        let Some(index) = best else {
+            return Ok(None);
+        };
+        let record = self.runs[index]
+            .current
+            .take()
+            .expect("the chosen run has a record");
+        self.runs[index].advance()?;
+        Ok(Some(record.row))
     }
 }
 
 impl Operator for SortOperator<'_> {
     fn next(&mut self) -> SonicResult<Option<Row>> {
         self.sort()?;
-        Ok(self.sorted.pop_front())
+        if self.limit.is_some_and(|limit| self.emitted >= limit) {
+            return Ok(None);
+        }
+        if let Some(row) = self.sorted.pop_front() {
+            self.emitted += 1;
+            let size = row_size(&row);
+            self.runtime.budget.give_back(size);
+            self.held = self.held.saturating_sub(size);
+            return Ok(Some(row));
+        }
+        if let Some(row) = self.next_merge()? {
+            self.emitted += 1;
+            return Ok(Some(row));
+        }
+        Ok(None)
     }
 }
 
@@ -1306,6 +1881,13 @@ impl JoinOperator<'_> {
             if !self.equal.is_empty()
                 && let Some(key) = self.key(&row, false)?
             {
+                // The hash table is memory that the query holds, exactly like
+                // the rows that it indexes. Charging only the rows would let a
+                // join with many equal keys exceed the budget without being
+                // stopped.
+                let size = key.len() + 48;
+                self.runtime.budget.take(size)?;
+                self.held += size;
                 self.table.entry(key).or_default().push(self.built.len());
             }
             self.built.push(row);
@@ -1327,6 +1909,19 @@ impl JoinOperator<'_> {
             group_key(&mut key, &value);
         }
         Ok(Some(key))
+    }
+
+    /// Hold a row that the join produces until the caller pulls it.
+    ///
+    /// A single left row can match many right rows, and every match is kept
+    /// before the first one is returned. The pending rows are charged to the
+    /// query budget for that reason, and they are given back as they leave.
+    fn push_pending(&mut self, row: Row) -> SonicResult<()> {
+        let size = row_size(&row);
+        self.runtime.budget.take(size)?;
+        self.held += size;
+        self.pending.push_back(row);
+        Ok(())
     }
 
     /// Match one left row against the right rows.
@@ -1353,16 +1948,16 @@ impl JoinOperator<'_> {
             self.matched[position] = true;
             match self.kind {
                 JoinKind::Semi | JoinKind::Anti => break,
-                _ => self.pending.push_back(combined),
+                _ => self.push_pending(combined)?,
             }
         }
         match self.kind {
-            JoinKind::Semi if found => self.pending.push_back(left),
-            JoinKind::Anti if !found => self.pending.push_back(left),
+            JoinKind::Semi if found => self.push_pending(left)?,
+            JoinKind::Anti if !found => self.push_pending(left)?,
             JoinKind::Left | JoinKind::Full if !found => {
                 let mut extended = left;
                 extended.resize(self.left_width + self.right_width, Value::Null);
-                self.pending.push_back(extended);
+                self.push_pending(extended)?;
             }
             _ => {}
         }
@@ -1375,6 +1970,12 @@ impl Operator for JoinOperator<'_> {
         self.build()?;
         loop {
             if let Some(row) = self.pending.pop_front() {
+                // The row leaves the operator for the caller, so the budget
+                // that the operator held for it is released. The caller's
+                // collector charges it again if it keeps the row.
+                let size = row_size(&row);
+                self.runtime.budget.give_back(size);
+                self.held = self.held.saturating_sub(size);
                 return Ok(Some(row));
             }
             if self.unmatched.is_none() {

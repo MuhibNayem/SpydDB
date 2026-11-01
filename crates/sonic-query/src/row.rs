@@ -24,7 +24,12 @@ use sonic_core::{SonicError, SonicResult};
 use crate::keys::rescale;
 
 /// Version of the row format, the first byte of every stored row.
-pub const ROW_FORMAT: u8 = 1;
+///
+/// Version 2 adds authenticated encrypted-field tags. Version 1 rows remain
+/// readable because they contain only plain tags.
+pub const ROW_FORMAT: u8 = 2;
+const OLD_ROW_FORMAT: u8 = 1;
+const ENCRYPTED_TAG: u64 = 1 << 63;
 
 /// The type of every field identifier that a stored row may hold.
 pub trait FieldTypes {
@@ -67,20 +72,48 @@ pub fn encode_row<'a>(
 /// identifiers. A null that was left out is absent; one that was written is
 /// there as a null.
 pub fn decode_row(bytes: &[u8], types: &impl FieldTypes) -> SonicResult<Vec<(u16, Value)>> {
+    decode_row_with(bytes, types, |_| true)
+}
+
+/// Decode a stored row, reading the values of the fields that `needed`
+/// selects and stepping over the others.
+///
+/// A field that is stepped over is still validated structurally: the length of
+/// a variable-width value is read and checked against the row, so a damaged
+/// row is refused even when the damaged field is not read. The bytes of the
+/// value itself (a UTF-8 payload, a JSON document, a vector) are not
+/// interpreted, which is what makes a scan that does not read them cheaper.
+pub fn decode_row_with(
+    bytes: &[u8],
+    types: &impl FieldTypes,
+    needed: impl Fn(u16) -> bool,
+) -> SonicResult<Vec<(u16, Value)>> {
+    decode_row_with_keys(bytes, types, needed, None, 0, None)
+}
+
+pub(crate) fn decode_row_with_keys(
+    bytes: &[u8],
+    types: &impl FieldTypes,
+    needed: impl Fn(u16) -> bool,
+    keyring: Option<&crate::encryption::Keyring>,
+    collection_id: u32,
+    tenant: Option<u64>,
+) -> SonicResult<Vec<(u16, Value)>> {
     let (&format, mut input) = bytes
         .split_first()
         .ok_or_else(|| corrupt("the row is empty"))?;
-    if format != ROW_FORMAT {
+    if format != ROW_FORMAT && format != OLD_ROW_FORMAT {
         return Err(corrupt(&format!(
-            "the row has format {format}, this build reads {ROW_FORMAT}"
+            "the row has format {format}, this build reads {OLD_ROW_FORMAT} and {ROW_FORMAT}"
         )));
     }
     let mut fields = Vec::new();
     let mut previous: Option<u16> = None;
     while !input.is_empty() {
         let tag = read_varint(&mut input)?;
-        let id =
-            u16::try_from(tag >> 1).map_err(|_| corrupt("a field identifier is out of range"))?;
+        let field_id = tag & !ENCRYPTED_TAG;
+        let id = u16::try_from(field_id >> 1)
+            .map_err(|_| corrupt("a field identifier is out of range"))?;
         if previous.is_some_and(|previous| previous >= id) {
             return Err(corrupt("the fields are out of order"));
         }
@@ -90,14 +123,62 @@ pub fn decode_row(bytes: &[u8], types: &impl FieldTypes) -> SonicResult<Vec<(u16
                 "the row holds field {id}, which the catalog never had"
             ))
         })?;
-        let value = if tag & 1 == 1 {
-            Value::Null
-        } else {
-            decode_field(&mut input, data_type)?
-        };
-        fields.push((id, value));
+        if tag & 1 == 1 {
+            if needed(id) {
+                fields.push((id, Value::Null));
+            }
+            continue;
+        }
+        if tag & ENCRYPTED_TAG == ENCRYPTED_TAG {
+            if format == OLD_ROW_FORMAT {
+                return Err(corrupt("an old row uses the encrypted field tag"));
+            }
+            let ciphertext = read_bytes(&mut input)?;
+            if needed(id) {
+                let keyring = keyring
+                    .ok_or_else(|| corrupt("an encrypted field was read without a keyring"))?;
+                let plaintext = keyring
+                    .decrypt(ciphertext, &encryption_aad(tenant, collection_id, id))
+                    .or_else(|_| {
+                        keyring.decrypt(ciphertext, &legacy_encryption_aad(collection_id, id))
+                    })?;
+                let mut plaintext = plaintext.as_slice();
+                let value = decode_field(&mut plaintext, data_type)?;
+                if !plaintext.is_empty() {
+                    return Err(corrupt("an encrypted field has trailing bytes"));
+                }
+                fields.push((id, value));
+            }
+            continue;
+        }
+        if !needed(id) {
+            skip_field(&mut input, data_type)?;
+            continue;
+        }
+        fields.push((id, decode_field(&mut input, data_type)?));
     }
     Ok(fields)
+}
+
+pub(crate) fn encryption_aad(tenant: Option<u64>, collection_id: u32, field_id: u16) -> Vec<u8> {
+    match tenant {
+        Some(tenant) => format!("sonicdb-row:{tenant}:{collection_id}:{field_id}").into_bytes(),
+        None => legacy_encryption_aad(collection_id, field_id),
+    }
+}
+
+/// The associated data used before physical tenant isolation. It remains a
+/// decryption fallback for data written by an older build.
+pub(crate) fn legacy_encryption_aad(collection_id: u32, field_id: u16) -> Vec<u8> {
+    format!("sonicdb-row:{collection_id}:{field_id}").into_bytes()
+}
+
+/// A blind-index token domain. The token is independent of encryption
+/// rotation and is scoped by the tenant-scoped index key prefix.
+pub(crate) fn blind_aad(collection_id: u32, field_id: u16) -> Vec<u8> {
+    // Keep the historical token domain: existing blind indexes must remain
+    // readable. Tenant isolation comes from the tenant-scoped index key.
+    legacy_encryption_aad(collection_id, field_id)
 }
 
 fn corrupt(what: &str) -> SonicError {
@@ -111,7 +192,11 @@ fn mismatch(data_type: &DataType) -> SonicError {
     .into()
 }
 
-fn encode_field(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> SonicResult<()> {
+pub(crate) fn encode_field(
+    out: &mut Vec<u8>,
+    value: &Value,
+    data_type: &DataType,
+) -> SonicResult<()> {
     match (data_type, value) {
         (DataType::Bool, Value::Bool(value)) => out.push(u8::from(*value)),
         (DataType::U8, Value::U8(value)) => out.push(*value),
@@ -175,7 +260,7 @@ fn encode_field(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> Sonic
     Ok(())
 }
 
-fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<Value> {
+pub(crate) fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<Value> {
     Ok(match data_type {
         DataType::Bool => match take::<1>(input)?[0] {
             0 => Value::Bool(false),
@@ -232,6 +317,49 @@ fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<Value> {
         }
         DataType::GeoPolygon => return Err(corrupt("a polygon cannot be stored yet")),
     })
+}
+
+/// Step over one encoded field, validating its framing.
+fn skip_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<()> {
+    match data_type {
+        DataType::Bool | DataType::U8 | DataType::I8 => {
+            let _ = take::<1>(input)?;
+        }
+        DataType::U16 | DataType::I16 => {
+            let _ = take::<2>(input)?;
+        }
+        DataType::U32 | DataType::I32 | DataType::F32 | DataType::Date => {
+            let _ = take::<4>(input)?;
+        }
+        DataType::U64 | DataType::I64 | DataType::F64 | DataType::Timestamp => {
+            let _ = take::<8>(input)?;
+        }
+        DataType::Decimal { .. } | DataType::GeoPoint => {
+            let _ = take::<16>(input)?;
+        }
+        DataType::String { .. } | DataType::Text | DataType::Bytes | DataType::Json => {
+            let _ = read_bytes(input)?;
+        }
+        DataType::Vector { dimensions } => {
+            let length = (*dimensions as usize)
+                .checked_mul(4)
+                .ok_or_else(|| corrupt("a vector length overflows the address space"))?;
+            skip_bytes(input, length)?;
+        }
+        DataType::Enum { .. } => {
+            let _ = take::<2>(input)?;
+        }
+        DataType::GeoPolygon => return Err(corrupt("a polygon cannot be stored yet")),
+    }
+    Ok(())
+}
+
+fn skip_bytes(input: &mut &[u8], length: usize) -> SonicResult<()> {
+    if input.len() < length {
+        return Err(corrupt("the row ends inside a field"));
+    }
+    *input = &input[length..];
+    Ok(())
 }
 
 fn utf8(bytes: &[u8]) -> SonicResult<&str> {
@@ -483,9 +611,31 @@ mod tests {
                 let _ = decode_row(&damaged, &types);
             }
         }
-        assert!(decode_row(&[2], &types).is_err());
+        assert!(decode_row(&[ROW_FORMAT + 1], &types).is_err());
         // A field that the catalog never had cannot be stepped over.
         assert!(decode_row(&[ROW_FORMAT, 99 << 1, 0], &types).is_err());
+    }
+
+    #[test]
+    fn an_unneeded_field_is_stepped_over_without_being_interpreted() {
+        let types = Types(
+            [(1, DataType::U64), (2, DataType::Text)]
+                .into_iter()
+                .collect(),
+        );
+        let mut bytes = vec![ROW_FORMAT];
+        write_varint(&mut bytes, 1 << 1);
+        bytes.extend_from_slice(&42u64.to_le_bytes());
+        write_varint(&mut bytes, 2 << 1);
+        write_varint(&mut bytes, 2);
+        bytes.extend_from_slice(&[0xFF, 0xFF]);
+
+        let decoded = decode_row_with(&bytes, &types, |id| id == 1).unwrap();
+        assert_eq!(decoded, vec![(1, Value::U64(42))]);
+        assert!(
+            decode_row(&bytes, &types).is_err(),
+            "the invalid text was read although it was not needed"
+        );
     }
 
     #[test]

@@ -84,6 +84,73 @@ pub fn is_integer_type(data_type: &DataType) -> bool {
     )
 }
 
+pub fn is_float_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::F32 | DataType::F64)
+}
+
+pub fn is_decimal_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Decimal { .. })
+}
+
+/// Whether two numeric types may be compared without losing information.
+///
+/// An integer and a decimal compare exactly, and an integer and a float compare
+/// exactly, because the integer is placed on the number line rather than
+/// converted to a float. A decimal and a float have no exact common
+/// representation: the float is a binary fraction and the decimal is a
+/// decimal one, so a comparison would have to round one of them. Implicit
+/// comparison is therefore refused, and a caller who wants it writes a cast
+/// and owns the rounding.
+fn numeric_comparable(left: &DataType, right: &DataType) -> bool {
+    if !is_numeric_type(left) || !is_numeric_type(right) {
+        return false;
+    }
+    !((is_decimal_type(left) && is_float_type(right))
+        || (is_float_type(left) && is_decimal_type(right)))
+}
+
+/// The type that holds both `left` and `right` without losing an integer.
+///
+/// Decimal and float do not mix implicitly, for the reason in
+/// [`numeric_comparable`]. A mixed signed and unsigned integer takes a decimal
+/// with no fractional digits, which holds every `u64` and every `i64` exactly.
+pub(crate) fn common_numeric_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    if !numeric_comparable(left, right) {
+        return None;
+    }
+    if is_float_type(left) || is_float_type(right) {
+        return Some(DataType::F64);
+    }
+    if is_decimal_type(left) || is_decimal_type(right) {
+        let scale = |data_type: &DataType| match data_type {
+            DataType::Decimal { scale, .. } => *scale,
+            _ => 0,
+        };
+        return Some(DataType::Decimal {
+            precision: 38,
+            scale: scale(left).max(scale(right)),
+        });
+    }
+    let unsigned = |data_type: &DataType| {
+        matches!(
+            data_type,
+            DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64
+        )
+    };
+    Some(if unsigned(left) == unsigned(right) {
+        if unsigned(left) {
+            DataType::U64
+        } else {
+            DataType::I64
+        }
+    } else {
+        DataType::Decimal {
+            precision: 38,
+            scale: 0,
+        }
+    })
+}
+
 /// Whether values of `left` and `right` can be compared with each other.
 pub fn comparable(left: &Type, right: &Type) -> bool {
     match (left, right) {
@@ -93,7 +160,7 @@ pub fn comparable(left: &Type, right: &Type) -> bool {
             matches!(other, Type::Data(data_type) if is_integer_type(data_type))
         }
         (Type::Data(a), Type::Data(b)) => {
-            (is_numeric_type(a) && is_numeric_type(b))
+            numeric_comparable(a, b)
                 || matches!(
                     (a, b),
                     (
@@ -270,6 +337,16 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return None;
     }
+    // A decimal and a float have no exact common representation, so comparing
+    // them would round one of the two. The analyzer refuses the comparison;
+    // the value-level function reports it as incomparable for the same reason.
+    if matches!(
+        (a, b),
+        (Value::Decimal { .. }, Value::F32(_) | Value::F64(_))
+            | (Value::F32(_) | Value::F64(_), Value::Decimal { .. })
+    ) {
+        return None;
+    }
     if let (Some(x), Some(y)) = (Number::of(a), Number::of(b)) {
         return Some(compare_numbers(x, y));
     }
@@ -283,21 +360,25 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
         (Value::Enum(x), Value::Enum(y)) => Some(x.cmp(y)),
-        (Value::Json(x), Value::Json(y)) => Some(if x == y {
-            Ordering::Equal
-        } else {
-            Ordering::Less
-        }),
+        (Value::Json(x), Value::Json(y)) => {
+            // Documents are compared by their canonical text, which is the
+            // same form that a group key uses. The comparison is therefore a
+            // total order and agrees with equality.
+            let (x, y) = (x.to_string(), y.to_string());
+            Some(x.as_bytes().cmp(y.as_bytes()))
+        }
         (Value::Vector(x), Value::Vector(y)) => {
-            let equal = x.len() == y.len()
-                && x.iter()
+            // The bits of every float are compared in order, exactly as the
+            // group key writes them. Two vectors that are equal compare equal,
+            // and two that differ are ordered rather than both sorting below
+            // each other.
+            Some(x.len().cmp(&y.len()).then_with(|| {
+                x.iter()
                     .zip(y.iter())
-                    .all(|(p, q)| p.to_bits() == q.to_bits());
-            Some(if equal {
-                Ordering::Equal
-            } else {
-                Ordering::Less
-            })
+                    .map(|(p, q)| p.to_bits().cmp(&q.to_bits()))
+                    .find(|order| *order != Ordering::Equal)
+                    .unwrap_or(Ordering::Equal)
+            }))
         }
         (Value::GeoPoint { lat: a, lng: b }, Value::GeoPoint { lat: c, lng: d }) => {
             Some(compare_floats(*a, *c).then(compare_floats(*b, *d)))
@@ -333,17 +414,16 @@ fn kind_rank(value: &Value) -> u8 {
         | Value::I8(_)
         | Value::I16(_)
         | Value::I32(_)
-        | Value::I64(_)
-        | Value::F32(_)
-        | Value::F64(_)
-        | Value::Decimal { .. } => 2,
-        Value::String(_) | Value::Text(_) => 3,
-        Value::Bytes(_) => 4,
-        Value::Timestamp(_) | Value::Date(_) => 5,
-        Value::Enum(_) => 6,
-        Value::Json(_) => 7,
-        Value::Vector(_) => 8,
-        Value::GeoPoint { .. } => 9,
+        | Value::I64(_) => 2,
+        Value::Decimal { .. } => 3,
+        Value::F32(_) | Value::F64(_) => 4,
+        Value::String(_) | Value::Text(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::Timestamp(_) | Value::Date(_) => 7,
+        Value::Enum(_) => 8,
+        Value::Json(_) => 9,
+        Value::Vector(_) => 10,
+        Value::GeoPoint { .. } => 11,
     }
 }
 
@@ -452,7 +532,7 @@ pub fn coerce(value: &Value, target: &DataType) -> SonicResult<Value> {
     }
     let refuse = || {
         type_error(format!(
-            "a value of type {} cannot be stored as {target}",
+            "a value of type {} cannot be used as {target}",
             value_type(value)
         ))
     };
@@ -805,22 +885,35 @@ mod tests {
                 },
                 Ordering::Greater,
             ),
-            (
-                Value::Decimal {
-                    mantissa: 25,
-                    scale: 1,
-                },
-                Value::F64(2.5),
-                Ordering::Equal,
-            ),
         ];
         for (a, b, expected) in cases {
             assert_eq!(compare(&a, &b), Some(expected), "{a:?} vs {b:?}");
             assert_eq!(compare(&b, &a), Some(expected.reverse()), "{b:?} vs {a:?}");
         }
-        // Nothing equals null, and kinds that cannot be compared are not.
+        // Nothing equals null, kinds that cannot be compared are not, and a
+        // decimal and a float have no exact common representation.
         assert_eq!(compare(&Value::Null, &Value::Null), None);
         assert_eq!(compare(&Value::I64(1), &Value::Bool(true)), None);
+        assert_eq!(
+            compare(
+                &Value::Decimal {
+                    mantissa: 25,
+                    scale: 1
+                },
+                &Value::F64(2.5)
+            ),
+            None
+        );
+        assert_eq!(
+            compare(
+                &Value::F64(2.5),
+                &Value::Decimal {
+                    mantissa: 25,
+                    scale: 1
+                }
+            ),
+            None
+        );
     }
 
     #[test]
@@ -926,14 +1019,40 @@ mod tests {
                     (Value::Null, Value::Null) => true,
                     _ => equals(a, b) == Some(true),
                 };
-                // A float with a fraction and the decimal it equals may
-                // differ: the grouping of one column never mixes the two.
-                let mixed_fraction = matches!((a, b), (Value::F64(f), Value::Decimal { .. }) | (Value::Decimal { .. }, Value::F64(f)) if f.fract() != 0.0);
-                if !mixed_fraction {
+                // A key is shared exactly by the values that equality joins,
+                // for every pair that may appear together. A decimal and a
+                // float are never placed in one expression without a cast, so
+                // their incomparable pair carries no grouping guarantee.
+                let decimal_and_float = matches!(
+                    (a, b),
+                    (Value::Decimal { .. }, Value::F32(_) | Value::F64(_))
+                        | (Value::F32(_) | Value::F64(_), Value::Decimal { .. })
+                );
+                if !decimal_and_float {
                     assert_eq!(x == y, same, "{a:?} {b:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn documents_and_vectors_are_totally_ordered() {
+        let first = Value::Json(serde_json::json!({"a": 1}));
+        let second = Value::Json(serde_json::json!({"a": 2}));
+        assert_eq!(compare(&first, &second), Some(Ordering::Less));
+        assert_eq!(compare(&second, &first), Some(Ordering::Greater));
+
+        let left = Value::Vector(vec![1.0f32, 2.0].into());
+        let right = Value::Vector(vec![1.0f32, 3.0].into());
+        assert_eq!(compare(&left, &right), Some(Ordering::Less));
+        assert_eq!(compare(&right, &left), Some(Ordering::Greater));
+        assert_eq!(compare(&left, &left), Some(Ordering::Equal));
+        assert_eq!(
+            sort_order(&first, &second),
+            Ordering::Less,
+            "a sort of documents is not total"
+        );
+        assert_eq!(sort_order(&second, &first), Ordering::Greater);
     }
 
     #[test]

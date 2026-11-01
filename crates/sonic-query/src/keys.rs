@@ -173,6 +173,11 @@ fn encode_ascending(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> S
 }
 
 fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    encode_bytes_prefix(out, bytes);
+    out.extend_from_slice(&[ESCAPE, TERMINATOR]);
+}
+
+fn encode_bytes_prefix(out: &mut Vec<u8>, bytes: &[u8]) {
     out.reserve(bytes.len() + 2);
     for &byte in bytes {
         if byte == 0 {
@@ -181,7 +186,17 @@ fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(byte);
         }
     }
-    out.extend_from_slice(&[ESCAPE, TERMINATOR]);
+}
+
+/// Append the key prefix that covers every text value with `prefix`.
+///
+/// A text value is written as the present marker, its escaped bytes, and a
+/// terminator. The prefix stops before the terminator, so every longer value
+/// that starts with the prefix sorts between the prefix and the first key that
+/// follows all of them.
+pub fn encode_text_prefix(out: &mut Vec<u8>, prefix: &str) {
+    out.push(PRESENT);
+    encode_bytes_prefix(out, prefix.as_bytes());
 }
 
 /// The bits of `value`, arranged so that they sort as the value does.

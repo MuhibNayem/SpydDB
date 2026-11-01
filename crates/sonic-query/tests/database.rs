@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sonic_core::config::{SonicConfig, WalDurability};
 use sonic_core::types::datum::Value;
+use sonic_query::security::Session;
 use sonic_query::{Database, QueryResult};
 use tempfile::TempDir;
 
@@ -141,6 +142,219 @@ fn a_database_opened_for_reading_serves_the_data_it_holds() {
     assert!(
         refused.is_err(),
         "a write on a store that is open for reading was not refused"
+    );
+}
+
+#[test]
+fn a_parameter_takes_the_type_of_the_column_it_meets() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection people { id: u64 primary, age: i64, name: string(64) }",
+    );
+    run(
+        &database,
+        r#"people | insert { id: 1, age: 30, name: "Ann" }"#,
+    );
+
+    // A parameter of the right type finds the row.
+    let found = database
+        .execute_with("people | where age == $1", &[Value::I64(30)])
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+
+    // A parameter of the wrong type is refused, rather than compared with a
+    // value of another type and quietly matching nothing.
+    let refused =
+        database.execute_with("people | where age == $1", &[Value::Text(Arc::from("30"))]);
+    let message = refused.expect_err("a text parameter was compared with a number column");
+    assert!(
+        message.to_string().contains("parameter $1"),
+        "the parameter was refused for the wrong reason: {message}"
+    );
+
+    // The same parameter against two columns of different types is refused as
+    // well, because it cannot be one value of two types.
+    let refused = database.execute_with(
+        "people | where age == $1 or name == $1",
+        &[Value::Text(Arc::from("Ann"))],
+    );
+    assert!(
+        refused.is_err(),
+        "one parameter was used with two columns of different types"
+    );
+}
+
+#[test]
+fn a_write_that_does_not_fit_in_one_record_is_refused_whole() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection wide { id: u64 primary, body: string(2000) }",
+    );
+
+    // A write whose operations do not fit in one record of the log is refused,
+    // because the batches of a split write are durable one after the other,
+    // and a failure in a later one would leave the earlier ones applied while
+    // the statement reported a failure.
+    //
+    // The statement is made as long as the lexer accepts, because the written
+    // form of the rows is a little longer than their text, and only a
+    // statement near the limit of the lexer can reach the limit of the record.
+    let mut rows = String::new();
+    let target = sonic_query::lexer::MAX_QUERY_BYTES - 1_000;
+    let mut index = 0u64;
+    loop {
+        let row = format!("{{ id: {index}, body: \"{}\" }},", "x".repeat(1_800));
+        if rows.len() + row.len() > target {
+            break;
+        }
+        rows.push_str(&row);
+        index += 1;
+    }
+    let source = format!("wide | insert [{}]", rows.trim_end_matches(','));
+    assert!(
+        source.len() < sonic_query::lexer::MAX_QUERY_BYTES,
+        "the statement is too long for the lexer to accept, so it proves nothing"
+    );
+
+    let refused = database.execute(&source);
+    let message = refused.expect_err("a write that does not fit in one record was accepted");
+    assert!(
+        message.to_string().contains("one write"),
+        "the write was refused for the wrong reason: {message}"
+    );
+
+    // Nothing was written.
+    let count = run(&database, "wide | count");
+    assert_eq!(count.rows[0][0], Value::U64(0));
+}
+
+#[test]
+fn a_truncated_collection_frees_the_room_its_rows_took() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection notes { id: u64 primary, body: string(200) }",
+    );
+    for chunk in 0..3 {
+        let mut values = Vec::new();
+        for index in 0..1_500u64 {
+            values.push(format!(
+                "{{ id: {}, body: \"{}\" }}",
+                chunk * 1_500 + index,
+                "z".repeat(180)
+            ));
+        }
+        run(
+            &database,
+            &format!("notes | insert [{}]", values.join(", ")),
+        );
+    }
+    database.engine().flush().unwrap();
+    let before = database.engine().stats();
+    assert!(before.store_bytes > 0);
+
+    run(&database, "truncate collection notes");
+
+    // The rows of the collection are gone, and the pages they held are on the
+    // free list, so that a later write reuses them instead of growing the
+    // store.
+    let after = database.engine().stats();
+    assert_eq!(run(&database, "notes | count").rows[0][0], Value::U64(0));
+    assert!(
+        after.free_pages > before.free_pages,
+        "the pages of the truncated collection were not freed: {} free pages, {} before",
+        after.free_pages,
+        before.free_pages
+    );
+}
+
+#[test]
+fn a_dropped_collection_frees_the_room_its_rows_took() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection notes { id: u64 primary, body: string(200) }",
+    );
+    for chunk in 0..3 {
+        let mut values = Vec::new();
+        for index in 0..1_500u64 {
+            values.push(format!(
+                "{{ id: {}, body: \"{}\" }}",
+                chunk * 1_500 + index,
+                "z".repeat(180)
+            ));
+        }
+        run(
+            &database,
+            &format!("notes | insert [{}]", values.join(", ")),
+        );
+    }
+    database.engine().flush().unwrap();
+    let before = database.engine().stats();
+
+    run(&database, "drop collection notes");
+
+    let after = database.engine().stats();
+    assert!(
+        after.free_pages > before.free_pages,
+        "the pages of the dropped collection were not freed: {} free pages, {} before",
+        after.free_pages,
+        before.free_pages
+    );
+}
+
+#[test]
+fn equal_values_share_a_group() {
+    // The key of a group is equal for two values exactly when the values are
+    // equal. A document, a decimal and a timestamp are the three that could
+    // drift apart, because their written form and their comparison do not
+    // look the same.
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    sonic_query::types::group_key(
+        &mut first,
+        &Value::Json(serde_json::json!({"a": 1, "b": 2})),
+    );
+    sonic_query::types::group_key(
+        &mut second,
+        &Value::Json(serde_json::json!({"b": 2, "a": 1})),
+    );
+    assert_eq!(
+        first, second,
+        "two equal documents landed in different groups"
+    );
+
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    sonic_query::types::group_key(
+        &mut first,
+        &Value::Decimal {
+            mantissa: 10,
+            scale: 1,
+        },
+    );
+    sonic_query::types::group_key(
+        &mut second,
+        &Value::Decimal {
+            mantissa: 100,
+            scale: 2,
+        },
+    );
+    assert_eq!(first, second, "1.0 and 1.00 landed in different groups");
+
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    sonic_query::types::group_key(&mut first, &Value::Timestamp(0));
+    sonic_query::types::group_key(&mut second, &Value::Date(0));
+    assert_eq!(
+        first, second,
+        "a timestamp and a date of the same instant landed in different groups"
     );
 }
 
@@ -422,7 +636,6 @@ fn errors_point_at_the_mistake() {
     assert!(error(&database, "users | pick name, name").contains("two fields are named"));
     assert!(error(&database, "users | get name=\"x\"").contains("whole primary key"));
     assert!(error(&database, "users | pick name | delete").contains("may only choose rows"));
-    assert!(error(&database, "users | window rank() over (sort by id) as r").contains("phase 3"));
     assert!(
         error(
             &database,
@@ -609,13 +822,13 @@ fn every_documented_example_runs_or_names_its_phase() {
         "runs",    // filtered scan
         "runs",    // aggregation
         "runs",    // joins
-        "phase 3", // window functions
+        "runs",    // window functions
         "runs",    // insert
         "runs",    // bulk insert
         "runs",    // update
         "runs",    // upsert
         "runs",    // delete
-        "phase 4", // create collection with encrypted columns
+        "phase 3", // create collection with encrypted columns and full-text index
         "phase 4", // row-level security policy
         "phase 4", // attribute policy
         "phase 4", // audit
@@ -625,7 +838,7 @@ fn every_documented_example_runs_or_names_its_phase() {
         "phase 4", // read-your-writes on session.user_id
         "phase 7", // time-series retention and downsampling
         "phase 7", // continuous aggregate
-        "phase 4", // role
+        "runs",    // role
         "phase 4", // rule policy
         "runs",    // explain analyze
         "runs",    // system | stats buffer_pool
@@ -1263,6 +1476,882 @@ fn joins_match_rows_of_every_kind() {
         )
         .contains("ambiguous")
     );
+}
+
+#[test]
+fn a_parameter_of_the_wrong_shape_is_refused_at_run_time() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection p { id: u64 primary, age: i64, name: string }",
+    );
+    run(&database, r#"p | insert { id: 1, age: 30, name: "abc" }"#);
+
+    // A text parameter in an arithmetic expression is a reportable mistake,
+    // not a null that quietly matches nothing.
+    let message = database
+        .execute_with(
+            "p | where age + $1 > 30 | count",
+            &[Value::Text("1".into())],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("needs numbers"), "{message}");
+
+    // The same holds for a parameter used as a condition.
+    let message = database
+        .execute_with("p | where $1 | count", &[Value::Text("yes".into())])
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("condition is true or false"), "{message}");
+
+    // And for a parameter used as a `like` pattern.
+    let message = database
+        .execute_with("p | where name like $1 | count", &[Value::I64(1)])
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("pattern of `like`"), "{message}");
+}
+
+#[test]
+fn a_returning_error_does_not_leave_the_write_behind() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection r { id: u64 primary, name: string }",
+    );
+
+    let message = database
+        .execute(r#"r | insert { id: 1, name: "abc" } | returning cast(name as i64)"#)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("not a number"), "{message}");
+    assert_eq!(
+        run(&database, "r | count").rows[0][0],
+        Value::U64(0),
+        "a failed returning expression left the row behind"
+    );
+}
+
+#[test]
+fn a_decimal_and_a_float_do_not_mix_implicitly() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection g { id: u64 primary, d: decimal(10, 2), f: f64 }",
+    );
+    run(
+        &database,
+        "g | insert [{ id: 1, d: 1.50, f: 9.0 }, { id: 2, d: 2.00, f: 1.5 }]",
+    );
+
+    let message = error(
+        &database,
+        "g | pick case when id == 1 then d else f end as k",
+    );
+    assert!(message.contains("do not mix"), "{message}");
+}
+
+#[test]
+fn a_computed_numeric_key_is_coerced_before_it_is_grouped() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection g { id: u64 primary, i: i64, f: f64 }",
+    );
+    run(
+        &database,
+        "g | insert [{ id: 1, i: 1, f: 9.0 }, { id: 2, i: 2, f: 1.0 }]",
+    );
+
+    let grouped = run(
+        &database,
+        "g | pick case when id == 1 then i else f end as k | group by k | agg count() as n",
+    );
+    assert_eq!(grouped.rows.len(), 1, "{grouped:?}");
+    assert_eq!(grouped.rows[0][1], Value::U64(2));
+}
+
+#[test]
+fn a_join_that_holds_many_pending_rows_is_stopped_by_the_memory_budget() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+
+    let column = |name: &str| sonic_query::plan::Column {
+        name: name.to_owned(),
+        qualifier: None,
+        ty: sonic_query::types::Type::Data(sonic_core::types::datum::DataType::U64),
+        encrypted: false,
+    };
+    let rows = 8_000usize;
+    let right = sonic_query::plan::Plan::Values {
+        columns: vec![column("b")],
+        rows: vec![vec![Value::U64(0)]; rows],
+    };
+    let left = sonic_query::plan::Plan::Values {
+        columns: vec![column("a")],
+        rows: vec![vec![Value::U64(1)]],
+    };
+    let joined = sonic_query::plan::Plan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: sonic_query::plan::JoinKind::Inner,
+        condition: None,
+        equal: Vec::new(),
+        columns: vec![column("a"), column("b")],
+    };
+
+    let right_bytes = rows * sonic_query::exec::row_size(&[Value::U64(0)]);
+    let budget = sonic_query::exec::Budget::new(right_bytes + 1);
+    let runtime = sonic_query::exec::Runtime {
+        engine: database.engine(),
+        context: sonic_query::expr::Context {
+            parameters: &[],
+            now: 0,
+        },
+        budget: &budget,
+        keyring: None,
+        tenant: None,
+        tenant_max_bytes: 0,
+        tenant_max_rows: 0,
+    };
+
+    let error = sonic_query::exec::collect(&joined, &runtime, 1_000_000).unwrap_err();
+    assert!(error.to_string().contains("memory"), "{error}");
+}
+
+fn entries_under(database: &Database, prefix: &[u8]) -> usize {
+    let end = sonic_query::catalog::prefix_end(prefix);
+    database
+        .engine()
+        .range(prefix, end.as_deref(), 1_024)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn a_dropped_index_removes_its_entries() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection t { id: u64 primary, a: u32, index by_a on a }",
+    );
+    run(&database, "t | insert [{ id: 1, a: 1 }, { id: 2, a: 2 }]");
+    database.engine().flush().unwrap();
+
+    let catalog = database.catalog();
+    let collection = catalog.collection("t").unwrap();
+    let index = collection.index("by_a").unwrap();
+    let prefix = sonic_query::catalog::index_prefix(collection.id, index.id);
+    assert_eq!(entries_under(&database, &prefix), 2);
+
+    run(&database, "drop index by_a on t");
+    assert_eq!(
+        entries_under(&database, &prefix),
+        0,
+        "the entries of the dropped index are still in the store"
+    );
+}
+
+#[test]
+fn a_failed_index_build_removes_the_entries_it_wrote() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(&database, "create collection t { id: u64 primary, a: u32 }");
+    run(&database, "t | insert [{ id: 1, a: 1 }, { id: 2, a: 1 }]");
+
+    let catalog = database.catalog();
+    let collection = catalog.collection("t").unwrap();
+    let failed_id = collection.next_index_id;
+    let message = error(&database, "create unique index by_a on t (a)");
+    assert!(message.contains("twice"), "{message}");
+    let prefix = sonic_query::catalog::index_prefix(collection.id, failed_id);
+    assert_eq!(
+        entries_under(&database, &prefix),
+        0,
+        "the failed index left entries behind"
+    );
+}
+
+#[test]
+fn a_crash_between_a_catalog_drop_and_the_reclaim_is_finished_on_open() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection t { id: u64 primary, body: string }",
+    );
+    run(
+        &database,
+        r#"t | insert [{ id: 1, body: "one" }, { id: 2, body: "two" }]"#,
+    );
+    database.engine().flush().unwrap();
+
+    let catalog = database.catalog();
+    let collection = catalog.collection("t").unwrap().clone();
+    let name = sonic_query::ast::Name {
+        value: "t".to_owned(),
+        span: Default::default(),
+    };
+    let change = catalog
+        .drop_collection(&name, false, "drop collection t")
+        .unwrap()
+        .unwrap();
+    // Only the catalog change reaches the store; the reclaim is what the
+    // crash interrupted.
+    database.engine().write_batch(&change.operations).unwrap();
+    drop(database);
+
+    let reopened = open(directory.path());
+    assert!(reopened.catalog().collection("t").is_none());
+    assert!(!reopened.catalog().pending_reclaim());
+    let prefix = sonic_query::catalog::index_prefix(collection.id, 0);
+    assert_eq!(
+        entries_under(&reopened, &prefix),
+        0,
+        "the rows of the dropped collection survived the recovery"
+    );
+}
+
+fn window_data(database: &Database) {
+    run(
+        database,
+        "create collection w { id: u64 primary, grp: string, score: i64 }",
+    );
+    run(
+        database,
+        r#"w | insert [
+            { id: 1, grp: "a", score: 10 },
+            { id: 2, grp: "a", score: 10 },
+            { id: 3, grp: "a", score: 5 },
+            { id: 4, grp: "b", score: 7 },
+            { id: 5, grp: "b", score: 3 }
+        ]"#,
+    );
+}
+
+#[test]
+fn window_ranking_respects_partitions_order_and_peers() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    window_data(&database);
+
+    let ranked = run(
+        &database,
+        "w | window \
+            row_number() over (partition by grp sort by -score) as rn, \
+            rank() over (partition by grp sort by -score) as r, \
+            dense_rank() over (partition by grp sort by -score) as d \
+         | sort id | pick id, rn, r, d",
+    );
+    assert_eq!(
+        ranked.rows,
+        vec![
+            vec![Value::U64(1), Value::U64(1), Value::U64(1), Value::U64(1)],
+            vec![Value::U64(2), Value::U64(2), Value::U64(1), Value::U64(1)],
+            vec![Value::U64(3), Value::U64(3), Value::U64(3), Value::U64(2)],
+            vec![Value::U64(4), Value::U64(1), Value::U64(1), Value::U64(1)],
+            vec![Value::U64(5), Value::U64(2), Value::U64(2), Value::U64(2)],
+        ]
+    );
+}
+
+#[test]
+fn window_frames_compute_running_and_peer_aggregates() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    window_data(&database);
+
+    let running = run(
+        &database,
+        "w | window sum(score) over (partition by grp sort by id \
+            rows between unbounded preceding and current row) as running \
+         | sort id | pick id, running",
+    );
+    assert_eq!(
+        running.rows,
+        vec![
+            vec![Value::U64(1), Value::I64(10)],
+            vec![Value::U64(2), Value::I64(20)],
+            vec![Value::U64(3), Value::I64(25)],
+            vec![Value::U64(4), Value::I64(7)],
+            vec![Value::U64(5), Value::I64(10)],
+        ]
+    );
+
+    // The default frame of an ordered aggregate is RANGE UNBOUNDED PRECEDING
+    // TO CURRENT ROW, so peers receive the same sum.
+    let peers = run(
+        &database,
+        "w | window sum(score) over (partition by grp sort by score) as peer_sum \
+         | sort id | pick id, peer_sum",
+    );
+    assert_eq!(
+        peers.rows,
+        vec![
+            vec![Value::U64(1), Value::I64(25)],
+            vec![Value::U64(2), Value::I64(25)],
+            vec![Value::U64(3), Value::I64(5)],
+            vec![Value::U64(4), Value::I64(10)],
+            vec![Value::U64(5), Value::I64(3)],
+        ]
+    );
+}
+
+#[test]
+fn window_lag_lead_and_value_frames_work() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    window_data(&database);
+
+    let values = run(
+        &database,
+        "w | window \
+            lag(score, 1, 0) over (partition by grp sort by id) as previous, \
+            lead(score, 1, 0) over (partition by grp sort by id) as following, \
+            first_value(score) over (partition by grp sort by id \
+                rows between 1 preceding and current row) as first, \
+            last_value(score) over (partition by grp sort by id \
+                rows between 1 preceding and current row) as last \
+         | sort id | pick id, previous, following, first, last",
+    );
+    assert_eq!(
+        values.rows,
+        vec![
+            vec![
+                Value::U64(1),
+                Value::I64(0),
+                Value::I64(10),
+                Value::I64(10),
+                Value::I64(10)
+            ],
+            vec![
+                Value::U64(2),
+                Value::I64(10),
+                Value::I64(5),
+                Value::I64(10),
+                Value::I64(10)
+            ],
+            vec![
+                Value::U64(3),
+                Value::I64(10),
+                Value::I64(0),
+                Value::I64(10),
+                Value::I64(5)
+            ],
+            vec![
+                Value::U64(4),
+                Value::I64(0),
+                Value::I64(3),
+                Value::I64(7),
+                Value::I64(7)
+            ],
+            vec![
+                Value::U64(5),
+                Value::I64(7),
+                Value::I64(0),
+                Value::I64(7),
+                Value::I64(3)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn window_extremes_and_counts_cover_the_partition() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    window_data(&database);
+
+    let result = run(
+        &database,
+        "w | window \
+            count(*) over (partition by grp) as n, \
+            min(score) over (partition by grp) as lo, \
+            max(score) over (partition by grp) as hi, \
+            avg(score) over (partition by grp) as mean \
+         | sort id | pick id, n, lo, hi, mean",
+    );
+    assert_eq!(result.rows[0][1], Value::U64(3));
+    assert_eq!(result.rows[0][2], Value::I64(5));
+    assert_eq!(result.rows[0][3], Value::I64(10));
+    assert_eq!(result.rows[0][4], Value::F64(25.0 / 3.0));
+    assert_eq!(result.rows[3][1], Value::U64(2));
+    assert_eq!(result.rows[3][2], Value::I64(3));
+    assert_eq!(result.rows[3][3], Value::I64(7));
+}
+
+#[test]
+fn window_frames_handle_empty_and_null_values() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(&database, "create collection n { id: u64 primary, v: i64 }");
+    run(
+        &database,
+        "n | insert [{ id: 1, v: null }, { id: 2, v: null }]",
+    );
+
+    let result = run(
+        &database,
+        "n | window \
+            min(v) over (partition by id) as lo, \
+            count(v) over (partition by id) as counted, \
+            count(*) over (partition by id) as rows, \
+            lag(v) over (partition by id sort by id) as previous, \
+            first_value(v) over (partition by id sort by id \
+                rows between 2 preceding and 1 preceding) as first, \
+            sum(v) over (partition by id sort by id \
+                rows between 1 following and 1 following) as next_sum \
+         | sort id | pick id, lo, counted, rows, previous, first, next_sum",
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![
+                Value::U64(1),
+                Value::Null,
+                Value::U64(0),
+                Value::U64(1),
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ],
+            vec![
+                Value::U64(2),
+                Value::Null,
+                Value::U64(0),
+                Value::U64(1),
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ],
+        ]
+    );
+
+    let empty = run(
+        &database,
+        "n | where id > 99 | window sum(v) over (partition by id) as total | count",
+    );
+    assert_eq!(empty.rows, vec![vec![Value::U64(0)]]);
+}
+
+#[test]
+fn a_range_frame_moves_through_the_order_value() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(&database, "create collection r { id: u64 primary, v: i64 }");
+    run(
+        &database,
+        "r | insert [{ id: 1, v: 10 }, { id: 2, v: 20 }, { id: 3, v: 30 }]",
+    );
+
+    let result = run(
+        &database,
+        "r | window sum(v) over (sort by v \
+            range between 5 preceding and current row) as total \
+         | sort id | pick id, total",
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![Value::U64(1), Value::I64(10)],
+            vec![Value::U64(2), Value::I64(20)],
+            vec![Value::U64(3), Value::I64(30)],
+        ]
+    );
+}
+
+#[test]
+fn window_errors_point_at_the_unsupported_shape() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    window_data(&database);
+
+    assert!(error(&database, "w | window score as x").contains("function `over"));
+    assert!(error(&database, "w | window rank() as r").contains("`window` holds"));
+    assert!(
+        error(
+            &database,
+            "w | window sum(score) over (sort by id, grp \
+                range between 1 preceding and current row) as s"
+        )
+        .contains("exactly one field")
+    );
+    assert!(
+        error(
+            &database,
+            "w | window sum(score) over (sort by grp \
+                range between 1 preceding and current row) as s"
+        )
+        .contains("cannot be moved by")
+    );
+    assert!(
+        error(
+            &database,
+            "w | window sum(distinct score) over (partition by grp) as s"
+        )
+        .contains("does not take `distinct`")
+    );
+    assert!(
+        error(
+            &database,
+            "w | window lag(score, id) over (partition by grp sort by id) as lagged"
+        )
+        .contains("no field `id`")
+    );
+    assert!(
+        error(
+            &database,
+            "w | window unknown(score) over (partition by grp) as x"
+        )
+        .contains("there is no window function")
+    );
+}
+
+fn subquery_data(database: &Database) {
+    database
+        .execute_script(
+            r#"create collection users { id: u64 primary, name: string }
+            create collection orders { id: u64 primary, user_id: u64 }"#,
+        )
+        .unwrap();
+    run(
+        database,
+        r#"users | insert [{ id: 1, name: "Ann" }, { id: 2, name: "Ben" }, { id: 3, name: "Cy" }]"#,
+    );
+    run(
+        database,
+        "orders | insert [{ id: 10, user_id: 1 }, { id: 11, user_id: 2 }, { id: 12, user_id: null }]",
+    );
+}
+
+#[test]
+fn an_in_subquery_filters_and_keeps_sql_null_semantics() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    subquery_data(&database);
+
+    let found = run(
+        &database,
+        "users | where id in (orders | pick user_id) | sort id | pick id",
+    );
+    assert_eq!(
+        found.column("id").unwrap(),
+        vec![Value::U64(1), Value::U64(2)]
+    );
+
+    // A null in the set makes `not in` unknown for every row that does not
+    // match, so no row passes the filter.
+    let unknown = run(
+        &database,
+        "users | where id not in (orders | pick user_id) | count",
+    );
+    assert_eq!(unknown.rows[0][0], Value::U64(0));
+
+    let excluded = run(
+        &database,
+        "users | where id not in (orders | where user_id is not null | pick user_id) | pick id",
+    );
+    assert_eq!(excluded.rows, vec![vec![Value::U64(3)]]);
+
+    let empty = run(
+        &database,
+        "users | where id in (orders | where user_id == 99 | pick user_id) | count",
+    );
+    assert_eq!(empty.rows[0][0], Value::U64(0));
+    let empty_not = run(
+        &database,
+        "users | where id not in (orders | where user_id == 99 | pick user_id) | count",
+    );
+    assert_eq!(empty_not.rows[0][0], Value::U64(3));
+
+    let aggregate = run(
+        &database,
+        "users | where id in (orders | agg max(user_id)) | pick id",
+    );
+    assert_eq!(aggregate.rows, vec![vec![Value::U64(2)]]);
+}
+
+#[test]
+fn an_exists_subquery_runs_once() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    subquery_data(&database);
+
+    let all = run(
+        &database,
+        "users | where exists(orders | where user_id == 1) | count",
+    );
+    assert_eq!(all.rows[0][0], Value::U64(3));
+
+    let none = run(
+        &database,
+        "users | where exists(orders | where user_id == 99) | count",
+    );
+    assert_eq!(none.rows[0][0], Value::U64(0));
+
+    let bound = database
+        .execute_with(
+            "users | where exists(orders | where user_id == $1) | count",
+            &[Value::U64(1)],
+        )
+        .unwrap();
+    assert_eq!(bound.rows[0][0], Value::U64(3));
+}
+
+#[test]
+fn a_scalar_subquery_is_a_value_and_must_return_one_row() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    subquery_data(&database);
+
+    let projected = run(
+        &database,
+        "users | pick name, (orders | count) as n | sort name | take 1",
+    );
+    assert_eq!(
+        projected.rows,
+        vec![vec![Value::String(Arc::from("Ann")), Value::U64(3)]]
+    );
+
+    let point = run(
+        &database,
+        "users | where id == (orders | agg min(user_id)) | pick id",
+    );
+    assert_eq!(point.rows, vec![vec![Value::U64(1)]]);
+
+    let empty = run(
+        &database,
+        "users | pick (orders | where user_id == 99 | pick user_id) as missing | take 1",
+    );
+    assert_eq!(empty.rows, vec![vec![Value::Null]]);
+
+    let message = error(&database, "users | pick (orders | pick user_id) as many");
+    assert!(message.contains("more than one row"), "{message}");
+}
+
+#[test]
+fn subqueries_work_in_inserts_and_returning() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    subquery_data(&database);
+    run(&database, "create collection stats { n: u64 }");
+
+    run(&database, "stats | insert { n: (users | count) }");
+    assert_eq!(
+        run(&database, "stats | pick n").rows,
+        vec![vec![Value::U64(3)]]
+    );
+
+    let returned = run(
+        &database,
+        "users | where id == 1 | set { name: name } | returning (orders | count) as n",
+    );
+    assert_eq!(returned.rows, vec![vec![Value::U64(3)]]);
+}
+
+#[test]
+fn subquery_errors_are_reported_before_execution() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    subquery_data(&database);
+
+    let message = error(&database, "users | where id in (orders | pick id, user_id)");
+    assert!(message.contains("has to have one"), "{message}");
+    let message = error(&database, "users | where id in orders");
+    assert!(
+        message.contains("list of values or a subquery"),
+        "{message}"
+    );
+    let message = error(
+        &database,
+        "users | where exists(orders | where user_id == name)",
+    );
+    assert!(message.contains("no field `name`"), "{message}");
+}
+
+#[test]
+fn rbac_and_row_policies_apply_to_reads_and_writes() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection docs { id: u64 primary, tenant: u64, body: string }",
+    );
+    run(
+        &database,
+        r#"docs | insert [
+            { id: 1, tenant: 1, body: "public" },
+            { id: 2, tenant: 1, body: "secret" },
+            { id: 3, tenant: 2, body: "other" }
+        ]"#,
+    );
+    run(
+        &database,
+        "create role reader { grant select on collection(docs) }",
+    );
+    run(
+        &database,
+        "create role editor { \
+            grant select on collection(docs) \
+            grant update on collection(docs) \
+        }",
+    );
+    run(
+        &database,
+        "policy readable on docs { filter: session.user_id == row.tenant }",
+    );
+    run(
+        &database,
+        r#"policy no_secrets on docs { deny where body == "secret" }"#,
+    );
+
+    let reader = Session::new("alice", ["reader"]).with_user_id(1);
+    let visible = database
+        .execute_as(&reader, "docs | sort id | pick id")
+        .unwrap();
+    assert_eq!(
+        visible.column("id").unwrap(),
+        vec![Value::U64(1)],
+        "the policy must hide both the other tenant and the denied row"
+    );
+
+    // A user predicate is evaluated only after the policy predicate. It must
+    // not reveal that the hidden rows exist.
+    let hidden = database
+        .execute_as(&reader, "docs | where tenant == 2 | count")
+        .unwrap();
+    assert_eq!(hidden.rows, vec![vec![Value::U64(0)]]);
+    let point = database
+        .execute_as(&reader, "docs | get id=2 | count")
+        .unwrap();
+    assert_eq!(point.rows, vec![vec![Value::U64(0)]]);
+    let subquery = database
+        .execute_as(
+            &reader,
+            "docs | where id in (docs | where tenant == 2 | pick id) | count",
+        )
+        .unwrap();
+    assert_eq!(subquery.rows, vec![vec![Value::U64(0)]]);
+
+    let direct = database.execute("docs | sort id | pick id").unwrap();
+    assert_eq!(
+        direct.column("id").unwrap(),
+        vec![Value::U64(1), Value::U64(2), Value::U64(3)]
+    );
+
+    let editor = Session::new("bob", ["editor"]).with_user_id(1);
+    let changed_hidden = database
+        .execute_as(&editor, "docs | where id == 3 | set { body: \"changed\" }")
+        .unwrap();
+    assert_eq!(changed_hidden.affected, 0);
+    let changed_visible = database
+        .execute_as(&editor, "docs | where id == 1 | set { body: \"changed\" }")
+        .unwrap();
+    assert_eq!(changed_visible.affected, 1);
+
+    let nobody = Session::new("nobody", Vec::<String>::new());
+    let message = database
+        .execute_as(&nobody, "docs | count")
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("permission denied"), "{message}");
+    let unknown = Session::new("nobody", ["missing"]);
+    let message = database
+        .execute_as(&unknown, "docs | count")
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("does not exist"), "{message}");
+    let message = database
+        .execute_as(&reader, "create role elevated { grant all on database(*) }")
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("permission denied"), "{message}");
+
+    let audit = std::fs::read_to_string(directory.path().join("audit.log")).unwrap();
+    assert!(audit.contains("alice"), "{audit}");
+    assert!(audit.contains("query"), "{audit}");
+    assert!(audit.contains("ok"), "{audit}");
+}
+
+#[test]
+fn roles_and_policies_survive_a_reopen() {
+    let directory = TempDir::new().unwrap();
+    {
+        let database = open(directory.path());
+        run(
+            &database,
+            "create collection docs { id: u64 primary, tenant: u64 }",
+        );
+        run(
+            &database,
+            "docs | insert [{ id: 1, tenant: 1 }, { id: 2, tenant: 2 }]",
+        );
+        run(
+            &database,
+            "create role reader { grant read on collections(docs) }",
+        );
+        run(&database, "policy p on docs { filter: tenant == 1 }");
+    }
+    let database = open(directory.path());
+    let reader = Session::new("alice", ["reader"]);
+    let visible = database.execute_as(&reader, "docs | pick id").unwrap();
+    assert_eq!(visible.rows, vec![vec![Value::U64(1)]]);
+}
+
+#[test]
+fn computed_fields_without_aliases_get_distinct_names() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection c { id: u64 primary, a: i64, b: i64 }",
+    );
+    run(&database, "c | insert { id: 1, a: 2, b: 3 }");
+
+    let result = run(&database, "c | pick a + 1, b + 1");
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        ["column1", "column2"]
+    );
+    assert_eq!(result.rows, vec![vec![Value::I64(3), Value::I64(4)]]);
+}
+
+#[test]
+fn a_like_with_a_literal_prefix_reads_an_index_range() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection t { id: u64 primary, name: string, index by_name on name }",
+    );
+    run(
+        &database,
+        r#"t | insert [{ id: 1, name: "Alice" }, { id: 2, name: "Alfred" }, { id: 3, name: "Bob" }]"#,
+    );
+
+    let plan = run(&database, r#"explain t | where name like "Al%""#);
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("index by_name")),
+        "{plan:?}"
+    );
+    let names = run(
+        &database,
+        r#"t | where name like "Al%" | sort name | pick name"#,
+    );
+    assert_eq!(strings(&names, "name"), ["Alfred", "Alice"]);
 }
 
 #[test]

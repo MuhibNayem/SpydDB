@@ -11,10 +11,12 @@
 //!
 //! The entries of a row reach the store in an order that keeps every state
 //! in between readable: a new index entry before its row, and a row before
-//! the index entries that it no longer has. A write larger than one batch is
-//! split between rows, never inside one, so each row is atomic; a crash in
-//! the middle of a write larger than [`MAX_BATCH_PAYLOAD`] bytes keeps the
-//! rows of the batches that reached the log.
+//! the index entries that it no longer has. A write is one record of the log,
+//! so it is atomic: a crash keeps either every row of it or none. A write
+//! whose rows do not fit in one record is refused rather than split, because
+//! the batches of a split write are durable one after the other, and a
+//! failure in a later one would leave the earlier ones applied while the
+//! statement reported a failure.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,14 +24,17 @@ use std::sync::Arc;
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::Value;
 use sonic_core::{SonicError, SonicResult};
-use sonic_storage::{
-    BatchOperation, MAX_BATCH_PAYLOAD, MAX_ENTRY_PAYLOAD, MAX_KEY_SIZE, StorageEngine,
-};
+use sonic_storage::{BatchOperation, MAX_BATCH_PAYLOAD, MAX_ENTRY_PAYLOAD, MAX_KEY_SIZE};
 
-use crate::analyzer::{Delete, Insert, Returning, RowSource, Update, default_expression};
+use crate::analyzer::{
+    Delete, Insert, Returning, RowSource, Update, analyze_policy_expression, default_expression,
+};
 use crate::catalog::{Catalog, CollectionSchema, IndexSchema, prefix_end, sequence_key};
+use crate::columnar;
 use crate::exec::{Row, RowCodec, Runtime, collect};
 use crate::expr::Expr;
+use crate::security::Session;
+use crate::store::Store;
 use crate::types::{Number, coerce, display};
 
 /// Identifiers that an auto-increment field reserves at once. A restart
@@ -48,7 +53,7 @@ pub struct Sequence {
 
 impl Sequence {
     /// Read the counter of `collection` from the store.
-    pub fn load(engine: &StorageEngine, collection: u32) -> SonicResult<Sequence> {
+    pub fn load(engine: &dyn Store, collection: u32) -> SonicResult<Sequence> {
         Ok(match engine.get(&sequence_key(collection))? {
             Some(bytes) => {
                 let reserved = u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| {
@@ -84,6 +89,7 @@ pub struct Written {
 pub struct Writer<'a> {
     pub runtime: &'a Runtime<'a>,
     pub catalog: &'a Catalog,
+    pub session: Option<&'a Session>,
     /// The counter of the collection, which the write advances when it
     /// succeeds.
     pub sequence: &'a mut Sequence,
@@ -91,6 +97,8 @@ pub struct Writer<'a> {
     pub max_rows: usize,
     /// Whether the rows to change may be found through an index.
     pub access_paths: bool,
+    /// The last columnar segment identifier that this statement allocated.
+    pub(crate) segment: Option<(u32, u64)>,
 }
 
 fn refuse(message: impl Into<String>) -> SonicError {
@@ -112,15 +120,30 @@ struct Claims {
 }
 
 impl<'a> Writer<'a> {
-    fn engine(&self) -> &'a StorageEngine {
+    fn engine(&self) -> &'a dyn Store {
         self.runtime.engine
+    }
+
+    /// Register the tenant namespace in the same atomic batch as its first
+    /// write, so admin scans and index builds can enumerate it.
+    fn tenant_head(&self) -> SonicResult<Vec<BatchOperation>> {
+        match self.runtime.tenant {
+            Some(tenant) => Ok(vec![BatchOperation::Put {
+                key: crate::catalog::tenant_registry_key(tenant),
+                value: Vec::new(),
+            }]),
+            None => Ok(Vec::new()),
+        }
     }
 
     // ------------------------------------------------------------ insert
 
     pub fn insert(&mut self, insert: &Insert) -> SonicResult<Written> {
         let collection = &insert.collection;
-        let codec = RowCodec::new(Arc::clone(collection));
+        let codec = RowCodec::new(Arc::clone(collection))
+            .with_keyring(self.runtime.keyring.clone())
+            .with_tenant(self.runtime.tenant)
+            .with_tenant(self.runtime.tenant);
         if insert.rows.len() > self.max_rows {
             return Err(self.too_many(insert.rows.len()));
         }
@@ -137,8 +160,10 @@ impl<'a> Writer<'a> {
         };
         let mut writes: Vec<RowWrites> = Vec::with_capacity(insert.rows.len());
         let mut written: Vec<Row> = Vec::with_capacity(insert.rows.len());
+        let mut fresh: Vec<(usize, Vec<u8>, Row)> = Vec::new();
 
         for (row, provided) in self.input_rows(&codec, &insert.rows)? {
+            self.runtime.budget.check_deadline()?;
             let mut row = row;
 
             // An upsert first looks for the row that holds its key.
@@ -152,6 +177,7 @@ impl<'a> Writer<'a> {
                     }
                 }
                 let merged = self.finish(&codec, merged)?;
+                self.check_row(collection, &merged)?;
                 if let Some(position) = increment {
                     observe(&mut sequence, &merged[position]);
                 }
@@ -187,9 +213,23 @@ impl<'a> Writer<'a> {
                 }
             }
             let row = self.finish(&codec, row)?;
-            writes.push(self.inserted(&codec, &row, &mut claims)?);
+            self.check_row(collection, &row)?;
+            if codec.is_columnar() {
+                let slot = writes.len();
+                let (key, index_writes) = self.inserted_indexes(&codec, &row, &mut claims)?;
+                fresh.push((slot, key, row.clone()));
+                writes.push(index_writes);
+            } else {
+                writes.push(self.inserted(&codec, &row, &mut claims)?);
+            }
             written.push(row);
         }
+
+        // The rows that the statement returns are computed before the write
+        // reaches the store. A returning expression that fails at run time
+        // therefore reports the error while the write has not happened yet,
+        // instead of leaving rows behind that the caller was told failed.
+        let returned = self.returning(insert.returning.as_ref(), &written)?;
 
         let mut head = Vec::new();
         if increment.is_some() && sequence.next.saturating_sub(1) > sequence.reserved {
@@ -200,12 +240,54 @@ impl<'a> Writer<'a> {
             });
             sequence.reserved = reserved;
         }
+        let mut start = 0;
+        while start < fresh.len() {
+            let mut end = fresh.len();
+            let value = loop {
+                let rows: Vec<Row> = fresh[start..end]
+                    .iter()
+                    .map(|(_, _, row)| row.clone())
+                    .collect();
+                match columnar::encode(&codec.columnar_layout(), &rows) {
+                    Ok(value) => break value,
+                    Err(error) if columnar::segment_too_large(&error) && end - start > 1 => {
+                        end = start + (end - start) / 2;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let segment = self.next_segment(collection.id)?;
+            let key = columnar::segment_key(codec.tenant(), collection.id, segment);
+            check_entry(
+                &key,
+                &value,
+                &format!("a columnar segment of `{}`", collection.name),
+            )?;
+            head.push(BatchOperation::Put { key, value });
+            for (ordinal, (slot, key, _)) in fresh[start..end].iter().enumerate() {
+                let pointer = columnar::encode_pointer(columnar::Pointer {
+                    segment,
+                    ordinal: ordinal as u32,
+                });
+                check_entry(key, &pointer, &format!("a row of `{}`", collection.name))?;
+                writes[*slot].push(BatchOperation::Put {
+                    key: key.clone(),
+                    value: pointer,
+                });
+            }
+            start = end;
+        }
+        head.extend(self.tenant_head()?);
+        if let Some(usage) = self.tenant_usage(&codec, &head, &writes)? {
+            head.push(usage);
+        }
+        head.extend(self.segment_head()?);
         write(self.engine(), head, writes)?;
         *self.sequence = sequence;
 
         Ok(Written {
             affected: written.len() as u64,
-            returned: self.returning(insert.returning.as_ref(), &written)?,
+            returned,
         })
     }
 
@@ -240,7 +322,12 @@ impl<'a> Writer<'a> {
         if primary == wanted {
             let key = codec.row_key(&row)?;
             return match self.engine().get(&key)? {
-                Some(value) => Ok(Some(codec.decode(&key, &value)?)),
+                Some(value) => Ok(Some(codec.decode_stored(
+                    self.engine(),
+                    &key,
+                    &value,
+                    None,
+                )?)),
                 None => Ok(None),
             };
         }
@@ -326,7 +413,10 @@ impl<'a> Writer<'a> {
     // ------------------------------------------------------------ update
 
     pub fn update(&mut self, update: &Update) -> SonicResult<Written> {
-        let codec = RowCodec::new(Arc::clone(&update.collection));
+        let codec = RowCodec::new(Arc::clone(&update.collection))
+            .with_keyring(self.runtime.keyring.clone())
+            .with_tenant(self.runtime.tenant)
+            .with_tenant(self.runtime.tenant);
         let plan = self.plan(update.target.clone());
         let targets =
             collect(&plan, self.runtime, self.max_rows).map_err(|error| self.limit_error(error))?;
@@ -338,11 +428,13 @@ impl<'a> Writer<'a> {
 
         let mut changed = Vec::with_capacity(targets.len());
         for old in &targets {
+            self.runtime.budget.check_deadline()?;
             let mut new = old.clone();
             for (position, expr) in &update.assignments {
                 new[*position] = expr.eval(old, &self.runtime.context)?;
             }
             let new = self.finish(&codec, new)?;
+            self.check_row(&update.collection, &new)?;
             if let Some(position) = increment {
                 observe(&mut sequence, &new[position]);
             }
@@ -372,6 +464,8 @@ impl<'a> Writer<'a> {
             writes.push(self.changed(&codec, old, new, &mut claims)?);
         }
 
+        let returned = self.returning(update.returning.as_ref(), &changed)?;
+
         let mut head = Vec::new();
         if increment.is_some() && sequence.next.saturating_sub(1) > sequence.reserved {
             let reserved = (sequence.next - 1).saturating_add(SEQUENCE_BLOCK - 1);
@@ -381,18 +475,26 @@ impl<'a> Writer<'a> {
             });
             sequence.reserved = reserved;
         }
+        head.extend(self.tenant_head()?);
+        if let Some(usage) = self.tenant_usage(&codec, &head, &writes)? {
+            head.push(usage);
+        }
+        head.extend(self.segment_head()?);
         write(self.engine(), head, writes)?;
         *self.sequence = sequence;
         Ok(Written {
             affected: changed.len() as u64,
-            returned: self.returning(update.returning.as_ref(), &changed)?,
+            returned,
         })
     }
 
     // ------------------------------------------------------------ delete
 
     pub fn delete(&mut self, delete: &Delete) -> SonicResult<Written> {
-        let codec = RowCodec::new(Arc::clone(&delete.collection));
+        let codec = RowCodec::new(Arc::clone(&delete.collection))
+            .with_keyring(self.runtime.keyring.clone())
+            .with_tenant(self.runtime.tenant)
+            .with_tenant(self.runtime.tenant);
         let plan = self.plan(delete.target.clone());
         let targets =
             collect(&plan, self.runtime, self.max_rows).map_err(|error| self.limit_error(error))?;
@@ -409,14 +511,20 @@ impl<'a> Writer<'a> {
             }
             writes.push(row_writes);
         }
-        write(self.engine(), Vec::new(), writes)?;
+        let returned = self.returning(delete.returning.as_ref(), &targets)?;
+        let mut head = self.tenant_head()?;
+        if let Some(usage) = self.tenant_usage(&codec, &head, &writes)? {
+            head.push(usage);
+        }
+        write(self.engine(), head, writes)?;
         Ok(Written {
             affected: targets.len() as u64,
-            returned: self.returning(delete.returning.as_ref(), &targets)?,
+            returned,
         })
     }
 
     fn plan(&self, target: crate::plan::Plan) -> crate::plan::Plan {
+        let target = target.without_masks();
         if self.access_paths {
             target.optimize()
         } else {
@@ -425,6 +533,53 @@ impl<'a> Writer<'a> {
     }
 
     // ------------------------------------------------------------ checks
+
+    /// Check a row that is about to be written against its collection's row
+    /// policies. Reading an existing row is not enough: an insert, an upsert,
+    /// or an update can move a row out of the set that its policy allows.
+    fn check_row(&self, collection: &CollectionSchema, row: &Row) -> SonicResult<()> {
+        let Some(session) = self.session else {
+            return Ok(());
+        };
+        if session.is_system() {
+            return Ok(());
+        }
+        for policy in self.catalog.policies_for(&collection.name) {
+            if let Some(text) = &policy.filter {
+                let expression = analyze_policy_expression(
+                    self.catalog,
+                    collection,
+                    &policy.name,
+                    text,
+                    session,
+                )?;
+                if !expression.holds(row, &self.runtime.context)? {
+                    return Err(QueryError::PermissionDenied(format!(
+                        "the row does not satisfy policy `{}` on `{}`",
+                        policy.name, collection.name
+                    ))
+                    .into());
+                }
+            }
+            if let Some(text) = &policy.deny {
+                let expression = analyze_policy_expression(
+                    self.catalog,
+                    collection,
+                    &policy.name,
+                    text,
+                    session,
+                )?;
+                if expression.holds(row, &self.runtime.context)? {
+                    return Err(QueryError::PermissionDenied(format!(
+                        "the row is denied by policy `{}` on `{}`",
+                        policy.name, collection.name
+                    ))
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn too_many(&self, rows: usize) -> SonicError {
         QueryError::ResourceBudgetExceeded(format!(
@@ -490,19 +645,26 @@ impl<'a> Writer<'a> {
     ) -> SonicResult<Option<Row>> {
         let prefix = codec.index_values_prefix(index, row)?;
         let end = prefix_end(&prefix);
-        for entry in self.engine().range(&prefix, end.as_deref(), 16) {
-            let (entry, _) = entry?;
-            let key = codec.row_key_of_entry(index, &entry)?;
-            if own == Some(key.as_slice()) {
-                continue;
+        let mut start = prefix;
+        loop {
+            let batch = self.engine().scan_batch(&start, end.as_deref(), 16)?;
+            for (entry, _) in &batch.entries {
+                let key = codec.row_key_of_entry(index, entry)?;
+                if own == Some(key.as_slice()) {
+                    continue;
+                }
+                let Some(value) = self.engine().get(&key)? else {
+                    continue;
+                };
+                let holder = codec.decode_stored(self.engine(), &key, &value, None)?;
+                // A stale entry is not a holder.
+                if codec.index_key(index, &holder)? == *entry {
+                    return Ok(Some(holder));
+                }
             }
-            let Some(value) = self.engine().get(&key)? else {
-                continue;
-            };
-            let holder = codec.decode(&key, &value)?;
-            // A stale entry is not a holder.
-            if codec.index_key(index, &holder)? == entry {
-                return Ok(Some(holder));
+            match batch.resume {
+                Some(next) => start = next,
+                None => break,
             }
         }
         Ok(None)
@@ -589,17 +751,7 @@ impl<'a> Writer<'a> {
         row: &[Value],
         claims: &mut Claims,
     ) -> SonicResult<RowWrites> {
-        let key = codec.row_key(row)?;
-        self.claim(codec, row, &key, true, claims)?;
-        let mut writes = Vec::with_capacity(codec.collection.indexes.len() + 1);
-        for index in &codec.collection.indexes {
-            let entry = codec.index_key(index, row)?;
-            check_entry(&entry, &[], &format!("the index `{}`", index.name))?;
-            writes.push(BatchOperation::Put {
-                key: entry,
-                value: Vec::new(),
-            });
-        }
+        let (key, mut writes) = self.inserted_indexes(codec, row, claims)?;
         let value = codec.row_value(row)?;
         check_entry(
             &key,
@@ -610,10 +762,33 @@ impl<'a> Writer<'a> {
         Ok(writes)
     }
 
+    /// Claim a new row and build its index entries, leaving the row pointer
+    /// to the caller so that a columnar insert can put all rows in one
+    /// segment first.
+    fn inserted_indexes(
+        &self,
+        codec: &RowCodec,
+        row: &[Value],
+        claims: &mut Claims,
+    ) -> SonicResult<(Vec<u8>, RowWrites)> {
+        let key = codec.row_key(row)?;
+        self.claim(codec, row, &key, true, claims)?;
+        let mut writes = Vec::with_capacity(codec.collection.indexes.len());
+        for index in &codec.collection.indexes {
+            let entry = codec.index_key(index, row)?;
+            check_entry(&entry, &[], &format!("the index `{}`", index.name))?;
+            writes.push(BatchOperation::Put {
+                key: entry,
+                value: Vec::new(),
+            });
+        }
+        Ok((key, writes))
+    }
+
     /// The writes that turn `old` into `new`: the new index entries, the
     /// row, and then the entries and the key that the row no longer has.
     fn changed(
-        &self,
+        &mut self,
         codec: &RowCodec,
         old: &[Value],
         new: &[Value],
@@ -635,22 +810,232 @@ impl<'a> Writer<'a> {
                 removed.push(BatchOperation::Delete { key: before });
             }
         }
-        let value = codec.row_value(new)?;
-        check_entry(
-            &new_key,
-            &value,
-            &format!("a row of `{}`", codec.collection.name),
-        )?;
         let mut writes = added;
-        writes.push(BatchOperation::Put {
-            key: new_key,
-            value,
-        });
+        if codec.is_columnar() {
+            let segment = self.next_segment(codec.collection.id)?;
+            let value = columnar::encode(&codec.columnar_layout(), &[new.to_vec()])?;
+            let segment_key = columnar::segment_key(codec.tenant(), codec.collection.id, segment);
+            check_entry(
+                &segment_key,
+                &value,
+                &format!("a columnar segment of `{}`", codec.collection.name),
+            )?;
+            writes.push(BatchOperation::Put {
+                key: segment_key,
+                value,
+            });
+            let pointer = columnar::encode_pointer(columnar::Pointer {
+                segment,
+                ordinal: 0,
+            });
+            check_entry(
+                &new_key,
+                &pointer,
+                &format!("a row of `{}`", codec.collection.name),
+            )?;
+            writes.push(BatchOperation::Put {
+                key: new_key.clone(),
+                value: pointer,
+            });
+        } else {
+            let value = codec.row_value(new)?;
+            check_entry(
+                &new_key,
+                &value,
+                &format!("a row of `{}`", codec.collection.name),
+            )?;
+            writes.push(BatchOperation::Put {
+                key: new_key.clone(),
+                value,
+            });
+        }
         if moved {
             writes.push(BatchOperation::Delete { key: old_key });
         }
         writes.extend(removed);
         Ok(writes)
+    }
+
+    /// Allocate the next durable segment identifier for `collection`.
+    ///
+    /// The counter is a versioned data value, written in the same batch as
+    /// the segment and its pointers. A crash therefore leaves a gap at most;
+    /// it never reuses an identifier that a live segment already holds.
+    fn next_segment(&mut self, collection: u32) -> SonicResult<u64> {
+        if self.segment.map(|(id, _)| id) != Some(collection) {
+            let current = match self
+                .engine()
+                .get(&columnar::counter_key(self.runtime.tenant, collection))?
+            {
+                Some(bytes) => columnar::decode_counter(&bytes)?,
+                None => 0,
+            };
+            self.segment = Some((collection, current));
+        }
+        let (_, current) = self.segment.expect("the segment counter was set");
+        let next = current.checked_add(1).ok_or_else(|| {
+            SonicError::Internal("the columnar segment counter is exhausted".to_owned())
+        })?;
+        self.segment = Some((collection, next));
+        Ok(next)
+    }
+
+    /// Enforce and update the tenant's stored bytes and rows.
+    ///
+    /// The usage key is written in the same atomic batch as the data, so a
+    /// refused write leaves no usage change and a crash cannot separate the
+    /// two. If a tenant predates quota accounting, the first write measures
+    /// its existing keys before applying the delta.
+    fn tenant_usage(
+        &self,
+        codec: &RowCodec,
+        head: &[BatchOperation],
+        writes: &[RowWrites],
+    ) -> SonicResult<Option<BatchOperation>> {
+        let Some(tenant) = self.runtime.tenant else {
+            return Ok(None);
+        };
+        if self.runtime.tenant_max_bytes == 0 && self.runtime.tenant_max_rows == 0 {
+            return Ok(None);
+        }
+        let usage_key = crate::catalog::tenant_usage_key(tenant);
+        let (mut bytes, mut rows) = match self.engine().get(&usage_key)? {
+            Some(raw) if raw.len() == 16 => (
+                u64::from_le_bytes(raw[..8].try_into().expect("eight bytes")),
+                u64::from_le_bytes(raw[8..].try_into().expect("eight bytes")),
+            ),
+            Some(_) => {
+                return Err(SonicError::Corruption(
+                    "a tenant usage record is damaged".to_owned(),
+                ));
+            }
+            None => self.measure_tenant(tenant)?,
+        };
+        let puts: HashSet<&[u8]> = head
+            .iter()
+            .chain(writes.iter().flatten())
+            .filter_map(|operation| match operation {
+                BatchOperation::Put { key, .. } => Some(key.as_slice()),
+                BatchOperation::Delete { .. } => None,
+            })
+            .collect();
+        let mut delta_bytes: i128 = 0;
+        let mut delta_rows: i128 = 0;
+        for operation in head.iter().chain(writes.iter().flatten()) {
+            let (key, value) = match operation {
+                BatchOperation::Put { key, value } => (key, Some(value)),
+                BatchOperation::Delete { key } => (key, None),
+            };
+            if key.first() != Some(&crate::catalog::DATA_NAMESPACE) {
+                continue;
+            }
+            if key == &usage_key
+                || key.starts_with(&crate::catalog::tenant_registry_prefix())
+                || key.get(5) == Some(&crate::catalog::TENANT_COUNTER_MARKER)
+            {
+                continue;
+            }
+            if value.is_none() && puts.contains(key.as_slice()) {
+                continue;
+            }
+            let old = self.engine().get(key)?;
+            let old_size = old.as_ref().map_or(0, |old| key.len() + old.len());
+            let is_row =
+                key.starts_with(&codec.row_prefix()) && key.len() > codec.row_prefix().len();
+            match value {
+                Some(value) => {
+                    delta_bytes += (key.len() + value.len()) as i128 - old_size as i128;
+                    if is_row && old.is_none() {
+                        delta_rows += 1;
+                    }
+                }
+                None => {
+                    delta_bytes -= old_size as i128;
+                    if is_row && old.is_some() {
+                        delta_rows -= 1;
+                    }
+                }
+            }
+        }
+        let new_bytes = (i128::from(bytes) + delta_bytes).max(0);
+        let new_rows = (i128::from(rows) + delta_rows).max(0);
+        if self.runtime.tenant_max_bytes > 0
+            && new_bytes > i128::from(self.runtime.tenant_max_bytes)
+        {
+            return Err(QueryError::ResourceBudgetExceeded(format!(
+                "tenant {tenant} would store {new_bytes} bytes, past its {} byte quota",
+                self.runtime.tenant_max_bytes
+            ))
+            .into());
+        }
+        if self.runtime.tenant_max_rows > 0 && new_rows > i128::from(self.runtime.tenant_max_rows) {
+            return Err(QueryError::ResourceBudgetExceeded(format!(
+                "tenant {tenant} would hold {new_rows} rows, past its {} row quota",
+                self.runtime.tenant_max_rows
+            ))
+            .into());
+        }
+        bytes = new_bytes.min(i128::from(u64::MAX)) as u64;
+        rows = new_rows.min(i128::from(u64::MAX)) as u64;
+        let mut value = Vec::with_capacity(16);
+        value.extend_from_slice(&bytes.to_le_bytes());
+        value.extend_from_slice(&rows.to_le_bytes());
+        Ok(Some(BatchOperation::Put {
+            key: usage_key,
+            value,
+        }))
+    }
+
+    fn measure_tenant(&self, tenant: u64) -> SonicResult<(u64, u64)> {
+        let start = vec![crate::catalog::DATA_NAMESPACE];
+        let end = prefix_end(&start);
+        let mut resume = None;
+        let (mut bytes, mut rows) = (0u64, 0u64);
+        loop {
+            let batch = self.engine().scan_batch(
+                resume.as_deref().unwrap_or(&start),
+                end.as_deref(),
+                512,
+            )?;
+            for (key, value) in batch.entries {
+                if key.len() < 14 || key[..5] != [crate::catalog::DATA_NAMESPACE, 0, 0, 0, 0] {
+                    continue;
+                }
+                let marker = key[5];
+                if marker != crate::catalog::TENANT_ROW_MARKER
+                    && marker != crate::catalog::TENANT_COLUMN_MARKER
+                {
+                    continue;
+                }
+                let key_tenant = u64::from_be_bytes(key[6..14].try_into().expect("eight bytes"));
+                if key_tenant != tenant {
+                    continue;
+                }
+                bytes = bytes.saturating_add((key.len() + value.len()) as u64);
+                if marker == crate::catalog::TENANT_ROW_MARKER
+                    && key.len() >= 20
+                    && key[18..20] == [0, 0]
+                {
+                    rows = rows.saturating_add(1);
+                }
+            }
+            match batch.resume {
+                Some(next) => resume = Some(next),
+                None => break,
+            }
+        }
+        Ok((bytes, rows))
+    }
+
+    /// The write of the segment counter, if this statement allocated one.
+    fn segment_head(&self) -> SonicResult<Vec<BatchOperation>> {
+        match self.segment {
+            Some((collection, current)) => Ok(vec![BatchOperation::Put {
+                key: columnar::counter_key(self.runtime.tenant, collection),
+                value: columnar::encode_counter(current),
+            }]),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn returning(
@@ -717,18 +1102,22 @@ fn check_entry(key: &[u8], value: &[u8], what: &str) -> SonicResult<()> {
     Ok(())
 }
 
-/// Write the planned rows in batches that never split a row.
+/// Write the planned rows as one write.
 ///
 /// A key that one row leaves and another takes, as in `set { id: id + 1 }`,
 /// is put by the second row and deleted by the first. The operations of a
 /// batch apply in order, so the delete of a row that comes later would
 /// remove the key that an earlier row just took; a delete of a key that the
-/// write puts anywhere is therefore dropped, across every batch of the write.
-fn write(
-    engine: &StorageEngine,
-    head: Vec<BatchOperation>,
-    rows: Vec<RowWrites>,
-) -> SonicResult<()> {
+/// write puts anywhere is therefore dropped.
+///
+/// The whole write is one record of the log, so it is atomic: a crash keeps
+/// either every row of it or none. A write whose operations do not fit in
+/// one record is refused rather than split, because the batches of a split
+/// write are durable one after the other, and a failure in a later one would
+/// leave the earlier ones applied while the statement reported a failure.
+/// A statement that is too large is run as several statements, and each of
+/// them is atomic.
+fn write(engine: &dyn Store, head: Vec<BatchOperation>, rows: Vec<RowWrites>) -> SonicResult<()> {
     let taken: HashSet<Vec<u8>> = rows
         .iter()
         .flatten()
@@ -754,17 +1143,18 @@ fn write(
             .map(BatchOperation::encoded_len)
             .sum::<usize>()
     };
+
     let limit = MAX_BATCH_PAYLOAD - 4;
+    let total = size(&head) + rows.iter().map(|row| size(row)).sum::<usize>();
+    if total > limit {
+        return Err(refuse(format!(
+            "the write holds {total} bytes, which exceeds the {limit} bytes that one write may \
+             hold; run it as several statements, so that each of them is written whole"
+        )));
+    }
+
     let mut batch = head;
-    let mut used = size(&batch);
     for row in rows {
-        let row_size = size(&row);
-        if used + row_size > limit && !batch.is_empty() {
-            engine.write_batch(&batch)?;
-            batch.clear();
-            used = 0;
-        }
-        used += row_size;
         batch.extend(row);
     }
     if !batch.is_empty() {

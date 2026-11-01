@@ -13,7 +13,7 @@
 //! outgrows the limit that the store sets on one entry, however wide the
 //! collection is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,9 @@ use sonic_core::{SonicError, SonicResult};
 use sonic_storage::{BatchOperation, MAX_ENTRY_PAYLOAD};
 
 use crate::ast::{
-    CollectionDefinition, CollectionItem, Expression, ExpressionKind, FieldConstraint,
-    FieldDefinition, IndexDefinition, Literal, Name, StoreLayout, TypeName, UnaryOperator,
+    CollectionDefinition, CollectionItem, CollectionPolicy, Expression, ExpressionKind,
+    FieldConstraint, FieldDefinition, IndexDefinition, Literal, Name, PolicyItem, RoleDefinition,
+    StoreLayout, TypeName, UnaryOperator,
 };
 use crate::diagnostic::{not_available, semantic_error};
 use crate::row::FieldTypes;
@@ -37,6 +38,7 @@ pub const DATA_NAMESPACE: u8 = 0x02;
 const HEADER: u8 = 0x00;
 const COLLECTIONS: u8 = 0x01;
 const SEQUENCES: u8 = 0x02;
+const SECURITY: u8 = 0x03;
 
 const COLLECTION_ENTRY: u8 = 0x00;
 const FIELD_ENTRY: u8 = 0x01;
@@ -79,6 +81,9 @@ pub struct FieldSchema {
     /// it: its default, computed when it was added.
     #[serde(default)]
     pub missing: Option<sonic_core::types::datum::Value>,
+    /// Whether the field's value is stored in an authenticated envelope.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 /// Where a field prefers to be stored.
@@ -96,6 +101,9 @@ pub enum IndexKind {
     BTree,
     /// Answers equality. It is kept in order as well, so it can be scanned.
     Hash,
+    /// A keyed HMAC token over encrypted field values. It answers only
+    /// equality, and it reveals no plaintext ordering.
+    Blind,
 }
 
 impl IndexKind {
@@ -103,6 +111,7 @@ impl IndexKind {
         match self {
             IndexKind::BTree => "btree",
             IndexKind::Hash => "hash",
+            IndexKind::Blind => "blind",
         }
     }
 }
@@ -120,6 +129,57 @@ pub struct IndexSchema {
     /// identifier is never handed out again.
     #[serde(default)]
     pub building: bool,
+}
+
+/// The persisted roles and row policies of a database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityCatalog {
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleSchema>,
+    #[serde(default)]
+    pub policies: BTreeMap<String, PolicySchema>,
+}
+
+/// A role and the privileges that it grants or denies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleSchema {
+    pub name: String,
+    pub rules: Vec<PrivilegeSchema>,
+}
+
+/// One `grant` or `deny` rule of a role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivilegeSchema {
+    pub grant: bool,
+    pub privileges: Vec<String>,
+    pub object_kind: String,
+    pub objects: Vec<String>,
+}
+
+/// A row policy attached to a collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySchema {
+    pub name: String,
+    pub collection: String,
+    /// The source of the `filter:` expression, if it has one.
+    pub filter: Option<String>,
+    /// The source of the `deny where` expression, if it has one.
+    pub deny: Option<String>,
+    /// Field masks applied before an unauthorized projection can observe a
+    /// value.
+    #[serde(default)]
+    pub masks: Vec<MaskSchema>,
+}
+
+/// A masking expression for one field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskSchema {
+    pub field: String,
+    pub expression: String,
+    /// Roles for which this mask applies. An empty list applies to every
+    /// non-system session.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// The entry that describes a collection as a whole.
@@ -180,6 +240,22 @@ impl CollectionSchema {
     /// Whether field `id` is part of the primary key.
     pub fn is_key_field(&self, id: u16) -> bool {
         self.primary_key.contains(&id)
+    }
+
+    /// Whether this collection is stored as immutable columnar segments.
+    ///
+    /// A collection opts in by declaring `store column` for every live field.
+    /// A mixed declaration keeps the row representation and keeps the layout
+    /// as a hint, rather than splitting one row across two storage formats.
+    pub fn uses_column_store(&self) -> bool {
+        let mut any = false;
+        for field in self.live_fields() {
+            any = true;
+            if field.layout != Layout::Column {
+                return false;
+            }
+        }
+        any
     }
 
     /// Build the schema of a new collection from its definition.
@@ -328,6 +404,7 @@ impl CollectionSchema {
                     layout: Layout::Row,
                     dropped: false,
                     missing: None,
+                    encrypted: false,
                 },
             );
             self.primary_key.push(id);
@@ -408,6 +485,7 @@ impl CollectionSchema {
             None => IndexKind::BTree,
             Some(kind) if kind == "btree" => IndexKind::BTree,
             Some(kind) if kind == "hash" => IndexKind::Hash,
+            Some(kind) if kind == "blind" => IndexKind::Blind,
             Some(kind) if kind == "fulltext" => {
                 let span = definition
                     .using
@@ -443,7 +521,30 @@ impl CollectionSchema {
                     format!("there is no field `{}` to index", field_name.value),
                 )
             })?;
-            if !field.data_type.is_orderable() || matches!(field.data_type, DataType::GeoPoint) {
+            if kind == IndexKind::Blind && !field.encrypted {
+                return Err(semantic_error(
+                    source,
+                    field_name.span,
+                    format!(
+                        "`{}` is not encrypted; a blind index would reveal its value",
+                        field.name
+                    ),
+                ));
+            }
+            if kind != IndexKind::Blind && field.encrypted {
+                return Err(semantic_error(
+                    source,
+                    field_name.span,
+                    format!(
+                        "`{}` is encrypted and needs a blind index; an ordered or hash index would leak its ordering",
+                        field.name
+                    ),
+                ));
+            }
+            if kind != IndexKind::Blind
+                && (!field.data_type.is_orderable()
+                    || matches!(field.data_type, DataType::GeoPoint))
+            {
                 return Err(semantic_error(
                     source,
                     field_name.span,
@@ -695,6 +796,7 @@ fn field_from_definition(
         layout: Layout::Row,
         dropped: false,
         missing: None,
+        encrypted: false,
     };
     let (mut primary, mut unique, mut not_null, mut nullable) = (false, false, false, false);
     for constraint in &definition.constraints {
@@ -717,8 +819,8 @@ fn field_from_definition(
             FieldConstraint::NotNull(_) => not_null = true,
             FieldConstraint::Nullable(_) => nullable = true,
             FieldConstraint::Unique(_) => unique = true,
-            FieldConstraint::Encrypted(span) => {
-                return Err(not_available(source, *span, "column encryption", 4));
+            FieldConstraint::Encrypted(_) => {
+                field.encrypted = true;
             }
             FieldConstraint::Default(expression) => {
                 if field.default.is_some() {
@@ -746,6 +848,16 @@ fn field_from_definition(
             definition.span,
             format!(
                 "`{}` is part of the primary key, which cannot be null",
+                field.name
+            ),
+        ));
+    }
+    if field.encrypted && (primary || unique) {
+        return Err(semantic_error(
+            source,
+            definition.span,
+            format!(
+                "`{}` is encrypted and cannot be a primary or unique key; use a blind index when it is implemented",
                 field.name
             ),
         ));
@@ -997,6 +1109,57 @@ fn collection_key(collection: u32, entry: u8, id: u16) -> Vec<u8> {
 }
 
 /// The key under which the auto-increment counter of a collection is kept.
+/// Marker for tenant-scoped row and index keys.
+pub const TENANT_ROW_MARKER: u8 = 0xFE;
+/// Marker for tenant-scoped columnar segments.
+pub const TENANT_COLUMN_MARKER: u8 = 0xFD;
+/// Marker for tenant-scoped columnar counters.
+pub const TENANT_COUNTER_MARKER: u8 = 0xFC;
+/// Marker for the durable tenant registry.
+pub const TENANT_REGISTRY_MARKER: u8 = 0xFB;
+/// Marker for the durable per-tenant storage usage.
+pub const TENANT_USAGE_MARKER: u8 = 0xFA;
+
+/// The prefix of the rows or an index, in the legacy or tenant layout.
+pub fn index_prefix_for(tenant: Option<u64>, collection: u32, index: u16) -> Vec<u8> {
+    match tenant {
+        Some(tenant) => tenant_index_prefix(tenant, collection, index),
+        None => index_prefix(collection, index),
+    }
+}
+
+/// The prefix of the rows or an index of one tenant.
+pub fn tenant_index_prefix(tenant: u64, collection: u32, index: u16) -> Vec<u8> {
+    let mut key = vec![DATA_NAMESPACE, 0, 0, 0, 0, TENANT_ROW_MARKER];
+    key.extend_from_slice(&tenant.to_be_bytes());
+    key.extend_from_slice(&collection.to_be_bytes());
+    key.extend_from_slice(&index.to_be_bytes());
+    key
+}
+
+fn registry_prefix() -> Vec<u8> {
+    vec![DATA_NAMESPACE, 0, 0, 0, 0, TENANT_REGISTRY_MARKER]
+}
+
+/// The key that registers one tenant for admin scans and index builds.
+pub fn tenant_registry_key(tenant: u64) -> Vec<u8> {
+    let mut key = registry_prefix();
+    key.extend_from_slice(&tenant.to_be_bytes());
+    key
+}
+
+/// The key that records a tenant's stored bytes and rows.
+pub fn tenant_usage_key(tenant: u64) -> Vec<u8> {
+    let mut key = vec![DATA_NAMESPACE, 0, 0, 0, 0, TENANT_USAGE_MARKER];
+    key.extend_from_slice(&tenant.to_be_bytes());
+    key
+}
+
+/// The prefix under which every registered tenant appears.
+pub fn tenant_registry_prefix() -> Vec<u8> {
+    registry_prefix()
+}
+
 pub fn sequence_key(collection: u32) -> Vec<u8> {
     let mut key = vec![CATALOG_NAMESPACE, SEQUENCES];
     key.extend_from_slice(&collection.to_be_bytes());
@@ -1005,6 +1168,93 @@ pub fn sequence_key(collection: u32) -> Vec<u8> {
 
 fn header_key() -> Vec<u8> {
     vec![CATALOG_NAMESPACE, HEADER]
+}
+
+fn security_key() -> Vec<u8> {
+    vec![CATALOG_NAMESPACE, SECURITY]
+}
+
+fn known_privilege(privilege: &str) -> bool {
+    matches!(
+        privilege,
+        "all"
+            | "select"
+            | "read"
+            | "insert"
+            | "update"
+            | "delete"
+            | "write"
+            | "create"
+            | "drop"
+            | "alter"
+            | "manage"
+            | "system"
+            | "execute"
+    )
+}
+
+fn canonical_object_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "collection" | "collections" => "collection",
+        "database" | "databases" => "database",
+        "system" => "system",
+        "role" | "roles" => "role",
+        "policy" | "policies" => "policy",
+        "index" | "indexes" | "indices" => "index",
+        "audit" => "audit",
+        "function" | "functions" => "function",
+        "all" => "all",
+        _ => return None,
+    })
+}
+
+fn policy_mask_roles(expression: &Expression, source: &str) -> SonicResult<Vec<String>> {
+    let ExpressionKind::Call {
+        name,
+        arguments,
+        distinct: false,
+        star: false,
+        over: None,
+    } = &expression.kind
+    else {
+        return Err(semantic_error(
+            source,
+            expression.span,
+            "a mask target is written as `for role(\"viewer\", \"analyst\")`",
+        ));
+    };
+    if !name.value.eq_ignore_ascii_case("role") {
+        return Err(semantic_error(
+            source,
+            name.span,
+            "the mask target function is `role`",
+        ));
+    }
+    let mut roles = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        let ExpressionKind::Literal(Literal::String(role)) = &argument.kind else {
+            return Err(semantic_error(
+                source,
+                argument.span,
+                "a mask role is a string literal, such as `role(\"viewer\")`",
+            ));
+        };
+        roles.push(role.clone());
+    }
+    if roles.is_empty() {
+        return Err(semantic_error(
+            source,
+            expression.span,
+            "`role()` needs at least one role name",
+        ));
+    }
+    Ok(roles)
+}
+
+fn expression_text(source: &str, span: Span) -> SonicResult<&str> {
+    source.get(span.start..span.end).ok_or_else(|| {
+        SonicError::Internal("a policy expression lies outside the statement text".to_owned())
+    })
 }
 
 /// The first bytes of every key of index `index` of collection
@@ -1071,6 +1321,17 @@ struct StoredCollection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct CatalogHeader {
     next_collection_id: u32,
+
+    /// Set when a change of the catalog made rows or index entries
+    /// unreachable, and they have not been removed from the store yet.
+    ///
+    /// The marker is part of the same atomic write as the change that made
+    /// them unreachable. A crash between the change and the reclaim therefore
+    /// leaves the marker behind, and the next open finishes the work. A store
+    /// that has nothing to reclaim does not scan its data on open, which keeps
+    /// the cost of opening a large store independent of its size.
+    #[serde(default)]
+    pending_reclaim: bool,
 }
 
 // ---------------------------------------------------------------- catalog
@@ -1084,6 +1345,8 @@ struct CatalogHeader {
 pub struct Catalog {
     by_name: HashMap<String, Arc<CollectionSchema>>,
     next_collection_id: u32,
+    pending_reclaim: bool,
+    security: SecurityCatalog,
 }
 
 /// A change of the catalog, and the writes that store it.
@@ -1101,11 +1364,15 @@ impl Catalog {
         let corrupt = |what: String| SonicError::Corruption(format!("catalog: {what}"));
         let mut header: Option<CatalogHeader> = None;
         let mut parts: BTreeMap<u32, StoredCollection> = BTreeMap::new();
+        let mut security = SecurityCatalog::default();
 
         for (key, value) in entries {
             match key.get(..2) {
                 Some([CATALOG_NAMESPACE, HEADER]) if key.len() == 2 => {
                     header = Some(read_entry(&value)?)
+                }
+                Some([CATALOG_NAMESPACE, SECURITY]) if key.len() == 2 => {
+                    security = read_entry(&value)?;
                 }
                 Some([CATALOG_NAMESPACE, COLLECTIONS]) => {
                     let id = key
@@ -1129,11 +1396,15 @@ impl Catalog {
             }
         }
 
+        let (next_collection_id, pending_reclaim) = header
+            .map_or((Self::FIRST_COLLECTION_ID, false), |header| {
+                (header.next_collection_id, header.pending_reclaim)
+            });
         let mut catalog = Catalog {
             by_name: HashMap::new(),
-            next_collection_id: header.map_or(Self::FIRST_COLLECTION_ID, |header| {
-                header.next_collection_id
-            }),
+            next_collection_id,
+            pending_reclaim,
+            security,
         };
         for (
             id,
@@ -1173,6 +1444,14 @@ impl Catalog {
                 )));
             }
         }
+        for (name, policy) in &catalog.security.policies {
+            if !catalog.by_name.contains_key(&policy.collection) {
+                return Err(corrupt(format!(
+                    "the policy `{name}` names the collection `{}`, which does not exist",
+                    policy.collection
+                )));
+            }
+        }
         Ok(catalog)
     }
 
@@ -1184,6 +1463,77 @@ impl Catalog {
     /// Every collection, in no particular order.
     pub fn collections(&self) -> impl Iterator<Item = &Arc<CollectionSchema>> {
         self.by_name.values()
+    }
+
+    /// Every catalog entry as a full image, for point-in-time catalog
+    /// restoration. Sequence counters are deliberately absent: they are not
+    /// part of the schema and keeping them ahead is safer than reusing an
+    /// identifier after a restore.
+    pub(crate) fn snapshot_entries(&self) -> SonicResult<Vec<BatchOperation>> {
+        let mut operations = vec![self.header_entry()?, self.security_entry()?];
+        let mut collections: Vec<&Arc<CollectionSchema>> = self.by_name.values().collect();
+        collections.sort_by_key(|collection| collection.id);
+        for collection in collections {
+            operations.extend(collection.entries()?);
+        }
+        Ok(operations)
+    }
+
+    /// Replace the live catalog with a restored image. Catalog keys that the
+    /// image does not name are deleted; sequence counters are preserved.
+    pub(crate) fn install_image(
+        engine: &dyn crate::store::Store,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> SonicResult<()> {
+        let wanted: std::collections::HashSet<&[u8]> =
+            entries.iter().map(|(key, _)| key.as_slice()).collect();
+        let start = vec![CATALOG_NAMESPACE];
+        let end = prefix_end(&start);
+        let mut operations = Vec::new();
+        let mut resume = None;
+        loop {
+            let batch =
+                engine.scan_batch(resume.as_deref().unwrap_or(&start), end.as_deref(), 4_096)?;
+            for (key, _) in batch.entries {
+                if key.get(1) == Some(&SEQUENCES) {
+                    continue;
+                }
+                if !wanted.contains(key.as_slice()) {
+                    operations.push(BatchOperation::Delete { key });
+                }
+            }
+            match batch.resume {
+                Some(next) => resume = Some(next),
+                None => break,
+            }
+        }
+        for (key, value) in entries {
+            operations.push(BatchOperation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            });
+        }
+        engine.write_batch(&operations)
+    }
+
+    /// The roles and row policies of the database.
+    pub fn security(&self) -> &SecurityCatalog {
+        &self.security
+    }
+
+    /// The policies attached to `collection`, in name order.
+    pub fn policies_for<'a>(
+        &'a self,
+        collection: &'a str,
+    ) -> impl Iterator<Item = &'a PolicySchema> + 'a {
+        self.security
+            .policies
+            .values()
+            .filter(move |policy| policy.collection == collection)
+    }
+
+    fn security_entry(&self) -> SonicResult<BatchOperation> {
+        put_entry(security_key(), &self.security, "the security catalog")
     }
 
     /// A collection whose name differs from `name` only in case, which would
@@ -1212,9 +1562,194 @@ impl Catalog {
             header_key(),
             &CatalogHeader {
                 next_collection_id: self.next_collection_id,
+                pending_reclaim: self.pending_reclaim,
             },
             "the catalog",
         )
+    }
+
+    /// Create the role of `definition`; `None` means that it exists and the
+    /// statement said `if not exists`.
+    pub fn create_role(
+        &self,
+        definition: &RoleDefinition,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let name = &definition.name;
+        if self.security.roles.contains_key(&name.value) {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the role `{}` exists already", name.value),
+            ));
+        }
+        let mut rules = Vec::with_capacity(definition.rules.len());
+        for rule in &definition.rules {
+            let raw_kind = rule.object_kind.value.to_ascii_lowercase();
+            let Some(object_kind) = canonical_object_kind(&raw_kind) else {
+                return Err(semantic_error(
+                    source,
+                    rule.object_kind.span,
+                    format!(
+                        "`{}` is not a kind of object that a role may control",
+                        rule.object_kind.value
+                    ),
+                ));
+            };
+            let mut privileges = Vec::with_capacity(rule.privileges.len());
+            for privilege in &rule.privileges {
+                let privilege = privilege.value.to_ascii_lowercase();
+                if !known_privilege(&privilege) {
+                    return Err(semantic_error(
+                        source,
+                        rule.span,
+                        format!("`{}` is not a privilege", privilege),
+                    ));
+                }
+                privileges.push(privilege);
+            }
+            if privileges.is_empty() || rule.objects.is_empty() {
+                return Err(semantic_error(
+                    source,
+                    rule.span,
+                    "a grant or deny needs a privilege and an object",
+                ));
+            }
+            rules.push(PrivilegeSchema {
+                grant: rule.grant,
+                privileges,
+                object_kind: object_kind.to_owned(),
+                objects: rule
+                    .objects
+                    .iter()
+                    .map(|object| object.value.clone())
+                    .collect(),
+            });
+        }
+        let mut catalog = self.clone();
+        catalog.security.roles.insert(
+            name.value.clone(),
+            RoleSchema {
+                name: name.value.clone(),
+                rules,
+            },
+        );
+        let mut operations = vec![catalog.security_entry()?];
+        operations.push(catalog.header_entry()?);
+        Ok(Some(CatalogChange {
+            catalog,
+            operations,
+        }))
+    }
+
+    /// Create a row policy on a collection.
+    pub fn create_policy(
+        &self,
+        policy: &CollectionPolicy,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        if self.security.policies.contains_key(&policy.name.value) {
+            return Err(semantic_error(
+                source,
+                policy.name.span,
+                format!("the policy `{}` exists already", policy.name.value),
+            ));
+        }
+        if !self.by_name.contains_key(&policy.collection.value) {
+            return Err(self.missing(&policy.collection, source));
+        }
+        let mut filter = None;
+        let mut deny = None;
+        let mut masks = Vec::new();
+        for item in &policy.items {
+            match item {
+                PolicyItem::Filter(expression) => {
+                    if filter.is_some() {
+                        return Err(semantic_error(
+                            source,
+                            policy.name.span,
+                            "a policy may have only one filter",
+                        ));
+                    }
+                    let text = expression_text(source, expression.span)?;
+                    crate::parse_expression(text).map_err(|error| {
+                        semantic_error(source, expression.span, error.to_string())
+                    })?;
+                    filter = Some(text.to_owned());
+                }
+                PolicyItem::Deny(expression) => {
+                    if deny.is_some() {
+                        return Err(semantic_error(
+                            source,
+                            policy.name.span,
+                            "a policy may have only one deny condition",
+                        ));
+                    }
+                    let text = expression_text(source, expression.span)?;
+                    crate::parse_expression(text).map_err(|error| {
+                        semantic_error(source, expression.span, error.to_string())
+                    })?;
+                    deny = Some(text.to_owned());
+                }
+                PolicyItem::Mask {
+                    field,
+                    expression,
+                    roles,
+                    span: _,
+                } => {
+                    let collection = self
+                        .by_name
+                        .get(&policy.collection.value)
+                        .expect("the collection was checked above");
+                    if collection.field(&field.value).is_none() {
+                        return Err(self.missing(field, source));
+                    }
+                    let text = expression_text(source, expression.span)?;
+                    crate::parse_expression(text).map_err(|error| {
+                        semantic_error(source, expression.span, error.to_string())
+                    })?;
+                    let roles = match roles {
+                        Some(roles) => policy_mask_roles(roles, source)?,
+                        None => Vec::new(),
+                    };
+                    masks.push(MaskSchema {
+                        field: field.value.clone(),
+                        expression: text.to_owned(),
+                        roles,
+                    });
+                }
+                PolicyItem::Encrypt { span, .. } => {
+                    return Err(not_available(source, *span, "column encryption", 4));
+                }
+                PolicyItem::Audit(_) => {
+                    return Err(not_available(source, policy.name.span, "policy audit", 4));
+                }
+            }
+        }
+        if filter.is_none() && deny.is_none() && masks.is_empty() {
+            return Err(semantic_error(
+                source,
+                policy.name.span,
+                "a policy needs a `filter:`, a `deny where`, or a `mask`",
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.policies.insert(
+            policy.name.value.clone(),
+            PolicySchema {
+                name: policy.name.value.clone(),
+                collection: policy.collection.value.clone(),
+                filter,
+                deny,
+                masks,
+            },
+        );
+        let mut operations = vec![catalog.security_entry()?];
+        operations.push(catalog.header_entry()?);
+        Ok(Some(CatalogChange {
+            catalog,
+            operations,
+        }))
     }
 
     /// Create the collection of `definition`. `None` means that it exists and
@@ -1278,8 +1813,18 @@ impl Catalog {
             return Err(self.missing(name, source));
         };
         let mut catalog = self.clone();
-        let operations = schema.removals();
+        let mut operations = schema.removals();
+        catalog.pending_reclaim = true;
         catalog.by_name.remove(&name.value);
+        let policies = catalog.security.policies.len();
+        catalog
+            .security
+            .policies
+            .retain(|_, policy| policy.collection != name.value);
+        if catalog.security.policies.len() != policies {
+            operations.push(catalog.security_entry()?);
+        }
+        operations.push(catalog.header_entry()?);
         Ok(Some(CatalogChange {
             catalog,
             operations,
@@ -1305,6 +1850,7 @@ impl Catalog {
         moved.id = id;
         moved.version += 1;
         let mut operations = schema.removals();
+        catalog.pending_reclaim = true;
         operations.push(catalog.header_entry()?);
         operations.extend(moved.entries()?);
         if let Some(sequence) = sequence {
@@ -1338,6 +1884,38 @@ impl Catalog {
         catalog
             .by_name
             .insert(schema.name.clone(), Arc::new(schema));
+        Ok(CatalogChange {
+            catalog,
+            operations,
+        })
+    }
+
+    /// Install `schema` and mark the data that the change made unreachable.
+    ///
+    /// The marker travels in the same atomic write as the change, so a crash
+    /// between the change and the removal of the data leaves a catalog that
+    /// asks for the removal on the next open.
+    pub fn replace_collection_marking_reclaim(
+        &self,
+        schema: CollectionSchema,
+    ) -> SonicResult<CatalogChange> {
+        let mut change = self.replace_collection(schema)?;
+        change.catalog.pending_reclaim = true;
+        change.operations.push(change.catalog.header_entry()?);
+        Ok(change)
+    }
+
+    /// Whether data that no collection or index names is waiting to be
+    /// removed.
+    pub fn pending_reclaim(&self) -> bool {
+        self.pending_reclaim
+    }
+
+    /// Clear the marker once the data that it names has been removed.
+    pub fn clear_pending_reclaim(&self) -> SonicResult<CatalogChange> {
+        let mut catalog = self.clone();
+        catalog.pending_reclaim = false;
+        let operations = vec![catalog.header_entry()?];
         Ok(CatalogChange {
             catalog,
             operations,
@@ -1385,7 +1963,11 @@ fn validate_loaded(schema: &CollectionSchema) -> Result<(), String> {
             }
         }
     }
+    let mut index_names = HashSet::with_capacity(schema.indexes.len());
     for index in &schema.indexes {
+        if !index_names.insert(index.name.as_str()) {
+            return Err(format!("two indexes share the name `{}`", index.name));
+        }
         if index.id == PRIMARY_INDEX || index.id >= schema.next_index_id {
             return Err(format!(
                 "the index `{}` has an identifier that was not handed out",
@@ -1502,10 +2084,6 @@ mod tests {
     #[test]
     fn what_cannot_be_honoured_yet_is_refused_and_says_when_it_arrives() {
         for (source, feature) in [
-            (
-                "create collection t { ssn: string(11) encrypted }",
-                "column encryption",
-            ),
             (
                 "create collection t { n: string, index i on n using fulltext }",
                 "full-text index",
@@ -1733,6 +2311,21 @@ mod tests {
         let mut damaged = store;
         damaged.insert(vec![DATA_NAMESPACE], vec![]);
         assert!(Catalog::load(damaged).is_err());
+    }
+
+    #[test]
+    fn two_indexes_may_not_share_a_name() {
+        let mut store = BTreeMap::new();
+        apply(&mut store, &create(&Catalog::default(), USERS).unwrap());
+        let catalog = reload(&store);
+        let mut schema = CollectionSchema::clone(catalog.collection("users").unwrap());
+        let repeated = schema.indexes[0].clone();
+        schema.indexes.push(repeated);
+        assert!(
+            validate_loaded(&schema)
+                .unwrap_err()
+                .contains("share the name")
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! compares a timestamp. Every error names the place in the query where it
 //! arises, and an unknown name suggests the nearest one that exists.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -25,9 +26,14 @@ use crate::expr::{
     Arithmetic, ArithmeticOp, CompareOp, DIVISION_SCALE, Expr, Function, LikePattern, Member,
     TimeField, TimeUnit, micros_of_duration, parse_decimal,
 };
-use crate::plan::{Access, Column, Plan, Scan, SortKey};
+use crate::plan::{
+    Access, Column, Frame, FrameEdge, Plan, Scan, SortKey, WindowFunction, WindowKind,
+};
+use crate::security::Session;
 use crate::token::{Parameter, Span};
-use crate::types::{Type, coerce, comparable, is_integer_type, is_numeric_type};
+use crate::types::{
+    Type, coerce, common_numeric_type, comparable, is_integer_type, is_numeric_type,
+};
 
 /// The parameters of a statement, in the order of their positions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,6 +87,8 @@ pub enum Bound {
         collection: Name,
         if_exists: bool,
     },
+    CreateRole(crate::ast::RoleDefinition),
+    CreatePolicy(crate::ast::CollectionPolicy),
 }
 
 /// What `system | ...` reports on.
@@ -148,23 +156,131 @@ pub fn analyze(
     catalog: &Catalog,
     source: &str,
 ) -> SonicResult<(Bound, Parameters)> {
+    analyze_with(statement, catalog, source, None)
+}
+
+/// Analyze a statement for a session, applying its row policies to every
+/// collection that it reads.
+pub fn analyze_as(
+    statement: &Statement,
+    catalog: &Catalog,
+    source: &str,
+    session: &Session,
+) -> SonicResult<(Bound, Parameters)> {
+    analyze_with(statement, catalog, source, Some(session))
+}
+
+fn analyze_with(
+    statement: &Statement,
+    catalog: &Catalog,
+    source: &str,
+    session: Option<&Session>,
+) -> SonicResult<(Bound, Parameters)> {
     let mut analyzer = Analyzer {
         catalog,
         source,
+        session,
+        policy_session: None,
         parameters: Parameters::default(),
         prefer_left: None,
+        output_serial: Cell::new(0),
     };
     let bound = analyzer.statement(statement)?;
     Ok((bound, analyzer.parameters))
 }
 
+/// Analyze a policy expression against a collection for `session`.
+///
+/// Policy expressions may use `row.<field>` for a column and `session.user`,
+/// `session.user_id`, `session.role`, `session.roles`, or `session.tenant`.
+/// The session values become literals at compile time; the row members stay
+/// column references.
+pub fn analyze_policy_expression(
+    catalog: &Catalog,
+    collection: &CollectionSchema,
+    policy: &str,
+    text: &str,
+    session: &Session,
+) -> SonicResult<Expr> {
+    compile_policy_expression(catalog, collection, policy, text, session, true)
+}
+
+/// Compile a masking expression. Unlike a policy predicate, a mask has the
+/// type of the field it replaces.
+pub fn analyze_mask_expression(
+    catalog: &Catalog,
+    collection: &CollectionSchema,
+    policy: &str,
+    text: &str,
+    session: &Session,
+) -> SonicResult<Expr> {
+    compile_policy_expression(catalog, collection, policy, text, session, false)
+}
+
+fn compile_policy_expression(
+    catalog: &Catalog,
+    collection: &CollectionSchema,
+    policy: &str,
+    text: &str,
+    session: &Session,
+    condition: bool,
+) -> SonicResult<Expr> {
+    let columns: Vec<Column> = collection
+        .live_fields()
+        .map(|field| Column {
+            name: field.name.clone(),
+            qualifier: Some(collection.name.clone()),
+            ty: Type::Data(field.data_type.clone()),
+            encrypted: field.encrypted,
+        })
+        .collect();
+    let expression = crate::parse_expression(text)?;
+    let mut analyzer = Analyzer {
+        catalog,
+        source: text,
+        session: None,
+        policy_session: Some(session),
+        parameters: Parameters::default(),
+        prefer_left: None,
+        output_serial: Cell::new(0),
+    };
+    let typed = analyzer.expression(&expression, &columns)?;
+    if analyzer.parameters.count() > 0 {
+        return Err(semantic_error(
+            text,
+            Span::new(0, 0),
+            format!("the policy `{policy}` may not use a parameter"),
+        ));
+    }
+    if condition && !matches!(typed.ty, Type::Null | Type::Data(DataType::Bool)) {
+        return Err(semantic_error(
+            text,
+            Span::new(0, 0),
+            format!(
+                "the policy `{policy}` is a condition and has type {}, not true or false",
+                typed.ty.name()
+            ),
+        ));
+    }
+    Ok(typed.expr)
+}
+
 struct Analyzer<'a> {
     catalog: &'a Catalog,
     source: &'a str,
+    session: Option<&'a Session>,
+    /// The session whose values `session.*` resolves to while a policy is
+    /// compiled. It is separate from `session` so that ordinary statements
+    /// cannot read session fields.
+    policy_session: Option<&'a Session>,
     parameters: Parameters,
     /// While the condition of a join is analyzed, the number of columns of
     /// its left side: a name that both sides have means the left one.
     prefer_left: Option<usize>,
+    /// The last number handed to an unaliased computed field. It is a cell so
+    /// that naming a projection does not need a mutable borrow of the whole
+    /// analyzer while the plan is being built.
+    output_serial: Cell<usize>,
 }
 
 /// An expression with its type.
@@ -221,15 +337,14 @@ impl<'a> Analyzer<'a> {
                 "a continuous aggregate",
                 7,
             )),
-            StatementKind::CreateRole(role) => {
-                Err(not_available(self.source, role.name.span, "a role", 4))
-            }
-            StatementKind::CreateRulePolicy(policy) => {
-                Err(not_available(self.source, policy.name.span, "a policy", 4))
-            }
-            StatementKind::Policy(policy) => {
-                Err(not_available(self.source, policy.name.span, "a policy", 4))
-            }
+            StatementKind::CreateRole(role) => Ok(Bound::CreateRole(role.clone())),
+            StatementKind::CreateRulePolicy(policy) => Err(not_available(
+                self.source,
+                policy.name.span,
+                "a rule policy",
+                4,
+            )),
+            StatementKind::Policy(policy) => Ok(Bound::CreatePolicy(policy.clone())),
             StatementKind::Audit(audit) => Err(not_available(
                 self.source,
                 audit.collection.span,
@@ -467,6 +582,7 @@ impl<'a> Analyzer<'a> {
             scope.push(Column {
                 name: self.output_name(key, &input),
                 qualifier,
+                encrypted: uses_encrypted(&typed.expr, &input),
                 ty: typed.ty,
             });
             group.push(typed.expr);
@@ -511,6 +627,7 @@ impl<'a> Analyzer<'a> {
             out.push(Column {
                 name: self.output_name(projection, &input),
                 qualifier: None,
+                encrypted: uses_encrypted(&typed.expr, &input),
                 ty: typed.ty,
             });
             expressions.push(typed.expr);
@@ -571,6 +688,7 @@ impl<'a> Analyzer<'a> {
                 hidden.push(Column {
                     name: column.clone(),
                     qualifier: None,
+                    encrypted: false,
                     ty,
                 });
                 expression.kind = ExpressionKind::Field(vec![Name {
@@ -615,6 +733,16 @@ impl<'a> Analyzer<'a> {
             }
             _ => return Err(self.error(span, format!("`{word}` takes one value"))),
         };
+        if matches!(function, F::Min | F::Max | F::Sum | F::Avg)
+            && argument
+                .as_ref()
+                .is_some_and(|argument| uses_encrypted(&argument.expr, input))
+        {
+            return Err(self.error(
+                span,
+                "an encrypted field can be counted for equality but not ordered or summed",
+            ));
+        }
         if distinct && argument.is_none() {
             return Err(self.error(span, "count(distinct ...) counts the values of something"));
         }
@@ -683,11 +811,485 @@ impl<'a> Analyzer<'a> {
         ))
     }
 
+    /// Turn `window` projections into a window plan.
+    fn window(
+        &mut self,
+        plan: Plan,
+        projections: &[ast::Projection],
+        span: Span,
+    ) -> SonicResult<Plan> {
+        let input = plan.columns().to_vec();
+        let mut functions = Vec::with_capacity(projections.len());
+        let mut columns = input.clone();
+
+        for projection in projections {
+            let Some(alias) = &projection.alias else {
+                return Err(self.error(
+                    projection.expression.span,
+                    "a window field needs a name; add `as <name>`",
+                ));
+            };
+            let ExpressionKind::Call {
+                name,
+                arguments,
+                distinct,
+                star,
+                over: Some(specification),
+            } = &projection.expression.kind
+            else {
+                return Err(self.error(
+                    projection.expression.span,
+                    "`window` holds a function `over (...)`, such as `row_number() over (...)`",
+                ));
+            };
+
+            let mut partition = Vec::with_capacity(specification.partition_by.len());
+            for expression in &specification.partition_by {
+                let typed = self.expression(expression, &input)?;
+                if uses_encrypted(&typed.expr, &input) {
+                    return Err(self.error(
+                        expression.span,
+                        "an encrypted field cannot partition a window; its order is hidden",
+                    ));
+                }
+                partition.push(typed.expr);
+            }
+
+            let mut order = Vec::with_capacity(specification.sort_by.len());
+            let mut order_types = Vec::with_capacity(specification.sort_by.len());
+            for key in &specification.sort_by {
+                let typed = self.expression(&key.expression, &input)?;
+                if uses_encrypted(&typed.expr, &input) {
+                    return Err(self.error(
+                        key.expression.span,
+                        "an encrypted field has no order to sort a window by",
+                    ));
+                }
+                if matches!(
+                    typed.ty,
+                    Type::Data(DataType::Json | DataType::Vector { .. } | DataType::GeoPolygon)
+                ) {
+                    return Err(self.error(
+                        key.expression.span,
+                        format!(
+                            "a value of type {} has no order to sort by",
+                            typed.ty.name()
+                        ),
+                    ));
+                }
+                let nulls_first = match key.nulls {
+                    Some(ast::NullsOrder::First) => true,
+                    Some(ast::NullsOrder::Last) => false,
+                    None => !key.descending,
+                };
+                order_types.push(typed.ty.clone());
+                order.push(SortKey {
+                    expr: typed.expr,
+                    descending: key.descending,
+                    nulls_first,
+                });
+            }
+
+            let frame =
+                self.window_frame(specification.frame.as_ref(), &order, &order_types, span)?;
+            let word = name.value.to_ascii_lowercase();
+            let (kind, arguments, output) =
+                self.window_function(&word, name, arguments, *distinct, *star, &input, span)?;
+            if arguments
+                .iter()
+                .any(|argument| uses_encrypted(argument, &input))
+            {
+                return Err(self.error(
+                    projection.expression.span,
+                    "a window function cannot read an encrypted field",
+                ));
+            }
+
+            columns.push(Column {
+                name: alias.value.clone(),
+                qualifier: None,
+                encrypted: false,
+                ty: Type::Data(output.clone()),
+            });
+            functions.push(WindowFunction {
+                kind,
+                arguments,
+                partition,
+                order,
+                frame,
+                output,
+            });
+        }
+
+        self.unique_names(&columns, span)?;
+        Ok(Plan::Window {
+            input: Box::new(plan),
+            functions,
+            columns,
+        })
+    }
+
+    /// Analyze one function of a `window` operation.
+    #[allow(clippy::too_many_arguments)]
+    fn window_function(
+        &mut self,
+        word: &str,
+        name: &Name,
+        arguments: &[Expression],
+        distinct: bool,
+        star: bool,
+        input: &[Column],
+        span: Span,
+    ) -> SonicResult<(WindowKind, Vec<Expr>, DataType)> {
+        if distinct {
+            return Err(self.error(
+                span,
+                format!("`{word}` over a window does not take `distinct`"),
+            ));
+        }
+
+        match word {
+            "row_number" | "rank" | "dense_rank" => {
+                if star || !arguments.is_empty() {
+                    return Err(self.error(
+                        span,
+                        format!("`{word}` over a window takes no arguments"),
+                    ));
+                }
+                let kind = match word {
+                    "row_number" => WindowKind::RowNumber,
+                    "rank" => WindowKind::Rank,
+                    _ => WindowKind::DenseRank,
+                };
+                Ok((kind, Vec::new(), DataType::U64))
+            }
+            "lag" | "lead" => {
+                if star || arguments.is_empty() || arguments.len() > 3 {
+                    return Err(self.error(
+                        span,
+                        format!("`{word}` over a window takes a value, an optional offset, and an optional default"),
+                    ));
+                }
+                let value = self.expression(&arguments[0], input)?;
+                let mut ty = value.ty.clone();
+                let offset = match arguments.get(1) {
+                    Some(offset) => {
+                        // The distance is one value for the whole window, not
+                        // one value per row: a row reference here would make
+                        // the frame depend on the row that it is applied to.
+                        let typed = self.expression(offset, &[])?;
+                        self.expect_integer(&typed, offset.span)?;
+                        typed.expr
+                    }
+                    None => Expr::Literal(Value::I64(1)),
+                };
+                let default = match arguments.get(2) {
+                    Some(default) => {
+                        let typed = self.expression(default, input)?;
+                        if !comparable(&ty, &typed.ty) {
+                            return Err(self.error(
+                                default.span,
+                                format!(
+                                    "the default of `{word}` is {} and its value is {}",
+                                    typed.ty.name(),
+                                    ty.name()
+                                ),
+                            ));
+                        }
+                        ty = self.unify(ty, &typed.ty, default.span)?;
+                        coerce_result(typed.expr, &typed.ty, &ty)
+                    }
+                    None => Expr::Literal(Value::Null),
+                };
+                let value = coerce_result(value.expr, &value.ty, &ty);
+                let kind = if word == "lag" {
+                    WindowKind::Lag
+                } else {
+                    WindowKind::Lead
+                };
+                Ok((kind, vec![value, offset, default], ty.data_type()))
+            }
+            "first_value" | "last_value" => {
+                if star || arguments.len() != 1 {
+                    return Err(self.error(
+                        span,
+                        format!("`{word}` over a window takes one value"),
+                    ));
+                }
+                let typed = self.expression(&arguments[0], input)?;
+                let kind = if word == "first_value" {
+                    WindowKind::FirstValue
+                } else {
+                    WindowKind::LastValue
+                };
+                Ok((kind, vec![typed.expr], typed.ty.data_type()))
+            }
+            "count" | "sum" | "avg" | "min" | "max" => {
+                let function = match word {
+                    "count" => crate::plan::AggregateFunction::Count,
+                    "sum" => crate::plan::AggregateFunction::Sum,
+                    "avg" => crate::plan::AggregateFunction::Avg,
+                    "min" => crate::plan::AggregateFunction::Min,
+                    _ => crate::plan::AggregateFunction::Max,
+                };
+                let (aggregate, _) = self.aggregate_call(
+                    function, word, arguments, false, star, input, span,
+                )?;
+                let arguments = aggregate.argument.into_iter().collect();
+                Ok((
+                    WindowKind::Aggregate(function),
+                    arguments,
+                    aggregate.output,
+                ))
+            }
+            _ => Err(self.error(
+                name.span,
+                format!(
+                    "there is no window function `{}`; the functions are row_number, rank, dense_rank, \
+                     lag, lead, first_value, last_value, count, sum, avg, min, and max",
+                    name.value
+                ),
+            )),
+        }
+    }
+
+    /// Convert the frame of a window, or choose the default frame.
+    fn window_frame(
+        &mut self,
+        frame: Option<&ast::WindowFrame>,
+        order: &[SortKey],
+        order_types: &[Type],
+        span: Span,
+    ) -> SonicResult<Frame> {
+        let Some(frame) = frame else {
+            return Ok(if order.is_empty() {
+                Frame {
+                    rows: true,
+                    start: FrameEdge::UnboundedPreceding,
+                    end: FrameEdge::UnboundedFollowing,
+                }
+            } else {
+                // SQL's default frame includes the peers of the current row.
+                Frame {
+                    rows: false,
+                    start: FrameEdge::UnboundedPreceding,
+                    end: FrameEdge::CurrentRow,
+                }
+            });
+        };
+        let rows = frame.unit == ast::FrameUnit::Rows;
+        let bounded = matches!(
+            (&frame.start, &frame.end),
+            (
+                ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_),
+                _
+            ) | (
+                _,
+                ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_)
+            )
+        );
+        if !rows && bounded && order.len() != 1 {
+            return Err(self.error(
+                span,
+                "a range frame with an offset needs exactly one field to order by",
+            ));
+        }
+        let range_order = (!rows).then(|| order_types.first()).flatten();
+        Ok(Frame {
+            rows,
+            start: self.window_edge(&frame.start, rows, range_order)?,
+            end: self.window_edge(&frame.end, rows, range_order)?,
+        })
+    }
+
+    fn window_edge(
+        &mut self,
+        bound: &ast::FrameBound,
+        rows: bool,
+        range_order: Option<&Type>,
+    ) -> SonicResult<FrameEdge> {
+        Ok(match bound {
+            ast::FrameBound::UnboundedPreceding => FrameEdge::UnboundedPreceding,
+            ast::FrameBound::CurrentRow => FrameEdge::CurrentRow,
+            ast::FrameBound::UnboundedFollowing => FrameEdge::UnboundedFollowing,
+            ast::FrameBound::Preceding(offset) | ast::FrameBound::Following(offset) => {
+                let typed = self.expression(offset, &[])?;
+                if rows {
+                    self.expect_integer(&typed, offset.span)?;
+                } else {
+                    let order = range_order.ok_or_else(|| {
+                        self.error(
+                            offset.span,
+                            "a range frame with an offset needs a field to order by",
+                        )
+                    })?;
+                    if !matches!(typed.ty, Type::Null) && !range_offset_compatible(order, &typed.ty)
+                    {
+                        return Err(self.error(
+                            offset.span,
+                            format!(
+                                "a range frame of {} cannot be moved by {}; use a number for a \
+                                 numeric order, an interval for a timestamp, or a whole number \
+                                 of days for a date",
+                                order.name(),
+                                typed.ty.name()
+                            ),
+                        ));
+                    }
+                }
+                if matches!(bound, ast::FrameBound::Preceding(_)) {
+                    FrameEdge::Preceding(typed.expr)
+                } else {
+                    FrameEdge::Following(typed.expr)
+                }
+            }
+        })
+    }
+
+    /// Attach the row policies that apply to `session` to a scan.
+    fn secure_scan(&mut self, plan: Plan) -> SonicResult<Plan> {
+        let Some(session) = self.session else {
+            return Ok(plan);
+        };
+        if session.is_system() {
+            return Ok(plan);
+        }
+        let mut scan = match plan {
+            Plan::Scan(scan) => scan,
+            other => return Ok(other),
+        };
+        let policies: Vec<_> = self
+            .catalog
+            .policies_for(&scan.collection.name)
+            .cloned()
+            .collect();
+        if policies.is_empty() {
+            return Ok(Plan::Scan(scan));
+        }
+
+        let mut include = None;
+        let mut exclude = None;
+        let mut masks = Vec::new();
+        for policy in policies {
+            for mask in &policy.masks {
+                if !mask.roles.is_empty()
+                    && !mask.roles.iter().any(|role| session.roles().contains(role))
+                {
+                    continue;
+                }
+                let field = scan
+                    .collection
+                    .field(&mask.field)
+                    .expect("a persisted policy names a field that exists");
+                let position = field_position(&scan.collection, field.id);
+                let expression = analyze_mask_expression(
+                    self.catalog,
+                    &scan.collection,
+                    &policy.name,
+                    &mask.expression,
+                    self.session
+                        .expect("a policy is compiled only for a session"),
+                )?;
+                masks.push((position, expression));
+            }
+            if let Some(text) = &policy.filter {
+                let expression = self.policy_expression(&scan, &policy.name, text)?;
+                include = Some(match include {
+                    Some(previous) => Expr::And(vec![previous, expression]),
+                    None => expression,
+                });
+            }
+            if let Some(text) = &policy.deny {
+                let expression = self.policy_expression(&scan, &policy.name, text)?;
+                exclude = Some(match exclude {
+                    Some(previous) => Expr::Or(vec![previous, expression]),
+                    None => expression,
+                });
+            }
+        }
+        let mut filter = include;
+        if let Some(exclude) = exclude {
+            let exclude = Expr::Not(Box::new(exclude));
+            filter = Some(match filter {
+                Some(previous) => Expr::And(vec![previous, exclude]),
+                None => exclude,
+            });
+        }
+        scan.security_filter = filter;
+        scan.masks = masks;
+        // The user predicate must not choose an access path whose probes
+        // reveal whether a row exists outside the policy.
+        scan.access = Access::Full;
+        Ok(Plan::Scan(scan))
+    }
+
+    /// Reject any predicate that uses an encrypted column for anything other
+    /// than a direct equality check.
+    ///
+    /// The ciphertext has no useful order, and a full scan that decrypts every
+    /// candidate to evaluate a range leaks both the value and the access
+    /// pattern. Equality is the only operation a blind index can serve.
+    fn check_encrypted_predicate(
+        &self,
+        expression: &Expr,
+        columns: &[Column],
+        span: Span,
+    ) -> SonicResult<()> {
+        match expression {
+            Expr::And(parts) | Expr::Or(parts) => {
+                for part in parts {
+                    self.check_encrypted_predicate(part, columns, span)?;
+                }
+            }
+            Expr::Not(inner) => self.check_encrypted_predicate(inner, columns, span)?,
+            Expr::Compare {
+                op: crate::expr::CompareOp::Equal,
+                left,
+                right,
+            } => {
+                let left_encrypted = uses_encrypted(left, columns);
+                let right_encrypted = uses_encrypted(right, columns);
+                if left_encrypted || right_encrypted {
+                    let plain_column = |expression: &Expr| {
+                        matches!(expression, Expr::Column(_))
+                            && !uses_encrypted(expression, columns)
+                    };
+                    let direct = |expression: &Expr| matches!(expression, Expr::Column(_));
+                    if !((direct(left) && (plain_column(right) || !right_encrypted))
+                        || (direct(right) && (plain_column(left) || !left_encrypted)))
+                    {
+                        return Err(self.error(
+                            span,
+                            "an encrypted field can only be compared for equality with a \
+                             non-encrypted expression",
+                        ));
+                    }
+                }
+            }
+            _ if uses_encrypted(expression, columns) => {
+                return Err(self.error(
+                    span,
+                    "an encrypted field supports equality only; range, prefix, null, and \
+                     computed predicates are refused",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn policy_expression(&self, scan: &Scan, policy: &str, text: &str) -> SonicResult<Expr> {
+        let session = self
+            .session
+            .expect("a policy is compiled only for a session");
+        analyze_policy_expression(self.catalog, &scan.collection, policy, text, session)
+    }
+
     fn source_plan(&mut self, source: &Source) -> SonicResult<Plan> {
         match source {
             Source::Collection(name) => {
                 let collection = self.collection(name)?;
-                Ok(scan_of(collection))
+                self.secure_scan(scan_of(collection))
             }
             Source::Subquery(query) => self.pipeline(query),
             Source::System(span) => Err(self.error(
@@ -721,6 +1323,7 @@ impl<'a> Analyzer<'a> {
         Ok(match &operation.kind {
             OperationKind::Where(condition) => {
                 let condition = self.condition(condition, plan.columns())?;
+                self.check_encrypted_predicate(&condition, plan.columns(), operation.span)?;
                 Plan::Filter {
                     input: Box::new(plan),
                     condition,
@@ -743,6 +1346,7 @@ impl<'a> Analyzer<'a> {
                     out.push(Column {
                         name,
                         qualifier,
+                        encrypted: uses_encrypted(&typed.expr, &columns),
                         ty: typed.ty,
                     });
                     expressions.push(typed.expr);
@@ -771,6 +1375,7 @@ impl<'a> Analyzer<'a> {
                             out[existing] = Column {
                                 name,
                                 qualifier: None,
+                                encrypted: uses_encrypted(&typed.expr, &columns),
                                 ty: typed.ty,
                             };
                             expressions[existing] = typed.expr;
@@ -779,6 +1384,7 @@ impl<'a> Analyzer<'a> {
                             out.push(Column {
                                 name,
                                 qualifier: None,
+                                encrypted: uses_encrypted(&typed.expr, &columns),
                                 ty: typed.ty,
                             });
                             expressions.push(typed.expr);
@@ -834,6 +1440,13 @@ impl<'a> Analyzer<'a> {
                 let mut sort_keys = Vec::with_capacity(keys.len());
                 for key in keys {
                     let typed = self.expression(&key.expression, &columns)?;
+                    if uses_encrypted(&typed.expr, &columns) {
+                        return Err(self.error(
+                            key.expression.span,
+                            "an encrypted field has no order to sort by; use equality on a blind \
+                             index, or decrypt the field outside the database",
+                        ));
+                    }
                     if matches!(
                         typed.ty,
                         Type::Data(DataType::Json | DataType::Vector { .. } | DataType::GeoPolygon)
@@ -889,6 +1502,7 @@ impl<'a> Analyzer<'a> {
                         out.push(Column {
                             name: self.output_name(&projection, &columns),
                             qualifier: None,
+                            encrypted: uses_encrypted(&typed.expr, &columns),
                             ty: typed.ty,
                         });
                         projected.push(typed.expr);
@@ -909,6 +1523,7 @@ impl<'a> Analyzer<'a> {
                 column: Column {
                     name: "count".to_owned(),
                     qualifier: None,
+                    encrypted: false,
                     ty: Type::Data(DataType::U64),
                 },
             },
@@ -950,6 +1565,7 @@ impl<'a> Analyzer<'a> {
                         ),
                     ));
                 }
+                let mut targets = Vec::with_capacity(left_columns.len());
                 for (a, b) in left_columns.iter().zip(right_columns) {
                     if !comparable(&a.ty, &b.ty) {
                         return Err(self.error(
@@ -962,16 +1578,21 @@ impl<'a> Analyzer<'a> {
                             ),
                         ));
                     }
+                    targets.push(self.unify(a.ty.clone(), &b.ty, span)?);
                 }
+
+                // Both sides produce the same type for every column, so a row
+                // of the left cannot enter a group key as an integer while the
+                // row of the right enters it as a float.
+                let left = coerce_plan(plan, &targets);
+                let right = coerce_plan(right, &targets);
                 Plan::SetOperation {
-                    left: Box::new(plan),
+                    left: Box::new(left),
                     right: Box::new(right),
                     operator: *operator,
                 }
             }
-            OperationKind::Window(_) => {
-                return Err(not_available(self.source, span, "a window function", 3));
-            }
+            OperationKind::Window(projections) => self.window(plan, projections, span)?,
             OperationKind::Stats(_) | OperationKind::Queries(_) => {
                 return Err(self.error(span, "`stats` and `queries` read from `system`"));
             }
@@ -1107,14 +1728,18 @@ impl<'a> Analyzer<'a> {
         Ok(typed.expr)
     }
 
-    fn output_name(&self, projection: &ast::Projection, columns: &[Column]) -> String {
+    fn output_name(&self, projection: &ast::Projection, _columns: &[Column]) -> String {
         if let Some(alias) = &projection.alias {
             return alias.value.clone();
         }
         match &projection.expression.kind {
             ExpressionKind::Field(path) => path[path.len() - 1].value.clone(),
             ExpressionKind::Call { name, .. } => name.value.to_ascii_lowercase(),
-            _ => format!("column{}", columns.len() + 1),
+            _ => {
+                let serial = self.output_serial.get() + 1;
+                self.output_serial.set(serial);
+                format!("column{serial}")
+            }
         }
     }
 
@@ -1237,7 +1862,7 @@ impl<'a> Analyzer<'a> {
         collection: &Arc<CollectionSchema>,
         before: &[Operation],
     ) -> SonicResult<Plan> {
-        let mut plan = scan_of(Arc::clone(collection));
+        let mut plan = self.secure_scan(scan_of(Arc::clone(collection)))?;
         for operation in before {
             match operation.kind {
                 OperationKind::Where(_)
@@ -1388,6 +2013,7 @@ impl<'a> Analyzer<'a> {
             out.push(Column {
                 name: self.output_name(projection, &columns),
                 qualifier: None,
+                encrypted: uses_encrypted(&typed.expr, &columns),
                 ty: typed.ty,
             });
             expressions.push(typed.expr);
@@ -1468,8 +2094,95 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn session_field(&self, path: &[Name], span: Span, session: &Session) -> SonicResult<Typed> {
+        let [_, field] = path else {
+            return Err(self.error(span, "a session field is `session.<name>`"));
+        };
+        Ok(match field.value.as_str() {
+            "user" => Typed::new(
+                Expr::Literal(Value::Text(session.user().into())),
+                Type::Data(DataType::Text),
+            ),
+            "user_id" => Typed::new(
+                Expr::Literal(session.user_id().map_or(Value::Null, Value::U64)),
+                Type::Data(DataType::U64),
+            ),
+            "tenant" | "tenant_id" => Typed::new(
+                Expr::Literal(session.tenant().map_or(Value::Null, Value::U64)),
+                Type::Data(DataType::U64),
+            ),
+            "role" => Typed::new(
+                Expr::Literal(
+                    session
+                        .roles()
+                        .first()
+                        .map_or(Value::Null, |role| Value::Text(role.as_str().into())),
+                ),
+                Type::Data(DataType::Text),
+            ),
+            "roles" => Typed::new(
+                Expr::Literal(Value::Json(serde_json::Value::Array(
+                    session
+                        .roles()
+                        .iter()
+                        .map(|role| serde_json::Value::String(role.clone()))
+                        .collect(),
+                ))),
+                Type::Data(DataType::Json),
+            ),
+            name => {
+                let Some(value) = session.attribute(name) else {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "there is no session field `{name}`; the fields are user, user_id, tenant, role, roles, and configured ABAC attributes"
+                        ),
+                    ));
+                };
+                let data_type = match value {
+                    Value::Bool(_) => DataType::Bool,
+                    Value::U8(_) => DataType::U8,
+                    Value::U16(_) => DataType::U16,
+                    Value::U32(_) => DataType::U32,
+                    Value::U64(_) => DataType::U64,
+                    Value::I8(_) => DataType::I8,
+                    Value::I16(_) => DataType::I16,
+                    Value::I32(_) => DataType::I32,
+                    Value::I64(_) => DataType::I64,
+                    Value::F32(_) => DataType::F32,
+                    Value::F64(_) => DataType::F64,
+                    Value::Decimal { scale, .. } => DataType::Decimal {
+                        precision: 38,
+                        scale: *scale,
+                    },
+                    Value::Timestamp(_) => DataType::Timestamp,
+                    Value::Date(_) => DataType::Date,
+                    Value::Json(_) => DataType::Json,
+                    Value::Bytes(_) => DataType::Bytes,
+                    Value::Vector(_) => DataType::Vector { dimensions: 0 },
+                    _ => DataType::Text,
+                };
+                Typed::new(Expr::Literal(value.clone()), Type::Data(data_type))
+            }
+        })
+    }
+
     /// A field: a column, or a member of a document column.
     fn field(&self, path: &[Name], columns: &[Column], span: Span) -> SonicResult<Typed> {
+        if let Some(session) = self.policy_session
+            && let Some(first) = path.first()
+        {
+            if first.value == "session" {
+                return self.session_field(path, span, session);
+            }
+            if first.value == "row" && path.len() >= 2 {
+                let position = self.resolve_column(&path[1..2], columns)?;
+                return Ok(Typed::new(
+                    Expr::Column(position),
+                    columns[position].ty.clone(),
+                ));
+            }
+        }
         // The longest prefix that names a column wins; the rest of the path
         // walks into a document.
         for length in (1..=path.len().min(2)).rev() {
@@ -1643,13 +2356,46 @@ impl<'a> Analyzer<'a> {
                     Type::bool(),
                 )
             }
-            ExpressionKind::InExpression { set, .. } => {
-                return Err(not_available(
-                    self.source,
-                    set.span,
-                    "`in` with a subquery or a document",
-                    3,
-                ));
+            ExpressionKind::InExpression {
+                operand,
+                set,
+                negated,
+            } => {
+                let subject = self.expression(operand, columns)?;
+                let ExpressionKind::Subquery(query) = &set.kind else {
+                    return Err(self.error(set.span, "`in` takes a list of values or a subquery"));
+                };
+                let plan = self.pipeline(query)?;
+                let set_columns = plan.columns();
+                let [set_column] = set_columns else {
+                    return Err(self.error(
+                        set.span,
+                        format!(
+                            "the subquery of `in` has {} fields; it has to have one",
+                            set_columns.len()
+                        ),
+                    ));
+                };
+                if !comparable(&subject.ty, &set_column.ty) {
+                    return Err(self.error(
+                        set.span,
+                        format!(
+                            "`in` compares {} with a subquery of {}",
+                            subject.ty.name(),
+                            set_column.ty.name()
+                        ),
+                    ));
+                }
+                let set_typed = Typed::new(Expr::Literal(Value::Null), set_column.ty.clone());
+                let (_, subject) = self.meet(&set_typed, subject, set.span)?;
+                Typed::new(
+                    Expr::InSubquery {
+                        operand: Box::new(subject.expr),
+                        set: Box::new(plan),
+                        negated: *negated,
+                    },
+                    Type::bool(),
+                )
             }
             ExpressionKind::Between {
                 operand,
@@ -1745,20 +2491,35 @@ impl<'a> Analyzer<'a> {
                     };
                     let result_typed = self.expression(result, columns)?;
                     result_type = self.unify(result_type, &result_typed.ty, result.span)?;
-                    bound.push((condition, result_typed.expr));
+                    bound.push((condition, result_typed));
                 }
                 let otherwise = match otherwise {
                     Some(otherwise) => {
                         let typed = self.expression(otherwise, columns)?;
                         result_type = self.unify(result_type, &typed.ty, otherwise.span)?;
-                        Some(Box::new(typed.expr))
+                        Some(typed)
                     }
                     None => None,
                 };
+
+                // Every branch produces the type that the branches unify to,
+                // so a value can never enter a group key as an integer in one
+                // row and as a float in another. The cast is what makes the
+                // grouping of a computed expression agree with equality.
+                let branches = bound
+                    .into_iter()
+                    .map(|(condition, result)| {
+                        let expression = coerce_result(result.expr, &result.ty, &result_type);
+                        (condition, expression)
+                    })
+                    .collect();
+                let otherwise = otherwise
+                    .map(|typed| Box::new(coerce_result(typed.expr, &typed.ty, &result_type)));
+
                 Typed::new(
                     Expr::Case {
                         operand: subject.map(|subject| Box::new(subject.expr)),
-                        branches: bound,
+                        branches,
                         otherwise,
                     },
                     result_type,
@@ -1798,8 +2559,24 @@ impl<'a> Analyzer<'a> {
                     Type::Data(DataType::Json),
                 )
             }
-            ExpressionKind::Exists(query) | ExpressionKind::Subquery(query) => {
-                return Err(not_available(self.source, query.span, "a subquery", 3));
+            ExpressionKind::Exists(query) => {
+                let plan = self.pipeline(query)?;
+                Typed::new(Expr::Exists(Box::new(plan)), Type::bool())
+            }
+            ExpressionKind::Subquery(query) => {
+                let plan = self.pipeline(query)?;
+                let columns = plan.columns();
+                if columns.len() != 1 {
+                    return Err(self.error(
+                        query.span,
+                        format!(
+                            "the subquery has {} fields; a value subquery has to have one",
+                            columns.len()
+                        ),
+                    ));
+                }
+                let ty = columns[0].ty.clone();
+                Typed::new(Expr::Scalar(Box::new(plan)), ty)
             }
         })
     }
@@ -1906,15 +2683,33 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Make `other` meet `subject` in a comparison: a string literal becomes
-    /// a value of the enum, timestamp, or date that it is compared with.
+    /// a value of the enum, timestamp, or date that it is compared with, and a
+    /// parameter takes the type of the column that it is compared with.
+    ///
+    /// A parameter that keeps the type of the value that the caller passed
+    /// would compare a number with the text of a number, and the row would
+    /// silently not match. The parameter therefore takes the type of the
+    /// column, and its value is converted to that type before the statement
+    /// runs. A value that cannot be converted is refused with the name of the
+    /// parameter, instead of matching nothing.
     fn meet(&mut self, subject: &Typed, other: Typed, span: Span) -> SonicResult<(Typed, Typed)> {
-        if let (
-            Expr::Parameter(index),
-            Type::Data(data_type @ (DataType::Enum { .. } | DataType::Timestamp | DataType::Date)),
-        ) = (&other.expr, &subject.ty)
-        {
+        if let (Expr::Parameter(index), Type::Data(data_type)) = (&other.expr, &subject.ty) {
             if self.parameters.types.len() <= *index {
                 self.parameters.types.resize(*index + 1, None);
+            }
+            if let Some(recorded) = &self.parameters.types[*index]
+                && recorded != data_type
+            {
+                return Err(self.error(
+                    span,
+                    format!(
+                        "the parameter ${} is compared with a column of the type {} and with one \
+                         of the type {}",
+                        index + 1,
+                        recorded,
+                        data_type
+                    ),
+                ));
             }
             self.parameters.types[*index].get_or_insert_with(|| data_type.clone());
             let other = Typed::new(other.expr, subject.ty.clone());
@@ -2115,7 +2910,20 @@ impl<'a> Analyzer<'a> {
             (Type::Null, _) => next.clone(),
             (_, Type::Null) => current,
             (a, b) if a == b => current,
-            (a, b) if a.is_numeric() && b.is_numeric() => Type::Data(DataType::F64),
+            (a, b) if a.is_numeric() && b.is_numeric() => {
+                let (Type::Data(a), Type::Data(b)) = (a, b) else {
+                    unreachable!("a numeric type is a data type");
+                };
+                match common_numeric_type(a, b) {
+                    Some(data_type) => Type::Data(data_type),
+                    None => {
+                        return Err(self.error(
+                            span,
+                            format!("{} and {a} do not mix without a cast; cast one of them", b),
+                        ));
+                    }
+                }
+            }
             (a, b) if a.is_textual() && b.is_textual() => Type::Data(DataType::Text),
             _ => {
                 return Err(self.error(
@@ -2351,6 +3159,16 @@ impl<'a> Analyzer<'a> {
             }
             "nullif" => {
                 arity(2, 2)?;
+                if !comparable(&typed[0].ty, &typed[1].ty) {
+                    return Err(self.error(
+                        arguments[0].span.to(arguments[1].span),
+                        format!(
+                            "`nullif` cannot compare {} and {}",
+                            typed[0].ty.name(),
+                            typed[1].ty.name()
+                        ),
+                    ));
+                }
                 (Function::NullIf, typed[0].ty.clone())
             }
             "second" | "minute" | "hour" | "day" | "week" | "month" | "year" => {
@@ -2408,9 +3226,27 @@ impl<'a> Analyzer<'a> {
                 ));
             }
         };
+        // These three return one of their arguments, so every argument has to
+        // carry the type the call promises. Otherwise a `coalesce` of an
+        // integer and a float could return a value of either type, and a
+        // grouping of the result would not agree with equality.
+        let coerce_arguments = matches!(
+            function,
+            Function::Greatest | Function::Least | Function::Coalesce
+        );
+        let arguments = typed
+            .into_iter()
+            .map(|typed| {
+                if coerce_arguments {
+                    coerce_result(typed.expr, &typed.ty, &ty)
+                } else {
+                    typed.expr
+                }
+            })
+            .collect();
         let expr = Expr::Call {
             function,
-            arguments: typed.into_iter().map(|typed| typed.expr).collect(),
+            arguments,
         };
         self.fold(expr, ty, span)
     }
@@ -2461,6 +3297,62 @@ impl<'a> Analyzer<'a> {
 
 // ---------------------------------------------------------------- helpers
 
+/// Make `expr` produce a value of `target`, when the branches of a computed
+/// expression agree on a type that the expression does not already have.
+fn coerce_result(expr: Expr, from: &Type, target: &Type) -> Expr {
+    let Type::Data(data_type) = target else {
+        return expr;
+    };
+    if from == target {
+        return expr;
+    }
+    Expr::Cast {
+        operand: Box::new(expr),
+        target: data_type.clone(),
+    }
+}
+
+/// Add casts to a plan so that every column has the type that both sides of a
+/// set operation agreed on.
+fn coerce_plan(plan: Plan, targets: &[Type]) -> Plan {
+    let columns = plan.columns();
+    if columns.len() != targets.len() {
+        return plan;
+    }
+
+    let mut changed = false;
+    let mut expressions = Vec::with_capacity(columns.len());
+    let mut out = Vec::with_capacity(columns.len());
+    for (position, (column, target)) in columns.iter().zip(targets).enumerate() {
+        let expression = if &column.ty != target && matches!(target, Type::Data(_)) {
+            changed = true;
+            Expr::Cast {
+                operand: Box::new(Expr::Column(position)),
+                target: target.data_type(),
+            }
+        } else {
+            Expr::Column(position)
+        };
+        expressions.push(expression);
+        out.push(Column {
+            name: column.name.clone(),
+            qualifier: column.qualifier.clone(),
+            encrypted: column.encrypted,
+            ty: target.clone(),
+        });
+    }
+
+    if changed {
+        Plan::Project {
+            input: Box::new(plan),
+            expressions,
+            columns: out,
+        }
+    } else {
+        plan
+    }
+}
+
 /// The scan of every row of `collection`, with every live field.
 pub fn scan_of(collection: Arc<CollectionSchema>) -> Plan {
     let fields: Vec<_> = collection.live_fields().cloned().collect();
@@ -2470,6 +3362,7 @@ pub fn scan_of(collection: Arc<CollectionSchema>) -> Plan {
             name: field.name.clone(),
             qualifier: Some(collection.name.clone()),
             ty: Type::Data(field.data_type.clone()),
+            encrypted: field.encrypted,
         })
         .collect::<Vec<_>>();
     let needed = vec![true; columns.len()];
@@ -2479,8 +3372,22 @@ pub fn scan_of(collection: Arc<CollectionSchema>) -> Plan {
         collection,
         access: Access::Full,
         filter: None,
+        security_filter: None,
+        masks: Vec::new(),
         needed,
     }))
+}
+
+/// Whether an expression reads a column that carries encrypted values.
+///
+/// The flag is a taint, not a type: a cast or a computed expression over an
+/// encrypted field stays tainted, so ordering it cannot accidentally bypass
+/// the equality-only rule.
+fn uses_encrypted(expression: &Expr, columns: &[Column]) -> bool {
+    let mut used = Vec::new();
+    expression.columns(&mut used);
+    used.into_iter()
+        .any(|position| columns.get(position).is_some_and(|column| column.encrypted))
 }
 
 /// The position of field `id` among the live fields of `collection`.
@@ -2546,6 +3453,20 @@ fn widen(ty: &Type) -> Type {
         }
         Type::Data(DataType::F32) => Type::Data(DataType::F64),
         other => other.clone(),
+    }
+}
+
+/// Whether a range frame may move `order` by `offset`.
+fn range_offset_compatible(order: &Type, offset: &Type) -> bool {
+    match (order, offset) {
+        (Type::Data(DataType::Timestamp), Type::Interval) => true,
+        (Type::Data(DataType::Timestamp | DataType::Date), Type::Data(offset)) => {
+            is_integer_type(offset)
+        }
+        (Type::Data(order), Type::Data(offset)) => {
+            is_numeric_type(order) && is_numeric_type(offset)
+        }
+        _ => false,
     }
 }
 
@@ -2672,8 +3593,11 @@ pub fn default_expression(
     let mut analyzer = Analyzer {
         catalog,
         source: text,
+        session: None,
+        policy_session: None,
         parameters: Parameters::default(),
         prefer_left: None,
+        output_serial: Cell::new(0),
     };
     let typed = analyzer.expression(&expression, &[])?;
     if analyzer.parameters.count() > 0 {

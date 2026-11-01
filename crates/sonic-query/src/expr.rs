@@ -13,6 +13,7 @@
 //! the pattern, however the pattern is written.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
@@ -21,7 +22,10 @@ use sonic_core::types::datum::{DataType, Value};
 use sonic_core::{SonicError, SonicResult};
 
 use crate::keys::rescale;
-use crate::types::{Number, coerce, compare, display, equals, format_decimal, to_json};
+use crate::plan::Plan;
+use crate::types::{
+    Number, coerce, compare, display, equals, format_decimal, group_key, to_json, value_type,
+};
 
 /// What an expression needs besides the row: the values bound to the
 /// parameters, and the time at which the statement started, which every
@@ -252,6 +256,24 @@ pub enum Expr {
         operand: Box<Expr>,
         member: Member,
     },
+    /// `operand [not] in (<subquery>)`, before the subquery is resolved.
+    InSubquery {
+        operand: Box<Expr>,
+        set: Box<Plan>,
+        negated: bool,
+    },
+    /// The values of a resolved `in` subquery, as keys that compare like the
+    /// values that `group_key` stores.
+    InValues {
+        operand: Box<Expr>,
+        values: Arc<HashSet<Vec<u8>>>,
+        has_null: bool,
+        negated: bool,
+    },
+    /// `exists (<subquery>)`, before the subquery is resolved.
+    Exists(Box<Plan>),
+    /// `(<subquery>)` as a value, before the subquery is resolved.
+    Scalar(Box<Plan>),
 }
 
 #[derive(Debug, Clone)]
@@ -274,7 +296,14 @@ impl Expr {
     pub fn is_constant(&self) -> bool {
         let mut constant = true;
         self.visit(&mut |expr| {
-            if matches!(expr, Expr::Column(_) | Expr::Parameter(_)) {
+            if matches!(
+                expr,
+                Expr::Column(_)
+                    | Expr::Parameter(_)
+                    | Expr::InSubquery { .. }
+                    | Expr::Exists(_)
+                    | Expr::Scalar(_)
+            ) {
                 constant = false;
             }
         });
@@ -328,6 +357,10 @@ impl Expr {
                 interval.visit(visit);
             }
             Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit(visit),
+            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
+                operand.visit(visit)
+            }
+            Expr::Exists(_) | Expr::Scalar(_) => {}
             Expr::InList { operand, list, .. } => {
                 operand.visit(visit);
                 list.iter().for_each(|item| item.visit(visit));
@@ -382,6 +415,86 @@ impl Expr {
 
     fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         visit(self);
+        self.visit_children_mut(visit);
+    }
+
+    /// The expressions directly inside this one.
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Expr> {
+        let mut children: Vec<&mut Expr> = Vec::new();
+        match self {
+            Expr::Literal(_)
+            | Expr::Column(_)
+            | Expr::Parameter(_)
+            | Expr::Exists(_)
+            | Expr::Scalar(_) => {}
+            Expr::Not(operand) | Expr::Negate(operand, _) => children.push(operand),
+            Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
+                children.extend(operands.iter_mut())
+            }
+            Expr::Call { arguments, .. } => children.extend(arguments.iter_mut()),
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::Between2Instants { left, right } => {
+                children.push(left);
+                children.push(right);
+            }
+            Expr::Shift {
+                instant, interval, ..
+            } => {
+                children.push(instant);
+                children.push(interval);
+            }
+            Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => children.push(operand),
+            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
+                children.push(operand)
+            }
+            Expr::InList { operand, list, .. } => {
+                children.push(operand);
+                children.extend(list.iter_mut());
+            }
+            Expr::Between {
+                operand, low, high, ..
+            } => {
+                children.push(operand);
+                children.push(low);
+                children.push(high);
+            }
+            Expr::Like {
+                operand, pattern, ..
+            } => {
+                children.push(operand);
+                children.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                if let Some(operand) = operand {
+                    children.push(operand);
+                }
+                for (condition, result) in branches {
+                    children.push(condition);
+                    children.push(result);
+                }
+                if let Some(otherwise) = otherwise {
+                    children.push(otherwise);
+                }
+            }
+            Expr::Object(entries) => children.extend(entries.iter_mut().map(|(_, value)| value)),
+            Expr::Member { operand, member } => {
+                children.push(operand);
+                if let Member::Index(index) = member {
+                    children.push(index);
+                }
+            }
+        }
+        children
+    }
+
+    /// Call `visit` on the expressions directly inside this one, without
+    /// visiting this expression itself.
+    pub(crate) fn visit_children_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         match self {
             Expr::Literal(_) | Expr::Column(_) | Expr::Parameter(_) => {}
             Expr::Not(operand) | Expr::Negate(operand, _) => operand.visit_mut(visit),
@@ -408,6 +521,10 @@ impl Expr {
                 interval.visit_mut(visit);
             }
             Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit_mut(visit),
+            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
+                operand.visit_mut(visit)
+            }
+            Expr::Exists(_) | Expr::Scalar(_) => {}
             Expr::InList { operand, list, .. } => {
                 operand.visit_mut(visit);
                 list.iter_mut().for_each(|item| item.visit_mut(visit));
@@ -454,8 +571,20 @@ impl Expr {
     }
 
     /// Whether the condition holds for `row`: true, and not false or null.
+    ///
+    /// A value that is neither true, false, nor null is an error rather than a
+    /// false condition. A parameter whose value the analyzer could not type
+    /// would otherwise make a filter silently match nothing, which looks like
+    /// an empty result and hides the mistake.
     pub fn holds(&self, row: &[Value], context: &Context<'_>) -> SonicResult<bool> {
-        Ok(matches!(self.eval(row, context)?, Value::Bool(true)))
+        match self.eval(row, context)? {
+            Value::Bool(value) => Ok(value),
+            Value::Null => Ok(false),
+            other => Err(error(format!(
+                "a condition is true or false, found {}",
+                value_type(&other)
+            ))),
+        }
     }
 
     /// The value of the expression for `row`.
@@ -488,7 +617,13 @@ impl Expr {
                     match operand.eval(row, context)? {
                         Value::Bool(false) => return Ok(Value::Bool(false)),
                         Value::Bool(true) => {}
-                        _ => unknown = true,
+                        Value::Null => unknown = true,
+                        other => {
+                            return Err(error(format!(
+                                "`and` needs bools, found {}",
+                                value_type(&other)
+                            )));
+                        }
                     }
                 }
                 if unknown {
@@ -503,7 +638,13 @@ impl Expr {
                     match operand.eval(row, context)? {
                         Value::Bool(true) => return Ok(Value::Bool(true)),
                         Value::Bool(false) => {}
-                        _ => unknown = true,
+                        Value::Null => unknown = true,
+                        other => {
+                            return Err(error(format!(
+                                "`or` needs bools, found {}",
+                                value_type(&other)
+                            )));
+                        }
                     }
                 }
                 if unknown {
@@ -610,17 +751,28 @@ impl Expr {
                 negated,
                 compiled,
             } => {
-                let text = operand.eval(row, context)?;
-                let Some(text) = text_of(&text) else {
-                    return Ok(Value::Null);
+                let value = operand.eval(row, context)?;
+                let Some(text) = text_of(&value) else {
+                    return if value.is_null() {
+                        Ok(Value::Null)
+                    } else {
+                        Err(error(format!(
+                            "`like` matches strings, found {}",
+                            value_type(&value)
+                        )))
+                    };
                 };
                 let matched = match compiled {
                     Some(compiled) => compiled.matches(text),
                     None => match pattern.eval(row, context)? {
                         Value::Null => return Ok(Value::Null),
                         pattern => {
-                            let pattern = text_of(&pattern)
-                                .ok_or_else(|| error("the pattern of `like` is a string"))?;
+                            let pattern = text_of(&pattern).ok_or_else(|| {
+                                error(format!(
+                                    "the pattern of `like` is a string, found {}",
+                                    value_type(&pattern)
+                                ))
+                            })?;
                             LikePattern::compile(pattern).matches(text)
                         }
                     },
@@ -705,6 +857,31 @@ impl Expr {
                     Some(other) => Value::Json(other.clone()),
                 }
             }
+            Expr::InValues {
+                operand,
+                values,
+                has_null,
+                negated,
+            } => {
+                let value = operand.eval(row, context)?;
+                if value.is_null() {
+                    return Ok(Value::Null);
+                }
+                let mut key = Vec::new();
+                group_key(&mut key, &value);
+                if values.contains(&key) {
+                    Value::Bool(!*negated)
+                } else if *has_null {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                }
+            }
+            Expr::InSubquery { .. } | Expr::Exists(_) | Expr::Scalar(_) => {
+                return Err(SonicError::Internal(
+                    "a subquery reached evaluation without being resolved".to_owned(),
+                ));
+            }
         })
     }
 }
@@ -732,8 +909,16 @@ pub fn arithmetic(
     left: &Value,
     right: &Value,
 ) -> SonicResult<Value> {
-    let (Some(a), Some(b)) = (Number::of(left), Number::of(right)) else {
+    if left.is_null() || right.is_null() {
         return Ok(Value::Null);
+    }
+    let (Some(a), Some(b)) = (Number::of(left), Number::of(right)) else {
+        return Err(error(format!(
+            "`{}` needs numbers, found {} and {}",
+            op.symbol(),
+            value_type(left),
+            value_type(right)
+        )));
     };
     let symbol = op.symbol();
     match kind {

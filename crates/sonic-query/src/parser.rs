@@ -264,11 +264,22 @@ impl Parser<'_> {
     }
 
     fn word_list(&mut self, what: &str) -> SonicResult<Vec<Name>> {
-        let mut names = vec![self.word_name(what)?];
+        let mut names = vec![self.word_name_or_star(what)?];
         while self.eat(&TokenKind::Comma) {
-            names.push(self.word_name(what)?);
+            names.push(self.word_name_or_star(what)?);
         }
         Ok(names)
+    }
+
+    fn word_name_or_star(&mut self, what: &str) -> SonicResult<Name> {
+        if self.at(&TokenKind::Star) {
+            let token = self.advance();
+            return Ok(Name {
+                value: "*".to_owned(),
+                span: token.span,
+            });
+        }
+        self.word_name(what)
     }
 
     fn parenthesized_names(&mut self, what: &str) -> SonicResult<Vec<Name>> {

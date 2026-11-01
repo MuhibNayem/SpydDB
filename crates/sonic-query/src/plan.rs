@@ -30,6 +30,9 @@ pub struct Column {
     /// The collection or alias that the column belongs to, if any.
     pub qualifier: Option<String>,
     pub ty: Type,
+    /// Whether the column came from an encrypted field, directly or through
+    /// an expression. Such a column has equality access only.
+    pub encrypted: bool,
 }
 
 /// A key of a sort.
@@ -59,6 +62,9 @@ pub enum Access {
 #[derive(Debug, Clone, Default)]
 pub struct KeyRange {
     pub equal: Vec<Expr>,
+    /// A literal prefix of the next text field, from a `like` that starts
+    /// with characters rather than a wildcard.
+    pub prefix: Option<String>,
     pub low: Option<(Expr, bool)>,
     pub high: Option<(Expr, bool)>,
 }
@@ -68,7 +74,7 @@ impl KeyRange {
     /// of fields it fixes, then whether it bounds the next one.
     pub fn score(&self) -> (usize, usize) {
         (
-            self.equal.len(),
+            self.equal.len() + usize::from(self.prefix.is_some()),
             usize::from(self.low.is_some()) + usize::from(self.high.is_some()),
         )
     }
@@ -85,6 +91,12 @@ pub struct Scan {
     pub access: Access,
     /// The condition that every row of the scan has to satisfy.
     pub filter: Option<Expr>,
+    /// The row-level security predicate. It is evaluated before `filter`, so
+    /// a user condition never observes a row that the session may not see.
+    pub security_filter: Option<Expr>,
+    /// Field masks, by column position, evaluated after the security filter
+    /// and before the user predicate.
+    pub masks: Vec<(usize, Expr)>,
     /// Which columns a row needs at all; the others stay null and are never
     /// decoded.
     pub needed: Vec<bool>,
@@ -129,20 +141,24 @@ pub enum WindowKind {
 }
 
 /// Where a frame of a window starts or ends, relative to the row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The distance of a bounded edge is an expression so that a parameter can
+/// set it. It is evaluated once for the statement, against no row.
+#[derive(Debug, Clone)]
 pub enum FrameEdge {
     UnboundedPreceding,
-    Preceding(u64),
+    Preceding(Expr),
     CurrentRow,
-    Following(u64),
+    Following(Expr),
     UnboundedFollowing,
 }
 
 /// The rows of its partition that a window function sees for a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Frame {
-    /// Whether the edges count rows, or include the peers of the row: the
-    /// rows that the order of the window cannot tell from it.
+    /// Whether the edges count rows, or move through the order value and
+    /// include the peers of the row: the rows that the order of the window
+    /// cannot tell from it.
     pub rows: bool,
     pub start: FrameEdge,
     pub end: FrameEdge,
@@ -427,6 +443,21 @@ fn conjoin(a: Expr, b: Expr) -> Expr {
     Expr::And(operands)
 }
 
+impl Plan {
+    /// Drop masking from every scan. The write path reads rows to find the
+    /// rows to change; a mask is a read projection and must never become a
+    /// stored value.
+    pub(crate) fn without_masks(self) -> Plan {
+        match self {
+            Plan::Scan(mut scan) => {
+                scan.masks.clear();
+                Plan::Scan(scan)
+            }
+            other => map_inputs(other, Plan::without_masks),
+        }
+    }
+}
+
 fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
     match plan {
         Plan::Scan(_) | Plan::Values { .. } => plan,
@@ -524,10 +555,23 @@ fn conjuncts(filter: &Expr) -> Vec<&Expr> {
     }
 }
 
-fn bounds_of(filter: &Expr) -> Vec<Bound<'_>> {
+fn bounds_of(filter: &Expr) -> (Vec<Bound<'_>>, Vec<(usize, String)>) {
     let mut bounds = Vec::new();
+    let mut prefixes = Vec::new();
     for conjunct in conjuncts(filter) {
         match conjunct {
+            Expr::Like {
+                operand,
+                compiled: Some(pattern),
+                negated: false,
+                ..
+            } => {
+                if let Expr::Column(column) = operand.as_ref()
+                    && let Some(prefix) = pattern.literal_prefix()
+                {
+                    prefixes.push((*column, prefix));
+                }
+            }
             Expr::Compare { op, left, right } if *op != CompareOp::NotEqual => {
                 match (left.as_ref(), right.as_ref()) {
                     (Expr::Column(column), value) if !value.reads_row() => bounds.push(Bound {
@@ -568,11 +612,11 @@ fn bounds_of(filter: &Expr) -> Vec<Bound<'_>> {
             _ => {}
         }
     }
-    bounds
+    (bounds, prefixes)
 }
 
 /// The range of a key over the columns `key` that the bounds describe.
-fn range_for(key: &[usize], bounds: &[Bound<'_>]) -> KeyRange {
+fn range_for(key: &[usize], bounds: &[Bound<'_>], prefixes: &[(usize, String)]) -> KeyRange {
     let mut range = KeyRange::default();
     for &column in key {
         if let Some(bound) = bounds
@@ -581,6 +625,13 @@ fn range_for(key: &[usize], bounds: &[Bound<'_>]) -> KeyRange {
         {
             range.equal.push(bound.value.clone());
             continue;
+        }
+        if let Some((_, prefix)) = prefixes
+            .iter()
+            .find(|(prefix_column, _)| *prefix_column == column)
+        {
+            range.prefix = Some(prefix.clone());
+            break;
         }
         for bound in bounds.iter().filter(|bound| bound.column == column) {
             match bound.op {
@@ -603,14 +654,21 @@ fn range_for(key: &[usize], bounds: &[Bound<'_>]) -> KeyRange {
 fn choose_access(plan: Plan) -> Plan {
     match plan {
         Plan::Scan(mut scan) => {
+            // A user predicate must not choose the access path of a scan that
+            // also carries a security predicate: the probes themselves would
+            // reveal which keys exist.
+            if scan.security_filter.is_some() {
+                scan.access = Access::Full;
+                return Plan::Scan(scan);
+            }
             if let Some(filter) = &scan.filter {
-                let bounds = bounds_of(filter);
+                let (bounds, prefixes) = bounds_of(filter);
                 let position = |field: &u16| scan.field_ids.iter().position(|id| id == field);
                 let primary: Option<Vec<usize>> =
                     scan.collection.primary_key.iter().map(position).collect();
                 let mut best: Option<((usize, usize, bool), Access)> = None;
                 if let Some(key) = primary {
-                    let range = range_for(&key, &bounds);
+                    let range = range_for(&key, &bounds, &prefixes);
                     let score = range.score();
                     if score != (0, 0) {
                         let point = range.equal.len() == key.len();
@@ -631,9 +689,17 @@ fn choose_access(plan: Plan) -> Plan {
                     else {
                         continue;
                     };
-                    let range = range_for(&key, &bounds);
+                    let range = range_for(&key, &bounds, &prefixes);
                     let score = range.score();
                     if score == (0, 0) {
+                        continue;
+                    }
+                    if index.kind == crate::catalog::IndexKind::Blind
+                        && (range.equal.len() != key.len()
+                            || range.prefix.is_some()
+                            || range.low.is_some()
+                            || range.high.is_some())
+                    {
                         continue;
                     }
                     let point = index.unique && range.equal.len() == key.len();
@@ -696,6 +762,11 @@ fn delivers(input: &Plan, keys: &[SortKey]) -> bool {
     };
     if matches!(scan.access, Access::Index { .. }) || keys.len() > scan.collection.primary_key.len()
     {
+        return false;
+    }
+    // A full scan of a columnar collection walks segments in the order in
+    // which they were written, not the order of the primary key.
+    if matches!(scan.access, Access::Full) && scan.collection.uses_column_store() {
         return false;
     }
     keys.iter().zip(&scan.collection.primary_key).all(|(key, field)| {
@@ -762,6 +833,20 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             if let Some(filter) = &scan.filter {
                 let mut read = Vec::new();
                 filter.columns(&mut read);
+                for position in read {
+                    needed[position] = true;
+                }
+            }
+            if let Some(filter) = &scan.security_filter {
+                let mut read = Vec::new();
+                filter.columns(&mut read);
+                for position in read {
+                    needed[position] = true;
+                }
+            }
+            for (_, mask) in &scan.masks {
+                let mut read = Vec::new();
+                mask.columns(&mut read);
                 for position in read {
                     needed[position] = true;
                 }
@@ -1016,6 +1101,9 @@ fn describe_range(range: &KeyRange) -> String {
     let mut parts = Vec::new();
     if !range.equal.is_empty() {
         parts.push(format!("{} fields equal", range.equal.len()));
+    }
+    if let Some(prefix) = &range.prefix {
+        parts.push(format!("a prefix of {} bytes", prefix.len()));
     }
     if range.low.is_some() || range.high.is_some() {
         parts.push("a range".to_owned());
