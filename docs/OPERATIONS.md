@@ -24,6 +24,60 @@ curl -fsS http://127.0.0.1:9090/metrics
 Readiness is not liveness. A draining process is still alive and still
 finishes in-flight work, but a load balancer must remove it from rotation.
 
+When `http_bind` is configured, the HTTP query listener also serves
+`GET /v1/health` without credentials. It returns 200 only while the server is
+serving and the storage engine is serviceable, and 503 while draining or after
+a storage failure. The body carries `status`, `draining`, and `storage` so an
+external probe can distinguish the two conditions.
+
+## Network allowlist
+
+Both public query listeners and the PostgreSQL wire listener can restrict the
+source addresses that may connect:
+
+```json
+{
+  "network": {
+    "allowed_cidrs": ["10.0.0.0/8", "2001:db8::/32", "192.0.2.7"]
+  }
+}
+```
+
+An empty list accepts every peer. IPv4 and IPv6 CIDRs are supported; a plain
+address is treated as a single-host network. Invalid CIDRs refuse server
+startup. The metrics listener remains loopback-only and is not a public
+listener.
+
+## Diagnostics reports
+
+The engine exposes read-only operational reports through `system | stats`:
+
+| Report | Contents |
+|---|---|
+| `buffer_pool` | Pool hits, misses, resident pages, and flushes. |
+| `wal` | Last LSN and retained segment count. |
+| `storage` | Allocated/free pages and memtable pressure. |
+| `catalog` | Schema, collection, field, type, view, routine, trigger, sequence, and index counts. |
+| `security` | Roles, policies, masked fields, encrypted fields, and field grants. |
+| `indexes` | One row per index with its collection, kind, fields, uniqueness, and build state. |
+| `partitions` | One row per collection with its placement format, partition field, bucket/range/list count, populated partitions, and row count. |
+| `access` | One row per tracked page with reads, writes, last-access microseconds, and deterministic `hot`/`cold` class. The tracker is bounded to 4,096 pages and resets on restart. |
+| `all` | The storage, access, catalog, and security metrics together. |
+| `collection <name>` | Rows, bytes, fields, indexes, and schema version for one collection. |
+| `system \| queries active` | Running statement identifiers, elapsed time, and text. |
+
+`explain analyze <query>` also appends a `profile:` line for every planned
+operator with the actual row count and inclusive elapsed time. Use it to find
+the scan, join, sort, or aggregate that dominates a slow statement.
+
+## Maintenance
+
+The background collector applies retention and reclamation automatically. An
+operator can run the same pass synchronously with `maintain`; the message
+reports how many entries it collected or rewrote. Maintenance cannot run
+inside a transaction, and a backup holds the exclusive side of the same lock
+so a copy never catches a maintenance pass halfway through.
+
 ## Metrics
 
 | Metric | Type | Use |
@@ -35,21 +89,26 @@ finishes in-flight work, but a load balancer must remove it from rotation.
 | `sonic_queries_total` | counter | Statements that reached execution. |
 | `sonic_queries_failed_total` | counter | Statements that returned an error. |
 | `sonic_queries_cancelled_total` | counter | Statements stopped by a cancellation token. |
-| `sonic_bytes_in_total`, `sonic_bytes_out_total` | counter | Frame bytes, including the 12-byte header. |
+| `sonic_bytes_in_total`, `sonic_bytes_out_total` | counter | Bytes read and written by both transports. |
+| `sonic_http_requests_total` | counter | HTTP API requests served. |
+| `sonic_http_requests_failed_total` | counter | HTTP API requests with a status of 400 or above. |
 | `sonic_query_latency_seconds` | histogram | Execution latency, not network handshake time. |
 
-Example alerts:
+Example alerts are packaged as Prometheus rules in
+`dashboards/sonicdb-alerts.yml`; `dashboards/README.md` shows the scrape and
+rule-loading configuration. The examples below are the same alert conditions
+without the annotations:
 
 ```yaml
-- alert: SonicReadinessLost
+- alert: SonicDBReadinessLost
   expr: up{job="sonicdb"} == 0
   for: 1m
 
-- alert: SonicAuthenticationFailures
+- alert: SonicDBAuthenticationFailures
   expr: increase(sonic_authentication_failures_total[5m]) > 20
   for: 5m
 
-- alert: SonicQueryFailureRate
+- alert: SonicDBQueryFailureRate
   expr: |
     sum(rate(sonic_queries_failed_total[5m]))
       /
@@ -57,7 +116,7 @@ Example alerts:
       > 0.01
   for: 10m
 
-- alert: SonicCancellationSpike
+- alert: SonicDBCancellationSpike
   expr: increase(sonic_queries_cancelled_total[10m]) > 50
   for: 10m
 ```
@@ -70,29 +129,39 @@ claim of distributed availability:
 - **Availability:** 99.9% of successful readiness probes over a rolling 30 days.
 - **Query correctness:** zero acknowledged writes lost after a process crash;
   the transaction and crash tests enforce the invariant before release.
-- **Tracing:** JSON spans are emitted for each SonicWire query on stdout when
-  the server starts. The Grafana dashboard template is in
-  `dashboards/sonicdb.json`; it reads the `/metrics` endpoint, not an OTLP
-  collector. OTLP export remains open work.
+- **Tracing:** JSON spans are emitted for each SonicWire, pgwire, and HTTP
+  query on stdout when the server starts. Set `otlp_endpoint` to an OTLP/HTTP
+  collector base such as `http://127.0.0.1:4318` to export metrics to
+  `/v1/metrics` and query spans to `/v1/traces`. Export is best-effort and
+  plain HTTP only; put a local collector beside the server when TLS is
+  required. The Grafana dashboard template is in `dashboards/sonicdb.json`;
+  it reads the `/metrics` endpoint.
 - **Latency:** 99% of local point-query statements under 10 ms and 99.9% under
   100 ms on the reference test host. Measure the `sonic_query_latency_seconds`
   histogram; the bucket bounds are 1, 5, 10, 50, 100, 500, and 1000 ms plus
   5 s.
-- **Recovery:** a verified backup restores on a separate directory, and a PITR
-  restore at or above the retention floor completes within the documented
-  drill window. There is no WAL-archive RPO claim yet.
+- **Recovery:** a verified backup restores from an isolated host copy, and a
+  PITR restore at or above the retention floor completes within the documented
+  drill window. The isolated-host restore test measured 59.96 ms. RPO is bounded
+  by the configured WAL archive interval; there is no cross-site RPO claim.
 
 Any alert that fires without a matching runbook entry is an operational bug;
 add the entry before closing the incident review.
 
+Completed operator drills, measured commands, and the checklist are in
+[OPERATOR_DRILLS.md](./OPERATOR_DRILLS.md). The crash, corruption, cancellation,
+and bounded-soak matrix is in [FAULT_MATRIX.md](./FAULT_MATRIX.md).
+
 ## Graceful drain
 
 1. Stop sending new traffic and wait for readiness to return 503.
-2. Call `ServerHandle::drain()`. The listener stops accepting, idle
-   connections close, and in-flight statements finish.
+2. Call `ServerHandle::drain()`. Both listeners stop accepting, idle
+   connections close, and in-flight statements finish. An HTTP connection that
+   is serving a request is allowed to complete it; an idle keep-alive one is
+   closed immediately.
 3. Wait for `active_requests()` to reach zero.
-4. Call `ServerHandle::shutdown()` to stop the metrics listener and release the
-   database.
+4. Call `ServerHandle::shutdown()` to cancel any statement that is still
+   running, stop the metrics listener, and release the database.
 5. Verify the process exited with the expected status and that no
    acknowledged write was lost.
 
@@ -101,14 +170,161 @@ engine is atomic, but the operator loses the chance to observe the outcome.
 
 ## TLS rotation
 
-The listener loads the certificate, private key, and optional client CA once
+The listeners load the certificate, private key, and optional client CA once
 at start. To rotate TLS material, start a replacement listener with the new
 files, shift traffic to it, then drain the old listener. `ServerHandle::reload`
 rotates the credential table only; it does not replace live TLS material.
+SonicWire and the HTTP API share one TLS configuration, so rotating the
+certificate replaces both at the same restart.
+
+## Logical dump and restore
+
+`sonic-cli --embedded --dump FILE` writes a native JSON image of collection
+definitions, indexes, partitions, foreign keys, exclusions, roles, views,
+functions, procedures, policies, triggers, sequences, named composite types,
+and typed rows. Restore it into an empty data directory with
+`sonic-cli --embedded --data DIR --restore FILE`. The image is SonicDB-specific;
+it is not a PostgreSQL dump. Sequence definitions and their current values are
+preserved, so a restored `nextval` continues where the dump left off.
+
+`sonic-cli --embedded --dump-sql FILE` writes a PostgreSQL-compatible textual
+image: schemas, tables, columns, indexes, sequences, rows, foreign keys, and
+views, with `-- sonicdb:` annotations carrying SonicDB-specific details.
+PostgreSQL can load the file with `psql`; `sonic-cli --restore-sql` reads it
+back, including a documented subset of `pg_dump --inserts` plain SQL. Objects
+or values that cannot be represented faithfully are refused before a file is
+written. Full-fidelity backups should still use `--dump`.
+
+## Bulk export
+
+`--dump` and `--dump-sql` are images of a whole database. An **export** is the
+other operation: the rows of one read-only query in a format an ordinary tool
+reads. It is deliberately not a backup — it carries no catalog, so a restore
+needs the collection definitions to exist first — and `--dump` remains the
+full-fidelity image.
+
+```sh
+sonic-cli --embedded --data /var/lib/sonicdb \
+  --query 'orders | pick id, customer, total, placed_at' \
+  --export /var/backups/orders.csv
+
+sonic-cli --embedded --data /var/lib/sonicdb \
+  --query 'orders | pick id, customer, total, placed_at' \
+  --export /var/backups/orders.ndjson.gz \
+  --export-columns /var/backups/orders.columns.json
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--export FILE` | required | The file to write. |
+| `--export-format csv\|json\|ndjson` | from the extension, then `csv` | The format. `jsonl` is accepted as another name for `ndjson`. |
+| `--export-compress none\|gzip` | `gzip` when FILE ends in `.gz` | The compression. |
+| `--export-columns FILE` | none | Write the names and declared types of the exported columns beside the export. |
+| `--export-no-header` | header on | Omit the CSV header line. |
+| `--export-overwrite` | refuse | Replace an existing target. |
+
+The export runs against a data directory (`--embedded`), because it streams
+rows from the executor and never holds the result set in memory; the row
+ceiling that bounds a materialized statement (1,000,000 rows by default) does
+not apply to it, while the query's memory budget does. A remote export is
+refused: one SonicWire response carries a whole result in a single frame, so a
+remote export could not stream. Use the pgwire `COPY` path below for a
+server-side export, or run the CLI against the data directory.
+
+### Formats
+
+**CSV** is RFC 4180 quoting with the PostgreSQL `COPY ... CSV` conventions:
+
+- One header line with the column names in query order, unless
+  `--export-no-header`; then one line per row, in the same order.
+- `NULL` is an unquoted empty field and an empty string is `""`, so the two are
+  distinguishable. A field is quoted when it is empty or contains a comma, a
+  double quote, a line feed, or a carriage return; a double quote inside a
+  quoted field is doubled.
+- Each value is the canonical text of the engine: `true`/`false`, exact decimal
+  text (`12.30`, never a rounded float), lowercase hexadecimal for `bytes`,
+  `YYYY-MM-DD` for `date`, ISO-8601 UTC for `timestamp`, the hyphenated form
+  for `uuid`, the canonical text for `inet`, `cidr`, `macaddr`, `bit`, `xml`,
+  and ranges, and the compact JSON text for a `json` or `hstore` value.
+- A CSV file carries no type information. Write `--export-columns` beside it
+  and the document records each column name and declared type in query order:
+  `{"format": "sonicdb-export-columns", "version": 1, "columns": [{"name":
+  "id", "type": "u64"}, …]}`. That document is what a loader needs to read
+  `12.30` as a decimal rather than a string.
+
+**JSON** is one array holding one object per row; **NDJSON** is the same object
+per row, one document per line, and can be consumed without holding the file.
+The keys are the column names in query order. JSON has no type system beyond
+its own, so values map as follows:
+
+| Type | JSON form |
+| --- | --- |
+| `bool`, all integer types, `f32`, `f64`, `decimal` | A JSON number. A decimal is written from its exact mantissa and scale, never through a float. |
+| `string`, `text`, `uuid`, `inet`, `cidr`, `macaddr`, `bit`, `xml`, `timestamp`, `date`, range types | A JSON string in the canonical text above. |
+| `bytes` | A lowercase hexadecimal string. |
+| `json`, `hstore`, a named composite | The document or object itself. |
+| `vector` | An array of numbers. |
+| an array type | A JSON array; a null element is `null`. |
+| `geo_point` | `{"lat": …, "lng": …}`. |
+| `enum` | The variant text, taken from the declared column type. |
+| `NULL` | `null`. |
+
+`gzip` compresses any format. The stream carries a zero modification time, so
+the same rows produce the same bytes and an archive can be compared by hash.
+
+### What is refused
+
+A value the chosen format cannot represent faithfully stops the export with an
+error that names the column, and no file is written: an array or a composite
+value in CSV (their text form loses element and field boundaries; export as
+`json`), a non-finite float (`NaN`, `Infinity`) in JSON or CSV, two columns
+with the same name in JSON (one key would win silently; give one an alias), and
+an enum value whose variant is not in the declared column type. A source that
+is not a read-only query — a write, DDL, a procedure call, or `system | stats`
+— is refused before a file is created, so an export flag cannot be used to run
+a statement that changes data.
+
+### Safe targets
+
+The export writes a private temporary file in the target directory and renames
+it into place only after the last row, so an interrupted export leaves the
+previous file untouched and never a half-written one. An existing target is
+refused unless `--export-overwrite` is given; a target that is a symbolic link
+or a directory is refused even with that flag; the parent directory must exist
+and be a directory. The file therefore always lands on the named path and never
+on whatever a link points at.
+
+### Copy, export, or dump
+
+The three surfaces write different things and are not interchangeable:
+
+| Surface | Formats | Streams | Target |
+| --- | --- | --- | --- |
+| `sonic-cli --export` | CSV, JSON array, NDJSON, optional gzip | Yes, one row at a time | Any writable path the operator names; no size cap. |
+| pgwire `COPY t TO STDOUT` | CSV, JSON array | Yes, in 64 KiB chunks | The client connection. |
+| pgwire `COPY t TO 'file'` | CSV, JSON array | No, built in memory | Inside the configured `copy_directory`; 64 MiB cap. |
+| `sonic-cli --dump` | Native SonicDB JSON | No | Any writable path. |
+
+The pgwire `COPY` path is the server-side option for an authenticated client
+and stays the right choice when the client already speaks the PostgreSQL wire
+protocol. Its CSV output writes both `NULL` and an empty string as an empty
+field, and its JSON output derives numbers from `to_json`, which a decimal and
+a non-finite float do not survive; the CLI export distinguishes the first and
+refuses the second. Use `COPY` for interchange with tools that expect its
+conventions and `--export` when the value must not be lost.
+
+The export paths are covered by:
+
+```sh
+cargo test -p sonic-cli --test export
+cargo test -p sonic-cli --lib export::
+```
 
 ## Backup and point-in-time recovery
 
-1. Take a live base backup with `Database::backup_to`.
+1. Take a live base backup with `Database::backup_to`. The backup writes
+   `backup.json` and a `backup.sha256` checksum over every backup file; keep
+   both with the image.
 2. Keep the backup manifest: it records the commit sequence, time, version
    retention floor, and base LSN.
 3. Archive WAL with `Database::archive_wal_to`; the archive has a manifest
@@ -158,6 +374,10 @@ sonic-server --config /etc/sonic/server.json
 requests, and then stop the metrics listener. TLS material is loaded at start;
 rotate it with a replacement process and a traffic shift.
 
+For Kubernetes packaging, see [`deploy/kubernetes/README.md`](../deploy/kubernetes/README.md).
+The base uses TLS Secrets, a persistent volume, HTTPS health probes, and a
+non-root read-only container; it is not an operator.
+
 ### SCRAM credentials
 
 Generate a verifier from standard input:
@@ -170,6 +390,32 @@ printf '%s\n' "$SONIC_PASSWORD" | \
 Place the printed object in the `scram` array of the configuration. The
 server stores only the salt, iteration count, stored key, and server key; the
 password is never sent to the server.
+
+## gRPC API
+
+Set `grpc_bind` in the server configuration to bind the authenticated gRPC
+listener; leaving it unset binds no gRPC socket. The service is
+`sonicdb.v1.Sonicdb` with `Execute`, `Query`, `Health`, and `Cancel` RPCs. The
+proto is `crates/sonic-server/proto/sonicdb/v1/sonicdb.proto`.
+
+Authentication uses the existing token table in the `authorization` metadata
+as `Bearer <token>`; the credential's roles, tenant, and attributes become the
+engine session. gRPC shares the server TLS policy: plaintext is allowed only on
+loopback. The listener uses the same query limits, cancellation registry, and
+shutdown drain as the other transports. `grpc_max_request_bytes`,
+`grpc_max_response_bytes`, `grpc_max_rows`, and `grpc_request_timeout_secs`
+bound a call. The integration proof is
+`cargo test -p sonic-server --test grpc`.
+
+## Consistency qualification
+
+`cargo test -p sonic-query --test consistency` runs a deterministic
+Jepsen-style register and transaction history checker, rejects forged
+serializable and linearizable histories, checks that a snapshot never exposes
+half a committed transaction, kills a writer with `SIGKILL` and verifies zero
+lost acknowledged rows and recovery inside the RTO bound, and restores a
+backup/WAL archive on a separate host copy inside the restore bound. This is a
+single-host qualification, not a claim about a distributed cluster.
 
 ## Command-line client
 
@@ -203,6 +449,200 @@ server name are supplied, so it cannot silently skip certificate
 verification. It has no interactive REPL yet; pipe SQL on standard input when
 the statement is too long for one argument.
 
+## Audit log
+
+The sink is a chain of immutable sealed segments plus one active segment in
+the data directory. `audit.manifest` names them, records each segment's
+first/last sequence, record count, bytes, time range and last hash, and holds
+a checkpoint for the prefix that retention removed. The active segment is
+`audit.log` for compatibility and `audit-<first-sequence>.log` after a
+rotation. A single writer thread owns the active segment; statement threads
+enqueue into a bounded queue of 16,384 records and never drop one. A full
+queue applies backpressure until the writer catches up.
+
+Records are chained with SHA-256. On open the manifest and every segment are
+verified: sequence continuity, record count, byte length, time range, segment
+hash, and the join from the checkpoint through every sealed segment to the
+active. A missing, reordered, truncated, or edited segment is refused. A torn
+final line in the active segment is truncated because it was never
+acknowledged as durable; a torn final line in a sealed segment is corruption.
+The manifest is written to a private temporary file, synchronized, renamed,
+and the directory is synchronized. The sink is opened and verified when the
+database opens, before the SonicWire and HTTP listeners begin serving.
+
+For a write or DDL statement, the `started` record is synchronized before the
+statement executes, and the outcome record is synchronized before the client
+sees success. A sink that cannot be written or synchronized fails that
+statement and every later statement until the server is restarted (fail
+closed).
+
+Read statements are written asynchronously: the record is queued and the
+statement does not wait for a disk synchronization. The writer batches queued
+records and synchronizes dirty read records at least once per second, so a
+power loss can lose at most the last second of read records; the chain before
+that point remains valid. Durable writers share one synchronization per batch
+(group commit); they keep their full durability guarantee.
+
+Retention deletes whole sealed segments, oldest first, only when the segment's
+last record is older than `audit_retention_secs`; the active segment and the
+newest `audit_min_sealed_segments` sealed segments are kept. Before deleting,
+the writer appends a durable `audit_prune` `started` record; after updating
+the manifest it deletes the files and appends the `ok` record. The checkpoint
+becomes the sequence and hash of the last removed record, so the first
+retained record still names that hash as its predecessor. Whole segments are
+never partially truncated.
+
+Configuration:
+
+| Key | Default | Meaning |
+| --- | ---: | --- |
+| `audit_segment_bytes` | 64 MiB | Target size of one segment. |
+| `audit_retention_secs` | 220752000 (7 years) | Age at which a sealed segment becomes eligible; `0` keeps forever. |
+| `audit_min_sealed_segments` | 1 | Sealed segments always kept regardless of age. |
+
+Retention is a compliance window, not a capacity bound. At 20,000 audited
+statements/s a 64 MiB segment seals about every six seconds; seven years is
+petabytes and tens of millions of manifest entries, and this build rewrites
+the whole manifest at each rotation. For high volume, ship sealed segments to
+WORM/object storage, lower the local retention, and monitor free space; there
+is no archive integration in this build.
+
+The manifest is local and tamper-evident, not tamper-proof: an administrator
+who can rewrite the manifest and the segments can rewrite the checkpoint.
+Ship sealed segments to WORM/object storage and anchor the checkpoint
+externally when that threat matters. There is no built-in archive, and no
+segment-count/bytes/oldest-age metric yet; monitor the directory and the
+manifest. Startup verifies every segment, so a very large retained history
+increases open time.
+
+A filesystem snapshot taken for a database backup must include the manifest
+and its segments together, or exclude the audit directory and archive it
+separately after a drain. Copying the active segment while the writer is
+appending can capture a torn tail; the next open repairs it, but the copy is
+not a point-in-time audit set unless the audit directory is quiesced.
+
+The recorded target is the first 256 characters of the statement text. Do not
+put inline secrets in SonicQL; bind them as `$n` parameters (parameters are not
+recorded). Set `LimitMEMLOCK` for the locked-memory requirement described
+below.
+
+## Prepared plans
+
+The HTTP API keeps an in-memory prepared-statement cache: 2,048 statements
+overall, 128 per user, an estimated 64 MiB overall and 8 MiB per user, a
+30-minute time-to-live, and least-recently-used eviction. A read stores its
+analyzed plan; a write stores the parsed syntax and re-analyzes at execution.
+
+A plan embeds the row policies, masks, and ABAC values compiled for one
+session, so it is never shared across security contexts. The server keys it by
+the catalog generation and a digest of the user, user id, roles, tenant, and
+ABAC attributes. Any committed schema, role, grant, or policy change bumps the
+generation, and a token reload that changes roles changes the fingerprint.
+Every execution re-authorizes against the current catalog and returns
+`409 statement_expired` if either key moved. The client prepares the SonicQL
+text again; the Java SDK does this automatically.
+
+The cache is process-local and does not survive a restart. Monitor
+`sonic_prepared_created_total`, `sonic_prepared_hits_total`,
+`sonic_prepared_expired_total`, and `sonic_prepared_missed_total`. There is no
+cost-based or generic-vs-custom plan switching yet; the analyzer's plan is
+reused while the generation and security context are stable.
+
+## Version history and large values
+
+Each data key keeps a small inline head: at most 16 versions and 4 KiB. Older
+versions are written out-of-line under a hash of the data key, linked newest to
+oldest. Values larger than 4 KiB are split into content-addressed 4 KiB chunks
+under a separate namespace; the version stores a hash, length, and chunk count.
+A commit writes the new head and any spilled history entries in one atomic
+storage batch; chunks are written first, so a crash before the head commit
+leaves only unreferenced chunks for the collector.
+
+This removes the old 8,136-byte row/segment value limit and the 1,024-version
+ceiling. One version may hold up to 64 MiB. Keys, including primary and index
+keys, still have the storage key limit; TOAST does not chunk keys. Columnar
+segments may now grow to 4 MiB before the writer splits them. Values written by
+older versions remain readable and are converted on their next write.
+
+`Database::collect_versions` is an explicit maintenance operation. It trims the
+inline head, deletes history entries below the retention floor except the newest
+one a floor snapshot can still see, sweeps unreferenced chunks, and advances the
+floor stored in the backup manifest. Any PITR target below that floor is then
+refused.
+
+The server starts a background collector by default: `version_gc_interval_secs`
+(default 60) and `version_retention_secs` (default 604800, seven days). It
+records one sequence/time checkpoint per pass and collects only through the
+newest checkpoint at or before `now - retention`, so the floor never jumps into
+the retention window. A fresh server writes its first checkpoint at startup and
+collects nothing until the window has elapsed. Set the retention to `0` to
+disable it, or run `collect_versions` manually for an embedded database. The
+collector scans the data and history once per effective pass; tune the interval
+for large stores and monitor its cost.
+
+The chunk and history namespaces are included in backups and PITR. A restored
+database materialises the visible values, writes large values as single-version
+heads, and removes the copied history and unreferenced chunks.
+
+Set `materialized_refresh_interval_secs` to start the materialized-view
+refresher. It refreshes every materialized-view build in the catalog on that
+interval, using the same atomic build replacement as a manual refresh. A failed
+refresh is logged, leaves the previous build readable, and does not stop the
+worker. The setting is unset by default; a value of zero is refused. This is a
+full refresh, not an incremental view-maintenance path.
+
+A continuous aggregate is a materialized view with its own due interval:
+
+```sonicql
+create continuous agg hourly_sales from orders {
+  | group by hour(at) | agg count() as n, sum(total) as total
+  | refresh every 1m
+}
+```
+
+The global refresher ticks, but it refreshes a continuous aggregate only after
+its `refresh every` interval has elapsed since the last build. Creation, manual
+`refresh materialized view hourly_sales`, and scheduled refreshes all update
+that due state. `drop materialized view hourly_sales` removes it. The build is
+still a full recomputation of its source; incremental view maintenance remains
+a separate limit.
+
+The older `MVCC` and `MVH2` value formats remain readable. `MVH3` is written for
+new heads and history. A format marker (`0x7F 0x56`) is stamped at open and a
+newer marker is refused, so a future format cannot be silently opened by this
+binary. Older binaries do not read the marker, so a downgrade remains
+unsupported: rollback requires a backup taken before the upgrade.
+
+## Columnar acceleration
+
+Columnar collections write a small statistics sidecar with each immutable
+segment. A full scan checks those statistics for simple predicates before it
+decodes a segment; encrypted fields and fields masked for the session have no
+usable bounds, and a scan with a row policy bypasses both zone maps and chunk
+prefiltering so timing cannot reveal hidden rows. Missing or damaged statistics
+are ignored and the segment is read normally. Obsolete segments and their
+statistics are removed by the version collector.
+
+`columnar_zone_maps` and `columnar_vectorized` default to `true`. The first
+switches segment pruning; the second switches chunk predicates, the column
+`count`/aggregate fast path, and AVX2 integer comparison masks with a scalar
+fallback. Set either to `false` to force the generic row path for diagnosis or
+equivalence testing. Distinct aggregates, masked fields, row policies, and
+unsupported expressions already fall back automatically.
+
+The measurement harness is:
+
+```sh
+cargo run --release --example columnar_bench -p sonic-query
+```
+
+It builds two identical 100,000-row collections, one accelerated and one with
+both switches off. On the development host the outside-range count fell from
+77 ms to 77 µs, the narrow range from 77 ms to 0.99 ms, and a full global
+aggregate from 77 ms to 63 ms. These are host-specific numbers, not a claim of
+cross-engine parity. The full aggregate remains dominated by segment decode and
+pointer-map construction.
+
 ## Incident response
 
 - **Authentication storm:** confirm the token table, rotate exposed tokens,
@@ -225,6 +665,10 @@ operation never modifies the source backup. Run it before accepting a backup
 into the retention set.
 
 ## Storage encryption
+
+See [KEY_MANAGEMENT.md](./KEY_MANAGEMENT.md) for the key hierarchy, rotation,
+retirement, backup retention, lost-key recovery, and external `env:` key
+providers.
 
 Set `storage.encryption_key_path` to a raw 32-byte key file with owner-only
 permissions. The key is not stored in the data directory. A missing or wrong
@@ -276,3 +720,12 @@ Rotate first. Retirement is refused unless every stored row and segment can
 still be decrypted with the reduced keyring. Retained external backups still
 need the old key, so retire only after their retention window has closed. Core dumps are
 disabled before the store opens and cannot be re-enabled by the database.
+
+## Automatic hot/cold migration
+
+Set `tiering_interval_secs`, optionally `hot_cold_threshold_secs` (default
+86400) and `tiering_batch_rows` (default 128, maximum 256) in the standalone
+server JSON to enable write-age row-to-column migration. It is disabled by
+default. The worker skips busy locks, rotates namespaces, and logs moved and
+oversized counts. Consult [TIERING.md](TIERING.md) for atomicity, tenant quota
+behavior, manual promotion, retention, verification, and current limits.

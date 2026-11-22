@@ -174,6 +174,13 @@ sequenceDiagram
     end
 ```
 
+The result cache is process-local and bounded to 256 entries and 16 MiB. Its
+key contains the statement, bound values, the session's full security
+fingerprint, the commit snapshot, and the catalog generation, so a write,
+policy change, role change, or different session cannot read an older answer.
+Statements that call `now()` or `current_*` are not cached, and transactions,
+streaming reads, and writes bypass the cache. The cache is lost on restart.
+
 ### Data Flow (Write Path)
 
 ```mermaid
@@ -196,6 +203,13 @@ sequenceDiagram
     T-->>C: Commit ACK (< 200μs for SSD)
     Note over B: Background flush to<br/>row-store / col-store
 ```
+
+The audit sink is hash-chained and group-committed. For a write, the intent
+record is synchronized before execution and the outcome before the client is
+acknowledged; read records are appended asynchronously and synchronized at
+least once per second. The log is segmented; an atomic manifest records each
+segment's hash and the checkpoint left by retention, and every segment and
+join is verified on open. See [OPERATIONS.md](./OPERATIONS.md#audit-log).
 
 ---
 
@@ -262,6 +276,12 @@ users | insert [
   { name: "Carol", age: 35 }
 ]
 
+-- Idempotent insert: skip rows whose primary key or unique values exist
+users | insert if not exists [
+  { id: 1, email: "alice@example.com", age: 31 },
+  { id: 2, email: "bob@example.com", age: 26 }
+]
+
 -- Update
 users | where id == 42 | set { status: "inactive", updated_at: now() }
 
@@ -275,6 +295,22 @@ users | upsert on email {
 -- Delete
 users | where status == "inactive" and last_login < now() - 90d | delete
 ```
+
+`insert if not exists` skips a row when its primary key or any unique index
+already holds it, including duplicates within the same multi-row statement.
+Nullable unique values do not conflict. The affected count and `returning`
+describe only the rows actually inserted; no opaque client token is involved.
+
+For an opaque retry contract, give the collection a unique `request_token`
+column and use `insert if not exists`. A client-generated token is stored once;
+a retry with the same token skips the row, while a new token inserts one. This
+keeps the deduplication key explicit and queryable instead of hiding it in an
+internal registry.
+
+Policy masks may use `tokenize(field)` to return a stable keyed pseudonym
+scoped to the session's tenant instead of plaintext. Tokenization requires the
+column-encryption keyring; the token stays stable across reopen and key
+rotation because it is derived from the independent blind-index key.
 
 #### Schema Definition
 
@@ -298,6 +334,66 @@ create collection users {
   store column for (age, metadata, created)  -- analytical columns in col-store
 }
 ```
+
+#### Vector and geospatial indexes
+
+```sonicql
+create collection places {
+  id  : u64 primary,
+  embedding : vector(3),
+  location  : geo_point,
+  index vec_idx on embedding using hnsw,
+  index geo_idx on location using rtree
+}
+
+places | where nearest(embedding, [1.0, 0.0, 0.0], 10) | pick id
+places | where geo_within(location, -1, -1, 1, 2) | pick id
+places | where geo_radius(location, 0, 0, 50000) | pick id
+places | where geo_near(location, 0, 0, 10) | pick id
+```
+
+HNSW indexes answer `nearest` with L2 or cosine distance and maintain their
+graph through inserts, updates, deletes, and reopen. R-tree indexes answer
+containment, radius, and nearest-point predicates over `geo_point` values.
+Both index kinds are catalog objects and follow the same tenant, encryption,
+security, backup, and reclamation rules as the other indexes.
+
+#### Full-text index
+
+```sonicql
+create collection articles {
+  id   : u64 primary,
+  body : text,
+  index body_ft on body using fulltext
+}
+
+articles | where match(body, "quick fox") | sort -score(body, "quick fox") | take 10
+```
+
+The index stores a normalized term posting with document length, frequency, and
+positions. `match` requires every query term, and `score` orders the matching
+scan with BM25; updates, deletes, and reopen maintain the postings and corpus.
+Masked or row-policy-filtered scans fall back to the generic path rather than
+letting index timing reveal hidden rows.
+
+#### Materialized views
+
+```sonicql
+create materialized view monthly_sales as
+  sales | group by region | agg sum(revenue) as total
+
+refresh materialized view monthly_sales
+drop materialized view monthly_sales
+```
+
+A materialized view stores the rows of its pipeline in a private build. Reads
+use the newest committed build, `refresh` writes a new build and atomically
+swaps it into place, and an interrupted refresh leaves the previous build
+intact. Builds are versioned in the same store, so PITR restores the matching
+catalog and rows. `incremental on <field>` keeps a watermark and source write
+counters; an append-only source adds only the rows above the watermark, while
+any source update, delete, or ambiguous filtered append forces a full rebuild.
+Continuous aggregates can also be refreshed by a background interval worker.
 
 #### Security Policies (First-Class)
 
@@ -359,19 +455,13 @@ users | where id == session.user_id
 #### Advanced: Time-Series & Streaming
 
 ```sonicql
--- Time-series with automatic downsampling
+-- Time-series base collection with read-time rollups
 create collection metrics {
   ts     : timestamp primary,
   host   : string(64),
   cpu    : f64,
   memory : f64,
-  
-  retention 90d,
-  downsample {
-    after 1d  : avg per 1m,
-    after 7d  : avg per 1h,
-    after 30d : avg per 1d
-  }
+  downsample { after 1d : avg per 1h, after 30d : max per 1d }
 }
 
 -- Continuous aggregate (materialized view)
@@ -381,6 +471,19 @@ create continuous agg hourly_cpu from metrics {
   | refresh every 5m
 }
 ```
+
+`downsample` rules are read-time rollups: rows younger than the first `after`
+threshold are returned exactly as written, and older rows are grouped by the
+coarsest rule whose `after` threshold the row has crossed. A group is one
+`per`-wide timestamp bucket plus the values of every field that is neither the
+timestamp nor an aggregated numeric field. Every numeric field outside the
+primary key is aggregated with the rule's function; `count` counts non-null
+values per numeric field. The first primary-key field must be a `timestamp`.
+The rollup is not persisted, so it is idempotent across restarts and never
+rewrites the raw rows; the cost is that a read scans the raw rows and holds its
+rollup result within the query row budget. Writes (`update`, `delete`, and the
+target of `merge`) read the stored rows with the rollup disabled, so a write can
+never update or delete a synthetic bucket row.
 
 ### Grammar (EBNF Summary)
 
@@ -925,9 +1028,9 @@ stateDiagram-v2
 ```
 
 **Migration triggers**:
-- Time-based: data older than configurable threshold (default: 24h)
-- Access-pattern: data with < N reads in last hour → cold
-- Manual: `users | migrate to column where created < now() - 7d`
+- Time-based: latest committed row write older than a configurable threshold (default: 24h); implemented by the opt-in bounded scheduler in `docs/TIERING.md`.
+- Access-pattern: data with < N reads in last hour → cold (planned; current page counters do not drive migration).
+- Manual: `Database::migrate_storage` with cutoff/target and a resumable cursor is implemented. SonicQL `users | migrate to column where ...` syntax remains planned.
 
 ### 4.7 Read-Only Mode
 
@@ -1416,9 +1519,14 @@ create role analyst {
 create policy geo_restrict {
   when session.country not in row.allowed_countries
   then deny
-  log: true
 }
 ```
+
+Collection policies add `filter:`, `deny where`, and `mask`; rule policies
+apply to every collection, hide a row when a `when ... then deny` condition
+holds, and can record a matching row with `then audit` without hiding it. A
+policy-level `log:` expression decides once per statement whether matched-row
+decisions go to the hash-chained audit log; row values are not written.
 
 **Combined evaluation**: RBAC checked first (fast bit-mask), ABAC only if RBAC passes.
 
@@ -1935,19 +2043,19 @@ and a full cost-based planner remain future work.
 | # | Task | Deliverable | Status |
 |---|---|---|---|
 | 3.1 | Columnar segment writer | PAX segments with encoding | Partial: immutable segments for all-column collections |
-| 3.2 | Compression codecs | Dictionary, RLE, delta, bitpack | Partial: dictionary encoding; other codecs pending |
-| 3.3 | Zone maps | Min/max skip for segment pruning | Not done |
-| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads | Partial: batched segment reads, no SIMD kernels |
-| 3.5 | SIMD filter kernels | NEON (ARM) filter/compare/aggregate | Not done |
-| 3.6 | Hash join + merge join | Both strategies with cardinality switching | Not done |
-| 3.7 | Hash aggregate | Grouped aggregation | Not done |
+| 3.2 | Compression codecs | Dictionary, LZ4/ZSTD, RLE, delta-bitpack | Done: codec-marked bodies, integer delta-bitpack, and legacy segment reads |
+| 3.3 | Zone maps | Min/max skip for segment pruning | Done: CRC sidecar, conservative null/masked/RLS rules, GC |
+| 3.4 | Vectorized scan operator | Batch-of-1024 columnar reads | Done: column decode, batch filter/project, column count/aggregate |
+| 3.5 | SIMD filter kernels | NEON (ARM) filter/compare/aggregate | Partial: AVX2 integer and finite-f64 masks with scalar fallback; NEON/aggregation pending |
+| 3.6 | Hash join + merge join | Both strategies with cardinality switching | Partial: row hash, sort-merge, and grace hash spill; columnar joins pending |
+| 3.7 | Hash aggregate | Grouped aggregation | Partial: direct-column global/grouped and distinct-column aggregates; security paths fall back |
 | 3.8 | Sort operator | pdqsort + external sort | Partial: row sort and external spill |
 | 3.9 | Window functions | rank, row_number, sum-over | Done (row engine) |
 | 3.10 | Pipeline scheduler | Morsel-driven parallelism | Not done |
-| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation | Done (uncorrelated, row engine) |
-| 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking | Not done |
-| 3.13 | Geospatial types | `geo_polygon`, containment and distance predicates, R-tree index | Not done |
-| 3.14 | Spilling execution | External sort, hash aggregate, window and subquery working sets that spill within a configured disk budget | In progress: external sort spills sorted runs and streams the merge |
+| 3.11 | Subqueries | `in (subquery)`, `exists`, scalar subqueries, decorrelation | Done for simple equality-correlated `EXISTS`/`NOT EXISTS`/`IN`/`NOT IN` (non-null inner key) semi/anti joins, including multi-key equalities; equality-correlated `count`/`count(distinct)`/`sum`/`avg`/`min`/`max` scalar aggregates in projections or filters rewrite to grouped left joins, including nested expressions, with count coalesced to zero; non-equality and nested correlated subqueries use the row engine |
+| 3.12 | Full-text index | Tokenizer, inverted index, `using fulltext`, relevance ranking | Done: Unicode tokenizer, postings with corpus, `match`, BM25 `score` ordering, update/delete/reopen maintenance; security paths fall back |
+| 3.13 | Geospatial and time-series types | `geo_polygon`, containment and distance predicates, R-tree index; dedicated time-series collections | Done: `geo_point`, `geo_polygon`, geo predicates and indexes; `timeseries (ts, bucket <interval>)`, timestamp primary-key validation, and `time_bucket()` |
+| 3.14 | Spilling execution | External sort, hash aggregate, window, subquery, and join working sets that spill within a configured disk budget | In progress: external sort, aggregation, window, subquery, and grace hash join spills; columnar joins remain |
 
 **Exit criteria**: TPC-H Q1 on 10GB dataset completes in < 2 seconds.
 
@@ -1956,14 +2064,20 @@ field with `store column`. A primary-key row entry is a versioned pointer to a
 segment and ordinal; a segment scan checks pointer visibility at the snapshot,
 so updates, deletes, snapshot reads, PITR, and schema evolution remain correct
 without rewriting a segment. Segments carry null bitmaps, offset tables,
-dictionary encoding, per-field encryption, and a CRC32C. Obsolete segments are
-removed by the version collector. External sort still spills sorted runs to
-private temporary files and merges them as a stream when the query memory
-budget is exhausted. Still open in this phase: zone maps and pruning, SIMD and
-batched filter/aggregate kernels, columnar hash and merge joins, the parallel
-scheduler, hash/window/subquery spilling, full-text, and geospatial indexing.
-The row engine already groups an aggregation, computes window functions over
-bounded frames, and resolves uncorrelated subqueries.
+dictionary and LZ4 encoding, per-field encryption, and a CRC32C. A compact statistics
+sidecar per segment carries conservative min/max/null bounds and is pruned for
+simple predicates; encrypted fields, session-masked fields, and scans with a
+row policy are excluded. Obsolete segments and their statistics are removed by
+the version collector. Full scans decode columns and apply chunk predicates;
+simple global/grouped aggregates and counts consume columns directly. AVX2
+integer comparison masks have a scalar fallback. External sort still spills
+sorted runs to private temporary files and merges them as a stream when the
+query memory budget is exhausted; aggregation, window, subquery, and grace
+hash join working sets spill through the same private-file path. Still open in
+this phase: columnar hash and merge joins, the parallel scheduler, full-text,
+geospatial indexing, and NEON kernels. The row engine already groups an
+aggregation, computes window functions over bounded frames, and resolves
+uncorrelated subqueries.
 
 ---
 
@@ -2020,14 +2134,27 @@ of the foundation rather than of the shield.
 
 **Exit criteria**: ACID compliance verified with Jepsen-style testing; a backup can be restored to a point in time on a separate host and passes the full verification suite.
 
-**Implemented subset:** data values now carry persistent version chains tagged
-with a durable commit sequence. `Database::begin` opens a snapshot; reads see
-that snapshot plus the transaction's own overlay, commits validate both the
-write set and the read set, and a write-write or read-write conflict returns a
-serialisation error. `Database::collect_versions` reclaims versions below the
-current horizon while preserving the newest old version and all newer ones.
-Commit is one atomic storage batch; rollback and crash-before-commit discard
-the overlay. Catalog changes are transactional too: a transaction reads a
+**Implemented subset:** data values carry a bounded inline version head (at
+most 16 versions and 4 KiB) tagged with a durable commit sequence; older
+versions live out-of-line in a hash-keyed history chain. Values above 4 KiB are
+stored as content-addressed 4 KiB chunks, removing the old 8,136-byte
+row/segment limit (one version may hold 64 MiB; keys still have a key limit).
+Columnar segments may grow to 4 MiB before splitting. Legacy inline `MVCC` and
+`MVH2` values are read unchanged and converted on write. `Database::begin`
+opens a snapshot; reads see that snapshot plus the transaction's own overlay,
+and commits validate both the write set and the read set; a write-write or
+read-write conflict returns a serialisation error. `Database::collect_versions`
+trims the head, removes history below the horizon except the newest version a
+floor snapshot can keep, sweeps unreferenced chunks, cuts the kept entry's
+predecessor link, and advances the retention floor. The server schedules a
+collector with a time checkpoint index; `version_retention_secs` bounds PITR and
+history growth. PITR reads the out-of-line history and chunks and materialises
+the visible values; a restored database drops the copied history and
+unreferenced chunks. The store stamps an on-disk format marker and refuses a
+marker newer than this build; an older binary cannot read `MVH3`, so rollback
+still requires a pre-upgrade backup. Commit is one atomic storage batch;
+rollback and
+crash-before-commit discard the overlay. Catalog changes are transactional too: a transaction reads a
 private catalog clone, writes DDL entries into the overlay, and commits the
 catalog and its rows in the same atomic batch. A catalog generation captured
 at begin detects a concurrent schema change; one side aborts instead of
@@ -2095,14 +2222,14 @@ row materialisation, and write loops. gRPC remains open work.
 
 | # | Task | Deliverable |
 |---|---|---|
-| 7.1 | Migration engine | Row-store → column-store mover |
-| 7.2 | Access tracking | Per-page access counters |
-| 7.3 | Policy engine | Time-based + access-based triggers |
-| 7.4 | Background scheduler | Non-blocking async migration |
+| 7.1 | Migration engine | Implemented: bounded row-store → compressed column-store migration and hot promotion; `docs/TIERING.md` |
+| 7.2 | Access tracking | Per-page access counters | Done: bounded buffer-pool counters with `system \| stats access` and deterministic hot/cold classification |
+| 7.3 | Policy engine | Time-based write-age policy implemented; access-based triggers remain |
+| 7.4 | Background scheduler | Implemented: opt-in bounded worker, per-namespace cursors, non-waiting lock acquisition, stop/join handle |
 | 7.5 | Time-series features | Retention policies, downsampling |
-| 7.6 | Continuous aggregates | `create continuous agg`, incremental refresh on a schedule |
+| 7.6 | Continuous aggregates | `create continuous agg`, scheduled full refresh |
 
-**Exit criteria**: retention removes eligible rows without blocking writers, downsampling is idempotent across restarts, and a continuous aggregate refreshes incrementally and agrees with a full recomputation.
+**Exit criteria**: retention removes eligible rows without blocking writers, downsampling is idempotent across restarts, an incremental materialized view agrees with a full recomputation for append-only sources, and a continuous aggregate refreshes on its schedule with whole recomputation.
 
 ---
 

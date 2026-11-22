@@ -39,8 +39,12 @@ engine/SQL attacks:
 - tenant boundary: per-tenant connection quota and cross-tenant writes;
 - metrics: mutating method, path traversal, oversized request header;
 - SQL/RLS: tautologies, index access, subqueries, cross-tenant insert/update/
-  delete, hostile text, privilege escalation, audit tampering, null
-  constraints.
+  delete, hostile text, privilege escalation, null constraints;
+- audit integrity: tampered and missing segments, a torn active tail, legacy
+  migration, rotation, full-prefix checkpoint pruning, and concurrent durable
+  writers;
+- prepared plans: cross-owner rejection, catalog-generation expiry,
+  session-fingerprint expiry, and re-authorization on every execution.
 
 ## Findings
 
@@ -68,10 +72,19 @@ engine/SQL attacks:
   and filesystem snapshots remain an operator key-retention boundary.
 - **Resolved: blind indexes and masking**: encrypted equality fields can use a
   keyed HMAC blind index, and collection policies can mask a field before the
-  user predicate and projection. Range, order, prefix, and window-ordering
-  predicates over encrypted fields are refused before execution. Mask targets
-  are stored as role lists and applied only when the session holds a named
-  role.
+  user predicate and projection. A mask can use `tokenize(value)` to derive a
+  stable keyed pseudonym scoped to the tenant instead of exposing plaintext;
+  tokenization requires the column-encryption keyring. Range, order, prefix,
+  and window-ordering predicates over encrypted fields are refused before
+  execution. Mask targets are stored as role lists and applied only when the
+  session holds a named role.
+- **Resolved: field-level privileges**: a role can be granted
+  `select(email, ...)`, `insert(email, ...)`, and `update(email, ...)` on a
+  collection. A field grant permits only the named fields; a collection-wide
+  grant still covers every field, and a matching field `deny` wins. The check
+  covers decoded scan fields, predicates, sorts, grouping, joins, subqueries,
+  write `returning` expressions, inserted fields, assigned fields, expression
+  reads, and the update half of an upsert.
 - **Resolved: ABAC session attributes**: policies can read typed
   `session.<attribute>` values supplied by the authenticated identity.
 - **Resolved: physical tenant isolation and storage quotas**: tenant row,
@@ -79,9 +92,22 @@ engine/SQL attacks:
   drives index builds and reclamation; durable byte/row ledgers are enforced
   atomically with each write and refreshed after maintenance, with per-tenant
   overrides. Independent testing remains open.
-- **Resolved: production memory hygiene**: core dumps are disabled before the
-  store opens, row-store mappings and arena chunks attempt `mlock`, and keys
-  remain zeroized. Host memlock limits remain an operator setting.
+- **Resolved: row-level authorization**: RBAC grants and denies are checked
+  before a plan runs, collection policies add `filter:` predicates, `deny
+  where` predicates, and role-scoped masks, and global rule policies hide rows
+  whose `when ... then deny` condition holds. A rule may also `audit` a row
+  without hiding it, and a policy-level `log:` expression decides once per
+  statement whether its matched-row decisions are written to the hash-chained
+  audit log; row values are never written. Policy and session changes bump the
+  catalog generation so a prepared plan cannot outlive them.
+- **Resolved: production memory hygiene**: before the store opens, the server
+  disables core dumps, sets the core-file limit to zero, and enables
+  `no_new_privs` on Linux. It drops effective, permitted, and inheritable
+  capabilities plus the capability bounding set, and installs a seccomp
+  deny-list that blocks `ptrace`, cross-process memory access, BPF, kernel
+  module loading, mount namespace changes, `chroot`, `unshare`, and `setns`.
+  Row-store mappings and arena chunks attempt `mlock`, and keys remain
+  zeroized. Host memlock limits remain an operator setting.
 - **Resolved: bulk encryption-key rotation**: `Database::rotate_keyring`
   persists a new active key before rewriting data, keeps old keys readable,
   re-encrypts rows and columnar segments in atomic batches, resumes after a

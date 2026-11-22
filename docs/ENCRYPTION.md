@@ -7,6 +7,16 @@ SonicDB has two independent encryption layers:
 - **Column encryption** protects individual field values inside a row, with a
   separate keyring and blind indexes.
 
+## Backups and keys
+
+A format-2 backup manifest records whether storage encryption and column
+encryption were active, and `backup.sha256` covers the relative path, length,
+and bytes of every backup file. Verification and restore refuse an encrypted
+backup when the matching storage key or column keyring is not configured.
+The key files are intentionally not copied into the backup; keep them in a
+separate, access-controlled key store and retain old keys for the backup
+retention window.
+
 ## Column encryption
 
 ### Implemented foundation
@@ -89,10 +99,11 @@ operator action after the backup-retention window closes.
 
 ## Still required
 
-1. A documented recovery procedure when the keyring is lost, and a tested
-   retirement workflow for old keys after a completed rotation.
-2. Complete join/aggregate/spill-path coverage for masked values.
-3. Join, aggregate, and spill-path tests for encrypted and masked values.
+1. Complete join/aggregate/spill-path coverage for masked values.
+2. Join, aggregate, and spill-path tests for encrypted and masked values.
+
+See [KEY_MANAGEMENT.md](./KEY_MANAGEMENT.md) for external key providers,
+rotation, retirement, backup retention, and lost-key recovery.
 
 ## Non-claims
 

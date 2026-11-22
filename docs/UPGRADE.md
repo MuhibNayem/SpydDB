@@ -41,9 +41,32 @@ There is no zero-downtime rolling upgrade yet: one process owns the store. The
 replacement process must wait for the old process to drain and release the
 store lock.
 
+## Automated rehearsal
+
+`crates/sonic-query/tests/transactions.rs` contains
+`an_older_format_rehearses_upgrade_and_backup_rollback`. The test:
+
+1. writes a row, records its commit sequence, and takes a pre-upgrade backup;
+2. rewrites the store's format marker to version 2 and reopens the store;
+3. verifies the row survives and the marker is stamped back to version 3;
+4. restores the pre-upgrade backup into a separate directory and verifies the
+   row again.
+
+Run it with:
+
+```sh
+cargo test -p sonic-query --test transactions \
+  an_older_format_rehearses_upgrade_and_backup_rollback -- --nocapture
+```
+
+On the development host the full rehearsal completed in 115.7 ms. The test
+uses a synthetic older marker rather than installing an older binary; a
+multi-version binary rehearsal remains a release activity.
+
 ## Tests
 
 The workspace tests cover reopen, crash-before-commit, crash-during-commit,
-backup restore, logical PITR, and base-backup plus WAL restore to a full and
-intermediate LSN. Cross-platform release qualification and automated
-upgrade/rollback rehearsal remain release blockers in the roadmap.
+backup restore, logical PITR, base-backup plus WAL restore to a full and
+intermediate LSN, and the automated format-marker upgrade plus backup rollback
+rehearsal above. Cross-platform release qualification and a multi-version
+binary rehearsal remain release blockers in the roadmap.

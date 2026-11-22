@@ -3,15 +3,27 @@
   "bind_address": "127.0.0.1",
   "port": 5433,
   "metrics_bind": "127.0.0.1:9090",
+  "http_bind": "127.0.0.1:8080",
   "max_connections": 64,
   "wal_archive_dir": "./sonic-wal-archive",
   "wal_archive_interval_secs": 5,
+  "audit_segment_bytes": 67108864,
+  "audit_retention_secs": 220752000,
+  "audit_min_sealed_segments": 1,
+  "version_gc_interval_secs": 60,
+  "version_retention_secs": 604800,
+  "materialized_refresh_interval_secs": 60,
+  "columnar_zone_maps": true,
+  "columnar_vectorized": true,
   "tokens": [
     {
       "token": "dev-token-change-me",
       "user": "dev",
-      "roles": ["admin"]
+      "roles": [
+        "admin"
+      ]
     }
   ],
-  "bootstrap_role": "admin"
+  "bootstrap_role": "admin",
+  "pgwire_bind": "127.0.0.1:5432"
 }
