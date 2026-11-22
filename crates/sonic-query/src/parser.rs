@@ -757,11 +757,9 @@ impl Parser<'_> {
                     self.collection_definition()?,
                 ))
             }
-            _ if self.at_word("external") => {
-                Ok(StatementKind::CreateExternalTable(
-                    self.external_table_definition()?,
-                ))
-            }
+            _ if self.at_word("external") => Ok(StatementKind::CreateExternalTable(
+                self.external_table_definition()?,
+            )),
             _ if self.at_word("schema") => {
                 self.advance();
                 let if_not_exists = self.if_not_exists()?;

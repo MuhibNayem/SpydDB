@@ -123,16 +123,16 @@ fn delta_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snapsh
     let mut files: std::collections::BTreeMap<String, DataFile> = std::collections::BTreeMap::new();
     for (_, key) in &versions {
         let body = store.get(key)?;
-        let text = std::str::from_utf8(&body)
-            .map_err(|error| ConnectError::corrupt(format!("a Delta commit is not UTF-8: {error}")))?;
+        let text = std::str::from_utf8(&body).map_err(|error| {
+            ConnectError::corrupt(format!("a Delta commit is not UTF-8: {error}"))
+        })?;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let record: serde_json::Value = serde_json::from_str(line).map_err(|error| {
-                ConnectError::corrupt(format!("a Delta commit line: {error}"))
-            })?;
+            let record: serde_json::Value = serde_json::from_str(line)
+                .map_err(|error| ConnectError::corrupt(format!("a Delta commit line: {error}")))?;
             let Some(object) = record.as_object() else {
                 continue;
             };
@@ -226,7 +226,10 @@ fn iceberg_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snap
     let body = store.get(key)?;
     let metadata: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|error| ConnectError::corrupt(format!("Iceberg table metadata: {error}")))?;
-    let Some(current) = metadata.get("current-snapshot-id").and_then(|id| id.as_i64()) else {
+    let Some(current) = metadata
+        .get("current-snapshot-id")
+        .and_then(|id| id.as_i64())
+    else {
         // A table with no snapshot has no data.
         return Ok(Snapshot {
             version: *version,
@@ -237,8 +240,9 @@ fn iceberg_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snap
         .get("snapshots")
         .and_then(|list| list.as_array())
         .and_then(|list| {
-            list.iter()
-                .find(|candidate| candidate.get("snapshot-id").and_then(|id| id.as_i64()) == Some(current))
+            list.iter().find(|candidate| {
+                candidate.get("snapshot-id").and_then(|id| id.as_i64()) == Some(current)
+            })
         })
     else {
         return Err(ConnectError::corrupt(format!(
@@ -246,7 +250,10 @@ fn iceberg_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snap
         )));
     };
     if snapshot.get("operation").and_then(|op| op.as_str()) == Some("overwrite")
-        && snapshot.get("summary").and_then(|summary| summary.get("delete-files")).is_some()
+        && snapshot
+            .get("summary")
+            .and_then(|summary| summary.get("delete-files"))
+            .is_some()
     {
         return Err(ConnectError::unsupported(
             "an Iceberg snapshot with row-level delete files",
@@ -260,7 +267,10 @@ fn iceberg_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snap
         });
     };
     let manifest_list = manifest_list.trim_start_matches("s3://");
-    let manifest_list = manifest_list.split_once('/').map(|(_, key)| key).unwrap_or(manifest_list);
+    let manifest_list = manifest_list
+        .split_once('/')
+        .map(|(_, key)| key)
+        .unwrap_or(manifest_list);
     let body = store.get(manifest_list)?;
     // A manifest list is Avro; the data file paths are its `manifest_path`
     // column, and their row counts live in the manifests. This build reads the
@@ -269,10 +279,15 @@ fn iceberg_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snap
     let paths = avro_strings(&body)?;
     let files: Vec<DataFile> = paths
         .into_iter()
-        .filter(|path| path.ends_with(".parquet") || path.ends_with(".orc") || path.ends_with(".avro"))
+        .filter(|path| {
+            path.ends_with(".parquet") || path.ends_with(".orc") || path.ends_with(".avro")
+        })
         .map(|path| {
             let key = path.trim_start_matches("s3://");
-            let key = key.split_once('/').map(|(_, key)| key.to_owned()).unwrap_or_else(|| key.to_owned());
+            let key = key
+                .split_once('/')
+                .map(|(_, key)| key.to_owned())
+                .unwrap_or_else(|| key.to_owned());
             DataFile {
                 key,
                 rows: None,

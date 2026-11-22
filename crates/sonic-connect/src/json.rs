@@ -95,7 +95,10 @@ pub fn read(body: &[u8], lines: bool) -> ConnectResult<JsonTable> {
                 .filter(|key| !names.iter().any(|name| name == *key))
                 .collect();
             return Err(ConnectError::corrupt(if unknown.is_empty() {
-                format!("JSON record {index} has {} of the {width} columns", object.len())
+                format!(
+                    "JSON record {index} has {} of the {width} columns",
+                    object.len()
+                )
             } else {
                 format!(
                     "JSON record {index} has the column `{}`, which the first record does not",

@@ -299,8 +299,7 @@ fn a_csv_external_table_answers_the_rows_a_collection_of_the_same_values_does() 
          note: text nullable }",
     );
     for row in &expected {
-        let (Value::U64(id), Value::U64(tenant), Value::I64(amount)) =
-            (&row[0], &row[1], &row[2])
+        let (Value::U64(id), Value::U64(tenant), Value::I64(amount)) = (&row[0], &row[1], &row[2])
         else {
             panic!("the fixture changed shape");
         };
@@ -327,12 +326,18 @@ fn a_csv_external_table_answers_the_rows_a_collection_of_the_same_values_does() 
     );
 
     // Every column, in declared order.
-    let stored = rows(&database, "orders | sort id | pick id, tenant, amount, note");
+    let stored = rows(
+        &database,
+        "orders | sort id | pick id, tenant, amount, note",
+    );
     let external = rows(
         &database,
         "ext_orders | sort id | pick id, tenant, amount, note",
     );
-    assert_eq!(external, stored, "the external read disagreed with the stored one");
+    assert_eq!(
+        external, stored,
+        "the external read disagreed with the stored one"
+    );
     assert_eq!(external.len(), 5, "five rows");
     assert_eq!(external[2][3], Value::Null, "the empty note stayed null");
 
@@ -367,7 +372,11 @@ fn a_column_the_declaration_leaves_out_is_never_read() {
     let rows = rows(&database, "reordered | sort id | pick id, note");
     assert_eq!(rows.len(), 5);
     assert_eq!(rows[0][0], Value::U64(1), "the id is the id");
-    assert_eq!(rows[0][1], Value::Text("alpha".into()), "the note is the note");
+    assert_eq!(
+        rows[0][1],
+        Value::Text("alpha".into()),
+        "the note is the note"
+    );
     assert_eq!(rows[2][1], Value::Null, "the third note is null");
 }
 
@@ -384,10 +393,7 @@ fn a_declaration_that_cannot_be_honoured_is_refused_when_it_is_created() {
             missing.display()
         ))
         .unwrap_err();
-    assert!(
-        error.to_string().contains("does not exist"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("does not exist"), "{error}");
 
     // A connector this build does not have.
     let error = database
@@ -506,11 +512,7 @@ fn a_lake_table_is_read_from_its_snapshot() {
         parquet_fixture(&[1, 2], &["a", "b"]),
     )
     .unwrap();
-    std::fs::write(
-        root.join("part-1.parquet"),
-        parquet_fixture(&[3], &["c"]),
-    )
-    .unwrap();
+    std::fs::write(root.join("part-1.parquet"), parquet_fixture(&[3], &["c"])).unwrap();
     std::fs::write(
         root.join("_delta_log/00000000000000000000.json"),
         "{\"add\":{\"path\":\"part-0.parquet\"}}\n",
@@ -557,11 +559,7 @@ fn a_json_external_table_reads_objects_in_a_declared_order() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     let path = directory.path().join("events.json");
-    std::fs::write(
-        &path,
-        r#"[{"id":1,"label":"one"},{"id":2,"label":"two"}]"#,
-    )
-    .unwrap();
+    std::fs::write(&path, r#"[{"id":1,"label":"one"},{"id":2,"label":"two"}]"#).unwrap();
     run(
         &database,
         &format!(

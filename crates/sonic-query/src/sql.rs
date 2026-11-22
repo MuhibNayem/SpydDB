@@ -1372,7 +1372,6 @@ fn qualified_name(name: &ObjectName) -> String {
         .join(".")
 }
 
-
 /// Result description for a catalog query, known before execution so Parse
 /// and Describe can answer without running the query.
 pub fn catalog_columns(sql: &str) -> Vec<SqlColumn> {
@@ -1508,11 +1507,9 @@ fn aggregate_over_catalog(
     let argument = match args {
         [] => None,
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => None,
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(identifier)))] => {
-            rows_columns
-                .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(&identifier.value))
-        }
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(identifier)))] => rows_columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&identifier.value)),
         _ => return None,
     };
     let value = match name.as_str() {
@@ -1749,7 +1746,11 @@ fn class_rows(
 ///
 /// The standard's own column names are what a driver selects, so the map is
 /// keyed by them: `table_catalog`, `table_schema`, `table_name`, `table_type`.
-fn information_schema_tables(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+fn information_schema_tables(
+    catalog: &Catalog,
+    session: &Session,
+    select: &Select,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
     let want_table = catalog_filter(select, "table_name");
     let want_schema = catalog_filter(select, "table_schema");
@@ -1768,7 +1769,10 @@ fn information_schema_tables(catalog: &Catalog, session: &Session, select: &Sele
             continue;
         }
         let mut values = HashMap::new();
-        values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+        values.insert(
+            "table_catalog".to_owned(),
+            Value::Text(session.database_name().into()),
+        );
         values.insert(
             "table_schema".to_owned(),
             Value::Text(collection.schema.clone().into()),
@@ -1783,9 +1787,18 @@ fn information_schema_tables(catalog: &Catalog, session: &Session, select: &Sele
     // A view is a table a caller can read, and JDBC reports it as one.
     for view in catalog.views() {
         let mut values = HashMap::new();
-        values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
-        values.insert("table_schema".to_owned(), Value::Text(view.schema.clone().into()));
-        values.insert("table_name".to_owned(), Value::Text(view.name.clone().into()));
+        values.insert(
+            "table_catalog".to_owned(),
+            Value::Text(session.database_name().into()),
+        );
+        values.insert(
+            "table_schema".to_owned(),
+            Value::Text(view.schema.clone().into()),
+        );
+        values.insert(
+            "table_name".to_owned(),
+            Value::Text(view.name.clone().into()),
+        );
         values.insert("table_type".to_owned(), Value::Text("VIEW".into()));
         rows.push(project_row(&columns, &values));
     }
@@ -1793,7 +1806,11 @@ fn information_schema_tables(catalog: &Catalog, session: &Session, select: &Sele
 }
 
 /// `information_schema.columns`, one row per field.
-fn information_schema_columns(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+fn information_schema_columns(
+    catalog: &Catalog,
+    session: &Session,
+    select: &Select,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
     let want_table = catalog_filter(select, "table_name");
     let want_schema = catalog_filter(select, "table_schema");
@@ -1813,7 +1830,10 @@ fn information_schema_columns(catalog: &Catalog, session: &Session, select: &Sel
         }
         for field in collection.live_fields() {
             let mut values = HashMap::new();
-            values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+            values.insert(
+                "table_catalog".to_owned(),
+                Value::Text(session.database_name().into()),
+            );
             values.insert(
                 "table_schema".to_owned(),
                 Value::Text(collection.schema.clone().into()),
@@ -1822,10 +1842,25 @@ fn information_schema_columns(catalog: &Catalog, session: &Session, select: &Sel
                 "table_name".to_owned(),
                 Value::Text(collection.name.clone().into()),
             );
-            values.insert("column_name".to_owned(), Value::Text(field.name.clone().into()));
-            values.insert("data_type".to_owned(), Value::Text(pg_type_name(&field.data_type).into()));
+            values.insert(
+                "column_name".to_owned(),
+                Value::Text(field.name.clone().into()),
+            );
+            values.insert(
+                "data_type".to_owned(),
+                Value::Text(pg_type_name(&field.data_type).into()),
+            );
             values.insert("is_nullable".to_owned(), Value::Text("YES".into()));
-            values.insert("ordinal_position".to_owned(), Value::U64(collection.live_fields().position(|f| f.id == field.id).unwrap_or(0) as u64 + 1));
+            values.insert(
+                "ordinal_position".to_owned(),
+                Value::U64(
+                    collection
+                        .live_fields()
+                        .position(|f| f.id == field.id)
+                        .unwrap_or(0) as u64
+                        + 1,
+                ),
+            );
             rows.push(project_row(&columns, &values));
         }
     }
@@ -1833,12 +1868,19 @@ fn information_schema_columns(catalog: &Catalog, session: &Session, select: &Sel
 }
 
 /// `information_schema.schemata`: the schemas a session may read.
-fn information_schema_schemata(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+fn information_schema_schemata(
+    catalog: &Catalog,
+    session: &Session,
+    select: &Select,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
     let mut rows = Vec::new();
     for schema in catalog.schemas() {
         let mut values = HashMap::new();
-        values.insert("catalog_name".to_owned(), Value::Text(session.database_name().into()));
+        values.insert(
+            "catalog_name".to_owned(),
+            Value::Text(session.database_name().into()),
+        );
         values.insert("schema_name".to_owned(), Value::Text(schema.into()));
         rows.push(project_row(&columns, &values));
     }
@@ -1846,7 +1888,11 @@ fn information_schema_schemata(catalog: &Catalog, session: &Session, select: &Se
 }
 
 /// `information_schema.key_column_usage`: the fields of a primary key.
-fn information_schema_keys(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+fn information_schema_keys(
+    catalog: &Catalog,
+    session: &Session,
+    select: &Select,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
     let mut rows = Vec::new();
     for collection in catalog.collections() {
@@ -1855,17 +1901,28 @@ fn information_schema_keys(catalog: &Catalog, session: &Session, select: &Select
                 continue;
             };
             let mut values = HashMap::new();
-            values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
-            values.insert("table_schema".to_owned(), Value::Text(collection.schema.clone().into()));
-            values.insert("table_name".to_owned(), Value::Text(collection.name.clone().into()));
-            values.insert("column_name".to_owned(), Value::Text(field.name.clone().into()));
+            values.insert(
+                "table_catalog".to_owned(),
+                Value::Text(session.database_name().into()),
+            );
+            values.insert(
+                "table_schema".to_owned(),
+                Value::Text(collection.schema.clone().into()),
+            );
+            values.insert(
+                "table_name".to_owned(),
+                Value::Text(collection.name.clone().into()),
+            );
+            values.insert(
+                "column_name".to_owned(),
+                Value::Text(field.name.clone().into()),
+            );
             values.insert("ordinal_position".to_owned(), Value::U64(order as u64 + 1));
             rows.push(project_row(&columns, &values));
         }
     }
     (columns, rows)
 }
-
 
 /// The `table_name` or `table_schema` a catalog query filters on.
 ///
@@ -1887,18 +1944,23 @@ fn walk_selection(expression: &Expr, column: &str, out: &mut Option<String>) {
                 walk_selection(right, column, out);
                 return;
             }
-            let matches_column = |side: &Expr| {
-                matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column))
-            };
+            let matches_column = |side: &Expr| matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column));
             let literal = |side: &Expr| match side {
                 Expr::Value(value) => match &value.value {
-                    SqlValue::SingleQuotedString(text)
-                    | SqlValue::DoubleQuotedString(text) => Some(text.clone()),
+                    SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) => {
+                        Some(text.clone())
+                    }
                     _ => None,
                 },
                 _ => None,
             };
-            let value = if matches_column(left) { literal(right) } else if matches_column(right) { literal(left) } else { None };
+            let value = if matches_column(left) {
+                literal(right)
+            } else if matches_column(right) {
+                literal(left)
+            } else {
+                None
+            };
             if let Some(value) = value {
                 // `LIKE` and `=` are the two a driver writes; a pattern without
                 // a wildcard is the exact name either way.

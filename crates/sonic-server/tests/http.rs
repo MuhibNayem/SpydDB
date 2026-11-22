@@ -251,7 +251,7 @@ fn an_authenticated_query_returns_tagged_values_and_parameters() {
         String::from_utf8_lossy(&counted.body)
     );
     let body = counted.json();
-    assert_eq!(body["rows"], serde_json::json!([[{"U64": 2}]]));
+    assert_eq!(body["rows"], serde_json::json!([[2]]));
     assert_eq!(body["columns"][0]["name"], "count");
     assert!(counted.header("x-sonic-query-id").is_some());
 
@@ -261,7 +261,7 @@ fn an_authenticated_query_returns_tagged_values_and_parameters() {
         r#"{"sql":"items | where id == $1 | pick value","parameters":[{"U64":2}]}"#,
     );
     assert_eq!(bound.status, 200);
-    assert_eq!(bound.json()["rows"], serde_json::json!([[{"I64": 20}]]));
+    assert_eq!(bound.json()["rows"], serde_json::json!([[20]]));
     handle.shutdown();
 }
 
@@ -743,7 +743,7 @@ fn the_database_header_selects_a_database() {
 
     let default = post_query(address, Some("admin-token"), r#"{"sql":"items | count"}"#);
     assert_eq!(default.status, 200);
-    assert_eq!(default.json()["rows"], serde_json::json!([[{"U64": 2}]]));
+    assert_eq!(default.json()["rows"], serde_json::json!([[2]]));
 
     let selected = post_query_in_database(
         address,
@@ -752,7 +752,7 @@ fn the_database_header_selects_a_database() {
         r#"{"sql":"items | count"}"#,
     );
     assert_eq!(selected.status, 200);
-    assert_eq!(selected.json()["rows"], serde_json::json!([[{"U64": 2}]]));
+    assert_eq!(selected.json()["rows"], serde_json::json!([[2]]));
 
     let catalog = get_in_database(address, "/v1/catalog", "second", "admin-token");
     assert_eq!(catalog.status, 200);
@@ -849,10 +849,7 @@ fn values_round_trip_through_the_http_contract() {
     assert_eq!(response.status, 200);
     assert_eq!(
         response.json()["rows"],
-        serde_json::json!([
-            [{"U64": 2}, {"I64": 20}],
-            [{"U64": 3}, {"I64": 30}]
-        ])
+        serde_json::json!([[2, 20], [3, 30]])
     );
     let written = post_query(
         address,
@@ -867,10 +864,7 @@ fn values_round_trip_through_the_http_contract() {
             {"name": "value", "data_type": "I64"}
         ])
     );
-    assert_eq!(
-        written.json()["rows"],
-        serde_json::json!([[{"U64": 4}, {"I64": 40}]])
-    );
+    assert_eq!(written.json()["rows"], serde_json::json!([[4, 40]]));
     handle.shutdown();
 }
 
@@ -907,7 +901,7 @@ fn prepared_reads_reuse_the_plan_and_close() {
         &format!(r#"{{"statement_id":{statement_id},"parameters":[{{"U64":2}}]}}"#),
     );
     assert_eq!(second.status, 200);
-    assert_eq!(second.json()["rows"], serde_json::json!([[{"I64": 20}]]));
+    assert_eq!(second.json()["rows"], serde_json::json!([[20]]));
     let first = post_json(
         address,
         "/v1/execute",
@@ -915,7 +909,7 @@ fn prepared_reads_reuse_the_plan_and_close() {
         &format!(r#"{{"statement_id":{statement_id},"parameters":[{{"U64":1}}]}}"#),
     );
     assert_eq!(first.status, 200);
-    assert_eq!(first.json()["rows"], serde_json::json!([[{"I64": 10}]]));
+    assert_eq!(first.json()["rows"], serde_json::json!([[10]]));
 
     let closed = delete(
         address,
@@ -1057,6 +1051,6 @@ fn a_prepared_write_is_executed() {
     assert_eq!(executed.status, 200);
     assert_eq!(executed.json()["affected"], 1);
     let counted = post_query(address, Some("writer-token"), r#"{"sql":"items | count"}"#);
-    assert_eq!(counted.json()["rows"], serde_json::json!([[{"U64": 3}]]));
+    assert_eq!(counted.json()["rows"], serde_json::json!([[3]]));
     handle.shutdown();
 }

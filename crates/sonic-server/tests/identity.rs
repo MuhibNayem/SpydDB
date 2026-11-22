@@ -315,7 +315,7 @@ fn a_valid_jwt_authenticates_over_http_and_maps_roles_through_the_group_map() {
         String::from_utf8_lossy(&response.body)
     );
     // `ignored-group` is not in the map and never becomes a role.
-    assert_eq!(response.json()["rows"], serde_json::json!([[{"U64": 1}]]));
+    assert_eq!(response.json()["rows"], serde_json::json!([[1]]));
     handle.shutdown();
 }
 

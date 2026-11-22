@@ -650,7 +650,7 @@ impl Service {
         } else {
             database_name
         };
-        let Some(database) = self.context.databases.get(database_name) else {
+        let Some(database) = self.context.databases.database_for(database_name) else {
             return Err(error_status(
                 tonic::Code::NotFound,
                 "database_not_found",

@@ -62,9 +62,7 @@ impl Location {
         }
         if let Some(path) = text.strip_prefix("file://") {
             if path.is_empty() {
-                return Err(ConnectError::permanent(format!(
-                    "`{text}` names no file"
-                )));
+                return Err(ConnectError::permanent(format!("`{text}` names no file")));
             }
             return Ok(Location::File(PathBuf::from(path)));
         }

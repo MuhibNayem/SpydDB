@@ -107,14 +107,16 @@ impl ObjectStore for MemoryObjectStore {
             .expect("the object lock")
             .get(key)
             .cloned()
-            .ok_or_else(|| ConnectError::permanent(format!("s3://{}/{key} does not exist", self.bucket)))
+            .ok_or_else(|| {
+                ConnectError::permanent(format!("s3://{}/{key} does not exist", self.bucket))
+            })
     }
 
     fn get_range(&self, key: &str, start: u64, len: u64) -> ConnectResult<Vec<u8>> {
         let objects = self.objects.lock().expect("the object lock");
-        let body = objects
-            .get(key)
-            .ok_or_else(|| ConnectError::permanent(format!("s3://{}/{key} does not exist", self.bucket)))?;
+        let body = objects.get(key).ok_or_else(|| {
+            ConnectError::permanent(format!("s3://{}/{key} does not exist", self.bucket))
+        })?;
         let start = start as usize;
         let end = start.saturating_add(len as usize).min(body.len());
         if start > body.len() {

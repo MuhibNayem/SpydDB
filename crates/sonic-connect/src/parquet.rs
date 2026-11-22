@@ -221,7 +221,8 @@ fn read_footer(metadata: &[u8]) -> ConnectResult<Footer> {
                                                         // field 3: path_in_schema, a list of
                                                         // strings, skipped.
                                                         (3, Kind::List) => {
-                                                            let path_count = reader.list_header()?;
+                                                            let path_count =
+                                                                reader.list_header()?;
                                                             for _ in 0..path_count {
                                                                 let _ = reader.binary()?;
                                                             }
@@ -252,7 +253,11 @@ fn read_footer(metadata: &[u8]) -> ConnectResult<Footer> {
                                                 }
                                                 reader.last_field = meta_container;
                                                 metadata = Some(Chunk {
-                                                    start: if start == 0 { file_offset } else { start },
+                                                    start: if start == 0 {
+                                                        file_offset
+                                                    } else {
+                                                        start
+                                                    },
                                                     compressed_len: len,
                                                     codec,
                                                     values,
@@ -807,7 +812,9 @@ fn snappy_decompress(input: &[u8]) -> ConnectResult<Vec<u8>> {
 /// snappy encodes a repeat.
 fn copy_from_self(out: &mut Vec<u8>, offset: usize, len: usize) -> ConnectResult<()> {
     if offset == 0 || offset > out.len() {
-        return Err(ConnectError::corrupt("a snappy copy offset is out of range"));
+        return Err(ConnectError::corrupt(
+            "a snappy copy offset is out of range",
+        ));
     }
     let start = out.len() - offset;
     for index in 0..len {
@@ -876,11 +883,12 @@ fn decode_plain(data: &[u8], data_type: &DataType, count: usize) -> ConnectResul
             // A BYTE_ARRAY is a four-byte length then the bytes.
             _ => {
                 if at + 4 > data.len() {
-                    return Err(ConnectError::corrupt("a PLAIN byte array page is truncated"));
+                    return Err(ConnectError::corrupt(
+                        "a PLAIN byte array page is truncated",
+                    ));
                 }
-                let len = u32::from_le_bytes(
-                    data[at..at + 4].try_into().expect("four bytes"),
-                ) as usize;
+                let len =
+                    u32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes")) as usize;
                 at += 4;
                 if at + len > data.len() {
                     return Err(ConnectError::corrupt("a PLAIN byte array is truncated"));
@@ -898,11 +906,7 @@ fn decode_plain(data: &[u8], data_type: &DataType, count: usize) -> ConnectResul
 ///
 /// The page is a one-byte bit width followed by run-length/bit-packed hybrid
 /// data, and each decoded index selects a dictionary entry.
-fn decode_dictionary(
-    data: &[u8],
-    dictionary: &[Value],
-    count: usize,
-) -> ConnectResult<Vec<Value>> {
+fn decode_dictionary(data: &[u8], dictionary: &[Value], count: usize) -> ConnectResult<Vec<Value>> {
     if data.is_empty() {
         return Ok(Vec::new());
     }

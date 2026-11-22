@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use sonic_connect::Source;
 use sonic_connect::csv::CsvOptions;
 use sonic_connect::error::ConnectError;
 use sonic_connect::format::{Compression, Format};
@@ -9,7 +10,6 @@ use sonic_connect::kafka::{Change, ChangeSink, KafkaTable};
 use sonic_connect::lake::{self, LakeFormat};
 use sonic_connect::registry::{BuiltinReader, Predicate, Reader, Registry, Spec};
 use sonic_connect::store::{MemoryObjectStore, ObjectStore};
-use sonic_connect::Source;
 use sonic_connect::stream::{Checkpoint, Consumer, ConsumerConfig, InMemoryBroker};
 use sonic_connect::transport::{LocalTransport, Location, Transport};
 use sonic_core::types::datum::Value;
@@ -38,10 +38,7 @@ fn a_location_names_where_bytes_live() {
     // An unknown scheme is refused rather than guessed at, because guessing
     // reads the wrong bytes.
     let error = Location::parse("ftp://example.com/a.csv").unwrap_err();
-    assert!(
-        matches!(error, ConnectError::Permanent { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, ConnectError::Permanent { .. }), "{error}");
     assert!(Location::parse("").is_err());
     assert!(Location::parse("s3://bucket").is_err(), "no key");
     // Standard input cannot be a stored declaration: the engine would block.
@@ -55,7 +52,12 @@ fn a_csv_is_read_the_way_a_spreadsheet_writes_it() {
     let table = sonic_connect::csv::read(body, &CsvOptions::default(), &[]).unwrap();
     assert_eq!(table.rows.len(), 2, "two data rows");
     assert_eq!(
-        table.schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        table
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["id", "name", "note", "score"]
     );
     // The delimiter inside quotes stayed in the field.
@@ -68,8 +70,14 @@ fn a_csv_is_read_the_way_a_spreadsheet_writes_it() {
     // average.
     assert_eq!(table.rows[1][2], Value::Null);
     // The types were inferred from the sample.
-    assert_eq!(table.schema.columns[0].data_type, sonic_core::types::datum::DataType::I64);
-    assert_eq!(table.schema.columns[3].data_type, sonic_core::types::datum::DataType::F64);
+    assert_eq!(
+        table.schema.columns[0].data_type,
+        sonic_core::types::datum::DataType::I64
+    );
+    assert_eq!(
+        table.schema.columns[3].data_type,
+        sonic_core::types::datum::DataType::F64
+    );
 }
 
 #[test]
@@ -129,8 +137,14 @@ fn a_json_array_and_a_json_line_are_both_read() {
 #[test]
 fn compression_is_detected_from_the_bytes_not_the_name() {
     // A file named `.csv` that is really gzip must not be read as text.
-    assert_eq!(Compression::detect(&[0x1f, 0x8b, 0x08, 0x00]), Compression::Gzip);
-    assert_eq!(Compression::detect(&[0x28, 0xb5, 0x2f, 0xfd]), Compression::Zstd);
+    assert_eq!(
+        Compression::detect(&[0x1f, 0x8b, 0x08, 0x00]),
+        Compression::Gzip
+    );
+    assert_eq!(
+        Compression::detect(&[0x28, 0xb5, 0x2f, 0xfd]),
+        Compression::Zstd
+    );
     assert_eq!(Compression::detect(b"id,name\n"), Compression::None);
     // And a compressed body is refused by name rather than read as text.
     let spec = Spec::at(Location::Body(Arc::new(vec![0x1f, 0x8b, 0x08])));
@@ -169,10 +183,7 @@ fn a_declaration_that_cannot_be_read_is_refused_at_creation() {
     let path = directory.path().join("data");
     std::fs::write(&path, "a,b\n1,2\n").unwrap();
     let error = Registry::compile_local(Spec::at(Location::File(path))).unwrap_err();
-    assert!(
-        matches!(error, ConnectError::Permanent { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, ConnectError::Permanent { .. }), "{error}");
 }
 
 #[test]
@@ -245,7 +256,12 @@ fn an_object_store_lists_a_prefix_and_reads_a_range() {
     assert_eq!(store.list("orders/").unwrap().len(), 2);
     assert_eq!(store.list("orders/2026-01/").unwrap().len(), 1);
     // A range is what a Parquet footer read needs.
-    assert_eq!(store.get_range("orders/2026-01/part-0.parquet", 1, 2).unwrap(), vec![2, 3]);
+    assert_eq!(
+        store
+            .get_range("orders/2026-01/part-0.parquet", 1, 2)
+            .unwrap(),
+        vec![2, 3]
+    );
     assert!(store.head("absent").unwrap().is_none());
     // A put answers an etag, and the same bytes give the same one.
     let first = store.put("k", b"body").unwrap();
@@ -272,7 +288,11 @@ fn a_delta_log_applies_add_and_remove_in_version_order() {
     );
     let snapshot = lake::snapshot(&store, LakeFormat::Delta, "t/").unwrap();
     assert_eq!(snapshot.version, 1, "the newest commit");
-    let keys: Vec<&str> = snapshot.files.iter().map(|file| file.key.as_str()).collect();
+    let keys: Vec<&str> = snapshot
+        .files
+        .iter()
+        .map(|file| file.key.as_str())
+        .collect();
     assert_eq!(keys, vec!["t/part-0.parquet", "t/part-2.parquet"]);
     // The removed file is gone, and the row counts came from the statistics.
     assert_eq!(snapshot.files[0].rows, Some(100));
@@ -286,10 +306,7 @@ fn a_delta_log_applies_add_and_remove_in_version_order() {
         br#"{"metaData":{"configuration":{"delta.columnMapping.mode":"name"}}}"#.to_vec(),
     );
     let error = lake::snapshot(&store, LakeFormat::Delta, "c/").unwrap_err();
-    assert!(
-        matches!(error, ConnectError::Unsupported { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, ConnectError::Unsupported { .. }), "{error}");
 }
 
 #[test]
@@ -309,7 +326,10 @@ fn an_iceberg_table_resolves_its_current_snapshot() {
             .to_vec(),
     );
     // A minimal Avro container whose block holds one data-file path.
-    store.insert("i/metadata/snap.avro", avro_with_paths(&["s3://lake/i/data/part-0.parquet"]));
+    store.insert(
+        "i/metadata/snap.avro",
+        avro_with_paths(&["s3://lake/i/data/part-0.parquet"]),
+    );
     let snapshot = lake::snapshot(&store, LakeFormat::Iceberg, "i/").unwrap();
     assert_eq!(snapshot.version, 1);
     assert_eq!(snapshot.files.len(), 1);
@@ -351,7 +371,10 @@ fn avro_with_paths(paths: &[&str]) -> Vec<u8> {
 #[test]
 fn a_hudi_table_refuses_merge_on_read() {
     let store = MemoryObjectStore::new("lake");
-    store.insert("h/.hoodie/hoodie.properties", b"hoodie.table.name=h".to_vec());
+    store.insert(
+        "h/.hoodie/hoodie.properties",
+        b"hoodie.table.name=h".to_vec(),
+    );
     store.insert("h/part-0_20260101000000.parquet", vec![1u8]);
     // A base file alone is readable.
     let snapshot = lake::snapshot(&store, LakeFormat::Hudi, "h/").unwrap();
@@ -492,15 +515,17 @@ fn a_kafka_declaration_checks_its_options_before_consuming() {
 
     // A typo in an option name is refused, because it would otherwise be
     // ignored and the pipeline would run with the default.
-    let error = KafkaTable::from_options(
-        &options(&[("topic", "e"), ("formatt", "json")]),
-        vec![],
-    )
-    .unwrap_err();
+    let error = KafkaTable::from_options(&options(&[("topic", "e"), ("formatt", "json")]), vec![])
+        .unwrap_err();
     assert!(matches!(error, ConnectError::Permanent { .. }), "{error}");
     // A format this build does not read is refused before any message is read.
-    assert!(KafkaTable::from_options(&options(&[("topic", "e"), ("format", "avro")]), vec![]).is_err());
-    assert!(KafkaTable::from_options(&options(&[("format", "json")]), vec![]).is_err(), "no topic");
+    assert!(
+        KafkaTable::from_options(&options(&[("topic", "e"), ("format", "avro")]), vec![]).is_err()
+    );
+    assert!(
+        KafkaTable::from_options(&options(&[("format", "json")]), vec![]).is_err(),
+        "no topic"
+    );
     assert!(
         KafkaTable::from_options(&options(&[("topic", "e"), ("batch", "0")]), vec![]).is_err(),
         "a zero batch never advances"
@@ -634,10 +659,11 @@ fn a_transport_chain_picks_the_one_that_handles_a_location() {
 
 #[test]
 fn a_source_reports_that_it_does_not_know_rather_than_an_empty_answer() {
-    let schema = sonic_connect::source::SourceSchema::new(vec![sonic_connect::source::Column::new(
-        "id",
-        sonic_core::types::datum::DataType::I64,
-    )]);
+    let schema =
+        sonic_connect::source::SourceSchema::new(vec![sonic_connect::source::Column::new(
+            "id",
+            sonic_core::types::datum::DataType::I64,
+        )]);
     let mut source = sonic_connect::source::EmptySource::new(schema, "the remote is unreachable");
     let error = source.next_batch().unwrap_err();
     assert!(matches!(error, ConnectError::Permanent { .. }), "{error}");
@@ -661,8 +687,14 @@ fn a_predicate_pushdown_is_opt_in_and_reports_whether_it_was_taken() {
 #[test]
 fn a_format_is_taken_from_the_extension_when_none_is_declared() {
     assert_eq!(Format::from_extension("a/b.parquet"), Some(Format::Parquet));
-    assert_eq!(Format::from_extension("a/b.csv?version=1"), Some(Format::Csv));
-    assert_eq!(Format::from_extension("a/b.ndjson"), Some(Format::JsonLines));
+    assert_eq!(
+        Format::from_extension("a/b.csv?version=1"),
+        Some(Format::Csv)
+    );
+    assert_eq!(
+        Format::from_extension("a/b.ndjson"),
+        Some(Format::JsonLines)
+    );
     assert_eq!(Format::from_extension("a/b"), None);
     let spec = Spec::at(Location::File("a/b.parquet".into()));
     assert_eq!(spec.resolved_format().unwrap(), Format::Parquet);
@@ -675,7 +707,10 @@ fn a_format_is_taken_from_the_extension_when_none_is_declared() {
 fn an_error_says_whether_trying_again_might_work() {
     assert!(ConnectError::retryable("timeout").is_retryable());
     assert!(!ConnectError::permanent("no such table").is_retryable());
-    assert_eq!(ConnectError::throttled("slow down", 250).retry_after_ms(), Some(250));
+    assert_eq!(
+        ConnectError::throttled("slow down", 250).retry_after_ms(),
+        Some(250)
+    );
     assert_eq!(ConnectError::retryable("timeout").retry_after_ms(), None);
     // A refused connection is worth retrying; a missing file is not.
     let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);

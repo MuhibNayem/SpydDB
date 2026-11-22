@@ -67,8 +67,9 @@ impl Checkpoint {
 
     /// Read back what [`encode`](Checkpoint::encode) wrote.
     pub fn decode(bytes: &[u8]) -> ConnectResult<Checkpoint> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|error| ConnectError::corrupt(format!("a checkpoint is not UTF-8: {error}")))?;
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            ConnectError::corrupt(format!("a checkpoint is not UTF-8: {error}"))
+        })?;
         let mut offsets = BTreeMap::new();
         let mut token = None;
         for part in text.split(',') {
@@ -82,12 +83,12 @@ impl Checkpoint {
             let (partition, next) = part.split_once(':').ok_or_else(|| {
                 ConnectError::corrupt(format!("a checkpoint entry `{part}` has no colon"))
             })?;
-            let partition: i32 = partition
-                .parse()
-                .map_err(|_| ConnectError::corrupt(format!("a partition `{partition}` is not a number")))?;
-            let next: u64 = next
-                .parse()
-                .map_err(|_| ConnectError::corrupt(format!("an offset `{next}` is not a number")))?;
+            let partition: i32 = partition.parse().map_err(|_| {
+                ConnectError::corrupt(format!("a partition `{partition}` is not a number"))
+            })?;
+            let next: u64 = next.parse().map_err(|_| {
+                ConnectError::corrupt(format!("an offset `{next}` is not a number"))
+            })?;
             offsets.insert(partition, next);
         }
         Ok(Checkpoint { offsets, token })
@@ -146,7 +147,11 @@ type Logs = std::sync::Arc<std::sync::Mutex<BTreeMap<String, TopicLog>>>;
 /// A broker this crate can read from.
 pub trait Broker: Send + Sync {
     /// Open a consumer on a group and topic, from a checkpoint.
-    fn subscribe(&self, config: &ConsumerConfig, from: &Checkpoint) -> ConnectResult<Box<dyn Subscription>>;
+    fn subscribe(
+        &self,
+        config: &ConsumerConfig,
+        from: &Checkpoint,
+    ) -> ConnectResult<Box<dyn Subscription>>;
 
     /// The partitions of a topic.
     fn partitions(&self, topic: &str) -> ConnectResult<Vec<i32>>;
@@ -221,7 +226,12 @@ impl Consumer {
                     .or_else(|_| crate::json::read(&message.body, false))
                     .map(|table| table.rows)?,
             };
-            if self.checkpoint.offsets.get(&message.partition).is_some_and(|next| message.offset < *next) {
+            if self
+                .checkpoint
+                .offsets
+                .get(&message.partition)
+                .is_some_and(|next| message.offset < *next)
+            {
                 // Already committed, so it is a replay. Dropping it is what
                 // makes the consumer idempotent across a restart.
                 continue;
@@ -281,7 +291,11 @@ impl Producer {
     }
 
     /// Write rows, advancing the checkpoint only once the sink is durable.
-    pub fn write(&mut self, rows: Vec<Vec<Value>>, checkpoint: Option<Vec<u8>>) -> ConnectResult<()> {
+    pub fn write(
+        &mut self,
+        rows: Vec<Vec<Value>>,
+        checkpoint: Option<Vec<u8>>,
+    ) -> ConnectResult<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -389,7 +403,11 @@ impl InMemoryBroker {
 }
 
 impl Broker for InMemoryBroker {
-    fn subscribe(&self, config: &ConsumerConfig, from: &Checkpoint) -> ConnectResult<Box<dyn Subscription>> {
+    fn subscribe(
+        &self,
+        config: &ConsumerConfig,
+        from: &Checkpoint,
+    ) -> ConnectResult<Box<dyn Subscription>> {
         let topics = self.topics.lock().expect("the broker lock");
         let Some(partitions) = topics.get(&config.topic) else {
             return Err(ConnectError::permanent(format!(

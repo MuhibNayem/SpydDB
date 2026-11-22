@@ -1303,10 +1303,9 @@ fn expression_still_correlated(expression: &Expr) -> bool {
 /// plan above it must not dissolve that frame.
 fn plan_still_correlated(plan: &Plan) -> bool {
     match plan {
-        Plan::Scan(_)
-        | Plan::Values { .. }
-        | Plan::WorkingTable { .. }
-        | Plan::External { .. } => false,
+        Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } | Plan::External { .. } => {
+            false
+        }
         Plan::Filter { input, condition } => {
             expression_still_correlated(condition) || plan_still_correlated(input)
         }
@@ -1453,10 +1452,8 @@ fn shift_outer_levels(plan: &mut Plan, from: usize) {
             shift_outer_levels(input, from);
             shift_outer_levels(edges, from);
         }
-        Plan::Scan(_)
-        | Plan::Values { .. }
-        | Plan::External { .. }
-        | Plan::WorkingTable { .. } => {}
+        Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } | Plan::WorkingTable { .. } => {
+        }
     }
 }
 

@@ -106,7 +106,11 @@ pub trait Reader: Send + Sync {
     /// The columns, from the body.
     fn schema(&self, body: &[u8], spec: &Spec) -> ConnectResult<SourceSchema>;
     /// Every row.
-    fn rows(&self, body: &[u8], spec: &Spec) -> ConnectResult<Vec<Vec<sonic_core::types::datum::Value>>>;
+    fn rows(
+        &self,
+        body: &[u8],
+        spec: &Spec,
+    ) -> ConnectResult<Vec<Vec<sonic_core::types::datum::Value>>>;
     /// A name for the plan.
     fn name(&self) -> &str;
 }
@@ -265,7 +269,9 @@ pub trait Connector: Send + Sync {
 
 /// The body after decompression, and the spec whose compression is now none.
 fn decompressed(body: &[u8], spec: &Spec) -> ConnectResult<(Spec, Vec<u8>)> {
-    let compression = spec.compression.unwrap_or_else(|| Compression::detect(body));
+    let compression = spec
+        .compression
+        .unwrap_or_else(|| Compression::detect(body));
     let mut resolved = spec.clone();
     resolved.compression = Some(Compression::None);
     let bytes = match compression {
@@ -295,7 +301,11 @@ pub struct HeldSource {
 
 impl HeldSource {
     /// A source over rows that are already in memory.
-    pub fn new(schema: SourceSchema, rows: Vec<Vec<sonic_core::types::datum::Value>>, description: impl Into<String>) -> HeldSource {
+    pub fn new(
+        schema: SourceSchema,
+        rows: Vec<Vec<sonic_core::types::datum::Value>>,
+        description: impl Into<String>,
+    ) -> HeldSource {
         HeldSource {
             schema,
             rows: rows.into_iter(),

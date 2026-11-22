@@ -26,7 +26,13 @@ pub fn write_parquet(ids: &[i64], names: &[&str]) -> Vec<u8> {
     chunk_name.extend_from_slice(&name_payload);
     let id_offset = 4u64;
     let name_offset = id_offset + chunk_id.len() as u64;
-    let footer = footer_bytes(rows, id_offset, chunk_id.len(), name_offset, chunk_name.len());
+    let footer = footer_bytes(
+        rows,
+        id_offset,
+        chunk_id.len(),
+        name_offset,
+        chunk_name.len(),
+    );
     let mut body = Vec::new();
     body.extend_from_slice(b"PAR1");
     body.extend_from_slice(&chunk_id);
@@ -211,4 +217,3 @@ fn footer_bytes(rows: u32, id_off: u64, id_len: usize, name_off: u64, name_len: 
     w.pop(0); // end FileMetaData is a zero byte at top level
     w.out
 }
-

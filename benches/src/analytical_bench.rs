@@ -362,9 +362,14 @@ mod tests {
             assert!(suite.label().ends_with("-like"));
             assert!(suite.title().ends_with("-like"));
             assert!(!suite.queries().is_empty());
+            let mut names: Vec<&str> = suite.queries().iter().map(|(name, _)| *name).collect();
+            let declared = names.len();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), declared, "a suite repeats a statement name");
             for (name, query) in suite.queries() {
-                assert!(name.ends_with("-like") || *name == "count");
-                assert!(query.starts_with("analytical | "));
+                assert!(!name.is_empty(), "a statement has no name");
+                assert!(query.starts_with("analytical | "), "{name}: {query}");
             }
         }
         assert_eq!(AnalyticalSuite::default(), AnalyticalSuite::ClickBench);

@@ -904,7 +904,7 @@ fn startup_authenticated(
         .filter(|name| !name.is_empty())
         .map(String::as_str)
         .unwrap_or_else(|| context.databases.default_name());
-    let Some(database) = context.databases.get(database_name) else {
+    let Some(database) = context.databases.database_for(database_name) else {
         send_error_raw(
             &mut wire,
             "3D000",

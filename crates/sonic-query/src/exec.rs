@@ -5458,7 +5458,8 @@ pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResu
             let Some(lake) = table
                 .format
                 .as_deref()
-                .or_else(|| table.options.get("format").map(String::as_str)) else {
+                .or_else(|| table.options.get("format").map(String::as_str))
+            else {
                 return Err(SonicError::InvalidArgument(format!(
                     "the lake table `{}` names no format (delta, iceberg or hudi)",
                     table.display()
@@ -5474,9 +5475,8 @@ pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResu
         spec.format = Some(sonic_connect::Format::parse(format).map_err(connect_error)?);
     }
     if let Some(compression) = &table.compression {
-        spec.compression = Some(
-            sonic_connect::Compression::parse(compression).map_err(connect_error)?,
-        );
+        spec.compression =
+            Some(sonic_connect::Compression::parse(compression).map_err(connect_error)?);
     }
     spec.options = table.options.clone();
     let registry = Registry::compile(
@@ -5507,9 +5507,9 @@ fn read_external(
     table: &crate::catalog::ExternalTableSchema,
     runtime: &Runtime<'_>,
 ) -> SonicResult<Vec<Row>> {
-    use sonic_connect::registry::{Spec, Registry};
-    use sonic_connect::transport::Location;
     use sonic_connect::Format;
+    use sonic_connect::registry::{Registry, Spec};
+    use sonic_connect::transport::Location;
 
     // A lake declaration is read through its snapshot, and its `format` names
     // the lake format rather than a file format, so it is handled before the
@@ -5520,14 +5520,11 @@ fn read_external(
     let location = Location::parse(&table.location).map_err(connect_error)?;
     let mut spec = Spec::at(location);
     if let Some(format) = &table.format {
-        spec.format = Some(
-            Format::parse(format).map_err(connect_error)?,
-        );
+        spec.format = Some(Format::parse(format).map_err(connect_error)?);
     }
     if let Some(compression) = &table.compression {
-        spec.compression = Some(
-            sonic_connect::Compression::parse(compression).map_err(connect_error)?,
-        );
+        spec.compression =
+            Some(sonic_connect::Compression::parse(compression).map_err(connect_error)?);
     }
     // The declared types are for the columns the table names, not for the
     // file's width: a declaration may read a subset of a file's columns, so the
@@ -5717,12 +5714,7 @@ impl sonic_connect::store::ObjectStore for LocalObjectStore {
         })
     }
 
-    fn get_range(
-        &self,
-        key: &str,
-        start: u64,
-        len: u64,
-    ) -> sonic_connect::ConnectResult<Vec<u8>> {
+    fn get_range(&self, key: &str, start: u64, len: u64) -> sonic_connect::ConnectResult<Vec<u8>> {
         let path = self
             .resolve(key)
             .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
@@ -5755,10 +5747,7 @@ impl sonic_connect::store::ObjectStore for LocalObjectStore {
         Ok(out)
     }
 
-    fn head(
-        &self,
-        key: &str,
-    ) -> sonic_connect::ConnectResult<Option<sonic_connect::ObjectMeta>> {
+    fn head(&self, key: &str) -> sonic_connect::ConnectResult<Option<sonic_connect::ObjectMeta>> {
         let path = self
             .resolve(key)
             .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
@@ -5789,10 +5778,7 @@ fn collect_files(
     })?;
     for entry in entries {
         let entry = entry.map_err(|error| {
-            sonic_connect::ConnectError::permanent(format!(
-                "`{}`: {error}",
-                directory.display()
-            ))
+            sonic_connect::ConnectError::permanent(format!("`{}`: {error}", directory.display()))
         })?;
         let path = entry.path();
         if path.is_dir() {
@@ -8187,6 +8173,7 @@ fn probe_batch(
     context: &Context<'_>,
     left_width: usize,
     right_width: usize,
+    budget: &Budget,
 ) -> SonicResult<ProbeResult> {
     let all: Vec<usize> = if equal.is_empty() {
         (0..built.len()).collect()
@@ -8195,7 +8182,13 @@ fn probe_batch(
     };
     let mut rows = Vec::new();
     let mut matched = Vec::new();
-    for row in left {
+    for (index, row) in left.iter().enumerate() {
+        // Every 256 left rows, which for a cross join is 256 * |built| pairs: the
+        // deadline has to be visible inside the probe, because one left row can
+        // take longer than the whole statement's budget.
+        if index % 256 == 0 {
+            budget.check_deadline()?;
+        }
         // The candidate list is only read, so it is borrowed rather than
         // copied: a `Vec` per left row was 20.7 ms of the probe's work on
         // 100 000 rows, and the rows it copied already live in `table`.
@@ -11078,6 +11071,7 @@ impl JoinOperator<'_> {
             let equal = self.equal;
             let context = WorkerContext::of(&self.runtime.context);
             let (left_width, right_width) = (self.left_width, self.right_width);
+            let budget = self.runtime.budget;
             let chunk = left.len().div_ceil(workers);
             let mut slots: Vec<Option<SonicResult<ProbeResult>>> =
                 (0..left.len().div_ceil(chunk)).map(|_| None).collect();
@@ -11100,6 +11094,7 @@ impl JoinOperator<'_> {
                                     &context,
                                     left_width,
                                     right_width,
+                                    budget,
                                 )
                             });
                         match spawned {
@@ -11133,6 +11128,7 @@ impl JoinOperator<'_> {
                 &context,
                 self.left_width,
                 self.right_width,
+                self.runtime.budget,
             );
             results[index] = Some(result);
         }
@@ -11154,6 +11150,10 @@ impl JoinOperator<'_> {
 
     /// Match one left row against the right rows.
     fn probe(&mut self, left: Row) -> SonicResult<()> {
+        // A cross join probes every right row for every left one, so one call
+        // here can be the whole statement's work; the deadline is checked before
+        // it rather than only after.
+        self.runtime.budget.check_deadline()?;
         let candidates: Vec<usize> = if self.equal.is_empty() {
             (0..self.built.len()).collect()
         } else {
@@ -11195,6 +11195,12 @@ impl JoinOperator<'_> {
 
 impl Operator for JoinOperator<'_> {
     fn next(&mut self) -> SonicResult<Option<Row>> {
+        // A join is the one operator that can run for a very long time without
+        // producing a row the caller sees — a cross join of two large inputs
+        // builds and probes every pair — so the deadline is checked here rather
+        // than only between rows at the top. Without it a statement that its
+        // caller abandoned at 300 ms kept a worker for the whole cross product.
+        self.runtime.budget.check_deadline()?;
         if let Some(grace) = self.grace.as_mut() {
             return grace.next();
         }
@@ -11601,10 +11607,9 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
             columns: columns.clone(),
             rows: rows.to_vec(),
         },
-        Plan::WorkingTable { .. }
-        | Plan::Scan(_)
-        | Plan::Values { .. }
-        | Plan::External { .. } => plan.clone(),
+        Plan::WorkingTable { .. } | Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => {
+            plan.clone()
+        }
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(bind_work_table(input, working, rows)),
             condition: condition.clone(),

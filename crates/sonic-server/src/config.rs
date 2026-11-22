@@ -11,6 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// How often the idle sweep runs when the configuration names no interval.
+fn default_sweep_millis() -> u64 {
+    30_000
+}
+
+/// The same default, for the runtime configuration's own serde attribute.
+pub(crate) fn default_sweep_millis_public() -> u64 {
+    default_sweep_millis()
+}
 use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{SonicError, SonicResult};
 
@@ -78,6 +88,16 @@ pub struct ServerFileConfig {
     /// Window for the authentication failure limiter.
     #[serde(default)]
     pub auth_failure_window: Option<Duration>,
+    /// How long a database may go without a statement before it is closed, in
+    /// milliseconds. Zero, the default, keeps every database open.
+    #[serde(default)]
+    pub idle_suspend_millis: u64,
+    /// How often the idle sweep runs, in milliseconds.
+    #[serde(default = "default_sweep_millis")]
+    pub idle_sweep_millis: u64,
+    /// Whether the default database may be suspended.
+    #[serde(default)]
+    pub suspend_default_database: bool,
     /// Accepted token credentials.
     #[serde(default)]
     pub tokens: Vec<ClientIdentity>,
@@ -235,6 +255,9 @@ impl Default for ServerFileConfig {
             max_parallelism: None,
             logical_max_bytes: None,
             logical_max_age_secs: None,
+            idle_suspend_millis: 0,
+            idle_sweep_millis: default_sweep_millis(),
+            suspend_default_database: false,
             tokens: Vec::new(),
             scram: Vec::new(),
             bootstrap_role: None,
@@ -554,6 +577,9 @@ impl ServerFileConfig {
             auth_failure_window: self
                 .auth_failure_window
                 .unwrap_or_else(|| ServerConfig::default().auth_failure_window),
+            idle_suspend_millis: self.idle_suspend_millis,
+            idle_sweep_millis: self.idle_sweep_millis,
+            suspend_default_database: self.suspend_default_database,
             tokens: self.tokens.clone(),
             scram: self.scram.clone(),
             http_bind: self.http_bind.clone(),

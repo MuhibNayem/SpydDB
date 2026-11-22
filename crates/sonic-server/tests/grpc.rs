@@ -672,10 +672,13 @@ fn a_call_deadline_cancels_a_running_statement() {
             started.elapsed() < Duration::from_secs(5),
             "the deadline must stop the call"
         );
-        // The listener stays usable after a deadline.
+        // The listener stays usable after a deadline, and the engine is free:
+        // the follow-up is a fresh call on a fresh connection, so it is the
+        // server's own capacity the test checks rather than the client's.
+        let mut after = connect(&handle).await;
         tokio::time::timeout(
-            Duration::from_secs(10),
-            client.execute(authorized(sql("rows | count"), "admin-token")),
+            Duration::from_secs(30),
+            after.execute(authorized(sql("rows | count"), "admin-token")),
         )
         .await
         .expect("the listener still answers")

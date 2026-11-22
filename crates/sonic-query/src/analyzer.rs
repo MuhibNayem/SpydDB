@@ -91,7 +91,10 @@ pub enum Bound {
     /// `create external table …`.
     CreateExternalTable(ExternalTableDefinition),
     /// `drop external table …`.
-    DropExternalTable { name: Name, if_exists: bool },
+    DropExternalTable {
+        name: Name,
+        if_exists: bool,
+    },
     DropCollection {
         name: Name,
         if_exists: bool,
@@ -1378,12 +1381,10 @@ impl<'a> Analyzer<'a> {
             StatementKind::CreateExternalTable(definition) => {
                 Ok(Bound::CreateExternalTable(definition.clone()))
             }
-            StatementKind::DropExternalTable { name, if_exists } => {
-                Ok(Bound::DropExternalTable {
-                    name: name.clone(),
-                    if_exists: *if_exists,
-                })
-            }
+            StatementKind::DropExternalTable { name, if_exists } => Ok(Bound::DropExternalTable {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::DropCollection { name, if_exists } => Ok(Bound::DropCollection {
                 name: name.clone(),
                 if_exists: *if_exists,

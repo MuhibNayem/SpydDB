@@ -407,13 +407,9 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SonicRe
             "collection",
             &definition.name.value,
         ),
-        Bound::DropExternalTable { name, .. } => require(
-            catalog,
-            session,
-            "drop",
-            "collection",
-            &name.value,
-        ),
+        Bound::DropExternalTable { name, .. } => {
+            require(catalog, session, "drop", "collection", &name.value)
+        }
         Bound::DropCollection { name, .. } => {
             require(catalog, session, "drop", "collection", &name.value)
         }

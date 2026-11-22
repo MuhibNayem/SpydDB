@@ -25,15 +25,15 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use sonic_connect::ConnectResult;
 use sonic_connect::kafka::{Change, ChangeSink};
 use sonic_connect::sink::Sink;
 use sonic_connect::stream::{Broker, Checkpoint, Consumer, ConsumerConfig};
-use sonic_connect::ConnectResult;
 use sonic_core::types::datum::Value;
 
 use crate::database::Database;
-use sonic_core::error::{SonicError, SonicResult};
 use crate::security::Session;
+use sonic_core::error::{SonicError, SonicResult};
 
 /// How a consumer writes what it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,11 @@ impl Ingestor {
     /// The commit happens **after** the write and only if every row of it was
     /// written: a batch that failed halfway must be replayed in full, because
     /// the checkpoint names the end of the batch and not a row inside it.
-    pub fn poll_and_write(&mut self, database: &Database, session: &Session) -> SonicResult<PollOutcome> {
+    pub fn poll_and_write(
+        &mut self,
+        database: &Database,
+        session: &Session,
+    ) -> SonicResult<PollOutcome> {
         let batches = self.consumer.poll().map_err(connect_error)?;
         if batches.is_empty() {
             // A quiet topic is not the end of the pipeline, and it is not a
@@ -147,7 +151,12 @@ impl Ingestor {
     }
 
     /// Write parsed rows into the collection.
-    fn write_rows(&self, database: &Database, session: &Session, rows: &[Vec<Value>]) -> SonicResult<()> {
+    fn write_rows(
+        &self,
+        database: &Database,
+        session: &Session,
+        rows: &[Vec<Value>],
+    ) -> SonicResult<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -200,19 +209,20 @@ fn literal(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
         Value::Bool(value) => value.to_string(),
-        other if matches!(
-            other,
-            Value::I8(_)
-                | Value::I16(_)
-                | Value::I32(_)
-                | Value::I64(_)
-                | Value::U8(_)
-                | Value::U16(_)
-                | Value::U32(_)
-                | Value::U64(_)
-                | Value::F32(_)
-                | Value::F64(_)
-        ) =>
+        other
+            if matches!(
+                other,
+                Value::I8(_)
+                    | Value::I16(_)
+                    | Value::I32(_)
+                    | Value::I64(_)
+                    | Value::U8(_)
+                    | Value::U16(_)
+                    | Value::U32(_)
+                    | Value::U64(_)
+                    | Value::F32(_)
+                    | Value::F64(_)
+            ) =>
         {
             other.to_string()
         }
@@ -245,7 +255,11 @@ pub struct Feed {
 
 impl Feed {
     /// A feed over a collection, publishing into a sink.
-    pub fn new(collection: impl Into<String>, columns: Vec<String>, sink: Arc<Mutex<ChangeSink>>) -> Feed {
+    pub fn new(
+        collection: impl Into<String>,
+        columns: Vec<String>,
+        sink: Arc<Mutex<ChangeSink>>,
+    ) -> Feed {
         Feed {
             collection: collection.into(),
             sink,
@@ -259,7 +273,12 @@ impl Feed {
     ///
     /// The changes are read through the database's own logical log, so this
     /// publishes exactly the writes that committed — never one that rolled back.
-    pub fn pump(&mut self, database: &Database, session: &Session, limit: usize) -> SonicResult<usize> {
+    pub fn pump(
+        &mut self,
+        database: &Database,
+        session: &Session,
+        limit: usize,
+    ) -> SonicResult<usize> {
         let changes = database.read_logical_changes(session, self.position, limit)?;
         let mut count = 0usize;
         for change in changes {

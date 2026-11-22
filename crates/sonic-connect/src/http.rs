@@ -130,7 +130,9 @@ fn parse_sonic(value: &serde_json::Value) -> ConnectResult<RemoteTable> {
         return Err(ConnectError::corrupt("a SonicDB answer is not an object"));
     };
     if let Some(error) = object.get("error") {
-        return Err(ConnectError::permanent(format!("the remote answered {error}")));
+        return Err(ConnectError::permanent(format!(
+            "the remote answered {error}"
+        )));
     }
     let columns = object
         .get("columns")
@@ -213,12 +215,7 @@ fn parse_rows(value: &serde_json::Value) -> ConnectResult<RemoteTable> {
         }
         let mut row = Vec::with_capacity(columns.len());
         for column in &columns {
-            row.push(
-                object
-                    .get(&column.name)
-                    .map(scalar)
-                    .unwrap_or(Value::Null),
-            );
+            row.push(object.get(&column.name).map(scalar).unwrap_or(Value::Null));
         }
         rows.push(row);
     }

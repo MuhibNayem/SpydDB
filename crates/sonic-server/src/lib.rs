@@ -35,6 +35,7 @@ mod config_identity;
 mod hardening;
 mod http;
 pub mod identity;
+pub mod lifecycle;
 mod metrics;
 mod ops;
 mod otlp;
@@ -795,6 +796,16 @@ pub struct ServerConfig {
     /// Maximum frame body accepted from a client.
     #[serde(default = "default_max_frame")]
     pub max_frame_bytes: usize,
+    /// How long a database may go without a statement before it is closed,
+    /// in milliseconds. Zero keeps every database open.
+    #[serde(default)]
+    pub idle_suspend_millis: u64,
+    /// How often the idle sweep runs, in milliseconds.
+    #[serde(default = "config::default_sweep_millis_public")]
+    pub idle_sweep_millis: u64,
+    /// Whether the default database may be suspended.
+    #[serde(default)]
+    pub suspend_default_database: bool,
     /// Idle read timeout. An idle connection is closed during a drain.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout: Duration,
@@ -913,6 +924,9 @@ fn default_auth_failure_window() -> Duration {
 impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
+            idle_suspend_millis: 0,
+            idle_sweep_millis: crate::config::default_sweep_millis_public(),
+            suspend_default_database: false,
             bind_address: "127.0.0.1".to_owned(),
             port: 0,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -1052,12 +1066,20 @@ fn prefix_mask_v6(prefix: u8) -> u128 {
 ///
 /// Each entry owns its own store, catalog, security catalog, and background
 /// services. A client selects one with the `database` startup parameter.
+/// The lifecycles of the databases a registry holds, by name.
+type Lifecycles = Arc<parking_lot::RwLock<HashMap<String, Arc<crate::lifecycle::Lifecycle>>>>;
+
 #[derive(Clone)]
 pub struct Databases {
     default_name: String,
     entries: Arc<parking_lot::RwLock<HashMap<String, Arc<Database>>>>,
     factory: Option<Arc<DatabaseFactory>>,
     workload_quotas: Arc<parking_lot::RwLock<Vec<WorkloadQuota>>>,
+    /// The lifecycle of each database it opened: when it was last used, and
+    /// whether it is suspended. Absent when suspending is off.
+    lifecycles: Option<Lifecycles>,
+    /// How long a database may be idle before it is closed.
+    lifecycle_config: crate::lifecycle::LifecycleConfig,
 }
 
 struct DatabaseFactory {
@@ -1084,6 +1106,8 @@ impl Databases {
             default_name,
             entries: Arc::new(parking_lot::RwLock::new(entries)),
             factory: None,
+            lifecycles: None,
+            lifecycle_config: crate::lifecycle::LifecycleConfig::default(),
             workload_quotas: Arc::new(parking_lot::RwLock::new(Vec::new())),
         }
     }
@@ -1131,6 +1155,119 @@ impl Databases {
         self.entries.read().get(name).cloned()
     }
 
+    /// Turn on idle suspend, so a database that nobody reads is closed.
+    ///
+    /// Every database the registry already holds becomes a lifecycle, and a
+    /// database opened later joins one. The default database is left awake
+    /// unless the configuration says otherwise, because suspending it saves
+    /// nothing when it is the whole server.
+    pub fn enable_lifecycle(&mut self, config: crate::lifecycle::LifecycleConfig) {
+        let mut lifecycles: HashMap<String, Arc<crate::lifecycle::Lifecycle>> = HashMap::new();
+        for (name, database) in self.entries.read().iter() {
+            lifecycles.insert(
+                name.clone(),
+                Arc::new(crate::lifecycle::Lifecycle::new(
+                    name.clone(),
+                    Arc::clone(database),
+                    config.clone(),
+                )),
+            );
+        }
+        self.lifecycle_config = config;
+        self.lifecycles = Some(Arc::new(parking_lot::RwLock::new(lifecycles)));
+    }
+
+    /// The lifecycle of a database, when suspending is on.
+    pub fn lifecycle(&self, name: &str) -> Option<Arc<crate::lifecycle::Lifecycle>> {
+        self.lifecycles
+            .as_ref()
+            .and_then(|lifecycles| lifecycles.read().get(name).cloned())
+    }
+
+    /// The lifecycle of every database, for an operator's status page.
+    pub fn lifecycles(&self) -> Vec<Arc<crate::lifecycle::Lifecycle>> {
+        self.lifecycles
+            .as_ref()
+            .map(|lifecycles| lifecycles.read().values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The database called `name`, waking it if it was suspended.
+    ///
+    /// This is what a request calls. It answers `None` when there is no such
+    /// database, which a caller reports as it does today.
+    pub fn database_for(&self, name: &str) -> Option<Arc<Database>> {
+        // A database first asked for after the lifecycle was enabled joins one
+        // now, so a registry with a factory behaves the same for every name
+        // rather than only the ones it opened at start.
+        let lifecycle = match self.lifecycle(name) {
+            Some(lifecycle) => lifecycle,
+            None => {
+                let database = match self.get(name) {
+                    Some(database) => database,
+                    None => {
+                        // A name the registry has not opened: only a directory
+                        // that already exists is a database. Creating one here
+                        // would make every typo a new empty database, which is
+                        // what "not found" must not mean.
+                        let factory = self.factory.as_ref()?;
+                        if !factory.root.join(name).is_dir() {
+                            return None;
+                        }
+                        let config = engine_with_data_dir(&factory.config, factory.root.join(name));
+                        let database = Arc::new(Database::open(&config).ok()?);
+                        let mut entries = self.entries.write();
+                        entries.insert(name.to_owned(), Arc::clone(&database));
+                        database
+                    }
+                };
+                let Some(lifecycles) = self.lifecycles.as_ref() else {
+                    return Some(database);
+                };
+                let lifecycle = Arc::new(crate::lifecycle::Lifecycle::new(
+                    name.to_owned(),
+                    database,
+                    self.lifecycle_config.clone(),
+                ));
+                lifecycles
+                    .write()
+                    .insert(name.to_owned(), Arc::clone(&lifecycle));
+                lifecycle
+            }
+        };
+        if let Some(database) = lifecycle.database() {
+            return Some(database);
+        }
+        // A suspended database is opened again from the same factory that made
+        // it, which replays its write-ahead log: the rows are the rows that were
+        // acknowledged before the suspend.
+        let factory = Arc::clone(self.factory.as_ref()?);
+        let root = factory.root.clone();
+        let config = engine_with_data_dir(&factory.config, root.join(name));
+        lifecycle
+            .wake(|| Database::open(&config))
+            .unwrap_or_default()
+    }
+
+    /// Suspend every database that has been idle long enough.
+    ///
+    /// Answers the names it suspended, which is what a sweep logs and a test
+    /// asserts on.
+    pub fn suspend_idle(&self) -> Vec<String> {
+        let mut suspended = Vec::new();
+        for lifecycle in self.lifecycles() {
+            if lifecycle.suspend_if_idle() {
+                // The registry's own handle is what keeps the store open: the
+                // engine's file lock is released when the last reference drops,
+                // so a database that only cleared its lifecycle slot would stay
+                // open and a wake would fail to take the lock.
+                self.entries.write().remove(lifecycle.name());
+                suspended.push(lifecycle.name().to_owned());
+            }
+        }
+        suspended
+    }
+
     /// Create and register a database, inheriting `source`'s roles.
     pub fn create_database(
         &self,
@@ -1176,7 +1313,11 @@ impl Databases {
         let Some(database) = entries.get(name) else {
             return Err(format!("database `{name}` does not exist"));
         };
-        if Arc::strong_count(database) != 1 {
+        // The registry holds one reference and a lifecycle holds one; anything
+        // beyond that is a caller with the database open, which is what "in use"
+        // means.
+        let resting = if self.lifecycle(name).is_some() { 2 } else { 1 };
+        if Arc::strong_count(database) > resting {
             return Err(format!("database `{name}` is in use"));
         }
         let database = entries
@@ -1230,6 +1371,14 @@ impl Server {
                 databases.with_factory(engine.storage.data_dir.join("databases"), engine.clone());
         }
         databases.apply_workload_quotas(&configuration.workload_quotas);
+        // Idle suspend is off unless the configuration names a period, which is
+        // what a deployment that wants a predictable latency keeps.
+        let lifecycle_config = crate::lifecycle::LifecycleConfig::from_millis(
+            configuration.idle_suspend_millis,
+            configuration.idle_sweep_millis,
+            configuration.suspend_default_database,
+        );
+        databases.enable_lifecycle(lifecycle_config.clone());
         let database = databases.default_database();
         let databases = Arc::new(databases);
         if configuration.tokens.is_empty()
@@ -1240,6 +1389,31 @@ impl Server {
                 "the server has no client credentials".to_owned(),
             ));
         }
+        // The idle sweep: one thread that closes what nobody is reading. It
+        // stops when the server drains, so a shutdown is not held by it.
+        let _sweep = if lifecycle_config.enabled() {
+            let databases = Arc::clone(&databases);
+            let draining = Arc::new(AtomicBool::new(false));
+            let thread_draining = Arc::clone(&draining);
+            let every = lifecycle_config.sweep_every;
+            std::thread::Builder::new()
+                .name("sonic-idle-sweep".to_owned())
+                .spawn(move || {
+                    while !thread_draining.load(Ordering::Acquire) {
+                        std::thread::sleep(every);
+                        if thread_draining.load(Ordering::Acquire) {
+                            break;
+                        }
+                        for name in databases.suspend_idle() {
+                            eprintln!("suspended the idle database `{name}`");
+                        }
+                    }
+                })
+                .ok()
+                .map(|handle| (handle, draining))
+        } else {
+            None
+        };
         // Build the identity providers before the listeners bind: a configured
         // provider that cannot be initialised must stop the start rather than
         // silently fall back to the static tables.

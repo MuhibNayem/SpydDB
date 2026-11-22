@@ -94,9 +94,7 @@ impl ConnectError {
     /// The suggested wait before trying again, when there is one.
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
-            ConnectError::Retryable {
-                retry_after_ms, ..
-            } => *retry_after_ms,
+            ConnectError::Retryable { retry_after_ms, .. } => *retry_after_ms,
             _ => None,
         }
     }

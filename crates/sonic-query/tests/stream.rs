@@ -10,8 +10,8 @@ use sonic_connect::kafka::ChangeSink;
 use sonic_connect::stream::{Checkpoint, ConsumerConfig, InMemoryBroker};
 use sonic_core::config::SonicConfig;
 use sonic_core::types::datum::Value;
-use sonic_query::stream::{drain, Feed, Ingest, Ingestor};
 use sonic_query::Database;
+use sonic_query::stream::{Feed, Ingest, Ingestor, drain};
 use tempfile::TempDir;
 
 fn open(directory: &std::path::Path) -> Database {
@@ -50,9 +50,7 @@ fn a_topic_is_ingested_and_the_offset_advances_only_after_the_write() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     database
-        .execute(
-            "create collection events { id: u64 primary, label: text }",
-        )
+        .execute("create collection events { id: u64 primary, label: text }")
         .unwrap();
     let broker = InMemoryBroker::new();
     broker.create_topic("in", 1);
@@ -71,9 +69,7 @@ fn a_topic_is_ingested_and_the_offset_advances_only_after_the_write() {
         Checkpoint::beginning(1),
     )
     .unwrap();
-    let outcome = ingestor
-        .poll_and_write(&database, &system())
-        .unwrap();
+    let outcome = ingestor.poll_and_write(&database, &system()).unwrap();
     assert_eq!(outcome.messages, 3);
     assert_eq!(outcome.rows, 3);
     assert!(outcome.committed, "the batch was committed");

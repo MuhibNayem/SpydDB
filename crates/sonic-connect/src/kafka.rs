@@ -62,7 +62,10 @@ impl KafkaTable {
             .get("format")
             .cloned()
             .unwrap_or_else(|| "json".to_owned());
-        if !matches!(format.as_str(), "json" | "ndjson" | "json-lines" | "csv" | "text") {
+        if !matches!(
+            format.as_str(),
+            "json" | "ndjson" | "json-lines" | "csv" | "text"
+        ) {
             return Err(ConnectError::permanent(format!(
                 "`{format}` is not a message format this build reads (json, ndjson, csv, text)"
             )));
@@ -154,9 +157,7 @@ impl Change {
         let rows: Vec<serde_json::Value> = self
             .rows
             .iter()
-            .map(|row| {
-                serde_json::Value::Array(row.iter().map(scalar).collect())
-            })
+            .map(|row| serde_json::Value::Array(row.iter().map(scalar).collect()))
             .collect();
         serde_json::json!({
             "collection": self.collection,

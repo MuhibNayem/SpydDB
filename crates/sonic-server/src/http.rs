@@ -890,7 +890,7 @@ fn route(
         .header("x-sonic-database")
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| context.databases.default_name());
-    let Some(database) = context.databases.get(database_name) else {
+    let Some(database) = context.databases.database_for(database_name) else {
         return error_response(
             404,
             "database_not_found",

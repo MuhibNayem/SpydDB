@@ -852,7 +852,9 @@ impl ExternalTableSchema {
                 return Err("an external table has a column with no name".to_owned());
             }
             if seen.iter().any(|known| known.eq_ignore_ascii_case(name)) {
-                return Err(format!("two columns of an external table are named `{name}`"));
+                return Err(format!(
+                    "two columns of an external table are named `{name}`"
+                ));
             }
             seen.push(name);
         }
@@ -5183,9 +5185,7 @@ impl Catalog {
 
     /// The external table called `name` of `schema`.
     pub fn external_table_in(&self, schema: &str, name: &str) -> Option<&ExternalTableSchema> {
-        self.security
-            .external_tables
-            .get(&object_key(schema, name))
+        self.security.external_tables.get(&object_key(schema, name))
     }
 
     /// The view called `name` of `schema`.
@@ -5899,9 +5899,9 @@ impl Catalog {
             options: definition.options.clone(),
             readable: true,
         };
-        table.validate().map_err(|why| {
-            semantic_error(source, name.span, why)
-        })?;
+        table
+            .validate()
+            .map_err(|why| semantic_error(source, name.span, why))?;
         // The declaration is proven readable before it is stored: a location
         // that does not resolve or a format that cannot be parsed is refused
         // now, rather than by the first person who queries the table.

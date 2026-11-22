@@ -51,9 +51,8 @@ pub struct CsvTable {
 /// empty, every column's type is inferred from the first `sample_rows` rows and
 /// then used for all of them, so a column does not change type partway through.
 pub fn read(body: &[u8], options: &CsvOptions, declared: &[DataType]) -> ConnectResult<CsvTable> {
-    let text = std::str::from_utf8(body).map_err(|error| {
-        ConnectError::corrupt(format!("a CSV body is not UTF-8: {error}"))
-    })?;
+    let text = std::str::from_utf8(body)
+        .map_err(|error| ConnectError::corrupt(format!("a CSV body is not UTF-8: {error}")))?;
     let records = parse_records(text, options)?;
     let mut records = records.into_iter();
     let header: Vec<String> = if options.header {
@@ -159,9 +158,7 @@ fn parse_field(text: &str, data_type: &DataType) -> ConnectResult<Value> {
             "true" | "t" | "yes" | "1" => Value::Bool(true),
             "false" | "f" | "no" | "0" => Value::Bool(false),
             other => {
-                return Err(ConnectError::corrupt(format!(
-                    "`{other}` is not a boolean"
-                )));
+                return Err(ConnectError::corrupt(format!("`{other}` is not a boolean")));
             }
         },
         DataType::I64 => match trimmed.parse::<i64>() {
