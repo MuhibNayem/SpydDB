@@ -2,6 +2,7 @@
 
 use sonic_core::config::SonicConfig;
 use sonic_core::types::datum::Value;
+use sonic_query::security::Session;
 use sonic_query::{Database, Keyring};
 use tempfile::TempDir;
 
@@ -11,6 +12,59 @@ fn config(directory: &std::path::Path, keyring: &std::path::Path) -> SonicConfig
     config.security.column_encryption_enabled = true;
     config.security.master_key_path = Some(keyring.display().to_string());
     config
+}
+
+fn run_as(database: &Database, session: &Session, source: &str) -> sonic_query::QueryResult {
+    database
+        .execute_as(session, source)
+        .unwrap_or_else(|error| panic!("{error}\nin: {source}"))
+}
+
+#[test]
+fn a_tokenize_mask_is_stable_and_hides_plaintext() {
+    let directory = TempDir::new().unwrap();
+    let keyring_path = directory.path().join("keys.json");
+    Keyring::generate().unwrap().save(&keyring_path).unwrap();
+    let database = Database::open(&config(directory.path(), &keyring_path)).unwrap();
+    database
+        .execute("create role token_reader { grant select on collection(token_people) }")
+        .unwrap();
+    database
+        .execute("create collection token_people { id: u64 primary, email: string(120) }")
+        .unwrap();
+    database
+        .execute(
+            r#"token_people | insert [
+                { id: 1, email: "alice@example.com" },
+                { id: 2, email: "alice@example.com" },
+                { id: 3, email: "bob@example.com" }
+            ]"#,
+        )
+        .unwrap();
+    database
+        .execute(r#"policy token_mask on token_people { mask email: tokenize(email) }"#)
+        .unwrap();
+    let reader = Session::new("token-reader", ["token_reader"]);
+    let first = run_as(&database, &reader, "token_people | sort id | pick email");
+    let tokens = first
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Text(value) | Value::String(value) => value.to_string(),
+            value => panic!("expected a token, got {value:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tokens[0], tokens[1]);
+    assert_ne!(tokens[0], tokens[2]);
+    assert_ne!(tokens[0], "alice@example.com");
+    drop(database);
+
+    let reopened = Database::open(&config(directory.path(), &keyring_path)).unwrap();
+    let second = run_as(&reopened, &reader, "token_people | get id=1 | pick email");
+    assert_eq!(
+        second.rows,
+        vec![vec![Value::Text(std::sync::Arc::from(tokens[0].as_str()))]]
+    );
 }
 
 #[test]
@@ -56,6 +110,39 @@ fn an_encrypted_field_round_trips_and_reopens_without_plaintext_on_disk() {
             .rows,
         vec![vec![Value::String(std::sync::Arc::from("123-45-6789"))]]
     );
+}
+
+#[test]
+fn a_column_keyring_can_come_from_the_environment() {
+    let directory = TempDir::new().unwrap();
+    let keyring_path = directory.path().join("keys.json");
+    Keyring::generate().unwrap().save(&keyring_path).unwrap();
+    let keyring_json = std::fs::read_to_string(&keyring_path).unwrap();
+    let variable = format!("SONICDB_TEST_COLUMN_KEYRING_{}", std::process::id());
+    // SAFETY: the test names a process-unique variable and restores it below.
+    unsafe {
+        std::env::set_var(&variable, keyring_json);
+    }
+    let mut configuration = config(directory.path(), &keyring_path);
+    configuration.security.master_key_path = Some(format!("env:{variable}"));
+    let database = Database::open(&configuration).unwrap();
+    database
+        .execute("create collection env_secrets { id: u64 primary, secret: string(20) encrypted }")
+        .unwrap();
+    database
+        .execute("env_secrets | insert { id: 1, secret: \"from-env\" }")
+        .unwrap();
+    assert_eq!(
+        database
+            .execute("env_secrets | get id=1 | pick secret")
+            .unwrap()
+            .rows,
+        vec![vec![Value::String(std::sync::Arc::from("from-env"))]]
+    );
+    // SAFETY: the variable was set by this test above.
+    unsafe {
+        std::env::remove_var(&variable);
+    }
 }
 
 #[test]
@@ -370,4 +457,36 @@ fn a_backup_verifies_catalog_rows_and_segments_without_modifying_it() {
     assert_eq!(verified.collections, 2);
     assert_eq!(verified.rows, 3);
     assert_eq!(verified.sequence, database.commit_sequence());
+}
+
+#[test]
+fn an_encrypted_backup_requires_its_keyring_and_a_matching_checksum() {
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let keyring_path = source.path().join("keys.json");
+    Keyring::generate().unwrap().save(&keyring_path).unwrap();
+    let database = Database::open(&config(source.path(), &keyring_path)).unwrap();
+    database
+        .execute(
+            "create collection secured_backup { id: u64 primary, secret: string(20) encrypted }",
+        )
+        .unwrap();
+    database
+        .execute("secured_backup | insert { id: 1, secret: \"classified\" }")
+        .unwrap();
+    database.backup_to(backup.path()).unwrap();
+
+    let mut without_keys = config(source.path(), &keyring_path);
+    without_keys.security.column_encryption_enabled = false;
+    without_keys.security.master_key_path = None;
+    let denied = Database::verify_backup(backup.path(), &without_keys).unwrap_err();
+    assert!(denied.to_string().contains("encrypted columns"), "{denied}");
+
+    let manifest = backup.path().join("backup.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&manifest, bytes).unwrap();
+    let tampered =
+        Database::verify_backup(backup.path(), &config(source.path(), &keyring_path)).unwrap_err();
+    assert!(tampered.to_string().contains("checksum"), "{tampered}");
 }

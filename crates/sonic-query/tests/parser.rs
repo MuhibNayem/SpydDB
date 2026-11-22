@@ -43,8 +43,8 @@ fn every_documented_example_parses() {
     let blocks = documented_blocks();
     assert_eq!(
         blocks.len(),
-        10,
-        "the document should hold ten SonicQL blocks"
+        13,
+        "the document should hold thirteen SonicQL blocks"
     );
     let counts: Vec<usize> = blocks
         .iter()
@@ -55,7 +55,7 @@ fn every_documented_example_parses() {
                 .len()
         })
         .collect();
-    assert_eq!(counts, [4, 1, 5, 1, 3, 4, 2, 1, 1, 5]);
+    assert_eq!(counts, [4, 1, 6, 1, 5, 2, 3, 3, 4, 2, 1, 1, 5]);
 }
 
 #[test]
@@ -228,6 +228,7 @@ fn the_developer_operations_parse() {
         "t | hint index(idx_age), no_cache",
         "t | upsert on tenant, email [$row1, $row2]",
         "t | insert $row",
+        "create role field_reader { grant select(email, name), update(phone) on collection(t) }",
     ] {
         parse_statement(source).unwrap_or_else(|e| panic!("{e}\nin: {source}"));
     }
@@ -265,6 +266,9 @@ fn the_schema_statements_parse() {
         "create unique index idx on t (email)",
         "drop collection if exists t",
         "drop index idx on t",
+        "reindex index idx on t",
+        "reindex collection t",
+        "maintain",
         "alter collection t { add n: i32 not null default 0, drop old, rename a to b, add index i on n, drop index j }",
         "truncate collection t",
     ] {
@@ -471,3 +475,48 @@ const STACK_BUDGET: usize = if cfg!(debug_assertions) {
 } else {
     384 * 1024
 };
+
+#[test]
+fn explain_analyze_is_marked_as_analyzed() {
+    let statement = parse_statement("explain analyze users").unwrap();
+    match statement.kind {
+        StatementKind::Explain { analyze, .. } => assert!(analyze),
+        other => panic!("not explain: {other:?}"),
+    }
+}
+
+#[test]
+fn with_recursive_marks_every_definition_of_its_block() {
+    let recursive = query(
+        "with recursive counting as (\
+            seed | pick n \
+            | union all (counting | where n < 5 | pick n + 1)\
+        ) | counting",
+    );
+    assert_eq!(recursive.ctes.len(), 1);
+    assert!(recursive.ctes[0].recursive);
+    assert_eq!(recursive.ctes[0].name.value, "counting");
+    let OperationKind::SetOperation { operator, source } =
+        &recursive.ctes[0].query.operations[1].kind
+    else {
+        panic!("the second operation of the definition is its union");
+    };
+    assert_eq!(*operator, SetOperator::UnionAll);
+    let Source::Subquery(step) = source else {
+        panic!("`union all (counting | ...)` reads a pipeline");
+    };
+    assert!(matches!(&step.source, Source::Collection(name) if name.value == "counting"));
+
+    // The modifier covers every definition of the block, including the ones
+    // that do not read themselves.
+    let block = query("with recursive a as (t | pick x), b as (a | where x > 1) | b");
+    assert_eq!(block.ctes.len(), 2);
+    assert!(block.ctes.iter().all(|cte| cte.recursive));
+
+    // `recursive` is still a name where the block does not use it as a
+    // modifier.
+    let named = query("with recursive as (t | pick x) | recursive");
+    assert_eq!(named.ctes.len(), 1);
+    assert!(!named.ctes[0].recursive);
+    assert_eq!(named.ctes[0].name.value, "recursive");
+}

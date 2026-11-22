@@ -9,6 +9,7 @@ use sonic_core::config::{SonicConfig, WalDurability};
 use sonic_core::types::datum::Value;
 use sonic_query::security::Session;
 use sonic_query::{CancellationToken, Database, QueryResult, RestorePoint};
+use sonic_storage::{BatchOperation, StorageEngine};
 use tempfile::TempDir;
 
 fn config(directory: &std::path::Path) -> SonicConfig {
@@ -22,6 +23,20 @@ fn config(directory: &std::path::Path) -> SonicConfig {
 
 fn open(directory: &std::path::Path) -> Database {
     Database::open(&config(directory)).unwrap()
+}
+
+fn copy_tree(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn run(database: &Database, source: &str) -> QueryResult {
@@ -260,6 +275,136 @@ fn a_pitr_restore_rewinds_data_to_the_requested_sequence() {
 }
 
 #[test]
+fn a_pitr_restore_reads_out_of_line_version_history() {
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let restore = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection pitr_history { id: u64 primary, value: i64 }",
+    );
+    run(&database, "pitr_history | insert { id: 1, value: 0 }");
+    let mut target = database.commit_sequence();
+    for value in 1..=5 {
+        run(
+            &database,
+            &format!("pitr_history | get id=1 | set {{ value: {value} }}"),
+        );
+        if value == 5 {
+            target = database.commit_sequence();
+        }
+    }
+    for value in 6..=40 {
+        run(
+            &database,
+            &format!("pitr_history | get id=1 | set {{ value: {value} }}"),
+        );
+    }
+    database.backup_to(backup.path()).unwrap();
+
+    let restored = Database::restore_to(
+        backup.path(),
+        restore.path(),
+        RestorePoint::Sequence(target),
+        &config(restore.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "pitr_history | get id=1 | pick value").rows,
+        vec![vec![Value::I64(5)]]
+    );
+}
+
+#[test]
+fn a_timestamp_restore_reads_out_of_line_version_history() {
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let restore = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection pitr_history_time { id: u64 primary, value: i64 }",
+    );
+    run(&database, "pitr_history_time | insert { id: 1, value: 0 }");
+    for value in 1..=5 {
+        run(
+            &database,
+            &format!("pitr_history_time | get id=1 | set {{ value: {value} }}"),
+        );
+    }
+    let target = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    std::thread::sleep(Duration::from_millis(5));
+    for value in 6..=40 {
+        run(
+            &database,
+            &format!("pitr_history_time | get id=1 | set {{ value: {value} }}"),
+        );
+    }
+    database.backup_to(backup.path()).unwrap();
+
+    let restored = Database::restore_to(
+        backup.path(),
+        restore.path(),
+        RestorePoint::Timestamp(target),
+        &config(restore.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "pitr_history_time | get id=1 | pick value").rows,
+        vec![vec![Value::I64(5)]]
+    );
+}
+
+#[test]
+fn time_retention_keeps_the_checkpoint_snapshot() {
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let restore = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection retained { id: u64 primary, value: i64 }",
+    );
+    run(&database, "retained | insert { id: 1, value: 0 }");
+    let target = database.commit_sequence();
+    database.record_version_checkpoint().unwrap();
+    for value in 1..=20 {
+        run(
+            &database,
+            &format!("retained | get id=1 | set {{ value: {value} }}"),
+        );
+    }
+    database.collect_versions_before(i64::MAX).unwrap();
+    database.backup_to(backup.path()).unwrap();
+
+    let restored = Database::restore_to(
+        backup.path(),
+        restore.path(),
+        RestorePoint::Sequence(target),
+        &config(restore.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "retained | get id=1 | pick value").rows,
+        vec![vec![Value::I64(0)]]
+    );
+
+    let error = Database::restore_to(
+        backup.path(),
+        &restore.path().join("below-floor"),
+        RestorePoint::Sequence(target.saturating_sub(1)),
+        &config(restore.path()),
+    )
+    .err()
+    .expect("a target below the GC checkpoint must be refused");
+    assert!(error.to_string().contains("retention floor"), "{error}");
+}
+
+#[test]
 fn a_cancelled_token_stops_a_statement_before_it_runs() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -309,6 +454,134 @@ fn a_pitr_restore_reproduces_a_multi_row_snapshot() {
     assert_eq!(
         run(&restored, "pitr_load | where value == 2 | count").rows,
         vec![vec![Value::U64(0)]]
+    );
+}
+
+#[test]
+fn a_backup_restores_on_an_isolated_host_copy_with_its_rows() {
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    let restore = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection host_restore { id: u64 primary, value: text }",
+    );
+    run(
+        &database,
+        "host_restore | insert [{ id: 1, value: \"one\" }, { id: 2, value: \"two\" }]",
+    );
+    let target = database.commit_sequence();
+    database.backup_to(backup.path()).unwrap();
+    drop(database);
+
+    copy_tree(backup.path(), host.path()).unwrap();
+    let verified = Database::verify_backup(host.path(), &config(host.path())).unwrap();
+    assert_eq!(verified.rows, 2);
+    let started = std::time::Instant::now();
+    let restored = Database::restore_to(
+        host.path(),
+        restore.path(),
+        RestorePoint::Sequence(target),
+        &config(restore.path()),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("isolated-host restore: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "isolated-host restore exceeded the 30-second bound: {elapsed:?}"
+    );
+    assert_eq!(count(&run(&restored, "host_restore | count")), 2);
+    assert_eq!(
+        run(&restored, "host_restore | where id == 2 | pick value").rows,
+        vec![vec![Value::Text(Arc::from("two"))]]
+    );
+}
+
+#[test]
+fn an_older_format_rehearses_upgrade_and_backup_rollback() {
+    const FORMAT_KEY: [u8; 2] = [0x7F, b'V'];
+
+    let source = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let restore = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection upgrade_rehearsal { id: u64 primary, value: text }",
+    );
+    run(
+        &database,
+        "upgrade_rehearsal | insert [{ id: 1, value: \"kept\" }]",
+    );
+    let target = database.commit_sequence();
+    database.backup_to(backup.path()).unwrap();
+    drop(database);
+
+    // Put the store back at the older marker and let the current build stamp
+    // the new format on open. This is the fail-closed path a real upgrade
+    // takes before any data is read.
+    let engine = StorageEngine::open(&config(source.path())).unwrap();
+    engine
+        .write_batch(&[BatchOperation::Put {
+            key: FORMAT_KEY.to_vec(),
+            value: 2u64.to_le_bytes().to_vec(),
+        }])
+        .unwrap();
+    drop(engine);
+
+    let started = std::time::Instant::now();
+    let upgraded = open(source.path());
+    assert_eq!(
+        run(&upgraded, "upgrade_rehearsal | pick value").rows,
+        vec![vec![Value::Text(Arc::from("kept"))]]
+    );
+    drop(upgraded);
+    let engine = StorageEngine::open(&config(source.path())).unwrap();
+    assert_eq!(
+        engine.get(&FORMAT_KEY).unwrap(),
+        Some(3u64.to_le_bytes().to_vec())
+    );
+    drop(engine);
+
+    // The rollback path is the pre-upgrade backup, not a binary downgrade
+    // over a mutated data directory.
+    let restored = Database::restore_to(
+        backup.path(),
+        restore.path(),
+        RestorePoint::Sequence(target),
+        &config(restore.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "upgrade_rehearsal | pick value").rows,
+        vec![vec![Value::Text(Arc::from("kept"))]]
+    );
+    eprintln!("upgrade and rollback rehearsal: {:?}", started.elapsed());
+}
+
+#[test]
+fn background_collectors_stop_without_waiting_for_their_interval() {
+    let source = TempDir::new().unwrap();
+    let archive = TempDir::new().unwrap();
+    let database = Arc::new(open(source.path()));
+    let started = std::time::Instant::now();
+
+    let archiver = database
+        .start_wal_archiver(archive.path().to_path_buf(), Duration::from_secs(60))
+        .unwrap();
+    drop(archiver);
+    let collector = database
+        .start_version_gc(Duration::from_secs(60), Duration::from_secs(60))
+        .unwrap();
+    drop(collector);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "background handles waited for their interval: {:?}",
+        started.elapsed()
     );
 }
 
@@ -594,7 +867,12 @@ fn a_transaction_can_create_use_and_commit_a_collection() {
         ),
         1
     );
-    assert!(database.catalog().collection("created_inside").is_none());
+    assert!(
+        database
+            .catalog()
+            .collection_str("created_inside")
+            .is_none()
+    );
     transaction.commit().unwrap();
     assert_eq!(count(&run(&database, "created_inside | count")), 1);
     assert_eq!(
@@ -619,7 +897,7 @@ fn a_transactional_create_and_rows_roll_back_together() {
         .execute(&session, "rolled_back | insert { id: 1, value: 10 }")
         .unwrap();
     transaction.rollback();
-    assert!(database.catalog().collection("rolled_back").is_none());
+    assert!(database.catalog().collection_str("rolled_back").is_none());
     let mut probe = database.begin();
     assert!(
         probe
@@ -696,7 +974,7 @@ fn a_transactional_index_is_visible_only_after_commit() {
     assert!(
         database
             .catalog()
-            .collection("indexed_inside")
+            .collection_str("indexed_inside")
             .unwrap()
             .index("by_value")
             .is_none()
@@ -705,7 +983,7 @@ fn a_transactional_index_is_visible_only_after_commit() {
     assert!(
         database
             .catalog()
-            .collection("indexed_inside")
+            .collection_str("indexed_inside")
             .unwrap()
             .index("by_value")
             .is_some()
@@ -739,8 +1017,8 @@ fn a_second_schema_transaction_aborts_on_a_catalog_conflict() {
     first.commit().unwrap();
     let error = second.commit().unwrap_err();
     assert!(error.to_string().contains("catalog changed"), "{error}");
-    assert!(database.catalog().collection("first_change").is_some());
-    assert!(database.catalog().collection("second_change").is_none());
+    assert!(database.catalog().collection_str("first_change").is_some());
+    assert!(database.catalog().collection_str("second_change").is_none());
 }
 
 const TX_CHILD: &str = "SONIC_TRANSACTION_CHILD_DIRECTORY";
@@ -927,7 +1205,7 @@ fn a_transactional_alter_commits_or_rolls_back_with_its_default() {
     assert!(
         database
             .catalog()
-            .collection("alter_inside")
+            .collection_str("alter_inside")
             .unwrap()
             .field("note")
             .is_none()
@@ -944,7 +1222,7 @@ fn a_transactional_alter_commits_or_rolls_back_with_its_default() {
     assert!(
         database
             .catalog()
-            .collection("alter_inside")
+            .collection_str("alter_inside")
             .unwrap()
             .field("note")
             .is_some()
@@ -981,9 +1259,9 @@ fn a_transactional_truncate_and_drop_commit_their_data_removal() {
     transaction
         .execute(&session, "drop collection commit_rows")
         .unwrap();
-    assert!(database.catalog().collection("commit_rows").is_some());
+    assert!(database.catalog().collection_str("commit_rows").is_some());
     transaction.commit().unwrap();
-    assert!(database.catalog().collection("commit_rows").is_none());
+    assert!(database.catalog().collection_str("commit_rows").is_none());
 }
 
 #[test]
@@ -1041,7 +1319,7 @@ fn a_failed_transactional_ddl_poisons_the_transaction() {
     );
     let error = transaction.commit().unwrap_err();
     assert!(error.to_string().contains("aborted"), "{error}");
-    assert!(database.catalog().collection("poisoned").is_none());
+    assert!(database.catalog().collection_str("poisoned").is_none());
 }
 
 #[test]
@@ -1121,7 +1399,12 @@ fn a_transactional_ddl_killed_before_commit_leaves_no_catalog_or_rows() {
     child.wait().unwrap();
     assert!(ready, "the child did not prepare its catalog transaction");
     let database = open(directory.path());
-    assert!(database.catalog().collection("uncommitted_ddl").is_none());
+    assert!(
+        database
+            .catalog()
+            .collection_str("uncommitted_ddl")
+            .is_none()
+    );
     assert!(
         database
             .execute("uncommitted_ddl | count")
@@ -1187,7 +1470,7 @@ fn a_transactional_ddl_killed_after_commit_keeps_catalog_and_rows() {
     child.wait().unwrap();
     assert!(ready, "the child did not commit its catalog transaction");
     let database = open(directory.path());
-    assert!(database.catalog().collection("committed_ddl").is_some());
+    assert!(database.catalog().collection_str("committed_ddl").is_some());
     assert_eq!(count(&run(&database, "committed_ddl | count")), 1);
 }
 
@@ -1215,7 +1498,7 @@ fn a_transactional_alter_index_and_drop_index_commit_cleanly() {
     assert!(
         database
             .catalog()
-            .collection("alter_index")
+            .collection_str("alter_index")
             .unwrap()
             .index("by_value")
             .is_some()
@@ -1236,7 +1519,7 @@ fn a_transactional_alter_index_and_drop_index_commit_cleanly() {
     assert!(
         database
             .catalog()
-            .collection("alter_index")
+            .collection_str("alter_index")
             .unwrap()
             .index("by_value")
             .is_none()
@@ -1273,8 +1556,8 @@ fn a_pitr_restore_rewinds_the_catalog_with_the_data() {
         },
     )
     .unwrap();
-    assert!(restored.catalog().collection("before_ddl").is_some());
-    assert!(restored.catalog().collection("after_ddl").is_none());
+    assert!(restored.catalog().collection_str("before_ddl").is_some());
+    assert!(restored.catalog().collection_str("after_ddl").is_none());
     assert_eq!(count(&run(&restored, "before_ddl | count")), 1);
     assert!(
         restored
@@ -1317,8 +1600,13 @@ fn a_transactional_catalog_change_is_rewound_by_pitr() {
         },
     )
     .unwrap();
-    assert!(restored.catalog().collection("catalog_before").is_some());
-    assert!(restored.catalog().collection("catalog_after").is_none());
+    assert!(
+        restored
+            .catalog()
+            .collection_str("catalog_before")
+            .is_some()
+    );
+    assert!(restored.catalog().collection_str("catalog_after").is_none());
 }
 
 #[test]
@@ -1339,7 +1627,7 @@ fn a_pitr_restore_to_zero_uses_the_empty_baseline_catalog() {
             config
         })
         .unwrap();
-    assert!(restored.catalog().collection("later_schema").is_none());
+    assert!(restored.catalog().collection_str("later_schema").is_none());
 }
 
 #[test]
@@ -1370,4 +1658,328 @@ fn a_range_antidependency_aborts_the_committing_transaction() {
     let error = second.commit().unwrap_err();
     assert!(error.to_string().contains("cycle"), "{error}");
     assert_eq!(count(&run(&database, "phantom | count")), 2);
+}
+
+#[test]
+fn partitioned_rows_survive_base_backup_and_wal_pitr() {
+    let source = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let archive = TempDir::new().unwrap();
+    let restored_directory = TempDir::new().unwrap();
+    let database = open(source.path());
+    run(
+        &database,
+        "create collection partitioned_pitr { id: u64 primary, region: u64 primary, value: i64, partition by (region), index by_value on value }",
+    );
+    run(
+        &database,
+        "partitioned_pitr | insert [{ id: 1, region: 7, value: 10 }, { id: 2, region: 8, value: 20 }]",
+    );
+    database.backup_to(base.path()).unwrap();
+    run(
+        &database,
+        "partitioned_pitr | where id == 1 and region == 7 | set { region: 8, value: 11 }",
+    );
+    let after_move = database.last_lsn();
+    run(
+        &database,
+        "partitioned_pitr | where id == 2 and region == 8 | delete",
+    );
+    let target = database.last_lsn();
+    let archived = database.archive_wal_to(archive.path()).unwrap();
+    assert!(archived >= target);
+
+    let middle_directory = TempDir::new().unwrap();
+    let middle = Database::restore_to_lsn(
+        base.path(),
+        archive.path(),
+        middle_directory.path(),
+        after_move,
+        &config(middle_directory.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&middle, "partitioned_pitr | count").rows,
+        vec![vec![Value::U64(2)]]
+    );
+    assert_eq!(
+        run(&middle, "partitioned_pitr | where region == 7 | count").rows,
+        vec![vec![Value::U64(0)]]
+    );
+    assert_eq!(
+        run(
+            &middle,
+            "partitioned_pitr | where region == 8 and id == 1 | pick value"
+        )
+        .rows,
+        vec![vec![Value::I64(11)]]
+    );
+
+    let restored = Database::restore_to_lsn(
+        base.path(),
+        archive.path(),
+        restored_directory.path(),
+        target,
+        &config(restored_directory.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "partitioned_pitr | count").rows,
+        vec![vec![Value::U64(1)]]
+    );
+    assert_eq!(
+        run(
+            &restored,
+            "partitioned_pitr | where region == 8 and id == 1 | pick value"
+        )
+        .rows,
+        vec![vec![Value::I64(11)]]
+    );
+    assert_eq!(
+        restored
+            .catalog()
+            .collection_str("partitioned_pitr")
+            .unwrap()
+            .partition_format,
+        1
+    );
+    drop(restored);
+    let reopened = open(restored_directory.path());
+    assert_eq!(
+        run(&reopened, "partitioned_pitr | count").rows,
+        vec![vec![Value::U64(1)]]
+    );
+}
+
+#[test]
+fn savepoints_restore_data_and_keep_the_target_savepoint() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection savepoint_rows { id: u64 primary }",
+    );
+    let session = Session::system();
+    {
+        let mut transaction = database.begin();
+        transaction
+            .execute(&session, "savepoint_rows | insert { id: 1 }")
+            .unwrap();
+        transaction.savepoint("one").unwrap();
+        transaction
+            .execute(&session, "savepoint_rows | insert { id: 2 }")
+            .unwrap();
+        transaction.savepoint("two").unwrap();
+        transaction
+            .execute(&session, "savepoint_rows | insert { id: 3 }")
+            .unwrap();
+        assert_eq!(
+            count(
+                &transaction
+                    .execute(&session, "savepoint_rows | count")
+                    .unwrap()
+            ),
+            3
+        );
+
+        transaction.rollback_to("one").unwrap();
+        assert_eq!(
+            count(
+                &transaction
+                    .execute(&session, "savepoint_rows | count")
+                    .unwrap()
+            ),
+            1
+        );
+        transaction
+            .execute(&session, "savepoint_rows | insert { id: 4 }")
+            .unwrap();
+        transaction.rollback_to("one").unwrap();
+        assert_eq!(
+            count(
+                &transaction
+                    .execute(&session, "savepoint_rows | count")
+                    .unwrap()
+            ),
+            1
+        );
+        assert!(
+            transaction.rollback_to("two").is_err(),
+            "rollback to a savepoint removed by an earlier rollback must fail"
+        );
+
+        transaction
+            .execute(&session, "savepoint_rows | insert { id: 5 }")
+            .unwrap();
+        transaction.release_savepoint("one").unwrap();
+        assert!(
+            transaction.rollback_to("one").is_err(),
+            "a released savepoint cannot be rolled back to"
+        );
+        transaction.commit().unwrap();
+    }
+    assert_eq!(
+        run(&database, "savepoint_rows | pick id | sort id").rows,
+        vec![vec![Value::U64(1)], vec![Value::U64(5)]]
+    );
+}
+
+#[test]
+fn savepoints_restore_updates_and_deletes() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection savepoint_values { id: u64 primary, value: u64 }",
+    );
+    run(
+        &database,
+        "savepoint_values | insert [{ id: 1, value: 10 }, { id: 2, value: 20 }]",
+    );
+    let session = Session::system();
+    {
+        let mut transaction = database.begin();
+        transaction.savepoint("before_changes").unwrap();
+        transaction
+            .execute(
+                &session,
+                "savepoint_values | where id == 1 | set { value: 99 }",
+            )
+            .unwrap();
+        transaction
+            .execute(&session, "savepoint_values | where id == 2 | delete")
+            .unwrap();
+        assert_eq!(
+            count(
+                &transaction
+                    .execute(&session, "savepoint_values | count")
+                    .unwrap()
+            ),
+            1
+        );
+        transaction.rollback_to("before_changes").unwrap();
+        assert_eq!(
+            transaction
+                .execute(&session, "savepoint_values | pick id, value | sort id")
+                .unwrap()
+                .rows,
+            vec![
+                vec![Value::U64(1), Value::U64(10)],
+                vec![Value::U64(2), Value::U64(20)],
+            ]
+        );
+        transaction.commit().unwrap();
+    }
+    assert_eq!(
+        run(&database, "savepoint_values | pick id, value | sort id").rows,
+        vec![
+            vec![Value::U64(1), Value::U64(10)],
+            vec![Value::U64(2), Value::U64(20)],
+        ]
+    );
+}
+
+#[test]
+fn savepoints_restore_catalog_changes_and_pending_reclaims() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection savepoint_keep { id: u64 primary }",
+    );
+    run(&database, "savepoint_keep | insert { id: 1 }");
+    let session = Session::system();
+    {
+        let mut transaction = database.begin();
+        transaction
+            .execute(
+                &session,
+                "create collection savepoint_new { id: u64 primary }",
+            )
+            .unwrap();
+        transaction
+            .execute(&session, "savepoint_new | insert { id: 1 }")
+            .unwrap();
+        transaction.savepoint("before_changes").unwrap();
+        transaction
+            .execute(
+                &session,
+                "create collection savepoint_extra { id: u64 primary }",
+            )
+            .unwrap();
+        transaction
+            .execute(&session, "savepoint_extra | insert { id: 1 }")
+            .unwrap();
+        transaction
+            .execute(&session, "drop collection savepoint_keep")
+            .unwrap();
+        transaction.rollback_to("before_changes").unwrap();
+
+        transaction
+            .execute(&session, "savepoint_new | insert { id: 2 }")
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+    assert_eq!(count(&run(&database, "savepoint_new | count")), 2);
+    assert_eq!(count(&run(&database, "savepoint_keep | count")), 1);
+    assert!(
+        database.execute("savepoint_extra | count").is_err(),
+        "a collection created after the savepoint must not survive the rollback"
+    );
+}
+
+#[test]
+fn a_savepoint_recovers_a_failed_transaction() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection savepoint_failure { id: u64 primary }",
+    );
+    run(&database, "savepoint_failure | insert { id: 1 }");
+    let session = Session::system();
+    let mut transaction = database.begin();
+    transaction.savepoint("before_failure").unwrap();
+    assert!(
+        transaction
+            .execute(&session, "savepoint_failure | insert { id: 1 }")
+            .is_err()
+    );
+    assert!(
+        transaction.savepoint("after_failure").is_err(),
+        "a savepoint cannot be created in an aborted transaction"
+    );
+    assert!(
+        transaction.release_savepoint("before_failure").is_err(),
+        "a savepoint cannot be released in an aborted transaction"
+    );
+    transaction.rollback_to("before_failure").unwrap();
+    transaction
+        .execute(&session, "savepoint_failure | insert { id: 2 }")
+        .unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(count(&run(&database, "savepoint_failure | count")), 2);
+}
+
+#[test]
+fn savepoint_names_and_stacks_are_checked() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    let session = Session::system();
+    let mut transaction = database.begin();
+    transaction.savepoint("duplicate").unwrap();
+    assert!(
+        transaction.savepoint("duplicate").is_err(),
+        "a duplicate savepoint name must be refused"
+    );
+    assert!(transaction.rollback_to("missing").is_err());
+    assert!(transaction.release_savepoint("missing").is_err());
+    transaction.savepoint("later").unwrap();
+    transaction.release_savepoint("duplicate").unwrap();
+    assert!(
+        transaction.rollback_to("later").is_err(),
+        "releasing an earlier savepoint must release the later ones"
+    );
+    transaction.commit().unwrap();
+    let _ = session;
 }

@@ -213,11 +213,10 @@ fn a_tampered_audit_log_refuses_to_open() {
         "the audit record did not contain the principal"
     );
     std::fs::write(&audit, tampered).unwrap();
-    let database = Database::open(&config(directory.path())).unwrap();
-    let tenant = Session::new("tenant-one", ["tenant_reader"]).with_tenant(1);
-    let error = database
-        .execute_as(&tenant, "docs | count")
-        .expect_err("a tampered audit chain must refuse the statement");
+    let error = match Database::open(&config(directory.path())) {
+        Ok(_) => panic!("a tampered audit chain must refuse to open"),
+        Err(error) => error,
+    };
     assert!(
         error.to_string().contains("audit") || error.to_string().contains("chain"),
         "{error}"
@@ -295,4 +294,35 @@ fn null_and_boundary_values_do_not_skip_policy_or_constraints() {
         .expect_err("not-null must not be bypassed");
     assert!(error.to_string().contains("not-null") || error.to_string().contains("null"));
     assert_eq!(count(&run(&database, "bounded | count")), 0);
+}
+
+#[test]
+fn a_field_that_a_policy_masks_cannot_be_dropped() {
+    let directory = TempDir::new().unwrap();
+    let database = Database::open(&config(directory.path())).unwrap();
+    run(
+        &database,
+        "create collection guarded { id: u64 primary, secret: string(40), note: string(40) }",
+    );
+    run(
+        &database,
+        r#"policy guard_secret on guarded { mask secret: "hidden" }"#,
+    );
+    run(
+        &database,
+        "create role guarded_reader { grant select on collection(guarded) }",
+    );
+    let error = database
+        .execute("alter collection guarded { drop secret }")
+        .expect_err("a masked field must not be dropped");
+    assert!(error.to_string().contains("masks"), "{error}");
+    run(
+        &database,
+        r#"guarded | insert { id: 1, secret: "classified", note: "kept" }"#,
+    );
+    let reader = Session::new("guarded-reader", ["guarded_reader"]);
+    assert_eq!(
+        run_as(&database, &reader, "guarded | pick secret").rows,
+        vec![vec![Value::Text("hidden".into())]]
+    );
 }

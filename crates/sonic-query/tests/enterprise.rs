@@ -1044,6 +1044,92 @@ fn a_mask_replaces_a_field_before_the_user_predicate_and_projection() {
 }
 
 #[test]
+fn a_columnar_segment_keeps_policies_and_masks_exact() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection secure_events {
+            id: u64 primary,
+            tenant: u64 not_null,
+            secret: string(64),
+            value: i64,
+            store column for (id, tenant, secret, value)
+        }",
+    );
+    run(
+        &database,
+        r#"secure_events | insert [
+            { id: 1, tenant: 1, secret: "alpha", value: 10 },
+            { id: 2, tenant: 2, secret: "beta", value: 20 },
+            { id: 3, tenant: 1, secret: "gamma", value: 30 }
+        ]"#,
+    );
+    run(
+        &database,
+        "create role secure_reader { grant select on collection(secure_events) }",
+    );
+    run(
+        &database,
+        "policy secure_tenant on secure_events { filter: session.tenant == row.tenant }",
+    );
+    run(
+        &database,
+        r#"policy secure_mask on secure_events { mask secret: "hidden" }"#,
+    );
+    let tenant = tenant_session(1, &["secure_reader"]);
+    assert_eq!(
+        run_as(
+            &database,
+            &tenant,
+            "secure_events | sort id | pick id, tenant, secret, value"
+        )
+        .rows,
+        vec![
+            vec![
+                Value::U64(1),
+                Value::U64(1),
+                Value::Text("hidden".into()),
+                Value::I64(10),
+            ],
+            vec![
+                Value::U64(3),
+                Value::U64(1),
+                Value::Text("hidden".into()),
+                Value::I64(30),
+            ],
+        ]
+    );
+    assert_eq!(
+        run_as(
+            &database,
+            &tenant,
+            "secure_events | where secret == \"hidden\" | count"
+        )
+        .rows,
+        vec![vec![Value::U64(2)]]
+    );
+    assert_eq!(
+        run_as(
+            &database,
+            &tenant,
+            "secure_events | where tenant == 2 | count"
+        )
+        .rows,
+        vec![vec![Value::U64(0)]]
+    );
+    assert_eq!(
+        run_as(
+            &database,
+            &tenant,
+            "secure_events | agg count() as n, sum(value) as total"
+        )
+        .rows,
+        vec![vec![Value::U64(2), Value::I64(40)]]
+    );
+}
+
+#[test]
 fn a_mask_targets_only_the_named_roles() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -1078,5 +1164,232 @@ fn a_mask_targets_only_the_named_roles() {
     assert_eq!(
         run_as(&database, &admin, "role_masked | pick secret").rows,
         vec![vec![Value::String(std::sync::Arc::from("classified"))]]
+    );
+}
+
+#[test]
+fn field_select_grants_narrow_reads_and_respect_denies() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection field_people { id: u64 primary, email: string(64), name: string(64) }",
+    );
+    run(
+        &database,
+        r#"field_people | insert [
+            { id: 1, email: "alice@example.com", name: "Alice" },
+            { id: 2, email: "bob@example.com", name: "Bob" }
+        ]"#,
+    );
+    run(
+        &database,
+        "create role field_reader { grant select(email) on collection(field_people) }",
+    );
+    run(
+        &database,
+        "create role field_both {
+            grant select on collection(field_people)
+            grant insert on collection(field_people)
+            grant update on collection(field_people)
+            deny select(name) on collection(field_people)
+            deny insert(name) on collection(field_people)
+            deny update(name) on collection(field_people)
+        }",
+    );
+    run(
+        &database,
+        "create role field_writer {
+            grant insert(id), insert(email) on collection(field_people)
+        }",
+    );
+    run(
+        &database,
+        "create role field_updater {
+            grant select(id), select(email) on collection(field_people)
+            grant update(email) on collection(field_people)
+        }",
+    );
+    run(
+        &database,
+        "create role field_none { grant insert on collection(field_people) }",
+    );
+    let reader = Session::new("field-reader", ["field_reader"]);
+    let both = Session::new("field-both", ["field_both"]);
+    let writer = Session::new("field-writer", ["field_writer"]);
+    let updater = Session::new("field-updater", ["field_updater"]);
+    let none = Session::new("field-none", ["field_none"]);
+
+    assert_eq!(
+        run_as(&database, &reader, "field_people | pick email").rows,
+        vec![
+            vec![Value::String(std::sync::Arc::from("alice@example.com"))],
+            vec![Value::String(std::sync::Arc::from("bob@example.com"))],
+        ]
+    );
+    assert_eq!(
+        run_as(
+            &database,
+            &reader,
+            r#"field_people | where email == "alice@example.com" | pick email"#,
+        )
+        .rows,
+        vec![vec![Value::String(std::sync::Arc::from(
+            "alice@example.com"
+        ))]]
+    );
+    assert_eq!(
+        count(&run_as(&database, &reader, "field_people | count")),
+        2
+    );
+    let denied = database
+        .execute_as(&reader, "field_people | pick id")
+        .expect_err("an ungranted field must not be read");
+    assert!(denied.to_string().contains("select"), "{denied}");
+    let denied = database
+        .execute_as(
+            &reader,
+            "field_people | where name == \"Alice\" | pick email",
+        )
+        .expect_err("an ungranted field must not be referenced");
+    assert!(denied.to_string().contains("select"), "{denied}");
+
+    assert_eq!(
+        run_as(&database, &both, "field_people | pick id").rows,
+        vec![vec![Value::U64(1)], vec![Value::U64(2)]]
+    );
+    let denied = database
+        .execute_as(&both, "field_people | pick name")
+        .expect_err("a field deny must override a collection grant");
+    assert!(denied.to_string().contains("select"), "{denied}");
+    let denied = database
+        .execute_as(
+            &both,
+            r#"field_people | where id == 1 | set { email: "new@example.com" } | returning name"#,
+        )
+        .expect_err("returning must not read a denied field");
+    assert!(denied.to_string().contains("select"), "{denied}");
+
+    run_as(
+        &database,
+        &writer,
+        r#"field_people | insert { id: 3, email: "carol@example.com" }"#,
+    );
+    let denied = database
+        .execute_as(
+            &writer,
+            r#"field_people | insert { id: 4, email: "dave@example.com", name: "Dave" }"#,
+        )
+        .expect_err("an ungranted insert field must be refused");
+    assert!(denied.to_string().contains("insert"), "{denied}");
+    let denied = database
+        .execute_as(
+            &writer,
+            r#"field_people | upsert on id { id: 3, email: "carol2@example.com" }"#,
+        )
+        .expect_err("an upsert needs update privileges for the fields it updates");
+    assert!(denied.to_string().contains("update"), "{denied}");
+    run_as(
+        &database,
+        &updater,
+        r#"field_people | where id == 1 | set { email: "alice2@example.com" }"#,
+    );
+    let denied = database
+        .execute_as(
+            &updater,
+            r#"field_people | where id == 1 | set { name: "Alicia" }"#,
+        )
+        .expect_err("an ungranted update field must be refused");
+    assert!(denied.to_string().contains("update"), "{denied}");
+    let denied = database
+        .execute_as(
+            &updater,
+            r#"field_people | where name == "Alice" | set { email: "a@example.com" }"#,
+        )
+        .expect_err("an update predicate must not read an ungranted field");
+    assert!(denied.to_string().contains("select"), "{denied}");
+    let denied = database
+        .execute_as(
+            &updater,
+            r#"field_people | where id == 1 | set { email: name }"#,
+        )
+        .expect_err("an assignment expression must not read an ungranted field");
+    assert!(denied.to_string().contains("select"), "{denied}");
+    let denied = database
+        .execute_as(
+            &both,
+            r#"field_people | insert { id: 5, email: "eve@example.com", name: "Eve" }"#,
+        )
+        .expect_err("an insert field deny must override a collection grant");
+    assert!(denied.to_string().contains("insert"), "{denied}");
+    let denied = database
+        .execute_as(
+            &both,
+            r#"field_people | where id == 1 | set { name: "Alicia" }"#,
+        )
+        .expect_err("an update field deny must override a collection grant");
+    assert!(denied.to_string().contains("update"), "{denied}");
+    assert!(
+        database.execute_as(&none, "field_people | count").is_err(),
+        "a role without select must not count a collection"
+    );
+
+    drop(database);
+    let database = open(directory.path());
+    let reader = Session::new("field-reader", ["field_reader"]);
+    assert_eq!(
+        run_as(&database, &reader, "field_people | sort id | pick email").rows,
+        vec![
+            vec![Value::String(std::sync::Arc::from("alice2@example.com"))],
+            vec![Value::String(std::sync::Arc::from("bob@example.com"))],
+            vec![Value::String(std::sync::Arc::from("carol@example.com"))],
+        ]
+    );
+}
+
+#[test]
+fn a_returning_write_does_not_see_through_a_mask() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection returning_masked { id: u64 primary, email: string(64) }",
+    );
+    run(
+        &database,
+        r#"returning_masked | insert { id: 1, email: "alice@example.com" }"#,
+    );
+    run(
+        &database,
+        "create role returning_writer { \
+         grant select on collection(returning_masked) \
+         grant insert on collection(returning_masked) \
+         grant update on collection(returning_masked) }",
+    );
+    run(
+        &database,
+        r#"policy returning_mask on returning_masked { mask email: "<redacted>" }"#,
+    );
+    let writer = Session::new("writer", ["returning_writer"]);
+    let returned = run_as(
+        &database,
+        &writer,
+        r#"returning_masked | insert { id: 2, email: "bob@example.com" } | returning id, email"#,
+    );
+    assert_eq!(
+        returned.rows,
+        vec![vec![
+            Value::U64(2),
+            Value::Text(std::sync::Arc::from("<redacted>"))
+        ]]
+    );
+    let updated = run_as(
+        &database,
+        &writer,
+        r#"returning_masked | where id == 2 | set { email: "bob@example.com" } | returning email"#,
+    );
+    assert_eq!(
+        updated.rows,
+        vec![vec![Value::Text(std::sync::Arc::from("<redacted>"))]]
     );
 }
