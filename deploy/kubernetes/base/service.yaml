@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sonicdb
+  labels:
+    app.kubernetes.io/name: sonicdb
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: sonicdb
+  ports:
+    - name: sonicwire
+      port: 5433
+      targetPort: sonicwire
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,0 +1,84 @@
+groups:
+  - name: sonicdb
+    rules:
+      - alert: SonicDBReadinessLost
+        expr: up{job="sonicdb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: A SonicDB instance is not being scraped.
+          description: The target has been down for more than one minute.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBAuthenticationFailures
+        expr: increase(sonic_authentication_failures_total[5m]) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Authentication failures are elevated.
+          description: More than twenty token or SCRAM failures occurred in five minutes.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBQueryFailureRate
+        expr: |
+          sum(rate(sonic_queries_failed_total[5m]))
+            /
+          clamp_min(sum(rate(sonic_queries_total[5m])), 1)
+            > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than one percent of statements are failing.
+          description: Inspect the server error logs and the failing statement class.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBHttpFailureRate
+        expr: |
+          sum(rate(sonic_http_requests_failed_total[5m]))
+            /
+          clamp_min(sum(rate(sonic_http_requests_total[5m])), 1)
+            > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than one percent of HTTP requests are failing.
+          description: Inspect the HTTP status distribution and the server logs.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBQueryLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(sonic_query_latency_seconds_bucket[5m]))
+          ) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The p99 query latency is above one hundred milliseconds.
+          description: Compare the latency with the current query mix and storage load.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBCancellationSpike
+        expr: increase(sonic_queries_cancelled_total[10m]) > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Query cancellation is elevated.
+          description: More than fifty statements were cancelled in ten minutes.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SonicDBFrameRejections
+        expr: increase(sonic_frames_rejected_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The server rejected malformed or oversized frames.
+          description: Check the client version, TLS termination, and maximum frame size.
+          runbook: docs/OPERATIONS.md#metrics

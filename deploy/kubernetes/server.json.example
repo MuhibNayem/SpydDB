@@ -1,0 +1,25 @@
+{
+  "environment": "production",
+  "data_dir": "/var/lib/sonic/data",
+  "bind_address": "0.0.0.0",
+  "port": 5433,
+  "tls": {
+    "certificate": "/etc/sonic/tls/tls.crt",
+    "private_key": "/etc/sonic/tls/tls.key",
+    "mtls": false
+  },
+  "metrics_bind": "127.0.0.1:9090",
+  "http_bind": "0.0.0.0:8080",
+  "pgwire_bind": "0.0.0.0:5432",
+  "wal_archive_dir": "/var/lib/sonic/wal-archive",
+  "wal_archive_interval_secs": 5,
+  "materialized_refresh_interval_secs": 60,
+  "tokens": [
+    {
+      "token": "replace-with-a-secret-token",
+      "user": "admin",
+      "roles": ["admin"]
+    }
+  ],
+  "bootstrap_role": "admin"
+}
