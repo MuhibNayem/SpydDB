@@ -1,11 +1,13 @@
 //! SonicWire server, authentication, TLS, cancellation, and lifecycle.
 //!
-//! The server owns one [`Database`] and serves framed SonicWire requests over
-//! TCP. Every connection starts unauthenticated: the first successful
-//! `Authenticate` message selects a [`Session`] from the configured
+//! The server owns one or more [`Database`] values and serves framed SonicWire
+//! requests over TCP. Every connection starts unauthenticated: the first
+//! successful `Authenticate` message selects a [`Session`] from the configured
 //! [`ClientIdentity`], and every subsequent query is executed with
 //! `Database::execute_as_cancellable` so authorisation and row policies are
-//! enforced by the engine rather than by the transport.
+//! enforced by the engine rather than by the transport. PostgreSQL-wire
+//! connections select a registered database with the `database` startup
+//! parameter.
 //!
 //! The lifecycle is deliberately explicit:
 //!
@@ -21,14 +23,26 @@
 //! is refused by [`SonicConfig::validate`] unless TLS is enabled, so a
 //! deployment cannot silently downgrade transport security.
 
+#[cfg(test)]
+mod test_replication;
+
+pub mod grpc;
 pub mod protocol;
 pub mod scram;
 
 mod config;
+mod config_identity;
+mod hardening;
+mod http;
+pub mod identity;
 mod metrics;
 mod ops;
+mod otlp;
+mod pgwire;
 
 pub use config::{ServerFileConfig, TlsFiles};
+pub use hardening::harden_process;
+pub use identity::{escape_ldap_filter, map_identity_roles};
 pub use metrics::MetricsSnapshot;
 pub use scram::{ScramIdentity, ScramVerifier};
 
@@ -42,9 +56,9 @@ struct PendingScram {
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -68,6 +82,20 @@ pub use protocol::{
 };
 
 type Cancellations = Arc<Mutex<HashMap<(u64, u64), CancellationToken>>>;
+
+/// One statement that an authenticated client can ask the server to stop.
+///
+/// The HTTP and gRPC listeners share one registry, so a query identifier that
+/// a client chooses is unique across both surfaces and
+/// [`ServerHandle::cancel`] reaches a statement whichever listener runs it.
+pub(crate) struct RunningQuery {
+    pub(crate) tenant: Option<u64>,
+    pub(crate) user: String,
+    pub(crate) token: CancellationToken,
+}
+
+/// The cancellation registry shared by the HTTP and gRPC listeners.
+pub(crate) type QueryCancellations = Arc<Mutex<HashMap<u64, RunningQuery>>>;
 
 /// Admission limits for one tenant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +123,26 @@ pub struct TenantQuota {
     pub max_result_rows: usize,
 }
 
+/// Admission limits for one workload class.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadQuota {
+    /// The workload name carried in the session's `workload` attribute.
+    pub workload: String,
+    /// Maximum simultaneous authenticated connections for the workload.
+    pub max_connections: usize,
+    /// Maximum simultaneous statements for the workload.
+    pub max_active_queries: usize,
+    /// Maximum memory one workload statement may hold, or zero for default.
+    #[serde(default)]
+    pub max_query_memory: usize,
+    /// Maximum wall-clock time for one workload statement, or zero for default.
+    #[serde(default)]
+    pub max_query_time_millis: u64,
+    /// Maximum result rows for one workload statement, or zero for default.
+    #[serde(default)]
+    pub max_result_rows: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TenantUsage {
     connections: usize,
@@ -102,11 +150,11 @@ struct TenantUsage {
 }
 
 #[derive(Default)]
-struct TenantUsageMap {
+pub(crate) struct TenantUsageMap {
     tenants: HashMap<u64, TenantUsage>,
 }
 
-struct TenantConnectionGuard {
+pub(crate) struct TenantConnectionGuard {
     tenant: u64,
     usage: Arc<Mutex<TenantUsageMap>>,
 }
@@ -123,7 +171,7 @@ impl Drop for TenantConnectionGuard {
     }
 }
 
-struct TenantQueryGuard {
+pub(crate) struct TenantQueryGuard {
     tenant: u64,
     usage: Arc<Mutex<TenantUsageMap>>,
 }
@@ -140,14 +188,104 @@ impl Drop for TenantQueryGuard {
     }
 }
 
-struct AuthFailureLimiter {
+#[derive(Default)]
+pub(crate) struct WorkloadUsageMap {
+    workloads: HashMap<String, TenantUsage>,
+}
+
+pub(crate) struct WorkloadConnectionGuard {
+    workload: String,
+    usage: Arc<Mutex<WorkloadUsageMap>>,
+}
+
+impl Drop for WorkloadConnectionGuard {
+    fn drop(&mut self) {
+        let mut usage = self.usage.lock();
+        if let Some(entry) = usage.workloads.get_mut(&self.workload) {
+            entry.connections = entry.connections.saturating_sub(1);
+            if entry.connections == 0 && entry.queries == 0 {
+                usage.workloads.remove(&self.workload);
+            }
+        }
+    }
+}
+
+pub(crate) struct WorkloadQueryGuard {
+    workload: String,
+    usage: Arc<Mutex<WorkloadUsageMap>>,
+}
+
+impl Drop for WorkloadQueryGuard {
+    fn drop(&mut self) {
+        let mut usage = self.usage.lock();
+        if let Some(entry) = usage.workloads.get_mut(&self.workload) {
+            entry.queries = entry.queries.saturating_sub(1);
+            if entry.connections == 0 && entry.queries == 0 {
+                usage.workloads.remove(&self.workload);
+            }
+        }
+    }
+}
+
+pub(crate) fn workload_of(session: &Session) -> Option<&str> {
+    match session.attribute("workload") {
+        Some(Value::Text(value) | Value::String(value)) => Some(value.as_ref()),
+        _ => None,
+    }
+}
+
+fn acquire_workload_connection(
+    usage: &Arc<Mutex<WorkloadUsageMap>>,
+    workload: &str,
+    quotas: &[WorkloadQuota],
+) -> std::result::Result<Option<WorkloadConnectionGuard>, ()> {
+    let Some(quota) = quotas.iter().find(|quota| quota.workload == workload) else {
+        return Ok(None);
+    };
+    let usage = Arc::clone(usage);
+    let mut workloads = usage.lock();
+    let entry = workloads.workloads.entry(workload.to_owned()).or_default();
+    if entry.connections >= quota.max_connections {
+        return Err(());
+    }
+    entry.connections += 1;
+    drop(workloads);
+    Ok(Some(WorkloadConnectionGuard {
+        workload: workload.to_owned(),
+        usage,
+    }))
+}
+
+pub(crate) fn acquire_workload_query(
+    usage: &Arc<Mutex<WorkloadUsageMap>>,
+    workload: &str,
+    quotas: &[WorkloadQuota],
+) -> std::result::Result<Option<WorkloadQueryGuard>, ()> {
+    let Some(quota) = quotas.iter().find(|quota| quota.workload == workload) else {
+        return Ok(None);
+    };
+    let usage = Arc::clone(usage);
+    let mut workloads = usage.lock();
+    let entry = workloads.workloads.entry(workload.to_owned()).or_default();
+    if entry.queries >= quota.max_active_queries {
+        return Err(());
+    }
+    entry.queries += 1;
+    drop(workloads);
+    Ok(Some(WorkloadQueryGuard {
+        workload: workload.to_owned(),
+        usage,
+    }))
+}
+
+pub(crate) struct AuthFailureLimiter {
     failures: HashMap<IpAddr, (usize, Instant)>,
     limit: usize,
     window: Duration,
 }
 
 impl AuthFailureLimiter {
-    fn new(limit: usize, window: Duration) -> AuthFailureLimiter {
+    pub(crate) fn new(limit: usize, window: Duration) -> AuthFailureLimiter {
         AuthFailureLimiter {
             failures: HashMap::new(),
             limit,
@@ -155,12 +293,23 @@ impl AuthFailureLimiter {
         }
     }
 
-    fn succeeded(&mut self, peer: IpAddr) {
-        self.failures.remove(&peer);
+    pub(crate) fn succeeded(&mut self, peer: IpAddr) {
+        let now = Instant::now();
+        if self
+            .failures
+            .get(&peer)
+            .is_some_and(|(_, first)| now.duration_since(*first) >= self.window)
+        {
+            self.failures.remove(&peer);
+        }
     }
 
-    fn failed(&mut self, peer: IpAddr) -> bool {
+    pub(crate) fn failed(&mut self, peer: IpAddr) -> bool {
         let now = Instant::now();
+        if self.failures.len() >= 4096 {
+            self.failures
+                .retain(|_, (_, first)| now.duration_since(*first) < self.window);
+        }
         let entry = self.failures.entry(peer).or_insert((0, now));
         if now.duration_since(entry.1) >= self.window {
             *entry = (0, now);
@@ -189,7 +338,7 @@ fn acquire_tenant_connection(
     Ok(Some(TenantConnectionGuard { tenant, usage }))
 }
 
-fn acquire_tenant_query(
+pub(crate) fn acquire_tenant_query(
     usage: &Arc<Mutex<TenantUsageMap>>,
     tenant: u64,
     quotas: &[TenantQuota],
@@ -240,7 +389,7 @@ impl std::fmt::Debug for ClientIdentity {
 }
 
 impl ClientIdentity {
-    fn session(&self) -> Session {
+    pub(crate) fn session(&self) -> Session {
         let mut session = Session::new(self.user.clone(), self.roles.clone());
         if let Some(tenant) = self.tenant {
             session = session.with_tenant(tenant);
@@ -249,6 +398,390 @@ impl ClientIdentity {
             session = session.with_attribute(name.clone(), value.clone());
         }
         session
+    }
+}
+
+/// The `identity` section of the server configuration.
+///
+/// Every provider is optional and independent. An empty section means only the
+/// static `tokens` and SCRAM tables authenticate clients, which is exactly the
+/// behaviour of a deployment that has never configured a provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IdentityConfig {
+    /// The deployment's realm, used as the default audience for minted tokens
+    /// and as the `issuer` fallback for an OIDC provider that omits one.
+    #[serde(default)]
+    pub realm: String,
+    /// Bearer JWT verification.
+    #[serde(default)]
+    pub jwt: Option<JwtConfig>,
+    /// Server-minted short-lived session tokens. Required by OIDC and SAML.
+    #[serde(default)]
+    pub minted: Option<MintedConfig>,
+    /// OpenID Connect providers for browser SSO.
+    #[serde(default)]
+    pub oidc: Vec<OidcConfig>,
+    /// SAML 2.0 service-provider registrations.
+    #[serde(default)]
+    pub saml: Vec<SamlConfig>,
+    /// LDAP / Active Directory providers.
+    #[serde(default)]
+    pub ldap: Vec<LdapConfig>,
+    /// Kerberos service registrations.
+    #[serde(default)]
+    pub kerberos: Vec<KerberosConfig>,
+}
+
+impl IdentityConfig {
+    /// Whether any provider is configured.
+    pub fn has_provider(&self) -> bool {
+        self.jwt.is_some()
+            || self.minted.is_some()
+            || !self.oidc.is_empty()
+            || !self.saml.is_empty()
+            || !self.ldap.is_empty()
+            || !self.kerberos.is_empty()
+    }
+
+    /// Whether a browser SSO provider exists, which needs the HTTP listener.
+    pub fn has_browser_sso(&self) -> bool {
+        !self.oidc.is_empty() || !self.saml.is_empty()
+    }
+}
+
+/// Bearer JWT verification settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JwtConfig {
+    /// Required `iss` claim.
+    pub issuer: String,
+    /// Required `aud` claim.
+    pub audience: String,
+    /// The algorithms the server will accept. `none` is never accepted.
+    #[serde(default = "default_jwt_algorithms")]
+    pub algorithms: Vec<String>,
+    /// File holding the HMAC secret for `HS256`/`HS384`/`HS512`.
+    #[serde(default)]
+    pub hmac_secret_file: Option<PathBuf>,
+    /// A pinned JWK set, so verification needs no network access.
+    #[serde(default)]
+    pub jwks_file: Option<PathBuf>,
+    /// A JWKS endpoint, fetched and cached for `jwks_refresh_secs`.
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// Extra PEM CA certificates trusted for `jwks_url`.
+    #[serde(default)]
+    pub jwks_ca_file: Option<PathBuf>,
+    /// Seconds a fetched key set stays valid.
+    #[serde(default = "default_jwks_refresh")]
+    pub jwks_refresh_secs: u64,
+    /// Tolerance for `exp`, `nbf`, `iat`.
+    #[serde(default = "default_clock_skew")]
+    pub clock_skew_secs: u64,
+    /// The claim that names the principal.
+    #[serde(default = "default_claim_user")]
+    pub claim_user: String,
+    /// The claim that carries group names.
+    #[serde(default = "default_claim_roles")]
+    pub claim_roles: String,
+    /// The claim that carries the tenant.
+    #[serde(default)]
+    pub claim_tenant: Option<String>,
+    /// Explicit group-to-role map. A group that is absent grants nothing.
+    #[serde(default)]
+    pub claim_groups_to_roles: BTreeMap<String, Vec<String>>,
+    /// Roles every verified token receives.
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    /// The largest token the server will parse.
+    #[serde(default = "default_max_token")]
+    pub max_token_bytes: usize,
+}
+
+/// Server-minted session token settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintedConfig {
+    /// The `aud` claim of a minted token. Defaults to the realm.
+    #[serde(default)]
+    pub audience: String,
+    /// A file holding at least 32 bytes of key material. When it is absent, a
+    /// fresh key is generated at start and tokens do not survive a restart.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// Lifetime of a minted token.
+    #[serde(default = "default_minted_lifetime")]
+    pub lifetime_secs: u64,
+}
+
+/// One OpenID Connect provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfig {
+    /// The name used in `/v1/auth/{name}/login`.
+    pub name: String,
+    /// The provider's issuer identifier. Must match the `id_token` `iss`.
+    #[serde(default)]
+    pub issuer: String,
+    pub client_id: String,
+    /// A file holding the client secret.
+    #[serde(default)]
+    pub client_secret_file: Option<PathBuf>,
+    /// The absolute callback URL registered with the IdP.
+    pub redirect_url: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// Explicit endpoint overrides; when absent they are discovered from
+    /// `{issuer}/.well-known/openid-configuration`.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// Extra PEM CA certificates trusted for the provider's endpoints.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    #[serde(default = "default_claim_user")]
+    pub claim_user: String,
+    #[serde(default = "default_claim_roles")]
+    pub claim_roles: String,
+    #[serde(default)]
+    pub claim_tenant: Option<String>,
+    #[serde(default)]
+    pub claim_groups_to_roles: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    /// Lifetime of a login `state` value.
+    #[serde(default = "default_state_ttl")]
+    pub state_ttl_secs: u64,
+    /// Whether to send a PKCE `S256` challenge. It is on by default and a
+    /// confidential client may turn it off only if the IdP rejects it.
+    #[serde(default = "default_true")]
+    pub pkce: bool,
+}
+
+/// One SAML 2.0 service-provider registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamlConfig {
+    /// The name used in `/v1/auth/{name}/login`.
+    pub name: String,
+    /// A file holding the IdP metadata XML, including its signing certificate.
+    pub idp_metadata_file: PathBuf,
+    /// The SP entity id sent in the `AuthnRequest`.
+    pub sp_entity_id: String,
+    /// The absolute assertion consumer service URL.
+    pub acs_url: String,
+    /// Metadata `entityID` the response must be addressed to, when it differs
+    /// from `sp_entity_id`.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// The `NameID`/attribute that names the principal.
+    #[serde(default = "default_claim_user")]
+    pub attribute_user: String,
+    /// The attribute that carries group names.
+    #[serde(default = "default_saml_groups")]
+    pub attribute_groups: String,
+    #[serde(default)]
+    pub group_to_roles: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    /// Tolerance for `NotBefore`/`NotOnOrAfter`.
+    #[serde(default = "default_saml_skew")]
+    pub allowed_clock_skew_secs: u64,
+    /// Lifetime of an outstanding `AuthnRequest` id.
+    #[serde(default = "default_state_ttl")]
+    pub request_ttl_secs: u64,
+    /// The largest `SAMLResponse` the ACS will read.
+    #[serde(default = "default_saml_max_response")]
+    pub max_response_bytes: usize,
+}
+
+/// One LDAP or Active Directory provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LdapConfig {
+    /// The name used in diagnostics and attributes.
+    pub name: String,
+    /// `ldap://` or `ldaps://`.
+    pub url: String,
+    /// Whether to issue StartTLS on an `ldap://` connection.
+    #[serde(default)]
+    pub start_tls: bool,
+    /// Extra PEM CA certificates trusted for the directory's TLS.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// The DN template used to bind as the user. `{user}` is replaced with the
+    /// RFC 4515-escaped username. When it is absent the server searches with
+    /// `service_bind_dn` first.
+    #[serde(default)]
+    pub bind_dn_template: Option<String>,
+    #[serde(default)]
+    pub service_bind_dn: Option<String>,
+    #[serde(default)]
+    pub service_bind_password_file: Option<PathBuf>,
+    pub base_dn: String,
+    /// The search filter. `{user}` is replaced with the escaped username.
+    #[serde(default = "default_ldap_filter")]
+    pub user_filter: String,
+    /// Which attribute carries the user, the groups, and the tenant.
+    #[serde(default)]
+    pub attributes: LdapAttributes,
+    /// Explicit group DN to roles. A group that is absent grants nothing.
+    #[serde(default)]
+    pub group_to_roles: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    #[serde(default = "default_ldap_search_timeout")]
+    pub search_timeout_secs: u64,
+    #[serde(default = "default_ldap_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_ldap_max_message")]
+    pub max_message_bytes: usize,
+    /// Whether to follow referrals. Off by default: a referral is an
+    /// attacker-controlled URL and following one is a server-side request
+    /// forgery primitive.
+    #[serde(default)]
+    pub referrals: bool,
+    #[serde(default = "default_tls_min_version")]
+    pub tls_min_version: String,
+}
+
+/// The attribute names an LDAP provider maps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LdapAttributes {
+    #[serde(default = "default_ldap_user_attribute")]
+    pub user: String,
+    #[serde(default = "default_ldap_roles_attribute")]
+    pub roles: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+/// One Kerberos service registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KerberosConfig {
+    /// The name used in diagnostics.
+    pub name: String,
+    /// The realm the service belongs to.
+    pub realm: String,
+    /// `service/host@REALM`.
+    pub service_principal: String,
+    /// The MIT keytab holding the service key.
+    pub keytab_file: PathBuf,
+    /// The encryption types the acceptor will use.
+    #[serde(default = "default_enctypes")]
+    pub enctypes: Vec<String>,
+    #[serde(default = "default_kerberos_skew")]
+    pub clock_skew_secs: u64,
+    #[serde(default = "default_replay_cache")]
+    pub replay_cache_entries: usize,
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+}
+
+fn default_jwt_algorithms() -> Vec<String> {
+    vec!["RS256".to_owned(), "ES256".to_owned()]
+}
+
+fn default_jwks_refresh() -> u64 {
+    300
+}
+
+fn default_clock_skew() -> u64 {
+    60
+}
+
+fn default_claim_user() -> String {
+    "sub".to_owned()
+}
+
+fn default_claim_roles() -> String {
+    "roles".to_owned()
+}
+
+fn default_max_token() -> usize {
+    8192
+}
+
+fn default_minted_lifetime() -> u64 {
+    900
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec![
+        "openid".to_owned(),
+        "profile".to_owned(),
+        "email".to_owned(),
+    ]
+}
+
+fn default_state_ttl() -> u64 {
+    300
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_saml_groups() -> String {
+    "groups".to_owned()
+}
+
+fn default_saml_skew() -> u64 {
+    120
+}
+
+fn default_saml_max_response() -> usize {
+    1024 * 1024
+}
+
+fn default_ldap_filter() -> String {
+    "(&(objectClass=*)(uid={user}))".to_owned()
+}
+
+fn default_ldap_search_timeout() -> u64 {
+    5
+}
+
+fn default_ldap_connect_timeout() -> u64 {
+    5
+}
+
+fn default_ldap_max_message() -> usize {
+    1024 * 1024
+}
+
+fn default_tls_min_version() -> String {
+    "1.2".to_owned()
+}
+
+fn default_ldap_user_attribute() -> String {
+    "uid".to_owned()
+}
+
+fn default_ldap_roles_attribute() -> String {
+    "memberOf".to_owned()
+}
+
+fn default_enctypes() -> Vec<String> {
+    vec![
+        "aes256-cts-hmac-sha1-96".to_owned(),
+        "aes128-cts-hmac-sha1-96".to_owned(),
+    ]
+}
+
+fn default_kerberos_skew() -> u64 {
+    300
+}
+
+fn default_replay_cache() -> usize {
+    4096
+}
+
+impl Default for LdapAttributes {
+    fn default() -> Self {
+        LdapAttributes {
+            user: default_ldap_user_attribute(),
+            roles: default_ldap_roles_attribute(),
+            tenant: None,
+        }
     }
 }
 
@@ -268,9 +801,16 @@ pub struct ServerConfig {
     /// Optional loopback address for `/healthz`, `/readyz`, and `/metrics`.
     #[serde(default)]
     pub metrics_bind: Option<String>,
+    /// Optional OTLP/HTTP collector base address, for example
+    /// `http://127.0.0.1:4318`.
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
     /// Per-tenant connection and active-query limits.
     #[serde(default)]
     pub tenant_quotas: Vec<TenantQuota>,
+    /// Per-workload connection and active-query limits.
+    #[serde(default)]
+    pub workload_quotas: Vec<WorkloadQuota>,
     /// Failed authentications allowed per peer in `auth_failure_window`.
     #[serde(default = "default_auth_failure_limit")]
     pub auth_failure_limit: usize,
@@ -283,6 +823,75 @@ pub struct ServerConfig {
     /// Accepted SCRAM-SHA-256 credentials.
     #[serde(default)]
     pub scram: Vec<ScramIdentity>,
+    /// Optional address for the authenticated HTTP query API.
+    #[serde(default)]
+    pub http_bind: Option<String>,
+    /// Optional PostgreSQL-wire listener address.
+    #[serde(default)]
+    pub pgwire_bind: Option<String>,
+    /// Directory that server-side `COPY ... TO/FROM 'file'` may use.
+    #[serde(default)]
+    pub copy_directory: Option<PathBuf>,
+    /// Maximum JSON body accepted by the HTTP query API.
+    #[serde(default = "default_http_max_body")]
+    pub http_max_body_bytes: usize,
+    /// Maximum JSON response the HTTP query API will send.
+    #[serde(default = "default_http_max_response")]
+    pub http_max_response_bytes: usize,
+    /// Total time one HTTP request may take, including its response.
+    #[serde(default = "default_http_request_timeout")]
+    pub http_request_timeout: Duration,
+    /// Browser origins allowed to call the HTTP query API.
+    #[serde(default)]
+    pub http_cors_origins: Vec<String>,
+    /// Optional address for the authenticated gRPC listener. When it is
+    /// absent no gRPC socket is bound.
+    #[serde(default)]
+    pub grpc_bind: Option<String>,
+    /// Maximum decoded gRPC request, in bytes.
+    #[serde(default = "default_grpc_max_request")]
+    pub grpc_max_request_bytes: usize,
+    /// Maximum encoded gRPC response, in bytes.
+    #[serde(default = "default_grpc_max_response")]
+    pub grpc_max_response_bytes: usize,
+    /// Total time one gRPC call may take, including its response.
+    #[serde(default = "default_grpc_request_timeout")]
+    pub grpc_request_timeout: Duration,
+    /// Maximum rows one gRPC `Query` returns before it reports a truncation.
+    #[serde(default = "default_grpc_max_rows")]
+    pub grpc_max_rows: usize,
+    /// Federated identity providers. When the section is empty only the
+    /// static token and SCRAM tables are accepted.
+    #[serde(default)]
+    pub identity: IdentityConfig,
+}
+
+fn default_http_max_body() -> usize {
+    1024 * 1024
+}
+
+fn default_http_max_response() -> usize {
+    32 * 1024 * 1024
+}
+
+fn default_http_request_timeout() -> Duration {
+    Duration::from_secs(15)
+}
+
+fn default_grpc_max_request() -> usize {
+    1024 * 1024
+}
+
+fn default_grpc_max_response() -> usize {
+    32 * 1024 * 1024
+}
+
+fn default_grpc_request_timeout() -> Duration {
+    Duration::from_secs(15)
+}
+
+fn default_grpc_max_rows() -> usize {
+    65_536
 }
 
 fn default_max_frame() -> usize {
@@ -309,11 +918,26 @@ impl Default for ServerConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             idle_timeout: default_idle_timeout(),
             metrics_bind: None,
+            otlp_endpoint: None,
             tenant_quotas: Vec::new(),
+            workload_quotas: Vec::new(),
             auth_failure_limit: default_auth_failure_limit(),
             auth_failure_window: default_auth_failure_window(),
             tokens: Vec::new(),
             scram: Vec::new(),
+            http_bind: None,
+            pgwire_bind: None,
+            copy_directory: None,
+            http_max_body_bytes: default_http_max_body(),
+            http_max_response_bytes: default_http_max_response(),
+            http_request_timeout: default_http_request_timeout(),
+            http_cors_origins: Vec::new(),
+            grpc_bind: None,
+            grpc_max_request_bytes: default_grpc_max_request(),
+            grpc_max_response_bytes: default_grpc_max_response(),
+            grpc_request_timeout: default_grpc_request_timeout(),
+            grpc_max_rows: default_grpc_max_rows(),
+            identity: IdentityConfig::default(),
         }
     }
 }
@@ -330,26 +954,303 @@ pub struct ServerHandle {
     metrics_address: Option<SocketAddr>,
     metrics_running: Arc<AtomicBool>,
     metrics_accept: Mutex<Option<JoinHandle<()>>>,
+    otlp: Option<Arc<otlp::OtlpExporter>>,
+    http_address: Option<SocketAddr>,
+    http_cancellations: http::HttpCancellations,
+    http_connections: http::HttpConnections,
+    http_accept: Mutex<Option<JoinHandle<()>>>,
+    pgwire_address: Option<SocketAddr>,
+    pgwire_accept: Mutex<Option<JoinHandle<()>>>,
+    grpc: Option<grpc::GrpcServer>,
+}
+
+/// The source networks that may open a listener connection.
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkAllowlist {
+    cidrs: Vec<Cidr>,
+}
+
+#[derive(Debug, Clone)]
+struct Cidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl NetworkAllowlist {
+    pub(crate) fn parse(values: &[String]) -> Result<NetworkAllowlist> {
+        let mut cidrs = Vec::with_capacity(values.len());
+        for value in values {
+            let (address, prefix) = match value.split_once('/') {
+                Some((address, prefix)) => (
+                    address,
+                    prefix.parse::<u8>().map_err(|_| {
+                        SonicError::InvalidArgument(format!("`{value}` is not a valid CIDR prefix"))
+                    })?,
+                ),
+                None => {
+                    let address = value.parse::<IpAddr>().map_err(|_| {
+                        SonicError::InvalidArgument(format!(
+                            "`{value}` is not a valid CIDR network"
+                        ))
+                    })?;
+                    let prefix = if address.is_ipv4() { 32 } else { 128 };
+                    (value.as_str(), prefix)
+                }
+            };
+            let network = address.parse::<IpAddr>().map_err(|_| {
+                SonicError::InvalidArgument(format!("`{value}` is not a valid CIDR network"))
+            })?;
+            let maximum = if network.is_ipv4() { 32 } else { 128 };
+            if prefix > maximum {
+                return Err(SonicError::InvalidArgument(format!(
+                    "`{value}` has a prefix longer than {maximum}"
+                )));
+            }
+            cidrs.push(Cidr { network, prefix });
+        }
+        Ok(NetworkAllowlist { cidrs })
+    }
+
+    pub(crate) fn allows(&self, peer: IpAddr) -> bool {
+        self.cidrs.is_empty() || self.cidrs.iter().any(|cidr| cidr.contains(peer))
+    }
+}
+
+impl Cidr {
+    fn contains(&self, peer: IpAddr) -> bool {
+        match (self.network, peer) {
+            (IpAddr::V4(network), IpAddr::V4(peer)) => {
+                let mask = prefix_mask_v4(self.prefix);
+                (u32::from(network) & mask) == (u32::from(peer) & mask)
+            }
+            (IpAddr::V6(network), IpAddr::V6(peer)) => {
+                let mask = prefix_mask_v6(self.prefix);
+                (u128::from(network) & mask) == (u128::from(peer) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn prefix_mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn prefix_mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+/// The databases that one server exposes over PostgreSQL wire.
+///
+/// Each entry owns its own store, catalog, security catalog, and background
+/// services. A client selects one with the `database` startup parameter.
+#[derive(Clone)]
+pub struct Databases {
+    default_name: String,
+    entries: Arc<parking_lot::RwLock<HashMap<String, Arc<Database>>>>,
+    factory: Option<Arc<DatabaseFactory>>,
+    workload_quotas: Arc<parking_lot::RwLock<Vec<WorkloadQuota>>>,
+}
+
+struct DatabaseFactory {
+    root: PathBuf,
+    config: SonicConfig,
+}
+
+fn apply_workload_query_limits(database: &Database, quota: &WorkloadQuota) {
+    database.set_workload_query_limits(
+        &quota.workload,
+        quota.max_query_memory,
+        quota.max_query_time_millis,
+        quota.max_result_rows,
+    );
+}
+
+impl Databases {
+    /// A registry with one default database.
+    pub fn new(default_name: impl Into<String>, database: Arc<Database>) -> Databases {
+        let default_name = default_name.into();
+        let mut entries = HashMap::new();
+        entries.insert(default_name.clone(), database);
+        Databases {
+            default_name,
+            entries: Arc::new(parking_lot::RwLock::new(entries)),
+            factory: None,
+            workload_quotas: Arc::new(parking_lot::RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Apply workload query limits to every registered database and to
+    /// databases created later.
+    pub fn apply_workload_quotas(&self, quotas: &[WorkloadQuota]) {
+        *self.workload_quotas.write() = quotas.to_vec();
+        let databases: Vec<_> = self.entries.read().values().cloned().collect();
+        for database in databases {
+            for quota in quotas {
+                apply_workload_query_limits(&database, quota);
+            }
+        }
+    }
+
+    /// Add a named database, replacing one of the same name.
+    pub fn with(self, name: impl Into<String>, database: Arc<Database>) -> Databases {
+        self.entries.write().insert(name.into(), database);
+        self
+    }
+
+    /// Configure the directory and configuration used to create databases.
+    pub fn with_factory(mut self, root: PathBuf, config: SonicConfig) -> Databases {
+        self.factory = Some(Arc::new(DatabaseFactory { root, config }));
+        self
+    }
+
+    /// The name a client gets when it omits `database`.
+    pub fn default_name(&self) -> &str {
+        &self.default_name
+    }
+
+    /// The default database.
+    pub fn default_database(&self) -> Arc<Database> {
+        self.entries
+            .read()
+            .get(&self.default_name)
+            .cloned()
+            .expect("the default database is in the registry")
+    }
+
+    /// The database called `name`.
+    pub fn get(&self, name: &str) -> Option<Arc<Database>> {
+        self.entries.read().get(name).cloned()
+    }
+
+    /// Create and register a database, inheriting `source`'s roles.
+    pub fn create_database(
+        &self,
+        name: &str,
+        source: &Database,
+    ) -> std::result::Result<Arc<Database>, String> {
+        if !valid_database_name(name) {
+            return Err(format!("`{name}` is not a valid database name"));
+        }
+        let factory = self
+            .factory
+            .as_ref()
+            .ok_or_else(|| "the server has no database directory".to_owned())?;
+        let workload_quotas = self.workload_quotas.read().clone();
+        let mut entries = self.entries.write();
+        if entries.contains_key(name) {
+            return Err(format!("database `{name}` already exists"));
+        }
+        std::fs::create_dir_all(&factory.root)
+            .map_err(|error| format!("the database directory cannot be created: {error}"))?;
+        let config = engine_with_data_dir(&factory.config, factory.root.join(name));
+        let database = Arc::new(Database::open(&config).map_err(|error| error.to_string())?);
+        database
+            .copy_roles_from(source)
+            .map_err(|error| error.to_string())?;
+        for quota in &workload_quotas {
+            apply_workload_query_limits(&database, quota);
+        }
+        entries.insert(name.to_owned(), Arc::clone(&database));
+        Ok(database)
+    }
+
+    /// Remove a database that no connection is using.
+    pub fn drop_database(&self, name: &str) -> std::result::Result<(), String> {
+        if name == self.default_name {
+            return Err("the default database cannot be dropped".to_owned());
+        }
+        let factory = self
+            .factory
+            .as_ref()
+            .ok_or_else(|| "the server has no database directory".to_owned())?;
+        let mut entries = self.entries.write();
+        let Some(database) = entries.get(name) else {
+            return Err(format!("database `{name}` does not exist"));
+        };
+        if Arc::strong_count(database) != 1 {
+            return Err(format!("database `{name}` is in use"));
+        }
+        let database = entries
+            .remove(name)
+            .expect("the database was checked and is registered");
+        drop(database);
+        let directory = factory.root.join(name);
+        std::fs::remove_dir_all(&directory)
+            .map_err(|error| format!("the database directory cannot be removed: {error}"))
+    }
+}
+
+fn valid_database_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '$'))
+}
+
+fn engine_with_data_dir(config: &SonicConfig, data_dir: PathBuf) -> SonicConfig {
+    let mut config = config.clone();
+    config.storage.data_dir = data_dir;
+    config
 }
 
 /// Bind and start a SonicWire server.
 pub struct Server;
 
 impl Server {
-    /// Start the server for `database`.
-    ///
-    /// `engine` supplies TLS material and the production security policy;
-    /// `configuration` supplies the listener and credentials.
+    /// Start the server with a single `sonicdb` database.
     pub fn start(
         database: Arc<Database>,
         engine: SonicConfig,
         configuration: ServerConfig,
     ) -> Result<ServerHandle> {
-        if configuration.tokens.is_empty() && configuration.scram.is_empty() {
+        Self::start_with_databases(Databases::new("sonicdb", database), engine, configuration)
+    }
+
+    /// Start the server for a registry of databases.
+    ///
+    /// `engine` supplies TLS material and the production security policy;
+    /// `configuration` supplies the listener and credentials.
+    pub fn start_with_databases(
+        mut databases: Databases,
+        engine: SonicConfig,
+        configuration: ServerConfig,
+    ) -> Result<ServerHandle> {
+        if databases.factory.is_none() {
+            databases =
+                databases.with_factory(engine.storage.data_dir.join("databases"), engine.clone());
+        }
+        databases.apply_workload_quotas(&configuration.workload_quotas);
+        let database = databases.default_database();
+        let databases = Arc::new(databases);
+        if configuration.tokens.is_empty()
+            && configuration.scram.is_empty()
+            && !configuration.identity.has_provider()
+        {
             return Err(SonicError::InvalidArgument(
                 "the server has no client credentials".to_owned(),
             ));
         }
+        // Build the identity providers before the listeners bind: a configured
+        // provider that cannot be initialised must stop the start rather than
+        // silently fall back to the static tables.
+        let identity = Arc::new(identity::IdentityState::build(&configuration).map_err(
+            |error| {
+                SonicError::InvalidArgument(format!(
+                    "the identity configuration is invalid: {error}"
+                ))
+            },
+        )?);
+        let allowlist = Arc::new(NetworkAllowlist::parse(&engine.network.allowed_cidrs)?);
         let address = format!("{}:{}", configuration.bind_address, configuration.port)
             .to_socket_addrs()
             .map_err(|error| {
@@ -371,11 +1272,17 @@ impl Server {
         listener.set_nonblocking(true).map_err(SonicError::Io)?;
         let address = listener.local_addr().map_err(SonicError::Io)?;
         let metrics_bind = configuration.metrics_bind.clone();
+        let otlp_endpoint = configuration.otlp_endpoint.clone();
         let configuration = Arc::new(RwLock::new(configuration));
         let draining = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let cancellations = Arc::new(Mutex::new(HashMap::new()));
         let metrics = Arc::new(Metrics::default());
+        let otlp = match otlp_endpoint {
+            Some(endpoint) => Some(otlp::OtlpExporter::start(&endpoint, Arc::clone(&metrics))?),
+            None => None,
+        };
+        let notifications = Arc::new(pgwire::NotificationHub::default());
         let metrics_running = Arc::new(AtomicBool::new(true));
         let (metrics_address, metrics_accept) = match metrics_bind {
             Some(metrics_bind) => {
@@ -390,6 +1297,7 @@ impl Server {
             None => (None, None),
         };
         let tenant_usage = Arc::new(Mutex::new(TenantUsageMap::default()));
+        let workload_usage = Arc::new(Mutex::new(WorkloadUsageMap::default()));
         let auth_limiter = {
             let configuration = configuration.read();
             Arc::new(Mutex::new(AuthFailureLimiter::new(
@@ -398,28 +1306,119 @@ impl Server {
             )))
         };
         let maximum_connections = engine.network.max_connections;
+        let http_cancellations = http::HttpCancellations::default();
+        let http_connections = http::HttpConnections::default();
+        // One allocation source and one registry for every statement a client
+        // can cancel, so an identifier is unique across the HTTP and gRPC
+        // listeners and `ServerHandle::cancel` reaches both.
+        let next_query = Arc::new(AtomicU64::new(1));
+        let (http_address, http_accept) = match configuration.read().http_bind.clone() {
+            Some(bind) => {
+                let context = http::HttpContext {
+                    database: Arc::clone(&database),
+                    databases: Arc::clone(&databases),
+                    configuration: Arc::clone(&configuration),
+                    draining: Arc::clone(&draining),
+                    active: Arc::clone(&active),
+                    metrics: Arc::clone(&metrics),
+                    otlp: otlp.clone(),
+                    tenant_usage: Arc::clone(&tenant_usage),
+                    workload_usage: Arc::clone(&workload_usage),
+                    auth_limiter: Arc::clone(&auth_limiter),
+                    allowlist: Arc::clone(&allowlist),
+                    identity: Arc::clone(&identity),
+                    cancellations: Arc::clone(&http_cancellations),
+                    connections: Arc::clone(&http_connections),
+                    prepared: parking_lot::Mutex::new(http::PreparedCache::new()),
+                    next_query: Arc::clone(&next_query),
+                    next_request: AtomicU64::new(1),
+                    next_connection: AtomicU64::new(1),
+                };
+                let (address, thread) =
+                    http::start(&bind, tls.clone(), context, maximum_connections)?;
+                (Some(address), Some(thread))
+            }
+            None => (None, None),
+        };
+        let (pgwire_address, pgwire_accept) = match configuration.read().pgwire_bind.clone() {
+            Some(bind) => {
+                let context = pgwire::PgContext {
+                    databases: Arc::clone(&databases),
+                    configuration: Arc::clone(&configuration),
+                    draining: Arc::clone(&draining),
+                    active: Arc::clone(&active),
+                    metrics: Arc::clone(&metrics),
+                    otlp: otlp.clone(),
+                    notifications: Arc::clone(&notifications),
+                    cancellations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                    tenant_usage: Arc::clone(&tenant_usage),
+                    workload_usage: Arc::clone(&workload_usage),
+                    auth_limiter: Arc::clone(&auth_limiter),
+                    allowlist: Arc::clone(&allowlist),
+                    identity: Arc::clone(&identity),
+                };
+                let (address, thread) =
+                    pgwire::start(&bind, tls.clone(), context, maximum_connections)?;
+                (Some(address), Some(thread))
+            }
+            None => (None, None),
+        };
+        let grpc = match configuration.read().grpc_bind.clone() {
+            Some(bind) => {
+                // The gRPC listener terminates TLS with the same certificate,
+                // private key, and client-verifier policy as every other
+                // listener; only the ALPN offer differs, because HTTP/2 needs
+                // `h2`.
+                let grpc_tls = load_tls_with_alpn(&engine.network, &[b"h2"])?;
+                let context = grpc::GrpcContext {
+                    databases: Arc::clone(&databases),
+                    configuration: Arc::clone(&configuration),
+                    draining: Arc::clone(&draining),
+                    active: Arc::clone(&active),
+                    metrics: Arc::clone(&metrics),
+                    otlp: otlp.clone(),
+                    tenant_usage: Arc::clone(&tenant_usage),
+                    workload_usage: Arc::clone(&workload_usage),
+                    auth_limiter: Arc::clone(&auth_limiter),
+                    allowlist: Arc::clone(&allowlist),
+                    identity: Arc::clone(&identity),
+                    cancellations: Arc::clone(&http_cancellations),
+                    next_query: Arc::clone(&next_query),
+                    started: Instant::now(),
+                };
+                Some(grpc::start(&bind, grpc_tls, context, maximum_connections)?)
+            }
+            None => None,
+        };
         let accept = {
             let configuration = Arc::clone(&configuration);
             let draining = Arc::clone(&draining);
             let active = Arc::clone(&active);
             let cancellations = Arc::clone(&cancellations);
             let metrics = Arc::clone(&metrics);
+            let otlp = otlp.clone();
             let tenant_usage = Arc::clone(&tenant_usage);
+            let workload_usage = Arc::clone(&workload_usage);
             let auth_limiter = Arc::clone(&auth_limiter);
+            let identity = Arc::clone(&identity);
             let tls = tls.clone();
             thread::Builder::new()
                 .name("sonicwire-accept".to_owned())
                 .spawn(move || {
                     accept_loop(
                         listener,
+                        identity,
                         database,
                         configuration,
                         draining,
                         active,
                         cancellations,
                         metrics,
+                        otlp,
                         tenant_usage,
+                        workload_usage,
                         auth_limiter,
+                        allowlist,
                         tls,
                         maximum_connections,
                     )
@@ -439,6 +1438,14 @@ impl Server {
             metrics_address,
             metrics_running,
             metrics_accept: Mutex::new(metrics_accept),
+            otlp,
+            http_address,
+            http_cancellations,
+            http_connections,
+            http_accept: Mutex::new(http_accept),
+            pgwire_address,
+            pgwire_accept: Mutex::new(pgwire_accept),
+            grpc,
         })
     }
 }
@@ -452,6 +1459,21 @@ impl ServerHandle {
     /// The address of the health and metrics endpoint, if configured.
     pub fn metrics_address(&self) -> Option<SocketAddr> {
         self.metrics_address
+    }
+
+    /// The address of the HTTP query API, if configured.
+    pub fn http_address(&self) -> Option<SocketAddr> {
+        self.http_address
+    }
+
+    /// The address of the PostgreSQL-wire listener, if configured.
+    pub fn pgwire_address(&self) -> Option<SocketAddr> {
+        self.pgwire_address
+    }
+
+    /// The address of the gRPC listener, if configured.
+    pub fn grpc_address(&self) -> Option<SocketAddr> {
+        self.grpc.as_ref().map(grpc::GrpcServer::address)
     }
 
     /// A point-in-time view of the server counters.
@@ -486,6 +1508,20 @@ impl ServerHandle {
                 "a reload cannot remove every client credential".to_owned(),
             ));
         }
+        for identity in &tokens {
+            if identity.token.is_empty() || identity.user.is_empty() {
+                return Err(SonicError::InvalidArgument(
+                    "a token credential needs a non-empty token and user".to_owned(),
+                ));
+            }
+        }
+        for identity in &scram {
+            if identity.user.is_empty() {
+                return Err(SonicError::InvalidArgument(
+                    "a SCRAM credential has no user".to_owned(),
+                ));
+            }
+        }
         let mut configuration = self.configuration.write();
         configuration.tokens = tokens;
         configuration.scram = scram;
@@ -503,6 +1539,11 @@ impl ServerHandle {
                 found = true;
             }
         }
+        drop(registry);
+        if let Some(running) = self.http_cancellations.lock().get(&id) {
+            running.token.cancel();
+            found = true;
+        }
         found
     }
 
@@ -515,18 +1556,45 @@ impl ServerHandle {
     /// endpoint available. Readiness immediately reports 503.
     pub fn drain(&self) {
         self.draining.store(true, Ordering::Release);
+        http::close_idle_connections(&self.http_connections);
         if let Some(accept) = self.accept.lock().take() {
             let _ = accept.join();
+        }
+        if let Some(accept) = self.http_accept.lock().take() {
+            let _ = accept.join();
+        }
+        if let Some(accept) = self.pgwire_accept.lock().take() {
+            let _ = accept.join();
+        }
+        if let Some(grpc) = &self.grpc {
+            grpc.drain();
         }
     }
 
     /// Stop accepting, let in-flight statements finish, close idle
-    /// connections, and stop the metrics endpoint. This method is idempotent.
+    /// connections, and stop the metrics endpoint. A statement that is still
+    /// running at this point is asked to stop, so a runaway query cannot hold
+    /// the process open forever. This method is idempotent.
     pub fn shutdown(&self) {
         self.drain();
+        {
+            let registry = self.cancellations.lock();
+            for token in registry.values() {
+                token.cancel();
+            }
+        }
+        http::cancel_all(&self.http_cancellations);
         self.metrics_running.store(false, Ordering::Release);
         if let Some(metrics) = self.metrics_accept.lock().take() {
             let _ = metrics.join();
+        }
+        if let Some(otlp) = &self.otlp {
+            otlp.stop();
+        }
+        // Every cancelled statement is now releasing its resources, so the
+        // gRPC runtime can finish its in-flight calls and stop.
+        if let Some(grpc) = &self.grpc {
+            grpc.shutdown();
         }
         while self.active.load(Ordering::Acquire) > 0 {
             thread::sleep(Duration::from_millis(5));
@@ -543,14 +1611,18 @@ impl Drop for ServerHandle {
 #[allow(clippy::too_many_arguments)]
 fn accept_loop(
     listener: TcpListener,
+    identity: Identity,
     database: Arc<Database>,
     configuration: Arc<RwLock<ServerConfig>>,
     draining: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     cancellations: Cancellations,
     metrics: Arc<Metrics>,
+    otlp: Option<Arc<otlp::OtlpExporter>>,
     tenant_usage: Arc<Mutex<TenantUsageMap>>,
+    workload_usage: Arc<Mutex<WorkloadUsageMap>>,
     auth_limiter: Arc<Mutex<AuthFailureLimiter>>,
+    allowlist: Arc<NetworkAllowlist>,
     tls: Option<Arc<rustls::ServerConfig>>,
     maximum_connections: usize,
 ) {
@@ -558,6 +1630,10 @@ fn accept_loop(
     while !draining.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, peer)) => {
+                if !allowlist.allows(peer.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 if active.load(Ordering::Acquire) >= maximum_connections {
                     drop(stream);
                     continue;
@@ -568,8 +1644,11 @@ fn accept_loop(
                 let active = Arc::clone(&active);
                 let cancellations = Arc::clone(&cancellations);
                 let metrics = Arc::clone(&metrics);
+                let otlp = otlp.clone();
                 let tenant_usage = Arc::clone(&tenant_usage);
+                let workload_usage = Arc::clone(&workload_usage);
                 let auth_limiter = Arc::clone(&auth_limiter);
+                let identity = Arc::clone(&identity);
                 let tls = tls.clone();
                 let idle_timeout = configuration.read().idle_timeout;
                 connection_id = connection_id.wrapping_add(1);
@@ -590,8 +1669,11 @@ fn accept_loop(
                                 draining,
                                 cancellations,
                                 metrics,
+                                otlp,
                                 tenant_usage,
+                                workload_usage,
                                 auth_limiter,
+                                identity,
                                 peer: peer.ip(),
                                 connection_id,
                             },
@@ -606,13 +1688,13 @@ fn accept_loop(
     }
 }
 
-struct ActiveGuard {
+pub(crate) struct ActiveGuard {
     active: Arc<AtomicUsize>,
     metrics: Arc<Metrics>,
 }
 
 impl ActiveGuard {
-    fn new(active: &Arc<AtomicUsize>, metrics: &Arc<Metrics>) -> ActiveGuard {
+    pub(crate) fn new(active: &Arc<AtomicUsize>, metrics: &Arc<Metrics>) -> ActiveGuard {
         active.fetch_add(1, Ordering::AcqRel);
         metrics.connection_opened();
         ActiveGuard {
@@ -630,12 +1712,15 @@ impl Drop for ActiveGuard {
 }
 
 struct ConnectionContext {
+    identity: Identity,
     database: Arc<Database>,
     configuration: Arc<RwLock<ServerConfig>>,
     draining: Arc<AtomicBool>,
     cancellations: Cancellations,
     metrics: Arc<Metrics>,
+    otlp: Option<Arc<otlp::OtlpExporter>>,
     tenant_usage: Arc<Mutex<TenantUsageMap>>,
+    workload_usage: Arc<Mutex<WorkloadUsageMap>>,
     auth_limiter: Arc<Mutex<AuthFailureLimiter>>,
     peer: IpAddr,
     connection_id: u64,
@@ -663,12 +1748,15 @@ fn serve_connection(
 
 fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> io::Result<()> {
     let ConnectionContext {
+        identity,
         database,
         configuration,
         draining,
         cancellations,
         metrics,
+        otlp,
         tenant_usage,
+        workload_usage,
         auth_limiter,
         peer,
         connection_id,
@@ -678,6 +1766,7 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
         |stream: &mut S, response: &Response| send_response(stream, response, &metrics);
     let mut session: Option<Session> = None;
     let mut _tenant_guard: Option<TenantConnectionGuard> = None;
+    let mut _workload_guard: Option<WorkloadConnectionGuard> = None;
     let mut pending_scram: Option<PendingScram> = None;
     let mut failed_authentications = 0u8;
     loop {
@@ -721,53 +1810,62 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
         if session.is_none() {
             match request {
                 Request::Authenticate { token } => {
-                    if let Some(identity) = authenticate(&configuration, &token) {
-                        let selected = identity.session();
-                        let quotas = configuration.read().tenant_quotas.clone();
-                        let guard = match identity.tenant {
-                            Some(tenant) => {
-                                match acquire_tenant_connection(&tenant_usage, tenant, &quotas) {
-                                    Ok(guard) => guard,
-                                    Err(()) => {
-                                        write_response(
-                                            stream,
-                                            &Response::Error {
-                                                id: None,
-                                                message: "tenant connection quota exceeded"
-                                                    .to_owned(),
-                                            },
-                                        )?;
-                                        continue;
-                                    }
-                                }
-                            }
-                            None => None,
-                        };
-                        auth_limiter.lock().succeeded(peer);
-                        session = Some(selected.clone());
-                        _tenant_guard = guard;
-                        write_response(
-                            stream,
-                            &Response::Authenticated {
-                                user: selected.user().to_owned(),
-                            },
-                        )?;
-                    } else {
-                        failed_authentications = failed_authentications.saturating_add(1);
-                        metrics.authentication_failed();
-                        write_response(
-                            stream,
-                            &Response::Error {
-                                id: None,
-                                message: "authentication failed".to_owned(),
-                            },
-                        )?;
-                        if failed_authentications >= 3 {
-                            return Ok(());
-                        }
-                        if !auth_limiter.lock().failed(peer) {
-                            return Ok(());
-                        }
+                    let outcome = authenticate(&configuration, Some(&identity), &token);
+                    if let Some(completed) = complete_authentication(
+                        stream,
+                        outcome,
+                        &configuration,
+                        &tenant_usage,
+                        &workload_usage,
+                        &auth_limiter,
+                        peer,
+                        &metrics,
+                        &mut failed_authentications,
+                    )? {
+                        session = Some(completed.session);
+                        _tenant_guard = completed.tenant_guard;
+                        _workload_guard = completed.workload_guard;
+                    }
+                }
+                Request::AuthenticatePassword { user, password } => {
+                    let outcome =
+                        authenticate_identity(&configuration, Some(&identity), &user, &password);
+                    if let Some(completed) = complete_authentication(
+                        stream,
+                        outcome,
+                        &configuration,
+                        &tenant_usage,
+                        &workload_usage,
+                        &auth_limiter,
+                        peer,
+                        &metrics,
+                        &mut failed_authentications,
+                    )? {
+                        session = Some(completed.session);
+                        _tenant_guard = completed.tenant_guard;
+                        _workload_guard = completed.workload_guard;
+                    }
+                }
+                Request::AuthenticateKerberos { ap_req } => {
+                    use base64::Engine as _;
+                    let outcome = base64::engine::general_purpose::STANDARD
+                        .decode(ap_req.as_bytes())
+                        .ok()
+                        .and_then(|bytes| authenticate_kerberos(Some(&identity), &bytes));
+                    if let Some(completed) = complete_authentication(
+                        stream,
+                        outcome,
+                        &configuration,
+                        &tenant_usage,
+                        &workload_usage,
+                        &auth_limiter,
+                        peer,
+                        &metrics,
+                        &mut failed_authentications,
+                    )? {
+                        session = Some(completed.session);
+                        _tenant_guard = completed.tenant_guard;
+                        _workload_guard = completed.workload_guard;
                     }
                 }
                 Request::StartScram { user, client_first } => {
@@ -941,6 +2039,8 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
         let session = session.as_ref().expect("the session was checked");
         match request {
             Request::Authenticate { .. }
+            | Request::AuthenticatePassword { .. }
+            | Request::AuthenticateKerberos { .. }
             | Request::StartScram { .. }
             | Request::ScramProof { .. } => {
                 write_response(
@@ -988,6 +2088,26 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                     },
                     None => None,
                 };
+                let workload_quotas = configuration.read().workload_quotas.clone();
+                let _workload_query_guard = match workload_of(session) {
+                    Some(workload) => {
+                        match acquire_workload_query(&workload_usage, workload, &workload_quotas) {
+                            Ok(guard) => guard,
+                            Err(()) => {
+                                write_response(
+                                    stream,
+                                    &Response::Error {
+                                        id: Some(id),
+                                        message: "workload active-query quota exceeded".to_owned(),
+                                    },
+                                )?;
+                                metrics.query(Duration::ZERO, false, true);
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 let token = CancellationToken::new();
                 if cancellations
                     .lock()
@@ -1013,6 +2133,7 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                 );
                 let _entered = span.enter();
                 let started = Instant::now();
+                let trace_started = otlp::now_unix_nanos();
                 let result =
                     database.execute_with_as_cancellable(session, &sql, &parameters, &token);
                 cancellations.lock().remove(&(connection_id, id));
@@ -1022,6 +2143,23 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                     .is_some_and(|error| error.to_string().contains("cancelled"));
                 let failed = result.is_err();
                 metrics.query(started.elapsed(), cancelled, failed);
+                if let Some(otlp) = otlp.as_ref() {
+                    otlp.record_span(
+                        "sonicwire.query",
+                        vec![
+                            ("query_id".to_owned(), id.to_string()),
+                            ("connection_id".to_owned(), connection_id.to_string()),
+                            ("user".to_owned(), session.user().to_owned()),
+                            (
+                                "tenant".to_owned(),
+                                session.tenant().unwrap_or(0).to_string(),
+                            ),
+                        ],
+                        trace_started,
+                        otlp::now_unix_nanos(),
+                        failed,
+                    );
+                }
                 match result {
                     Ok(result) => {
                         let columns = result
@@ -1061,6 +2199,110 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
     }
 }
 
+/// The guards a completed authentication holds for the connection's lifetime.
+struct CompletedAuthentication {
+    session: Session,
+    tenant_guard: Option<TenantConnectionGuard>,
+    workload_guard: Option<WorkloadConnectionGuard>,
+}
+
+/// Admit a successfully authenticated identity: take the tenant and workload
+/// connection slots, record the limiter outcome, and answer the client.
+///
+/// A quota refusal is not an authentication failure and is answered with the
+/// quota error; a failed credential is one failure on the shared limiter and
+/// the connection is closed after three.
+#[allow(clippy::too_many_arguments)]
+fn complete_authentication<S: Read + Write>(
+    stream: &mut S,
+    identity: Option<ClientIdentity>,
+    configuration: &RwLock<ServerConfig>,
+    tenant_usage: &Arc<Mutex<TenantUsageMap>>,
+    workload_usage: &Arc<Mutex<WorkloadUsageMap>>,
+    auth_limiter: &Arc<Mutex<AuthFailureLimiter>>,
+    peer: IpAddr,
+    metrics: &Arc<Metrics>,
+    failed_authentications: &mut u8,
+) -> io::Result<Option<CompletedAuthentication>> {
+    let Some(identity) = identity else {
+        *failed_authentications = failed_authentications.saturating_add(1);
+        metrics.authentication_failed();
+        send_response(
+            stream,
+            &Response::Error {
+                id: None,
+                message: "authentication failed".to_owned(),
+            },
+            metrics,
+        )?;
+        if *failed_authentications >= 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "too many failed authentications",
+            ));
+        }
+        if !auth_limiter.lock().failed(peer) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the authentication failure limit was reached",
+            ));
+        }
+        return Ok(None);
+    };
+    let selected = identity.session();
+    let quotas = configuration.read().tenant_quotas.clone();
+    let tenant_guard = match identity.tenant {
+        Some(tenant) => match acquire_tenant_connection(tenant_usage, tenant, &quotas) {
+            Ok(guard) => guard,
+            Err(()) => {
+                send_response(
+                    stream,
+                    &Response::Error {
+                        id: None,
+                        message: "tenant connection quota exceeded".to_owned(),
+                    },
+                    metrics,
+                )?;
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
+    let workload_quotas = configuration.read().workload_quotas.clone();
+    let workload_guard = match workload_of(&selected) {
+        Some(workload) => {
+            match acquire_workload_connection(workload_usage, workload, &workload_quotas) {
+                Ok(guard) => guard,
+                Err(()) => {
+                    send_response(
+                        stream,
+                        &Response::Error {
+                            id: None,
+                            message: "workload connection quota exceeded".to_owned(),
+                        },
+                        metrics,
+                    )?;
+                    return Ok(None);
+                }
+            }
+        }
+        None => None,
+    };
+    auth_limiter.lock().succeeded(peer);
+    send_response(
+        stream,
+        &Response::Authenticated {
+            user: selected.user().to_owned(),
+        },
+        metrics,
+    )?;
+    Ok(Some(CompletedAuthentication {
+        session: selected,
+        tenant_guard,
+        workload_guard,
+    }))
+}
+
 fn send_response<W: Write>(
     stream: &mut W,
     response: &Response,
@@ -1073,13 +2315,110 @@ fn send_response<W: Write>(
     Ok(())
 }
 
-fn authenticate(configuration: &RwLock<ServerConfig>, token: &str) -> Option<ClientIdentity> {
-    configuration
-        .read()
-        .tokens
-        .iter()
-        .find(|identity| constant_time_equal(identity.token.as_bytes(), token.as_bytes()))
-        .cloned()
+/// The identity providers built at start. Every transport holds an `Arc` of
+/// this so a JWT, a minted session, an LDAP password, or a Kerberos AP-REQ is
+/// verified by exactly one implementation.
+pub(crate) type Identity = Arc<identity::IdentityState>;
+
+/// Resolve a bearer credential to an identity.
+///
+/// Order matters and is deliberately fixed:
+///
+/// 1. A configured static token, compared in constant time. This is the
+///    original behaviour and it keeps working unchanged.
+/// 2. A server-minted session token, produced by an OIDC or SAML login.
+/// 3. A federated JWT, if `identity.jwt` is configured.
+///
+/// A credential that matches none is `None`; there is no fallback to an
+/// unauthenticated path.
+pub(crate) fn authenticate(
+    configuration: &RwLock<ServerConfig>,
+    identity: Option<&Identity>,
+    token: &str,
+) -> Option<ClientIdentity> {
+    {
+        let configuration = configuration.read();
+        if let Some(identity) = configuration
+            .tokens
+            .iter()
+            .find(|identity| constant_time_equal(identity.token.as_bytes(), token.as_bytes()))
+        {
+            return Some(identity.clone());
+        }
+    }
+    let identity = identity?;
+    if let Some(signer) = &identity.token_signer
+        && let Some(identity) = signer.verify(token)
+    {
+        return Some(identity);
+    }
+    if let Some(verifier) = &identity.jwt {
+        let claims = verifier.verify_at(token, None, unix_now()).ok()?;
+        return Some(verifier.identity(token.to_owned(), claims));
+    }
+    None
+}
+
+/// Resolve a username and a password.
+///
+/// 1. A static token whose user matches, compared in constant time.
+/// 2. A directory password, if any LDAP provider is configured. A directory
+///    refusal is final: the server does not then try a static token for the
+///    same user, because that would turn a wrong password into a second
+///    credential guess.
+///
+/// Kerberos is not a password protocol and is never tried here; `pgwire` runs
+/// the GSSAPI exchange explicitly.
+pub(crate) fn authenticate_identity(
+    configuration: &RwLock<ServerConfig>,
+    identity: Option<&Identity>,
+    user: &str,
+    token: &str,
+) -> Option<ClientIdentity> {
+    let configured = {
+        let configuration = configuration.read();
+        configuration
+            .tokens
+            .iter()
+            .find(|identity| {
+                identity.user == user
+                    && constant_time_equal(identity.token.as_bytes(), token.as_bytes())
+            })
+            .cloned()
+    };
+    if configured.is_some() {
+        return configured;
+    }
+    let identity = identity?;
+    let ldap = identity.ldap.as_ref()?;
+    ldap.authenticate(user, token).ok()
+}
+
+/// Verify a password credential through the directory providers only, so a
+/// token is never mistaken for a directory password.
+pub(crate) fn authenticate_directory(
+    identity: Option<&Identity>,
+    user: &str,
+    password: &str,
+) -> Option<ClientIdentity> {
+    identity
+        .as_ref()?
+        .ldap
+        .as_ref()?
+        .authenticate(user, password)
+        .ok()
+}
+
+/// Accept a Kerberos AP-REQ.
+pub(crate) fn authenticate_kerberos(
+    identity: Option<&Identity>,
+    ap_req: &[u8],
+) -> Option<ClientIdentity> {
+    identity.as_ref()?.kerberos.as_ref()?.accept(ap_req).ok()
+}
+
+pub(crate) fn unix_now() -> u64 {
+    identity::oidc::unix_now()
 }
 
 fn scram_attribute<'a>(message: &'a str, key: &str) -> Option<&'a str> {
@@ -1089,7 +2428,7 @@ fn scram_attribute<'a>(message: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -1100,11 +2439,24 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-fn bounded_error(message: &str) -> String {
+pub(crate) fn bounded_error(message: &str) -> String {
     message.chars().take(512).collect()
 }
 
-fn load_tls(network: &NetworkConfig) -> Result<Option<Arc<rustls::ServerConfig>>> {
+pub(crate) fn load_tls(network: &NetworkConfig) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    load_tls_with_alpn(network, &[])
+}
+
+/// Load the listener's TLS material and offer the given ALPN protocols.
+///
+/// Every listener goes through this function, so a deployment has one
+/// certificate, one private key, and one client-verification policy. Only the
+/// ALPN offer differs: HTTP/2 needs `h2`, while SonicWire and PostgreSQL wire
+/// do not negotiate a protocol.
+pub(crate) fn load_tls_with_alpn(
+    network: &NetworkConfig,
+    alpn: &[&[u8]],
+) -> Result<Option<Arc<rustls::ServerConfig>>> {
     if !network.tls_enabled {
         return Ok(None);
     }
@@ -1149,13 +2501,16 @@ fn load_tls(network: &NetworkConfig) -> Result<Option<Arc<rustls::ServerConfig>>
     } else {
         builder.with_no_client_auth()
     };
-    let configuration = builder
+    let mut configuration = builder
         .with_single_cert(certificates, key)
         .map_err(|error| {
             SonicError::Config(sonic_core::error::ConfigError::Invalid(format!(
                 "the TLS certificate and key do not form a usable pair: {error}"
             )))
         })?;
+    if !alpn.is_empty() {
+        configuration.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    }
     Ok(Some(Arc::new(configuration)))
 }
 
@@ -1188,6 +2543,28 @@ mod tests {
     use crate::protocol::HEADER_BYTES;
 
     #[test]
+    fn a_cidr_allowlist_matches_ipv4_and_ipv6_and_an_empty_list_allows_all() {
+        let list = NetworkAllowlist::parse(&[
+            "10.0.0.0/8".to_owned(),
+            "2001:db8::/32".to_owned(),
+            "192.0.2.7".to_owned(),
+        ])
+        .unwrap();
+        assert!(list.allows("10.20.30.40".parse().unwrap()));
+        assert!(list.allows("2001:db8::1".parse().unwrap()));
+        assert!(list.allows("192.0.2.7".parse().unwrap()));
+        assert!(!list.allows("11.0.0.1".parse().unwrap()));
+        assert!(!list.allows("2001:db9::1".parse().unwrap()));
+        assert!(
+            NetworkAllowlist::parse(&[])
+                .unwrap()
+                .allows("203.0.113.9".parse().unwrap())
+        );
+        assert!(NetworkAllowlist::parse(&["10.0.0.0/33".to_owned()]).is_err());
+        assert!(NetworkAllowlist::parse(&["not-a-network".to_owned()]).is_err());
+    }
+
+    #[test]
     fn a_token_comparison_does_not_short_circuit_on_length() {
         assert!(constant_time_equal(b"secret", b"secret"));
         assert!(!constant_time_equal(b"secret", b"secreT"));
@@ -1195,12 +2572,18 @@ mod tests {
     }
 
     #[test]
-    fn an_authentication_limiter_refuses_after_the_bound_and_resets_on_success() {
+    fn an_authentication_limiter_refuses_after_the_bound_and_resets_after_the_window() {
         let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        let mut limiter = AuthFailureLimiter::new(2, Duration::from_secs(60));
+        let mut limiter = AuthFailureLimiter::new(2, Duration::from_millis(20));
         assert!(limiter.failed(peer));
         assert!(limiter.failed(peer));
         assert!(!limiter.failed(peer));
+        limiter.succeeded(peer);
+        assert!(
+            !limiter.failed(peer),
+            "a success must not clear a live failure window"
+        );
+        thread::sleep(Duration::from_millis(30));
         limiter.succeeded(peer);
         assert!(limiter.failed(peer));
     }

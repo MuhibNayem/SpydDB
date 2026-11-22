@@ -5,8 +5,10 @@
 //! credential table, and drain the listener.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
@@ -17,7 +19,7 @@ use sonic_server::protocol::{
     Request, Response, decode_response, encode_request, read_frame, write_frame,
 };
 use sonic_server::{
-    ClientIdentity, ScramIdentity, ScramVerifier, Server, ServerConfig, TenantQuota,
+    ClientIdentity, ScramIdentity, ScramVerifier, Server, ServerConfig, TenantQuota, WorkloadQuota,
 };
 use tempfile::TempDir;
 
@@ -162,6 +164,17 @@ fn a_wrong_token_is_rejected_and_a_reload_replaces_credentials() {
         Response::Error { .. }
     ));
     handle.reload(vec![identity("new-token")]).unwrap();
+    let empty = ClientIdentity {
+        token: String::new(),
+        user: "reader".to_owned(),
+        roles: Vec::new(),
+        tenant: None,
+        attributes: Default::default(),
+    };
+    assert!(
+        handle.reload(vec![empty]).is_err(),
+        "a reload must refuse an empty token"
+    );
 
     let mut old = connect(&handle);
     assert!(matches!(
@@ -371,6 +384,182 @@ fn tenant_connection_and_query_quotas_are_enforced() {
         other => panic!("expected a query quota error, got {other:?}"),
     }
     handle.shutdown();
+}
+
+#[test]
+fn workload_connection_and_query_quotas_are_enforced() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let mut attributes = std::collections::BTreeMap::new();
+    attributes.insert(
+        "workload".to_owned(),
+        Value::Text(std::sync::Arc::from("analytics")),
+    );
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![ClientIdentity {
+            token: "workload-token".to_owned(),
+            user: "workload-user".to_owned(),
+            roles: vec!["reader".to_owned()],
+            tenant: None,
+            attributes,
+        }],
+        workload_quotas: vec![WorkloadQuota {
+            workload: "analytics".to_owned(),
+            max_connections: 1,
+            max_active_queries: 0,
+            max_query_memory: 0,
+            max_query_time_millis: 0,
+            max_result_rows: 0,
+        }],
+        idle_timeout: Duration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        config,
+    )
+    .unwrap();
+    let mut first = connect(&handle);
+    assert!(matches!(
+        send(
+            &mut first,
+            &Request::Authenticate {
+                token: "workload-token".to_owned()
+            }
+        ),
+        Response::Authenticated { .. }
+    ));
+    let mut second = connect(&handle);
+    match send(
+        &mut second,
+        &Request::Authenticate {
+            token: "workload-token".to_owned(),
+        },
+    ) {
+        Response::Error { message, .. } => {
+            assert!(message.contains("workload connection quota"), "{message}")
+        }
+        other => panic!("expected a workload connection error, got {other:?}"),
+    }
+    match send(
+        &mut first,
+        &Request::Query {
+            id: 1,
+            sql: "items | count".to_owned(),
+            parameters: Vec::new(),
+        },
+    ) {
+        Response::Error { message, .. } => {
+            assert!(message.contains("workload active-query quota"), "{message}")
+        }
+        other => panic!("expected a workload query error, got {other:?}"),
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn otlp_exports_metrics_and_query_spans() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let (collector_address, bodies, collector) = otlp_collector(2);
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("otlp-token")],
+        otlp_endpoint: Some(format!("http://{collector_address}")),
+        idle_timeout: Duration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        config,
+    )
+    .unwrap();
+    let mut stream = connect(&handle);
+    assert!(matches!(
+        send(
+            &mut stream,
+            &Request::Authenticate {
+                token: "otlp-token".to_owned()
+            }
+        ),
+        Response::Authenticated { .. }
+    ));
+    match send(
+        &mut stream,
+        &Request::Query {
+            id: 1,
+            sql: "items | count".to_owned(),
+            parameters: Vec::new(),
+        },
+    ) {
+        Response::Result { .. } => {}
+        other => panic!("expected an OTLP query result, got {other:?}"),
+    }
+    let first = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+    let second = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+    let telemetry = format!("{first}\n{second}");
+    assert!(telemetry.contains("resourceMetrics"), "{telemetry}");
+    assert!(telemetry.contains("resourceSpans"), "{telemetry}");
+    assert!(telemetry.contains("sonicwire.query"), "{telemetry}");
+    handle.shutdown();
+    collector.join().unwrap();
+}
+
+fn otlp_collector(
+    requests: usize,
+) -> (
+    std::net::SocketAddr,
+    Receiver<String>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut body = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "the collector connection closed early");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    let start = end + 4;
+                    while request.len().saturating_sub(start) < length {
+                        let read = stream.read(&mut buffer).unwrap();
+                        assert!(read > 0, "the collector body closed early");
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    body.extend_from_slice(&request[start..start + length]);
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sender.send(String::from_utf8(body).unwrap()).unwrap();
+        }
+    });
+    (address, receiver, thread)
 }
 
 #[test]
@@ -771,6 +960,52 @@ fn health_readiness_and_metrics_report_the_server_state() {
     assert_eq!(http_get(metrics, "/readyz").0, 503);
     assert_eq!(http_get(metrics, "/healthz").0, 200);
     handle.shutdown();
+}
+
+#[test]
+fn a_source_outside_the_cidr_allowlist_is_dropped() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let mut engine = configuration(directory.path());
+    engine.network.allowed_cidrs = vec!["192.0.2.0/24".to_owned()];
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("token")],
+        idle_timeout: Duration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(Arc::clone(&database), engine, config).unwrap();
+    let mut stream = TcpStream::connect(handle.address()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let outcome = stream.read(&mut byte);
+    assert!(
+        matches!(outcome, Ok(0) | Err(_)),
+        "the listener answered a peer outside its allowlist: {outcome:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_invalid_cidr_refuses_server_startup() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let mut engine = configuration(directory.path());
+    engine.network.allowed_cidrs = vec!["not-a-cidr".to_owned()];
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("token")],
+        ..ServerConfig::default()
+    };
+    let error = match Server::start(Arc::clone(&database), engine, config) {
+        Ok(_) => panic!("an invalid CIDR must refuse startup"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("CIDR"), "{error}");
 }
 
 #[test]

@@ -74,6 +74,7 @@ fn run() -> SonicResult<()> {
         println!("configuration is valid");
         return Ok(());
     }
+    sonic_server::harden_process()?;
     let engine = configuration.engine_config();
     let database = Arc::new(Database::open(&engine)?);
     for quota in &configuration.tenant_quotas {
@@ -98,8 +99,40 @@ fn run() -> SonicResult<()> {
             )
         })
         .transpose()?;
+    let _version_gc = if engine.transaction.version_retention.is_zero() {
+        None
+    } else {
+        Some(database.start_version_gc(
+            engine.transaction.gc_interval,
+            engine.transaction.version_retention,
+        )?)
+    };
+    let _storage_tiering = configuration
+        .tiering_interval_secs
+        .map(|seconds| {
+            database.start_storage_tiering(
+                Duration::from_secs(seconds),
+                engine.storage.hot_cold_threshold,
+                configuration.tiering_batch_rows.unwrap_or(128),
+            )
+        })
+        .transpose()?;
+    let _materialized_refresh = configuration
+        .materialized_refresh_interval_secs
+        .map(|seconds| database.start_materialized_refresh(Duration::from_secs(seconds)))
+        .transpose()?;
+    let secure_http = engine.network.tls_enabled;
     let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
     println!("SonicWire listening on {}", server.address());
+    if let Some(address) = server.pgwire_address() {
+        println!("PostgreSQL wire listening on {address}");
+    }
+    if let Some(address) = server.http_address() {
+        println!(
+            "HTTP query API listening on {}://{address}",
+            if secure_http { "https" } else { "http" }
+        );
+    }
     if let Some(metrics) = server.metrics_address() {
         println!("health and metrics on http://{metrics}");
     }
@@ -122,7 +155,7 @@ fn bootstrap(database: &Database, role: &str) -> SonicResult<()> {
         return Ok(());
     }
     database.execute(&format!(
-        "create role {role} {{ grant all on database(*) }}"
+        "create role {role} {{ grant all on database(*) grant all on system(*) }}"
     ))?;
     eprintln!("created bootstrap role `{role}`");
     Ok(())
@@ -168,8 +201,9 @@ fn arguments() -> SonicResult<Arguments> {
                 println!(
                     "usage: sonic-server --config FILE [--check]\n\
                      or:    sonic-server --hash-password USER [--iterations N] < password.txt\n\
-                     The JSON file contains data_dir, bind_address, port, metrics_bind,\n\
-                     max_connections, tls, tokens, scram, and optional bootstrap_role."
+                     The JSON file contains data_dir, environment, bind_address, port,\n\
+                     metrics_bind, http_bind, max_connections, tls, tokens, scram, and\n\
+                     optional bootstrap_role."
                 );
                 std::process::exit(0);
             }
@@ -186,4 +220,25 @@ fn arguments() -> SonicResult<Arguments> {
         hash_password,
         iterations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonic_core::config::SonicConfig;
+    use sonic_query::security::Session;
+    use tempfile::TempDir;
+
+    #[test]
+    fn the_bootstrap_role_can_run_system_reports() {
+        let directory = TempDir::new().unwrap();
+        let mut configuration = SonicConfig::default();
+        configuration.storage.data_dir = directory.path().join("store");
+        let database = Database::open(&configuration).unwrap();
+        bootstrap(&database, "admin").unwrap();
+        let session = Session::new("admin", ["admin"]);
+        database
+            .execute_as(&session, "system | stats wal")
+            .expect("the bootstrap role must be able to read system reports");
+    }
 }

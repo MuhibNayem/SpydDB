@@ -30,8 +30,16 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    /// Prove possession of a configured token.
+    /// Prove possession of a configured token, a minted session token, or a
+    /// federated JWT.
     Authenticate { token: String },
+    /// Prove a username and a password. The password is a static token for a
+    /// local user, a directory password for an LDAP/AD user, or a bearer
+    /// credential, in that order.
+    AuthenticatePassword { user: String, password: String },
+    /// Present a Kerberos AP-REQ (optionally GSS-wrapped). `ap_req` is base64
+    /// so the frame stays JSON.
+    AuthenticateKerberos { ap_req: String },
     /// Begin SCRAM-SHA-256. `client_first` is the bare
     /// `n=<user>,r=<nonce>` message.
     StartScram { user: String, client_first: String },

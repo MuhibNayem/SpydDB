@@ -45,6 +45,22 @@ pub struct MetricsSnapshot {
     pub bytes_in_total: u64,
     /// Frame bytes written, including headers.
     pub bytes_out_total: u64,
+    /// HTTP API requests served.
+    pub http_requests_total: u64,
+    /// HTTP API requests that returned a status of 400 or above.
+    pub http_requests_failed_total: u64,
+    /// gRPC calls served, including the unauthenticated health probe.
+    pub grpc_requests_total: u64,
+    /// gRPC calls that returned a non-OK status.
+    pub grpc_requests_failed_total: u64,
+    /// Prepared statements created.
+    pub prepared_created_total: u64,
+    /// Prepared executions that found a live cached statement.
+    pub prepared_hits_total: u64,
+    /// Prepared executions refused because the plan expired.
+    pub prepared_expired_total: u64,
+    /// Prepared executions whose identifier was missing or not owned.
+    pub prepared_missed_total: u64,
     /// Cumulative counts for the latency bucket bounds.
     pub query_latency_buckets: Vec<u64>,
     /// Number of latency observations.
@@ -64,6 +80,14 @@ pub(crate) struct Metrics {
     queries_cancelled_total: AtomicU64,
     bytes_in_total: AtomicU64,
     bytes_out_total: AtomicU64,
+    http_requests_total: AtomicU64,
+    http_requests_failed_total: AtomicU64,
+    grpc_requests_total: AtomicU64,
+    grpc_requests_failed_total: AtomicU64,
+    prepared_created_total: AtomicU64,
+    prepared_hits_total: AtomicU64,
+    prepared_expired_total: AtomicU64,
+    prepared_missed_total: AtomicU64,
     latency: Mutex<Histogram>,
 }
 
@@ -79,6 +103,14 @@ impl Default for Metrics {
             queries_cancelled_total: AtomicU64::new(0),
             bytes_in_total: AtomicU64::new(0),
             bytes_out_total: AtomicU64::new(0),
+            http_requests_total: AtomicU64::new(0),
+            http_requests_failed_total: AtomicU64::new(0),
+            grpc_requests_total: AtomicU64::new(0),
+            grpc_requests_failed_total: AtomicU64::new(0),
+            prepared_created_total: AtomicU64::new(0),
+            prepared_hits_total: AtomicU64::new(0),
+            prepared_expired_total: AtomicU64::new(0),
+            prepared_missed_total: AtomicU64::new(0),
             latency: Mutex::new(Histogram::default()),
         }
     }
@@ -113,6 +145,22 @@ impl Metrics {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    pub(crate) fn http_request(&self, failed: bool) {
+        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+        if failed {
+            self.http_requests_failed_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn grpc_request(&self, failed: bool) {
+        self.grpc_requests_total.fetch_add(1, Ordering::Relaxed);
+        if failed {
+            self.grpc_requests_failed_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn query(&self, elapsed: Duration, cancelled: bool, failed: bool) {
         self.queries_total.fetch_add(1, Ordering::Relaxed);
         if failed {
@@ -132,6 +180,22 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn prepared_created(&self) {
+        self.prepared_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn prepared_hit(&self) {
+        self.prepared_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn prepared_expired(&self) {
+        self.prepared_expired_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn prepared_missed(&self) {
+        self.prepared_missed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         let histogram = self.latency.lock();
         MetricsSnapshot {
@@ -146,6 +210,14 @@ impl Metrics {
             queries_cancelled_total: self.queries_cancelled_total.load(Ordering::Relaxed),
             bytes_in_total: self.bytes_in_total.load(Ordering::Relaxed),
             bytes_out_total: self.bytes_out_total.load(Ordering::Relaxed),
+            http_requests_total: self.http_requests_total.load(Ordering::Relaxed),
+            http_requests_failed_total: self.http_requests_failed_total.load(Ordering::Relaxed),
+            grpc_requests_total: self.grpc_requests_total.load(Ordering::Relaxed),
+            grpc_requests_failed_total: self.grpc_requests_failed_total.load(Ordering::Relaxed),
+            prepared_created_total: self.prepared_created_total.load(Ordering::Relaxed),
+            prepared_hits_total: self.prepared_hits_total.load(Ordering::Relaxed),
+            prepared_expired_total: self.prepared_expired_total.load(Ordering::Relaxed),
+            prepared_missed_total: self.prepared_missed_total.load(Ordering::Relaxed),
             query_latency_buckets: histogram.buckets.to_vec(),
             query_latency_count: histogram.count,
             query_latency_sum_micros: histogram.sum_micros,
@@ -217,6 +289,62 @@ impl Metrics {
              # TYPE sonic_bytes_out_total counter\n\
              sonic_bytes_out_total {}",
             snapshot.bytes_out_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_http_requests_total HTTP API requests served.\n\
+             # TYPE sonic_http_requests_total counter\n\
+             sonic_http_requests_total {}",
+            snapshot.http_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_http_requests_failed_total HTTP API requests that returned an error.\n\
+             # TYPE sonic_http_requests_failed_total counter\n\
+             sonic_http_requests_failed_total {}",
+            snapshot.http_requests_failed_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_grpc_requests_total gRPC calls served.\n\
+             # TYPE sonic_grpc_requests_total counter\n\
+             sonic_grpc_requests_total {}",
+            snapshot.grpc_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_grpc_requests_failed_total gRPC calls that returned a non-OK status.\n\
+             # TYPE sonic_grpc_requests_failed_total counter\n\
+             sonic_grpc_requests_failed_total {}",
+            snapshot.grpc_requests_failed_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_prepared_created_total Prepared statements created.\n\
+             # TYPE sonic_prepared_created_total counter\n\
+             sonic_prepared_created_total {}",
+            snapshot.prepared_created_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_prepared_hits_total Prepared executions that reused a cached statement.\n\
+             # TYPE sonic_prepared_hits_total counter\n\
+             sonic_prepared_hits_total {}",
+            snapshot.prepared_hits_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_prepared_expired_total Prepared executions refused after plan expiry.\n\
+             # TYPE sonic_prepared_expired_total counter\n\
+             sonic_prepared_expired_total {}",
+            snapshot.prepared_expired_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sonic_prepared_missed_total Prepared executions with a missing or foreign identifier.\n\
+             # TYPE sonic_prepared_missed_total counter\n\
+             sonic_prepared_missed_total {}",
+            snapshot.prepared_missed_total
         );
         let _ = writeln!(
             out,
