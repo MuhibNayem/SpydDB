@@ -5,6 +5,9 @@
 //! It deliberately keeps no hidden global state: one [`Client`] owns one TCP
 //! connection, so a caller that needs a pool creates several clients.
 
+pub mod export;
+pub mod sql_dump;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};

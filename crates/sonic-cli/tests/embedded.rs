@@ -84,6 +84,215 @@ fn interactive_mode_runs_several_statements_on_one_connection() {
     assert!(stdout.contains("count\n1"), "{stdout}");
 }
 
+#[test]
+fn dump_and_restore_round_trip_a_collection() {
+    let source = TempDir::new().unwrap();
+    let destination = TempDir::new().unwrap();
+    let dump = source.path().join("dump.json");
+    run(
+        &source,
+        "create collection dump_items { id: u64 primary, name: string(40) }",
+    );
+    run(
+        &source,
+        "dump_items | insert [{ id: 1, name: \"Ada\" }, { id: 2, name: \"Grace\" }]",
+    );
+    let dumped = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            source.path().to_str().unwrap(),
+            "--dump",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dumped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumped.stderr)
+    );
+    let restored = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            destination.path().to_str().unwrap(),
+            "--restore",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let output = run(&destination, "dump_items | sort id | pick id, name");
+    assert!(output.contains("1\tAda"), "{output}");
+    assert!(output.contains("2\tGrace"), "{output}");
+}
+
+#[test]
+fn sql_dump_and_restore_round_trip_a_collection() {
+    let source = TempDir::new().unwrap();
+    let destination = TempDir::new().unwrap();
+    let dump = source.path().join("dump.sql");
+    run(
+        &source,
+        "create collection sql_items { id: u64 primary, name: string(40) }",
+    );
+    run(
+        &source,
+        "sql_items | insert [{ id: 1, name: \"Ada\" }, { id: 2, name: \"Grace\" }]",
+    );
+    let dumped = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            source.path().to_str().unwrap(),
+            "--dump-sql",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dumped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumped.stderr)
+    );
+    let sql = std::fs::read_to_string(&dump).unwrap();
+    assert!(sql.contains("CREATE TABLE"), "{sql}");
+    assert!(sql.contains("INSERT INTO"), "{sql}");
+    let restored = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            destination.path().to_str().unwrap(),
+            "--restore-sql",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let output = run(&destination, "sql_items | sort id | pick id, name");
+    assert!(output.contains("1\tAda"), "{output}");
+    assert!(output.contains("2\tGrace"), "{output}");
+}
+
+#[test]
+fn dump_and_restore_round_trip_constraints_roles_and_views() {
+    let source = TempDir::new().unwrap();
+    let destination = TempDir::new().unwrap();
+    let dump = source.path().join("dump.json");
+    run(
+        &source,
+        "create collection dump_parent { id: u64 primary, name: string(40) }",
+    );
+    run(
+        &source,
+        "create collection dump_child { id: u64 primary, parent_id: u64, foreign key fk_parent (parent_id) references dump_parent (id) }",
+    );
+    run(&source, "create type dump_pair as { a: u64, b: text }");
+    run(
+        &source,
+        "create collection dump_typed { id: u64 primary, pair: dump_pair }",
+    );
+    run(&source, "create sequence dump_seq");
+    run(&source, "nextval dump_seq");
+    run(&source, "nextval dump_seq");
+    run(
+        &source,
+        "policy dump_policy on dump_parent { filter: id == 1 }",
+    );
+    run(&source, "dump_parent | insert { id: 1, name: \"parent\" }");
+    run(
+        &source,
+        "dump_typed | insert { id: 1, pair: { a: 7, b: \"value\" } }",
+    );
+    run(&source, "dump_child | insert { id: 1, parent_id: 1 }");
+    run(
+        &source,
+        "create role dump_reader { grant select on collection(dump_parent) }",
+    );
+    run(&source, "create view dump_view as dump_parent | pick id");
+    let dumped = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            source.path().to_str().unwrap(),
+            "--dump",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dumped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumped.stderr)
+    );
+    let restored = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            destination.path().to_str().unwrap(),
+            "--restore",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let child = run(&destination, "dump_child | count");
+    assert!(child.contains("1"), "{child}");
+    let view = run(&destination, "dump_view | count");
+    assert!(view.contains("1"), "{view}");
+    let typed = run(&destination, "dump_typed | pick pair");
+    assert!(typed.contains("7") && typed.contains("value"), "{typed}");
+    let sequence = run(&destination, "nextval dump_seq");
+    assert!(sequence.contains("3"), "{sequence}");
+}
+
+#[test]
+fn a_format_one_dump_still_restores_sequences() {
+    let source = TempDir::new().unwrap();
+    let destination = TempDir::new().unwrap();
+    let dump = source.path().join("legacy.json");
+    std::fs::write(
+        &dump,
+        r#"{
+            "format": 1,
+            "schemas": [],
+            "collections": [],
+            "sequences": ["create sequence legacy_seq"]
+        }"#,
+    )
+    .unwrap();
+    let restored = Command::new(env!("CARGO_BIN_EXE_sonic-cli"))
+        .args([
+            "--embedded",
+            "--data",
+            destination.path().to_str().unwrap(),
+            "--restore",
+            dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let sequence = run(&destination, "nextval legacy_seq");
+    assert!(sequence.contains("1"), "{sequence}");
+}
+
 #[cfg(unix)]
 #[test]
 fn storage_maintenance_rotates_and_retires_a_key() {
