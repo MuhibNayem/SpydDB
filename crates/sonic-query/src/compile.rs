@@ -117,6 +117,9 @@ pub struct Program {
     collation: Collation,
     /// Whether the program needs the statement's parameters.
     uses_parameters: bool,
+    /// Whether a number-rooted program computes an unsigned result, so the
+    /// native body's number is read back as a `U64` rather than an `I64`.
+    native_unsigned: bool,
     /// The machine-code body of this program, when the backend models it.
     ///
     /// A compiled program is first lowered to native code; if the backend
@@ -177,8 +180,17 @@ pub fn compile(expression: &Expr) -> Option<Program> {
     if depth == 0 {
         return None;
     }
+    let native_unsigned = compiler
+        .instructions
+        .iter()
+        .rev()
+        .find_map(|instruction| match instruction {
+            Instruction::Arithmetic(_, kind) => Some(*kind == Arithmetic::Unsigned),
+            _ => None,
+        })
+        .unwrap_or(false);
     let native = if native_enabled() {
-        crate::jit::Native::compile(&compiler.instructions)
+        crate::jit::Native::compile(&compiler.instructions, &compiler.constants)
     } else {
         None
     };
@@ -187,6 +199,7 @@ pub fn compile(expression: &Expr) -> Option<Program> {
         constants: compiler.constants,
         collation: expression.collation(),
         uses_parameters: compiler.uses_parameters,
+        native_unsigned,
         depth,
         native,
     })
@@ -421,7 +434,8 @@ impl Program {
             // was not compiled for — falls back to the interpreter, so the
             // native path never changes an answer.
             if let Some(answer) = native.eval_row(row) {
-                match answer {
+                let (tag, number) = (answer.tag, answer.number);
+                match tag {
                     crate::jit::TRUE => {
                         NATIVE_EVALUATIONS.fetch_add(1, Ordering::Relaxed);
                         return Ok(Value::Bool(true));
@@ -433,6 +447,18 @@ impl Program {
                     crate::jit::NULL => {
                         NATIVE_EVALUATIONS.fetch_add(1, Ordering::Relaxed);
                         return Ok(Value::Null);
+                    }
+                    // A number-rooted program answers the number the
+                    // interpreter would. The interpreter produces an `I64` for
+                    // a signed arithmetic and a `U64` for an unsigned one, so
+                    // the backend reports which it computed.
+                    crate::jit::NUMBER => {
+                        NATIVE_EVALUATIONS.fetch_add(1, Ordering::Relaxed);
+                        return Ok(if self.native_unsigned {
+                            Value::U64(number as u64)
+                        } else {
+                            Value::I64(number)
+                        });
                     }
                     // An overflowed operand, or a type the body does not
                     // model: the interpreter owns that answer, including the
@@ -452,6 +478,15 @@ impl Program {
                 "a compiled expression left {count} values on its stack"
             ))),
         }
+    }
+
+    /// Whether this program has a native body, so its rows are answered by
+    /// machine code rather than by the interpreter.
+    ///
+    /// This exists so a test can tell "the backend accepted this shape" from
+    /// "the answer happened to agree", which a differential test cannot.
+    pub fn has_native_body(&self) -> bool {
+        self.native.is_some()
     }
 
     /// Evaluate the program as a truth value, with the same rule as

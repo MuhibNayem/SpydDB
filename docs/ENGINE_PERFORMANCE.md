@@ -2442,3 +2442,38 @@ columns — not a faster loop over `Value`. That is a redesign of `Operator`,
 `QueryResult`, and every consumer, and it is beyond what I can land and verify
 correctly in one pass without risking the correctness the rest of this work
 established.
+
+### The native backend now compiles the shapes it used to decline
+
+The JIT lowered six instructions and handed everything else to the interpreter.
+Its own module documentation said so plainly: `in` lists, `between`, `is null`,
+negation, and any program rooted at arithmetic kept the stack interpreter. Two
+of those were not instruction gaps at all — they were calling-convention gaps:
+
+- The body returned one byte, a tri-state, so a program whose answer is a
+  **number** (`pick amount * 3`) could not be expressed and fell back.
+- `is null` answers for a null operand rather than being unknown, which is the
+  opposite of the comparison rule the body was built around.
+
+The convention is now a tag and a number — `#[repr(C)] NativeAnswer`, two
+registers the platform ABI already uses for a small struct — and the lowering
+accepts `IsNull`, `InList`, `Between` and `Negate`. Measured with the backend
+on and off (`SONIC_NATIVE=0`), one process each, 100 000 rows, best of seven:
+
+| shape | interpreter | native | |
+|---|---:|---:|---|
+| `amount between 100 and 200` | 2.91 ms | **1.65 ms** | 1.8x |
+| `amount in [1,2,3,4,5]` | 3.16 ms | **1.47 ms** | 2.2x |
+| `where -amount > -500` | 7.21 ms | **5.13 ms** | 1.4x |
+| `pick amount * 3` | 14.40 ms | **12.80 ms** | 1.1x |
+| `id is not null` | — | 4.69 ms | — |
+
+**The tests caught a real bug in the new code.** Negating `i64::MIN` wrapped
+silently to `i64::MIN` in the generated body while the interpreter raised "the
+result of `-` is out of range" — the differential test failed with exactly that
+pair of answers. The negation node now reports an overflow the same way an
+arithmetic node does, so the interpreter owns that row and keeps its error.
+
+`tests/native.rs` covers all five shapes differentially against the tree, and
+`the_new_shapes_really_run_natively` asks `has_native_body` directly so a shape
+that was silently declined cannot pass by agreeing.

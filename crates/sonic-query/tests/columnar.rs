@@ -1953,7 +1953,10 @@ fn a_mutated_collection_keeps_its_parallelism_and_its_answer() {
         let expected = run_uncached(&single, statement).rows;
         let parallel = run_uncached(&many, statement).rows;
         let layout = run_uncached(&row, statement).rows;
-        assert_eq!(parallel, expected, "{name}: eight workers disagreed with one");
+        assert_eq!(
+            parallel, expected,
+            "{name}: eight workers disagreed with one"
+        );
         assert_eq!(layout, expected, "{name}: the row layout disagrees");
     }
     // The exact answers, so a mutation silently dropped cannot hide.
@@ -1961,7 +1964,11 @@ fn a_mutated_collection_keeps_its_parallelism_and_its_answer() {
         Value::U64(value) => value,
         ref other => panic!("not a count: {other:?}"),
     };
-    assert_eq!(rows_of("m | count"), ROWS - 3, "three deletes over 30000 rows");
+    assert_eq!(
+        rows_of("m | count"),
+        ROWS - 3,
+        "three deletes over 30000 rows"
+    );
     // The reported order must match one thread's, which is the order each
     // bucket first appears: bucket `id / 500 % 20`, so 0, 1, 2, … 19, 0, …
     let order: Vec<u64> = run_uncached(&many, "m | group by bucket | agg count() as n")
@@ -2055,7 +2062,11 @@ fn a_projection_moves_values_down_and_keeps_every_one_its_own() {
             if expected_width >= 2 {
                 // The second selected column is `b` for the two-column form and
                 // `a` for the four-column one.
-                let want = if expected_width == 2 { id * 100 } else { id * 10 };
+                let want = if expected_width == 2 {
+                    id * 100
+                } else {
+                    id * 10
+                };
                 assert_eq!(
                     row[1],
                     Value::U64(want),

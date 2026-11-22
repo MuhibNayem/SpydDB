@@ -4861,9 +4861,7 @@ fn run_segment_chunk(
                 // key and require its pointer to be this very ordinal. Checked
                 // before the row is built, because a superseded ordinal must
                 // neither be reported nor counted.
-                if proves_visibility
-                    && touched.is_some_and(|stamp| stamp.touches(segment))
-                {
+                if proves_visibility && touched.is_some_and(|stamp| stamp.touches(segment)) {
                     let mut key_row = vec![Value::Null; codec.fields.len()];
                     for position in &codec.key {
                         key_row[*position] = decoded.columns[*position][ordinal].clone();
@@ -5609,13 +5607,9 @@ impl Operator for ProjectOperator<'_> {
                 }
                 let mut projected = Vec::with_capacity(positions.len());
                 for position in &positions {
-                    projected.push(
-                        row.get(*position)
-                            .cloned()
-                            .ok_or_else(|| {
-                                SonicError::Internal(format!("the row has no column {position}"))
-                            })?,
-                    );
+                    projected.push(row.get(*position).cloned().ok_or_else(|| {
+                        SonicError::Internal(format!("the row has no column {position}"))
+                    })?);
                 }
                 out.push(projected);
             }
@@ -8830,16 +8824,18 @@ impl<'a> ColumnarAggregateOperator<'a> {
                     }
                 }
                 let mut results: Vec<SonicResult<Option<FoldedShare>>> = handles
-                        .into_iter()
-                        .map(|handle| match handle.join() {
-                            Ok(result) => result,
-                            Err(_) => Err(SonicError::Internal(
-                                "a worker of a grouped aggregate panicked".to_owned(),
-                            )),
-                        })
-                        .collect();
+                    .into_iter()
+                    .map(|handle| match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => Err(SonicError::Internal(
+                            "a worker of a grouped aggregate panicked".to_owned(),
+                        )),
+                    })
+                    .collect();
                 for slice in unspawned {
-                    results.push(fold_segments(&spec, &layout, engine, budget, &slice, touched));
+                    results.push(fold_segments(
+                        &spec, &layout, engine, budget, &slice, touched,
+                    ));
                 }
                 results
             })
@@ -8932,8 +8928,7 @@ impl<'a> ColumnarAggregateOperator<'a> {
             let Some(value) = self.runtime.engine.get(&key)? else {
                 continue;
             };
-            let decoded =
-                columnar::decode_batch_selected(&layout, &value, Some(&self.needed))?;
+            let decoded = columnar::decode_batch_selected(&layout, &value, Some(&self.needed))?;
             for ordinal in 0..decoded.row_count {
                 self.runtime.budget.check_deadline_every(ordinal)?;
                 // The proof: this ordinal is live while its own key still
@@ -8985,11 +8980,7 @@ impl<'a> ColumnarAggregateOperator<'a> {
                         .argument
                         .as_ref()
                         .map_or(Collation::Binary, Expr::collation);
-                    group.accumulators[position].add(
-                        aggregate.kind,
-                        collation,
-                        value.as_ref(),
-                    )?;
+                    group.accumulators[position].add(aggregate.kind, collation, value.as_ref())?;
                 }
             }
         }

@@ -20,23 +20,33 @@
 //!   `and`, `or`, `not` over such comparisons, preserving SQL three-valued
 //!   logic exactly;
 //! - signed integer arithmetic over modelled columns and literals, feeding one
-//!   of those comparisons.
+//!   of those comparisons **or standing alone as the answer**;
+//! - `is null` and `is not null`, which are never unknown and so take the
+//!   opposite rule from a comparison;
+//! - `in` and `not in` over a list of numeric constants, and `between` /
+//!   `not between` over a numeric range, including the rule that a null operand
+//!   answers null rather than false;
+//! - arithmetic negation, which reports an overflow for the one operand whose
+//!   negation does not fit.
 //!
-//! Everything else — text, any collation but the binary one, `in` lists,
-//! `between`, casts, substrings, unsigned arithmetic — keeps the stack
-//! interpreter. The native path is an optimisation and never a semantic change:
-//! a program either has a native body that answers exactly what the interpreter
-//! answers, or it has none.
+//! Everything else — text, any collation but the binary one, casts, substrings,
+//! floating point, unsigned arithmetic — keeps the stack interpreter. The
+//! native path is an optimisation and never a semantic change: a program either
+//! has a native body that answers exactly what the interpreter answers, or it
+//! has none.
 //!
 //! # The calling convention
 //!
 //! ```text
-//! extern "C" fn(row: *const i64, nulls: *const u8) -> u8
+//! extern "C" fn(row: *const i64, nulls: *const u8) -> NativeAnswer
 //! ```
 //!
 //! `row` holds the 64-bit value of each column the body reads, `nulls` holds one
-//! byte per slot saying whether that value is null, and the result is a
-//! tri-state: [`FALSE`], [`TRUE`], or [`NULL`]. The function reads only its
+//! byte per slot saying whether that value is null, and the answer is a tag and
+//! a number: the tag is a tri-state — [`FALSE`], [`TRUE`], or [`NULL`] — for a
+//! program that answers a condition, or [`NUMBER`] for one rooted at arithmetic,
+//! in which case the number travels beside it. Two registers rather than one
+//! byte is what lets an arithmetic projection be compiled at all. The function reads only its
 //! arguments, so it holds no reference into the engine and any worker of a
 //! parallel scan may call it.
 //!
@@ -71,9 +81,31 @@ pub const NULL: u8 = 2;
 /// arithmetic overflowed. The caller must use the interpreter, which owns both
 /// of those answers.
 pub const FALLBACK: u8 = 3;
+/// The body answered a number rather than a truth value; the value travels in
+/// the second return register.
+pub const NUMBER: u8 = 4;
 
-/// The signature of a generated predicate.
-pub type NativePredicate = unsafe extern "C" fn(row: *const i64, nulls: *const u8) -> u8;
+/// The signature of a generated body.
+///
+/// The answers are a tag and a number. `tag` is a tri-state for a boolean
+/// program and [`NUMBER`] for one that answers a number, in which case `number`
+/// holds it. Two registers rather than one byte is what lets a program rooted at
+/// an arithmetic expression be compiled at all: it used to fall back to the
+/// interpreter because the calling convention could only express a truth value.
+///
+/// A `#[repr(C)]` pair rather than a tuple, because a Rust tuple is not
+/// FFI-safe; the two integers travel in the two return registers the platform
+/// ABI already uses for a small struct.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeAnswer {
+    /// The tri-state, or [`NUMBER`].
+    pub tag: u8,
+    /// The number a [`NUMBER`] answer carries, otherwise zero.
+    pub number: i64,
+}
+
+pub type NativePredicate = unsafe extern "C" fn(row: *const i64, nulls: *const u8) -> NativeAnswer;
 
 /// One node of the expression the backend emits.
 ///
@@ -118,6 +150,39 @@ enum Node {
     },
     /// A three-valued negation.
     Not(usize),
+    /// Whether a number is null: never null itself, because `is null` answers
+    /// for a null operand rather than being unknown.
+    IsNull {
+        value: usize,
+        guards: Vec<usize>,
+        negated: bool,
+    },
+    /// Membership in a list of constants: true, false, or null when the operand
+    /// is null and no element matched.
+    InList {
+        value: usize,
+        guards: Vec<usize>,
+        /// The constants to compare against, as numbers.
+        items: Vec<i64>,
+        negated: bool,
+    },
+    /// A number within an inclusive range of constants.
+    Between {
+        value: usize,
+        guards: Vec<usize>,
+        low: i64,
+        high: i64,
+        negated: bool,
+    },
+    /// Arithmetic negation of a number.
+    ///
+    /// Negating `i64::MIN` does not fit, so the body reports an overflow the
+    /// same way an arithmetic node does; the interpreter, which owns the error,
+    /// answers that row.
+    Negate {
+        value: usize,
+        guards: Vec<usize>,
+    },
 }
 
 /// The expression in postfix order, with the columns it reads.
@@ -126,6 +191,11 @@ struct Lowered {
     root: usize,
     /// The columns the body reads, indexed by the slot the body uses.
     columns: Vec<usize>,
+    /// Whether the root is a number rather than a truth value, in which case the
+    /// body answers [`NUMBER`] and the number itself.
+    root_is_number: bool,
+    /// The column slots whose null byte makes a numeric root null.
+    root_guards: Vec<usize>,
 }
 
 /// A native body for one compiled program, shared by every clone of it.
@@ -178,12 +248,14 @@ struct Scratch {
 impl Native {
     /// Lower a program to machine code, or `None` for a shape the backend does
     /// not model.
-    pub(crate) fn compile(instructions: &[Instruction]) -> Option<Native> {
-        let lowered = lower(instructions)?;
+    pub(crate) fn compile(instructions: &[Instruction], constants: &[Value]) -> Option<Native> {
+        let lowered = lower(instructions, constants)?;
         let signature = {
             let mut signature = Signature::new(cranelift_codegen::isa::CallConv::SystemV);
             signature.params.push(AbiParam::new(I64));
             signature.params.push(AbiParam::new(I64));
+            // The tag and the number. A boolean program leaves the second zero.
+            signature.returns.push(AbiParam::new(I64));
             signature.returns.push(AbiParam::new(I64));
             signature
         };
@@ -223,6 +295,19 @@ impl Native {
                 overflow.push(flag);
             }
             let result = registers[lowered.root];
+            // A program rooted at a number answers the number, or null; a
+            // boolean program answers its tri-state and no number. The
+            // interpreter returns the number itself, so a native body that could
+            // only answer a truth value had to hand every arithmetic projection
+            // back to it.
+            let (tag, number) = if lowered.root_is_number {
+                let is_null = null_bytes_any(&mut builder, nulls, &lowered.root_guards);
+                let number_tag = builder.ins().iconst(I64, i64::from(NUMBER));
+                let null = null_value(&mut builder);
+                (builder.ins().select(is_null, null, number_tag), result)
+            } else {
+                (result, builder.ins().iconst(I64, 0))
+            };
             // An overflowed operand makes the interpreter own the row.
             let mut any = None;
             for flag in overflow.into_iter().flatten() {
@@ -231,14 +316,14 @@ impl Native {
                     None => flag,
                 });
             }
-            let result = match any {
-                None => result,
+            let (tag, number) = match any {
+                None => (tag, number),
                 Some(any) => {
                     let fallback = builder.ins().iconst(I64, i64::from(FALLBACK));
-                    builder.ins().select(any, fallback, result)
+                    (builder.ins().select(any, fallback, tag), number)
                 }
             };
-            builder.ins().return_(&[result]);
+            builder.ins().return_(&[tag, number]);
             builder.finalize(frontend);
         }
         module.define_function(id, &mut context).ok()?;
@@ -284,7 +369,7 @@ impl Native {
     /// A scan calls this once per row, so allocating the buffers here would put
     /// two allocations in the hot loop. The thread keeps one pair and grows it,
     /// which is one allocation per thread rather than one per row.
-    pub fn eval_row(&self, row: &[Value]) -> Option<u8> {
+    pub fn eval_row(&self, row: &[Value]) -> Option<NativeAnswer> {
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let want = self.columns.len();
@@ -317,6 +402,15 @@ fn as_i64(value: &Value) -> Option<i64> {
     }
 }
 
+/// The first `count` of a program's constants as the integers the backend
+/// models, or `None` when one of them is a type it cannot hold.
+fn constants_as_i64(constants: &[Value], count: usize) -> Option<Vec<i64>> {
+    if constants.len() < count {
+        return None;
+    }
+    constants[..count].iter().map(as_i64).collect()
+}
+
 /// Emit one node and return the register that holds it.
 fn emit(
     builder: &mut FunctionBuilder<'_>,
@@ -336,6 +430,14 @@ fn emit(
                 // The lowering refuses everything else.
                 _ => unreachable!("an arithmetic the lowering accepted"),
             })
+        }
+        // A negation overflows exactly when its operand is the minimum, whose
+        // negation does not fit.
+        Node::Negate { value, .. } => {
+            let value = registers[*value];
+            let minimum = builder.ins().iconst(I64, i64::MIN);
+            let flag = builder.ins().icmp(IntCC::Equal, value, minimum);
+            Some(flag)
         }
         _ => None,
     };
@@ -417,6 +519,89 @@ fn emit_node(
         }
         Node::And(left, right) => three_valued(builder, registers[*left], registers[*right], true),
         Node::Or(left, right) => three_valued(builder, registers[*left], registers[*right], false),
+        Node::IsNull {
+            value,
+            guards,
+            negated,
+        } => {
+            // `is null` is never unknown: it answers for a null operand. A
+            // column's null byte is the whole answer, and a non-null operand is
+            // never null.
+            let _ = value;
+            let any = null_bytes_any(builder, nulls, guards);
+            if *negated {
+                // `is not null` is true when nothing is null.
+                let none = builder.ins().icmp_imm_s(IntCC::Equal, any, 0);
+                builder.ins().uextend(I64, none)
+            } else {
+                let some = builder.ins().icmp_imm_s(IntCC::NotEqual, any, 0);
+                builder.ins().uextend(I64, some)
+            }
+        }
+        Node::InList {
+            value,
+            guards,
+            items,
+            negated,
+        } => {
+            let needle = registers[*value];
+            // A linear scan of the constants is what the interpreter does, and
+            // a list is short by construction: the compiler holds a bounded
+            // number of them.
+            let mut matched = None;
+            for item in items {
+                let equal = builder.ins().icmp_imm_s(IntCC::Equal, needle, *item);
+                matched = Some(match matched {
+                    Some(previous) => builder.ins().bor(previous, equal),
+                    None => equal,
+                });
+            }
+            let matched = matched
+                .unwrap_or_else(|| builder.ins().iconst(cranelift_codegen::ir::types::I8, 0));
+            let matched = builder.ins().uextend(I64, matched);
+            let decided = if *negated {
+                // `not in` is false when any element matched.
+                let none = builder.ins().icmp_imm_s(IntCC::Equal, matched, 0);
+                builder.ins().uextend(I64, none)
+            } else {
+                matched
+            };
+            // An operand that is null matched nothing, so the answer is null
+            // rather than false — and `not in` over a null is null too.
+            let any_null = null_bytes_any(builder, nulls, guards);
+            let null = null_value(&mut *builder);
+            builder.ins().select(any_null, null, decided)
+        }
+        Node::Between {
+            value,
+            guards,
+            low,
+            high,
+            negated,
+        } => {
+            let needle = registers[*value];
+            let at_least = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, needle, *low);
+            let at_most = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThanOrEqual, needle, *high);
+            let holds = builder.ins().band(at_least, at_most);
+            let holds = builder.ins().uextend(I64, holds);
+            let decided = if *negated {
+                let outside = builder.ins().icmp_imm_s(IntCC::Equal, holds, 0);
+                builder.ins().uextend(I64, outside)
+            } else {
+                holds
+            };
+            let any_null = null_bytes_any(builder, nulls, guards);
+            let null = null_value(&mut *builder);
+            builder.ins().select(any_null, null, decided)
+        }
+        Node::Negate { value, guards } => {
+            let _ = guards;
+            builder.ins().ineg(registers[*value])
+        }
     }
 }
 
@@ -466,6 +651,19 @@ fn mem_flags() -> cranelift_codegen::ir::MemFlagsData {
         .with_aligned(true)
 }
 
+/// A register that holds whether **any** of `slots` is null.
+fn null_bytes_any(builder: &mut FunctionBuilder<'_>, nulls: Register, slots: &[usize]) -> Register {
+    let Some(first) = slots.first() else {
+        return builder.ins().iconst(I64, 0);
+    };
+    let mut any = null_byte(builder, nulls, *first);
+    for slot in &slots[1..] {
+        let next = null_byte(builder, nulls, *slot);
+        any = builder.ins().bor(any, next);
+    }
+    any
+}
+
 /// A register that holds whether one slot is null.
 fn null_byte(builder: &mut FunctionBuilder<'_>, nulls: Register, slot: usize) -> Register {
     let offset = i32::try_from(slot).expect("a slot offset");
@@ -496,7 +694,7 @@ fn compare_condition(op: CompareOp) -> IntCC {
 /// it, and a truth value, which is a tri-state already. Keeping the two apart is
 /// what makes a comparison over a possibly-null column answer null instead of a
 /// definite value.
-fn lower(instructions: &[Instruction]) -> Option<Lowered> {
+fn lower(instructions: &[Instruction], constants: &[Value]) -> Option<Lowered> {
     /// A stack entry.
     #[derive(Clone)]
     struct Entry {
@@ -654,6 +852,89 @@ fn lower(instructions: &[Instruction]) -> Option<Lowered> {
                     truth: true,
                 });
             }
+            Instruction::IsNull(negated) => {
+                let operand = stack.pop()?;
+                if operand.truth {
+                    // `is null` of a truth value asks whether the tri-state is
+                    // NULL, which is not the same question as a null column.
+                    return None;
+                }
+                let node = nodes.len();
+                nodes.push(Node::IsNull {
+                    value: operand.node,
+                    guards: operand.guards.clone(),
+                    negated: *negated,
+                });
+                stack.push(Entry {
+                    node,
+                    guards: Vec::new(),
+                    truth: true,
+                });
+            }
+            Instruction::InList(count, negated, collation) => {
+                if *collation != Collation::Binary {
+                    return None;
+                }
+                let operand = stack.pop()?;
+                if operand.truth {
+                    return None;
+                }
+                let items = constants_as_i64(constants, *count)?;
+                let node = nodes.len();
+                nodes.push(Node::InList {
+                    value: operand.node,
+                    guards: operand.guards,
+                    items,
+                    negated: *negated,
+                });
+                stack.push(Entry {
+                    node,
+                    guards: Vec::new(),
+                    truth: true,
+                });
+            }
+            Instruction::Between(negated, collation) => {
+                if *collation != Collation::Binary {
+                    return None;
+                }
+                let operand = stack.pop()?;
+                if operand.truth {
+                    return None;
+                }
+                let bounds = constants_as_i64(constants, 2)?;
+                let node = nodes.len();
+                nodes.push(Node::Between {
+                    value: operand.node,
+                    guards: operand.guards,
+                    low: bounds[0],
+                    high: bounds[1],
+                    negated: *negated,
+                });
+                stack.push(Entry {
+                    node,
+                    guards: Vec::new(),
+                    truth: true,
+                });
+            }
+            Instruction::Negate(kind) => {
+                if *kind != Arithmetic::Signed {
+                    return None;
+                }
+                let operand = stack.pop()?;
+                if operand.truth {
+                    return None;
+                }
+                let node = nodes.len();
+                nodes.push(Node::Negate {
+                    value: operand.node,
+                    guards: operand.guards.clone(),
+                });
+                stack.push(Entry {
+                    node,
+                    guards: operand.guards,
+                    truth: false,
+                });
+            }
             // Every other shape keeps the interpreter.
             _ => return None,
         }
@@ -665,14 +946,11 @@ fn lower(instructions: &[Instruction]) -> Option<Lowered> {
     // returns it as a value, not as a truth value — so the root is not
     // coerced. A root that is a truth value already carries its tri-state.
     let root = stack.pop()?;
-    if !root.truth {
-        // A bare number is a value, and the calling convention answers only a
-        // tri-state, so this shape keeps the interpreter.
-        return None;
-    }
     Some(Lowered {
         nodes,
         root: root.node,
         columns,
+        root_is_number: !root.truth,
+        root_guards: root.guards,
     })
 }

@@ -304,3 +304,123 @@ fn a_filtered_query_runs_the_native_body_at_runtime() {
         "the query ran {interpreted} interpreted evaluations as well as {native} native ones"
     );
 }
+
+#[test]
+fn a_native_is_null_answers_as_the_tree_does() {
+    // `is null` is the one predicate that is never unknown: it answers for a
+    // null operand instead of being null itself, so a body that reused the
+    // comparison's null rule would answer the opposite for every null row.
+    for negated in [false, true] {
+        let expression = Expr::IsNull {
+            operand: Box::new(col(1)),
+            negated,
+        };
+        agrees(&expression, if negated { "is not null" } else { "is null" });
+    }
+}
+
+#[test]
+fn a_native_in_list_answers_as_the_tree_does() {
+    // A null operand matched no element, and the answer is null rather than
+    // false — for `in` and for `not in` alike.
+    for negated in [false, true] {
+        let expression = Expr::InList {
+            operand: Box::new(col(1)),
+            list: vec![lit(Value::I64(-3)), lit(Value::I64(5)), lit(Value::I64(7))],
+            negated,
+            collation: Collation::Binary,
+        };
+        agrees(&expression, if negated { "not in" } else { "in" });
+    }
+}
+
+#[test]
+fn a_native_between_answers_as_the_tree_does() {
+    for negated in [false, true] {
+        let expression = Expr::Between {
+            operand: Box::new(col(1)),
+            low: Box::new(lit(Value::I64(-3))),
+            high: Box::new(lit(Value::I64(5))),
+            negated,
+            collation: Collation::Binary,
+        };
+        agrees(&expression, if negated { "not between" } else { "between" });
+    }
+}
+
+#[test]
+fn a_native_number_root_answers_the_number_itself() {
+    // A program rooted at arithmetic answers a number, not a truth value. The
+    // calling convention used to express only a tri-state, so every arithmetic
+    // projection fell back to the interpreter; this requires the value itself
+    // to come back from the native body, including for a null operand and for
+    // a value that leaves the column's own type.
+    let expression = Expr::Arithmetic {
+        left: Box::new(col(1)),
+        op: ArithmeticOp::Multiply,
+        right: Box::new(lit(Value::I64(3))),
+        kind: Arithmetic::Signed,
+    };
+    agrees(&expression, "a multiplied column");
+}
+
+#[test]
+fn a_native_negation_answers_as_the_tree_does() {
+    let expression = Expr::Negate(Box::new(col(1)), Arithmetic::Signed);
+    agrees(&expression, "a negated column");
+}
+
+#[test]
+fn the_new_shapes_really_run_natively() {
+    // The differential tests above would pass if these shapes were refused and
+    // run by the interpreter. This asks the backend directly whether it emitted
+    // a body for each of them.
+    let shapes: Vec<(&str, Expr)> = vec![
+        (
+            "is null",
+            Expr::IsNull {
+                operand: Box::new(col(1)),
+                negated: false,
+            },
+        ),
+        (
+            "in list",
+            Expr::InList {
+                operand: Box::new(col(1)),
+                list: vec![lit(Value::I64(5)), lit(Value::I64(7))],
+                negated: false,
+                collation: Collation::Binary,
+            },
+        ),
+        (
+            "between",
+            Expr::Between {
+                operand: Box::new(col(1)),
+                low: Box::new(lit(Value::I64(-3))),
+                high: Box::new(lit(Value::I64(5))),
+                negated: false,
+                collation: Collation::Binary,
+            },
+        ),
+        (
+            "a number root",
+            Expr::Arithmetic {
+                left: Box::new(col(1)),
+                op: ArithmeticOp::Add,
+                right: Box::new(lit(Value::I64(1))),
+                kind: Arithmetic::Signed,
+            },
+        ),
+        (
+            "a negation",
+            Expr::Negate(Box::new(col(1)), Arithmetic::Signed),
+        ),
+    ];
+    for (name, expression) in shapes {
+        let program = compile(&expression).expect("the expression compiles");
+        assert!(
+            program.has_native_body(),
+            "{name} was compiled without a native body"
+        );
+    }
+}
