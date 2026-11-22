@@ -3779,6 +3779,10 @@ impl Database {
                 Bound::Query(plan)
                     if !plan.records_policy_decisions()
                         && !plan.reads_downsampled_collection()
+                        // An external table's rows are not versioned by this
+                        // database, so a cached answer would survive a change
+                        // the engine cannot see.
+                        && !plan.reads_external()
             )
             && let Some((snapshot, catalog_generation)) = cache_context
             && let Some(key) =

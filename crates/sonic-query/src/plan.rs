@@ -641,6 +641,36 @@ impl Plan {
         found
     }
 
+    /// Whether the plan reads a table outside the database.
+    ///
+    /// Such a plan must not be answered from a result cache: the rows it reads
+    /// are not versioned by this database, so a file that changed or a topic
+    /// that advanced would be answered with the rows of an earlier statement.
+    pub fn reads_external(&self) -> bool {
+        let mut found = false;
+        self.visit_external(&mut || found = true);
+        found
+    }
+
+    /// Call `visit` for every external table the plan reads.
+    fn visit_external(&self, visit: &mut impl FnMut()) {
+        match self {
+            Plan::External { .. } => visit(),
+            Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } => {}
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Count { input, .. }
+            | Plan::Aggregate { input, .. }
+            | Plan::Window { input, .. }
+            | Plan::Unnest { input, .. }
+            | Plan::Walk { input, .. } => input.visit_external(visit),
+            _ => {}
+        }
+    }
+
     /// How many work tables of the recursive definition `recursive` the plan
     /// reads. The analyzer counts them to refuse a recursive term that reads
     /// its own rows more than once, or not at all.

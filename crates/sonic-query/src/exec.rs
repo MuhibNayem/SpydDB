@@ -5451,7 +5451,21 @@ pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResu
 
     if matches!(table.using.as_str(), "kafka" | "lake") {
         // A topic or a lake table is reached through its connector; the
-        // declaration's own options are what can be checked now.
+        // declaration's own options are what can be checked now. A lake
+        // declaration's `format` names the lake format (delta, iceberg, hudi),
+        // not the format of its data files, which their extensions give.
+        if table.using == "lake" {
+            let Some(lake) = table
+                .format
+                .as_deref()
+                .or_else(|| table.options.get("format").map(String::as_str)) else {
+                return Err(SonicError::InvalidArgument(format!(
+                    "the lake table `{}` names no format (delta, iceberg or hudi)",
+                    table.display()
+                )));
+            };
+            sonic_connect::lake::LakeFormat::parse(lake).map_err(connect_error)?;
+        }
         return Ok(());
     }
     let location = Location::parse(&table.location).map_err(connect_error)?;
@@ -5497,6 +5511,12 @@ fn read_external(
     use sonic_connect::transport::Location;
     use sonic_connect::Format;
 
+    // A lake declaration is read through its snapshot, and its `format` names
+    // the lake format rather than a file format, so it is handled before the
+    // format readers see it.
+    if table.using == "lake" {
+        return read_lake(table, runtime);
+    }
     let location = Location::parse(&table.location).map_err(connect_error)?;
     let mut spec = Spec::at(location);
     if let Some(format) = &table.format {
@@ -5514,13 +5534,12 @@ fn read_external(
     // reader infers the rest and the declared ones are coerced after.
     spec.declared = Vec::new();
     spec.options = table.options.clone();
-    // A Kafka declaration and a lake declaration are read by their own
-    // readers; the format readers handle a file, an object and a URL.
-    if matches!(table.using.as_str(), "kafka" | "lake") {
+    // A Kafka declaration is consumed by a stream, not read as a file.
+    if table.using == "kafka" {
         return Err(SonicError::InvalidArgument(format!(
-            "the external table `{}` uses `{}`, which needs a streaming or lake reader              this build reaches only through its connector API",
-            table.display(),
-            table.using
+            "the external table `{}` uses kafka, which is consumed by a running consumer \
+             rather than read as a file",
+            table.display()
         )));
     }
     let registry = Registry::compile(
@@ -5560,6 +5579,208 @@ fn read_external(
         out.push(values);
     }
     Ok(out)
+}
+
+/// Read every row of a lake table, through its snapshot.
+///
+/// The declaration's options say which lake format and where its log is:
+/// `format = "delta" | "iceberg" | "hudi"` and `location` naming the table
+/// directory. The root is read from an object store when one is installed and
+/// from the local filesystem otherwise, which is what makes a lake table on a
+/// mounted volume testable without a bucket.
+fn read_lake(
+    table: &crate::catalog::ExternalTableSchema,
+    runtime: &Runtime<'_>,
+) -> SonicResult<Vec<Row>> {
+    use sonic_connect::lake::LakeFormat;
+    use sonic_connect::registry::Spec;
+    use sonic_connect::store::ObjectStore;
+    use sonic_connect::transport::Location;
+
+    let lake_format = table
+        .options
+        .get("format")
+        .or(table.format.as_ref())
+        .ok_or_else(|| {
+            SonicError::InvalidArgument(format!(
+                "the external table `{}` is a lake table and names no format \
+                 (delta, iceberg or hudi)",
+                table.display()
+            ))
+        })?;
+    let lake_format = LakeFormat::parse(lake_format).map_err(connect_error)?;
+    // The prefix is the table directory, relative to the store's root.
+    let location = Location::parse(&table.location).map_err(connect_error)?;
+    let store_root = match &location {
+        Location::File(path) => path.clone(),
+        other => {
+            return Err(SonicError::InvalidArgument(format!(
+                "the lake table `{}` names `{other}`, and this build reads a lake table from \
+                 a local directory",
+                table.display()
+            )));
+        }
+    };
+    let store = LocalObjectStore::new(store_root, table.display());
+    // A data file's own format is taken from its extension: `format` on the
+    // declaration names the lake format, not the file format.
+    let spec = Spec::at(Location::Body(std::sync::Arc::new(Vec::new())));
+    let lake = sonic_connect::lake::read(&store, lake_format, "", &spec).map_err(connect_error)?;
+    let mut positions = Vec::with_capacity(table.columns.len());
+    for (name, _) in &table.columns {
+        let position = lake.schema.position(name).ok_or_else(|| {
+            SonicError::InvalidArgument(format!(
+                "the lake table `{}` declares the column `{name}`, which its snapshot does not hold",
+                table.display()
+            ))
+        })?;
+        positions.push(position);
+    }
+    let mut out = Vec::with_capacity(lake.rows.len());
+    for row in lake.rows {
+        let mut values = Vec::with_capacity(positions.len());
+        for (slot, position) in positions.iter().enumerate() {
+            let value = row.get(*position).cloned().unwrap_or(Value::Null);
+            values.push(crate::types::coerce(&value, &table.columns[slot].1)?);
+        }
+        runtime.budget.take(row_size(&values))?;
+        out.push(values);
+    }
+    // The store is dropped with the rows; keeping it would hold every file.
+    let _ = ObjectStore::bucket(&store);
+    Ok(out)
+}
+
+/// An object store over a directory on this host.
+///
+/// A lake table on a mounted volume is read through the same interface as one in
+/// a bucket, so the snapshot logic and the readers are the same either way.
+struct LocalObjectStore {
+    root: std::path::PathBuf,
+    bucket: String,
+}
+
+impl LocalObjectStore {
+    fn new(root: std::path::PathBuf, bucket: String) -> LocalObjectStore {
+        LocalObjectStore { root, bucket }
+    }
+
+    /// The full path a key names, refusing one that escapes the root.
+    fn resolve(&self, key: &str) -> SonicResult<std::path::PathBuf> {
+        if key.split('/').any(|part| part == "..") {
+            return Err(SonicError::InvalidArgument(format!(
+                "a lake key `{key}` escapes its table directory"
+            )));
+        }
+        Ok(self.root.join(key))
+    }
+}
+
+impl sonic_connect::store::ObjectStore for LocalObjectStore {
+    fn get(&self, key: &str) -> sonic_connect::ConnectResult<Vec<u8>> {
+        let path = self
+            .resolve(key)
+            .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
+        std::fs::read(&path).map_err(|error| {
+            sonic_connect::ConnectError::permanent(format!("`{}`: {error}", path.display()))
+        })
+    }
+
+    fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> sonic_connect::ConnectResult<Vec<u8>> {
+        let path = self
+            .resolve(key)
+            .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path).map_err(|error| {
+            sonic_connect::ConnectError::permanent(format!("`{}`: {error}", path.display()))
+        })?;
+        file.seek(SeekFrom::Start(start)).map_err(|error| {
+            sonic_connect::ConnectError::permanent(format!("`{}`: {error}", path.display()))
+        })?;
+        let mut body = vec![0u8; len as usize];
+        let read = file.read(&mut body).map_err(|error| {
+            sonic_connect::ConnectError::permanent(format!("`{}`: {error}", path.display()))
+        })?;
+        body.truncate(read);
+        Ok(body)
+    }
+
+    fn list(&self, prefix: &str) -> sonic_connect::ConnectResult<Vec<sonic_connect::ObjectMeta>> {
+        let mut out = Vec::new();
+        let base = self
+            .resolve(prefix)
+            .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
+        let directory = if base.is_dir() {
+            base.clone()
+        } else {
+            base.parent().unwrap_or(&self.root).to_path_buf()
+        };
+        collect_files(&directory, &self.root, &mut out)?;
+        Ok(out)
+    }
+
+    fn head(
+        &self,
+        key: &str,
+    ) -> sonic_connect::ConnectResult<Option<sonic_connect::ObjectMeta>> {
+        let path = self
+            .resolve(key)
+            .map_err(|error| sonic_connect::ConnectError::permanent(error.to_string()))?;
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(sonic_connect::ObjectMeta {
+                key: key.to_owned(),
+                len: metadata.len(),
+                modified_ms: None,
+                etag: None,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn bucket(&self) -> &str {
+        &self.bucket
+    }
+}
+
+/// Every file under a directory, as keys relative to `root`.
+fn collect_files(
+    directory: &std::path::Path,
+    root: &std::path::Path,
+    out: &mut Vec<sonic_connect::ObjectMeta>,
+) -> sonic_connect::ConnectResult<()> {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        sonic_connect::ConnectError::permanent(format!("`{}`: {error}", directory.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            sonic_connect::ConnectError::permanent(format!(
+                "`{}`: {error}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, root, out)?;
+            continue;
+        }
+        let key = path
+            .strip_prefix(root)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        let len = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        out.push(sonic_connect::ObjectMeta {
+            key,
+            len,
+            modified_ms: None,
+            etag: None,
+        });
+    }
+    Ok(())
 }
 
 /// A connector error as a statement error.

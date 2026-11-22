@@ -188,13 +188,11 @@ fn a_parquet_footer_names_the_columns_without_reading_a_page() {
 
     // A body that is not Parquet is a corruption error, not a panic.
     assert!(sonic_connect::parquet::footer(b"not a parquet file").is_err());
-    // And reading the pages says plainly that it cannot, rather than answering
-    // nothing.
-    let error = sonic_connect::parquet::read(&body).unwrap_err();
-    assert!(
-        matches!(error, ConnectError::Unsupported { .. }),
-        "{error}"
-    );
+    // The footer alone names no page, so reading it answers no row rather than
+    // an error: a file whose data pages are absent is an empty file, not a
+    // corrupt one. The pages themselves are read in `tests/lake.rs`, against a
+    // file this test suite writes.
+    assert!(sonic_connect::parquet::read(&body).unwrap().is_empty());
 }
 
 /// A one-column Parquet footer, byte for byte as the format writes it.

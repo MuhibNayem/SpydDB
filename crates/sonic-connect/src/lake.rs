@@ -406,3 +406,65 @@ fn hudi_snapshot(store: &dyn ObjectStore, prefix: &str) -> ConnectResult<Snapsho
         columns: Vec::new(),
     })
 }
+
+/// A lake table read as one set of rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LakeTable {
+    /// The columns, from the first data file.
+    pub schema: crate::source::SourceSchema,
+    /// Every row of every data file in the snapshot, in file order.
+    pub rows: Vec<Vec<sonic_core::types::datum::Value>>,
+    /// The snapshot version that was read.
+    pub version: u64,
+}
+
+/// Read a lake table through its snapshot.
+///
+/// Every data file the snapshot names is read with the format readers in this
+/// crate and its rows concatenated, which is what a scan of a lake table is:
+/// the log says which files are current and the files say what is in them. A
+/// file whose format this build does not read is refused by name rather than
+/// skipped, because skipping a file answers fewer rows than the table holds.
+pub fn read(
+    store: &dyn ObjectStore,
+    format: LakeFormat,
+    prefix: &str,
+    spec: &crate::registry::Spec,
+) -> crate::ConnectResult<LakeTable> {
+    let snapshot = snapshot(store, format, prefix)?;
+    let mut schema: Option<crate::source::SourceSchema> = None;
+    let mut rows: Vec<Vec<sonic_core::types::datum::Value>> = Vec::new();
+    for file in &snapshot.files {
+        if file.removed {
+            continue;
+        }
+        let body = store.get(&file.key).map_err(|error| {
+            ConnectError::permanent(format!("the lake file `{}`: {error}", file.key))
+        })?;
+        let mut file_spec = spec.clone();
+        if file_spec.format.is_none() {
+            file_spec.format = crate::format::Format::from_extension(&file.key);
+        }
+        use crate::registry::Reader;
+        let reader = crate::registry::BuiltinReader;
+        let file_schema = reader.schema(&body, &file_spec)?;
+        if schema.is_none() {
+            schema = Some(file_schema.clone());
+        } else if let Some(first) = &schema
+            && first.columns.len() != file_schema.columns.len()
+        {
+            return Err(ConnectError::permanent(format!(
+                "the lake file `{}` has {} columns and the first file has {}",
+                file.key,
+                file_schema.columns.len(),
+                first.columns.len()
+            )));
+        }
+        rows.extend(reader.rows(&body, &file_spec)?);
+    }
+    Ok(LakeTable {
+        schema: schema.unwrap_or_default(),
+        rows,
+        version: snapshot.version,
+    })
+}

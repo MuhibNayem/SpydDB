@@ -2851,6 +2851,7 @@ dependencies = [
  "serde_json",
  "sonic-core",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
