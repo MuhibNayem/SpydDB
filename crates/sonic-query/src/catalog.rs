@@ -452,6 +452,9 @@ pub struct SecurityCatalog {
     pub rule_policies: BTreeMap<String, RulePolicySchema>,
     #[serde(default)]
     pub views: BTreeMap<String, ViewSchema>,
+    /// Tables read from outside this database, keyed by schema and name.
+    #[serde(default)]
+    pub external_tables: BTreeMap<String, ExternalTableSchema>,
     #[serde(default)]
     pub functions: BTreeMap<String, FunctionSchema>,
     #[serde(default)]
@@ -481,6 +484,20 @@ impl SecurityCatalog {
                 .map_err(|why| format!("the view `{display}`: {why}"))?;
             if self.views.insert(key, view).is_some() {
                 return Err(format!("two views share the name `{display}`"));
+            }
+        }
+        let external = std::mem::take(&mut self.external_tables);
+        for (_, table) in external {
+            if table.name.is_empty() {
+                return Err("an external table has no name".to_owned());
+            }
+            let key = object_key(&table.schema, &table.name);
+            let display = table.display();
+            table
+                .validate()
+                .map_err(|why| format!("the external table `{display}`: {why}"))?;
+            if self.external_tables.insert(key, table).is_some() {
+                return Err(format!("two external tables share the name `{display}`"));
             }
         }
         let functions = std::mem::take(&mut self.functions);
@@ -759,6 +776,90 @@ impl TriggerSchema {
 /// holds the columns and the build that each tenant namespace reads.
 ///
 /// [`storage`]: ViewSchema::storage
+/// A table whose rows are read from outside this database.
+///
+/// The declaration is stored, not the data: a query over an external table
+/// resolves the location and reads it when the statement runs, so a file that
+/// changed or a topic that advanced is seen without a refresh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalTableSchema {
+    /// The schema that holds it.
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+    /// What reads it: `file`, `s3`, `http`, `kafka` or `lake`.
+    pub using: String,
+    /// The location, as the declaration wrote it.
+    pub location: String,
+    /// The format, when the declaration named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// The compression, when the declaration named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    /// The columns and their declared types, in order.
+    pub columns: Vec<(String, DataType)>,
+    /// Options the connector of that kind reads, such as a Kafka topic.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    /// Whether a query may read it.
+    #[serde(default = "readable_by_default")]
+    pub readable: bool,
+}
+
+fn readable_by_default() -> bool {
+    true
+}
+
+impl ExternalTableSchema {
+    /// The name as a query writes it.
+    pub fn display(&self) -> String {
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
+    }
+
+    /// Why the declaration cannot be honoured, if it cannot.
+    ///
+    /// Checked when the table is created rather than when it is read, because a
+    /// declaration that only fails at its first query is a failure discovered by
+    /// whoever runs the query.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("an external table has no name".to_owned());
+        }
+        if self.location.trim().is_empty() {
+            return Err("an external table has no location".to_owned());
+        }
+        if !matches!(
+            self.using.as_str(),
+            "file" | "s3" | "http" | "kafka" | "lake" | "csv" | "json" | "parquet"
+        ) {
+            return Err(format!(
+                "`{}` is not a connector this build has (file, s3, http, kafka, lake)",
+                self.using
+            ));
+        }
+        if self.columns.is_empty() {
+            return Err("an external table declares no column".to_owned());
+        }
+        let mut seen: Vec<&String> = Vec::with_capacity(self.columns.len());
+        for (name, _) in &self.columns {
+            if name.trim().is_empty() {
+                return Err("an external table has a column with no name".to_owned());
+            }
+            if seen.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                return Err(format!("two columns of an external table are named `{name}`"));
+            }
+            seen.push(name);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewSchema {
     /// The schema that holds the view. A view that was defined before the
@@ -5059,6 +5160,29 @@ impl Catalog {
         }
     }
 
+    /// The external table called `name`, searching the session's path.
+    ///
+    /// The search is the same one a collection uses, so an unqualified name
+    /// finds an external table in `public` before one in another schema.
+    pub fn external_table(&self, name: &Name, path: &[String]) -> Option<&ExternalTableSchema> {
+        if let Some(schema) = name.schema_name() {
+            return self.external_table_in(schema, &name.value);
+        }
+        for schema in path {
+            if let Some(table) = self.external_table_in(schema, &name.value) {
+                return Some(table);
+            }
+        }
+        self.external_table_in(DEFAULT_SCHEMA, &name.value)
+    }
+
+    /// The external table called `name` of `schema`.
+    pub fn external_table_in(&self, schema: &str, name: &str) -> Option<&ExternalTableSchema> {
+        self.security
+            .external_tables
+            .get(&object_key(schema, name))
+    }
+
     /// The view called `name` of `schema`.
     pub fn view_in(&self, schema: &str, name: &str) -> Option<&ViewSchema> {
         self.security.views.get(&object_key(schema, name))
@@ -5699,6 +5823,122 @@ impl Catalog {
             catalog: catalog.clone(),
             operations: vec![catalog.security_entry()?],
         })
+    }
+
+    /// Create a table whose rows are read from outside the database.
+    ///
+    /// The declaration is checked here — the connector kind, the location shape
+    /// and the columns — so a table that cannot be read is refused when it is
+    /// created rather than when it is first queried.
+    pub fn create_external_table(
+        &self,
+        definition: &crate::ast::ExternalTableDefinition,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let name = &definition.name;
+        let schema_name = self.schema_of(name, source)?;
+        let key = object_key(&schema_name, &name.value);
+        if self.security.external_tables.contains_key(&key) {
+            if definition.if_not_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the external table `{}` exists already",
+                    display_name(&schema_name, &name.value)
+                ),
+            ));
+        }
+        // A name is one namespace: a collection, a view and an external table
+        // cannot share one, because a query that names it would be ambiguous.
+        if self.collection_in(&schema_name, &name.value).is_some() {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the collection `{}` exists already",
+                    display_name(&schema_name, &name.value)
+                ),
+            ));
+        }
+        if self
+            .security
+            .views
+            .contains_key(&object_key(&schema_name, &name.value))
+        {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the view `{}` exists already",
+                    display_name(&schema_name, &name.value)
+                ),
+            ));
+        }
+        // The type a column was written as is resolved against this catalog,
+        // which is what lets a declaration name a composite or an enum.
+        let mut columns = Vec::with_capacity(definition.columns.len());
+        for (column, data_type) in &definition.columns {
+            columns.push((column.clone(), resolve_type(self, data_type, source)?));
+        }
+        let table = ExternalTableSchema {
+            schema: schema_name,
+            name: name.value.clone(),
+            using: definition.using.clone(),
+            location: definition.location.clone(),
+            format: definition.format.clone(),
+            compression: definition.compression.clone(),
+            columns,
+            options: definition.options.clone(),
+            readable: true,
+        };
+        table.validate().map_err(|why| {
+            semantic_error(source, name.span, why)
+        })?;
+        // The declaration is proven readable before it is stored: a location
+        // that does not resolve or a format that cannot be parsed is refused
+        // now, rather than by the first person who queries the table.
+        crate::exec::verify_external(&table)
+            .map_err(|error| semantic_error(source, name.span, error.to_string()))?;
+        let mut catalog = self.clone();
+        catalog.security.external_tables.insert(key, table);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop an external table. `None` means it did not exist and the statement
+    /// said `if exists`.
+    pub fn drop_external_table(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema_name = self.schema_of(name, source)?;
+        let key = object_key(&schema_name, &name.value);
+        if !self.security.external_tables.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the external table `{}` does not exist",
+                    display_name(&schema_name, &name.value)
+                ),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.external_tables.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
     }
 
     /// Drop a read-only view. `None` means that it does not exist and the

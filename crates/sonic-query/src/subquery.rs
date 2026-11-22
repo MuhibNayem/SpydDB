@@ -162,6 +162,8 @@ pub(crate) fn resolve(plan: Plan, runtime: &Runtime<'_>) -> SonicResult<Plan> {
 
 fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SonicResult<Plan> {
     Ok(match plan {
+        // An external table holds no expression, so no subquery can be in it.
+        Plan::External { columns, table } => Plan::External { columns, table },
         Plan::Scan(mut scan) => {
             if let Some(filter) = &mut scan.filter {
                 resolve_expr(filter, runtime)?;

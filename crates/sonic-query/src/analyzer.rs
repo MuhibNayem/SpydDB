@@ -18,7 +18,7 @@ use sonic_core::{SonicError, SonicResult};
 
 use crate::ast::{
     self, BinaryOperator, CollectionDefinition, ConsistencyLevel, Expression, ExpressionKind,
-    IndexDefinition, Literal, Name, Operation, OperationKind,
+    ExternalTableDefinition, IndexDefinition, Literal, Name, Operation, OperationKind,
     ProcedureSecurity as AstProcedureSecurity, Query, SetOperator, Source, Statement,
     StatementKind, TriggerAction, TriggerTiming as AstTriggerTiming, TypeFieldDefinition,
     UnaryOperator,
@@ -88,6 +88,10 @@ pub enum Bound {
         cascade: bool,
     },
     CreateCollection(CollectionDefinition),
+    /// `create external table …`.
+    CreateExternalTable(ExternalTableDefinition),
+    /// `drop external table …`.
+    DropExternalTable { name: Name, if_exists: bool },
     DropCollection {
         name: Name,
         if_exists: bool,
@@ -1370,6 +1374,15 @@ impl<'a> Analyzer<'a> {
             }),
             StatementKind::CreateCollection(definition) => {
                 Ok(Bound::CreateCollection(definition.clone()))
+            }
+            StatementKind::CreateExternalTable(definition) => {
+                Ok(Bound::CreateExternalTable(definition.clone()))
+            }
+            StatementKind::DropExternalTable { name, if_exists } => {
+                Ok(Bound::DropExternalTable {
+                    name: name.clone(),
+                    if_exists: *if_exists,
+                })
             }
             StatementKind::DropCollection { name, if_exists } => Ok(Bound::DropCollection {
                 name: name.clone(),
@@ -3721,6 +3734,30 @@ impl<'a> Analyzer<'a> {
                         )
                     };
                     return Err(self.error(name.span, message));
+                }
+                // An external table is read from outside the database, so it
+                // resolves to a plan node that carries its declaration rather
+                // than to a scan of stored rows.
+                let search_path: Vec<String> = self
+                    .session
+                    .map(|session| session.search_path().to_vec())
+                    .unwrap_or_default();
+                if let Some(table) = self.catalog.external_table(name, &search_path).cloned() {
+                    let columns: Vec<crate::plan::Column> = table
+                        .columns
+                        .iter()
+                        .map(|(column, data_type)| crate::plan::Column {
+                            name: column.clone(),
+                            qualifier: Some(table.name.clone()),
+                            ty: Type::Data(data_type.clone()),
+                            encrypted: false,
+                            collation: crate::collation::Collation::Binary,
+                        })
+                        .collect();
+                    return Ok(Plan::External {
+                        columns,
+                        table: Box::new(table),
+                    });
                 }
                 if let Some(view) = self.catalog.view(name).cloned() {
                     if view.materialized {

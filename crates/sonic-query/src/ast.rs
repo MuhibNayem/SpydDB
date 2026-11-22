@@ -85,6 +85,10 @@ pub enum StatementKind {
     },
     /// `create collection name { ... }`.
     CreateCollection(CollectionDefinition),
+    /// `create external table name (columns) using kind location [format] [options]`.
+    CreateExternalTable(ExternalTableDefinition),
+    /// `drop external table [if exists] name`.
+    DropExternalTable { name: Name, if_exists: bool },
     /// `alter collection name { add ..., drop ..., rename ... }`.
     AlterCollection(AlterCollection),
     /// `drop collection [if exists] name`.
@@ -690,6 +694,29 @@ pub enum ExpressionKind {
     Exists(Box<Query>),
     /// `(<query>)` used as a value.
     Subquery(Box<Query>),
+}
+
+/// A table whose rows are read from outside this database.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalTableDefinition {
+    /// Its name.
+    pub name: Name,
+    /// Whether an existing table of the same name is left alone.
+    pub if_not_exists: bool,
+    /// What reads it: `file`, `s3`, `http`, `kafka` or `lake`.
+    pub using: String,
+    /// The location string, as written.
+    pub location: String,
+    /// The columns, with the type each was written as. The type is resolved
+    /// when the table is created, because a catalogue name is not a type until
+    /// the catalogue is known.
+    pub columns: Vec<(String, TypeName)>,
+    /// The format, when one was named.
+    pub format: Option<String>,
+    /// The compression, when one was named.
+    pub compression: Option<String>,
+    /// Options the connector reads, as `key = 'value'` pairs.
+    pub options: std::collections::BTreeMap<String, String>,
 }
 
 /// The definition of a collection.

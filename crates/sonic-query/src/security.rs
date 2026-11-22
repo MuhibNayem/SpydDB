@@ -397,6 +397,23 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SonicRe
             "collection",
             &definition.name.value,
         ),
+        // An external table reads bytes from outside the database, so creating
+        // one is the same privilege as creating a collection: it names a location
+        // the server will fetch on behalf of whoever queries it.
+        Bound::CreateExternalTable(definition) => require(
+            catalog,
+            session,
+            "create",
+            "collection",
+            &definition.name.value,
+        ),
+        Bound::DropExternalTable { name, .. } => require(
+            catalog,
+            session,
+            "drop",
+            "collection",
+            &name.value,
+        ),
         Bound::DropCollection { name, .. } => {
             require(catalog, session, "drop", "collection", &name.value)
         }
@@ -872,6 +889,7 @@ struct ScanFields {
 
 fn plan_scans(plan: &Plan, out: &mut Vec<ScanFields>) {
     match plan {
+        Plan::External { .. } => {}
         Plan::Scan(scan) => {
             let mut filtered = Vec::new();
             if let Some(filter) = &scan.filter {
@@ -1030,6 +1048,7 @@ fn expression_scans(expression: &Expr, out: &mut Vec<ScanFields>) {
 
 fn plan_collections(plan: &Plan, out: &mut Vec<String>) {
     match plan {
+        Plan::External { .. } => {}
         Plan::Scan(scan) => {
             out.push(scan.collection.name.clone());
             if let Some(filter) = &scan.filter {

@@ -341,6 +341,7 @@ fn plan_label(plan: &Plan) -> String {
     match plan {
         Plan::Scan(scan) => format!("scan {}", scan.collection.name),
         Plan::Values { .. } => "values".to_owned(),
+        Plan::External { table, .. } => format!("external {}", table.display()),
         Plan::Filter { .. } => "filter".to_owned(),
         Plan::Project { .. } => "project".to_owned(),
         Plan::Sort { .. } => "sort".to_owned(),
@@ -660,6 +661,7 @@ fn open_unprofiled<'a>(
             }
         }
         Plan::Values { rows, .. } => Box::new(ValuesOperator { rows: rows.iter() }),
+        Plan::External { table, .. } => Box::new(ExternalOperator::open(table, runtime)?),
         Plan::Filter { input, condition } => Box::new(FilterOperator {
             input: open(input, runtime)?,
             condition,
@@ -5383,6 +5385,197 @@ impl Operator for ParallelScanOperator<'_> {
 }
 
 // -------------------------------------------------------------- operators
+
+/// A scan of a table whose rows are read from outside the database.
+///
+/// The declaration is resolved when the operator opens, not when the plan was
+/// built, so a location that has changed is read as it is now. A failure to
+/// read is a statement error rather than an empty answer: a pipeline that
+/// reports "no rows" for "the file is gone" loses data quietly.
+struct ExternalOperator<'a> {
+    /// The rows, read in one batch when the operator opened.
+    ///
+    /// An external table is read whole because the connector layer already
+    /// holds a body: a CSV or a JSON file is one buffer, and a Parquet file
+    /// must be read by footer first. Streaming a batch at a time from a
+    /// `Source` is what a remote endpoint would use, and it is the same
+    /// interface.
+    rows: std::vec::IntoIter<Row>,
+    runtime: &'a Runtime<'a>,
+}
+
+impl<'a> ExternalOperator<'a> {
+    /// Open a scan of `table`, proving it can be read before the first row.
+    fn open(
+        table: &'a crate::catalog::ExternalTableSchema,
+        runtime: &'a Runtime<'a>,
+    ) -> SonicResult<ExternalOperator<'a>> {
+        let rows = read_external(table, runtime)?;
+        Ok(ExternalOperator {
+            rows: rows.into_iter(),
+            runtime,
+        })
+    }
+}
+
+impl Operator for ExternalOperator<'_> {
+    fn next(&mut self) -> SonicResult<Option<Row>> {
+        self.runtime.budget.check_deadline()?;
+        Ok(self.rows.next())
+    }
+
+    fn next_batch(&mut self, limit: usize) -> SonicResult<Option<Vec<Row>>> {
+        self.runtime.budget.check_deadline()?;
+        let limit = limit.max(1);
+        let mut rows = Vec::new();
+        while rows.len() < limit {
+            match self.rows.next() {
+                Some(row) => rows.push(row),
+                None => break,
+            }
+        }
+        Ok((!rows.is_empty()).then_some(rows))
+    }
+}
+
+/// Prove a declaration can be read, without reading every row.
+///
+/// This is what `CREATE EXTERNAL TABLE` runs: it resolves the location and
+/// reads enough to learn the columns, so a typo in a path or a format that
+/// cannot be parsed is refused by the statement that wrote it rather than by
+/// the first query. A streaming or lake declaration is checked for its shape
+/// only, because consuming a topic at create time would advance it.
+pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResult<()> {
+    use sonic_connect::registry::{BuiltinReader, Registry, Spec};
+    use sonic_connect::transport::Location;
+
+    if matches!(table.using.as_str(), "kafka" | "lake") {
+        // A topic or a lake table is reached through its connector; the
+        // declaration's own options are what can be checked now.
+        return Ok(());
+    }
+    let location = Location::parse(&table.location).map_err(connect_error)?;
+    let mut spec = Spec::at(location);
+    if let Some(format) = &table.format {
+        spec.format = Some(sonic_connect::Format::parse(format).map_err(connect_error)?);
+    }
+    if let Some(compression) = &table.compression {
+        spec.compression = Some(
+            sonic_connect::Compression::parse(compression).map_err(connect_error)?,
+        );
+    }
+    spec.options = table.options.clone();
+    let registry = Registry::compile(
+        spec,
+        std::sync::Arc::new(BuiltinReader),
+        std::sync::Arc::new(sonic_connect::transport::TransportChain::local(0)),
+    )
+    .map_err(connect_error)?;
+    for (name, _) in &table.columns {
+        if registry.schema().position(name).is_none() {
+            return Err(SonicError::InvalidArgument(format!(
+                "the external table `{}` declares the column `{name}`, which `{}` does not hold",
+                table.display(),
+                table.location
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read every row of an external table, in the order it declares.
+///
+/// The declaration is checked once here: every column it names must exist in
+/// the data, and every value is coerced to the type it was declared with. A
+/// column the data lacks is an error rather than a null, because a declaration
+/// that does not match its file is a mistake somebody has to fix.
+fn read_external(
+    table: &crate::catalog::ExternalTableSchema,
+    runtime: &Runtime<'_>,
+) -> SonicResult<Vec<Row>> {
+    use sonic_connect::registry::{Spec, Registry};
+    use sonic_connect::transport::Location;
+    use sonic_connect::Format;
+
+    let location = Location::parse(&table.location).map_err(connect_error)?;
+    let mut spec = Spec::at(location);
+    if let Some(format) = &table.format {
+        spec.format = Some(
+            Format::parse(format).map_err(connect_error)?,
+        );
+    }
+    if let Some(compression) = &table.compression {
+        spec.compression = Some(
+            sonic_connect::Compression::parse(compression).map_err(connect_error)?,
+        );
+    }
+    // The declared types are for the columns the table names, not for the
+    // file's width: a declaration may read a subset of a file's columns, so the
+    // reader infers the rest and the declared ones are coerced after.
+    spec.declared = Vec::new();
+    spec.options = table.options.clone();
+    // A Kafka declaration and a lake declaration are read by their own
+    // readers; the format readers handle a file, an object and a URL.
+    if matches!(table.using.as_str(), "kafka" | "lake") {
+        return Err(SonicError::InvalidArgument(format!(
+            "the external table `{}` uses `{}`, which needs a streaming or lake reader              this build reaches only through its connector API",
+            table.display(),
+            table.using
+        )));
+    }
+    let registry = Registry::compile(
+        spec,
+        std::sync::Arc::new(sonic_connect::registry::BuiltinReader),
+        std::sync::Arc::new(sonic_connect::transport::TransportChain::local(0)),
+    )
+    .map_err(connect_error)?;
+    let rows = registry.rows().map_err(connect_error)?;
+    let inferred = registry.schema().clone();
+    // The declared order wins over the file's order: a declaration that names
+    // its columns is what a query reads by position.
+    let mut positions = Vec::with_capacity(table.columns.len());
+    for (name, _) in &table.columns {
+        let position = registry.schema().position(name).ok_or_else(|| {
+            SonicError::InvalidArgument(format!(
+                "the external table `{}` declares the column `{name}`, which `{}` does not hold",
+                table.display(),
+                table.location
+            ))
+        })?;
+        positions.push(position);
+    }
+    // A declared type is honoured by coercing the inferred value, which is what
+    // keeps an identifier that looks like a number a string.
+    let _ = &inferred;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut values = Vec::with_capacity(positions.len());
+        for (slot, position) in positions.iter().enumerate() {
+            let value = row.get(*position).cloned().unwrap_or(Value::Null);
+            values.push(crate::types::coerce(&value, &table.columns[slot].1)?);
+        }
+        // A row an external table answers is charged to the statement the same
+        // way a stored one is.
+        runtime.budget.take(row_size(&values))?;
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// A connector error as a statement error.
+///
+/// The distinction the connector makes — retryable or permanent — becomes the
+/// distinction the query layer makes: a retryable failure is reported as a
+/// resource problem the caller may try again, a permanent one as an invalid
+/// argument naming what to change.
+fn connect_error(error: sonic_connect::ConnectError) -> SonicError {
+    match error {
+        sonic_connect::ConnectError::Retryable { message, .. } => {
+            SonicError::Query(QueryError::ResourceBudgetExceeded(message))
+        }
+        other => SonicError::InvalidArgument(other.to_string()),
+    }
+}
 
 struct ValuesOperator<'a> {
     rows: std::slice::Iter<'a, Row>,
@@ -11156,7 +11349,10 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
             columns: columns.clone(),
             rows: rows.to_vec(),
         },
-        Plan::WorkingTable { .. } | Plan::Scan(_) | Plan::Values { .. } => plan.clone(),
+        Plan::WorkingTable { .. }
+        | Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::External { .. } => plan.clone(),
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(bind_work_table(input, working, rows)),
             condition: condition.clone(),

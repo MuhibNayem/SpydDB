@@ -458,6 +458,17 @@ pub enum Plan {
         columns: Vec<Column>,
         rows: Vec<Vec<Value>>,
     },
+    /// A table whose rows are read from outside the database.
+    ///
+    /// The declaration is resolved at plan time — the location, the columns and
+    /// the connector kind — and the rows are read when the operator opens, so a
+    /// file that changed or a topic that advanced is seen without a refresh.
+    External {
+        /// The columns, as the declaration gave them.
+        columns: Vec<Column>,
+        /// The declaration to read.
+        table: Box<crate::catalog::ExternalTableSchema>,
+    },
     Filter {
         input: Box<Plan>,
         condition: Expr,
@@ -596,6 +607,7 @@ impl Plan {
         match self {
             Plan::Scan(scan) => &scan.columns,
             Plan::Values { columns, .. }
+            | Plan::External { columns, .. }
             | Plan::Project { columns, .. }
             | Plan::Aggregate { columns, .. }
             | Plan::Join { columns, .. }
@@ -635,7 +647,7 @@ impl Plan {
     pub fn work_tables(&self, recursive: u32) -> usize {
         match self {
             Plan::WorkingTable { recursive: id, .. } => usize::from(*id == recursive),
-            Plan::Scan(_) | Plan::Values { .. } => 0,
+            Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => 0,
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
@@ -660,7 +672,7 @@ impl Plan {
     pub fn visit_scans(&self, visit: &mut impl FnMut(&Scan)) {
         match self {
             Plan::Scan(scan) => visit(scan),
-            Plan::Values { .. } | Plan::WorkingTable { .. } => {}
+            Plan::Values { .. } | Plan::WorkingTable { .. } | Plan::External { .. } => {}
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
@@ -1261,7 +1273,10 @@ fn expression_still_correlated(expression: &Expr) -> bool {
 /// plan above it must not dissolve that frame.
 fn plan_still_correlated(plan: &Plan) -> bool {
     match plan {
-        Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } => false,
+        Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::WorkingTable { .. }
+        | Plan::External { .. } => false,
         Plan::Filter { input, condition } => {
             expression_still_correlated(condition) || plan_still_correlated(input)
         }
@@ -1408,7 +1423,10 @@ fn shift_outer_levels(plan: &mut Plan, from: usize) {
             shift_outer_levels(input, from);
             shift_outer_levels(edges, from);
         }
-        Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } => {}
+        Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::External { .. }
+        | Plan::WorkingTable { .. } => {}
     }
 }
 
@@ -1826,7 +1844,7 @@ fn has_outer_column(expr: &Expr) -> bool {
 
 fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
     match plan {
-        Plan::Scan(_) | Plan::Values { .. } => plan,
+        Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => plan,
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(rewrite(*input)),
             condition,
@@ -2771,6 +2789,7 @@ fn limit_sorts(plan: Plan) -> Plan {
 /// Record in every scan which of its columns the plan above it reads.
 fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
     match plan {
+        Plan::External { .. } => {}
         Plan::Scan(scan) => {
             let mut needed = vec![false; scan.columns.len()];
             for position in used {
@@ -2973,6 +2992,15 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
             .join(", ")
     };
     match plan {
+        Plan::External { table, columns } => {
+            out.push_str(&format!(
+                "{indent}external {} ({} column(s)) using {} from {}\n",
+                table.display(),
+                columns.len(),
+                table.using,
+                table.location
+            ));
+        }
         Plan::Scan(scan) => {
             let access = match &scan.access {
                 Access::Full => "every row".to_owned(),

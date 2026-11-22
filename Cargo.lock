@@ -2890,6 +2890,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sonic-connect",
  "sonic-core",
  "sonic-raft",
  "sonic-storage",

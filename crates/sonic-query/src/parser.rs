@@ -528,6 +528,7 @@ impl Parser<'_> {
 
     fn ddl_follows(&self) -> bool {
         self.word_at(1, "view")
+            || self.word_at(1, "external")
             || self.word_at(1, "function")
             || self.word_at(1, "procedure")
             || self.word_at(1, "type")
@@ -756,6 +757,11 @@ impl Parser<'_> {
                     self.collection_definition()?,
                 ))
             }
+            _ if self.at_word("external") => {
+                Ok(StatementKind::CreateExternalTable(
+                    self.external_table_definition()?,
+                ))
+            }
             _ if self.at_word("schema") => {
                 self.advance();
                 let if_not_exists = self.if_not_exists()?;
@@ -938,6 +944,15 @@ impl Parser<'_> {
                 cascade,
             });
         }
+        if self.at_word("external") {
+            self.advance();
+            self.expect_word("table")?;
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropExternalTable {
+                name: self.object_name("an external table")?,
+                if_exists,
+            });
+        }
         if self.eat_keyword(Keyword::Collection) {
             let if_exists = self.if_exists()?;
             Ok(StatementKind::DropCollection {
@@ -1059,6 +1074,123 @@ impl Parser<'_> {
     }
 
     // ------------------------------------------------- collection schemas
+
+    /// `external table name (columns) using kind 'location' [format 'x']
+    /// [compression 'y'] [options (k = 'v', ...)]`
+    fn external_table_definition(&mut self) -> SonicResult<crate::ast::ExternalTableDefinition> {
+        self.expect_word("external")?;
+        if !self.at_word("table") {
+            return self.unexpected("`table`");
+        }
+        self.advance();
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.name("the name of the external table")?;
+        // The column list.
+        self.expect(&TokenKind::LeftParen, "`(`")?;
+        let mut columns = Vec::new();
+        while !matches!(self.kind(), TokenKind::RightParen) {
+            let column = self.name("a column name")?;
+            let data_type = self.type_name()?;
+            columns.push((column.value, data_type));
+            if matches!(self.kind(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        self.expect_word("using")?;
+        let using = self.word("a connector name")?;
+        let location = match self.kind().clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                text
+            }
+            TokenKind::Identifier { name, .. } => {
+                self.advance();
+                name
+            }
+            _ => return self.unexpected("a location"),
+        };
+        let mut format = None;
+        let mut compression = None;
+        let mut options = std::collections::BTreeMap::new();
+        loop {
+            if self.at_word("format") {
+                self.advance();
+                format = Some(self.word("a format name")?);
+            } else if self.at_word("compression") {
+                self.advance();
+                compression = Some(self.word("a compression name")?);
+            } else if self.at_word("options") {
+                self.advance();
+                if !matches!(self.kind(), TokenKind::LeftParen) {
+                    return self.unexpected("`(`");
+                }
+                self.advance();
+                while !matches!(self.kind(), TokenKind::RightParen) {
+                    let key = self.word("an option name")?;
+                    if !matches!(self.kind(), TokenKind::Equal) {
+                        return self.unexpected("`=`");
+                    }
+                    self.advance();
+                    let value = match self.kind().clone() {
+                        TokenKind::String(text) => {
+                            self.advance();
+                            text
+                        }
+                        TokenKind::Identifier { name, .. } => {
+                            self.advance();
+                            name
+                        }
+                        TokenKind::Number(text) => {
+                            self.advance();
+                            text
+                        }
+                        _ => return self.unexpected("an option value"),
+                    };
+                    options.insert(key, value);
+                    if matches!(self.kind(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RightParen, "`)`")?;
+            } else {
+                break;
+            }
+        }
+        Ok(crate::ast::ExternalTableDefinition {
+            name,
+            if_not_exists,
+            using,
+            location,
+            columns,
+            format,
+            compression,
+            options,
+        })
+    }
+
+    /// One word: an identifier or a keyword's name.
+    fn word(&mut self, what: &str) -> SonicResult<String> {
+        match self.kind().clone() {
+            TokenKind::Identifier { name, .. } => {
+                self.advance();
+                Ok(name)
+            }
+            TokenKind::Keyword(keyword) => {
+                self.advance();
+                Ok(format!("{keyword:?}").to_lowercase())
+            }
+            TokenKind::String(text) => {
+                self.advance();
+                Ok(text)
+            }
+            _ => self.unexpected(what),
+        }
+    }
 
     fn collection_definition(&mut self) -> SonicResult<CollectionDefinition> {
         let if_not_exists = self.if_not_exists()?;

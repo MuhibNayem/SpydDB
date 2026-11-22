@@ -3455,6 +3455,40 @@ impl Database {
                     ))),
                 }
             }
+            Bound::CreateExternalTable(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.create_external_table(definition, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created external table {}",
+                            definition.name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "external table {} exists",
+                        definition.name.value
+                    ))),
+                }
+            }
+            Bound::DropExternalTable { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_external_table(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped external table {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "external table {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
             Bound::CreateView {
                 name,
                 source: view_source,
@@ -4563,6 +4597,8 @@ impl Database {
             | Bound::CreateSchema { .. }
             | Bound::DropSchema { .. }
             | Bound::CreateView { .. }
+            | Bound::CreateExternalTable(_)
+            | Bound::DropExternalTable { .. }
             | Bound::DropView { .. }
             | Bound::CreateFunction { .. }
             | Bound::DropFunction { .. }
@@ -8081,6 +8117,8 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::Query(_) => "query",
         StatementKind::Explain { .. } => "explain",
         StatementKind::CreateCollection(_) => "create_collection",
+        StatementKind::CreateExternalTable(_) => "create_external_table",
+        StatementKind::DropExternalTable { .. } => "drop_external_table",
         StatementKind::AlterCollection(_) => "alter_collection",
         StatementKind::DropCollection { .. } => "drop_collection",
         StatementKind::TruncateCollection { .. } => "truncate_collection",
@@ -8129,6 +8167,14 @@ fn column(name: &str, data_type: DataType) -> Column {
 
 /// The collection that a statement writes rows of, if it writes rows.
 fn written_collection(statement: &Statement) -> Option<&Name> {
+    if matches!(
+        statement.kind,
+        StatementKind::CreateExternalTable(_) | StatementKind::DropExternalTable { .. }
+    ) {
+        // An external table declares a location; it writes no row of any
+        // collection.
+        return None;
+    }
     let StatementKind::Query(query) = &statement.kind else {
         if let StatementKind::Merge(merge) = &statement.kind {
             return Some(&merge.target);

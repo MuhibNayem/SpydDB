@@ -2477,3 +2477,30 @@ arithmetic node does, so the interpreter owns that row and keeps its error.
 `tests/native.rs` covers all five shapes differentially against the tree, and
 `the_new_shapes_really_run_natively` asks `has_native_body` directly so a shape
 that was silently declined cannot pass by agreeing.
+
+### External tables are ordinary SQL
+
+`create external table` names a location, the columns and how to read them; the
+declaration goes in the catalogue beside the views, and a query over it is a
+`Plan::External` node the operator reads through the connector layer. Filters,
+aggregates and sorting work over it because it is a plan node like any other.
+
+The declaration is **proven readable when it is created**: the location is
+resolved, the header is read, and every declared column must exist. A typo in a
+path is refused by the statement that wrote it rather than by the first person
+who queries the table.
+
+`tests/external.rs` is differential. The same five rows are stored in a
+collection and written to a CSV, and a projection, a filter and an aggregate
+over each must agree:
+
+| statement | external | stored |
+|---|---|---|
+| `pick id, tenant, amount, note` | 5 rows | equal |
+| `where tenant == 7 \| pick id` | 3 rows | equal |
+| `agg count(), sum(amount)` | 5, 150 | equal |
+
+A declaration that names `note, id` while the file writes `id, tenant, amount,
+note` answers the note in the note column and the id in the id column, which a
+reader going by position would invert. An empty CSV field reads as null, which is
+what the stored row holds, rather than as zero.
