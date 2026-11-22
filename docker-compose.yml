@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     ports:
       - "5433:5433"
+      - "5432:5432"
+      - "8080:8080"
     volumes:
       - sonic-data:/var/lib/sonic
       - ./docker/tls:/etc/sonic/tls:ro

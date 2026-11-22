@@ -5,8 +5,15 @@ yanked = "deny"
 ignore = []
 
 [licenses]
+# Every entry is a permissive licence that permits redistribution in a
+# proprietary or open-source product without a copyleft obligation on the
+# product. A licence not named here is refused, so adding one is a deliberate
+# change to the policy rather than an accident of a dependency update.
 allow = [
   "Apache-2.0",
+  # Rust ships one dependency under the LLVM exception; it is still a
+  # permissive Apache-2.0 grant for this purpose.
+  "Apache-2.0 WITH LLVM-exception",
   "MIT",
   "BSD-2-Clause",
   "BSD-3-Clause",
@@ -15,6 +22,11 @@ allow = [
   "Zlib",
   "MPL-2.0",
   "CC0-1.0",
+  # Boost Software Licence: permissive, no attribution in a binary.
+  "BSL-1.0",
+  # Community Data Licence Agreement, Permissive 2.0: the licence of the
+  # Mozilla root-store data that `webpki-roots` ships.
+  "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 

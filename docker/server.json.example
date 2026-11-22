@@ -3,9 +3,18 @@
   "bind_address": "0.0.0.0",
   "port": 5433,
   "metrics_bind": "127.0.0.1:9090",
+  "http_bind": "0.0.0.0:8080",
   "max_connections": 256,
   "wal_archive_dir": "/var/lib/sonic/wal-archive",
   "wal_archive_interval_secs": 5,
+  "audit_segment_bytes": 67108864,
+  "audit_retention_secs": 220752000,
+  "audit_min_sealed_segments": 1,
+  "version_gc_interval_secs": 60,
+  "version_retention_secs": 604800,
+  "materialized_refresh_interval_secs": 60,
+  "columnar_zone_maps": true,
+  "columnar_vectorized": true,
   "tls": {
     "certificate": "/etc/sonic/tls/server.crt",
     "private_key": "/etc/sonic/tls/server.key"
@@ -14,8 +23,11 @@
     {
       "token": "replace-this-token-from-a-secret-manager",
       "user": "admin",
-      "roles": ["admin"]
+      "roles": [
+        "admin"
+      ]
     }
   ],
-  "bootstrap_role": "admin"
+  "bootstrap_role": "admin",
+  "pgwire_bind": "0.0.0.0:5432"
 }
