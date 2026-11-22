@@ -60,6 +60,44 @@ fn collect(
 }
 
 #[test]
+fn key_only_batches_match_entry_batches_and_never_repeat() {
+    let directory = TempDir::new().unwrap();
+    let engine = StorageEngine::open(&config(directory.path())).unwrap();
+    let mut expected = BTreeMap::new();
+    let mut random = Random(0xD1B5_4A32_D192_ED03);
+    for _ in 0..5_000 {
+        let index = random.next();
+        let key = key(index);
+        if random.next().is_multiple_of(4) {
+            engine.delete(&key).unwrap();
+            expected.remove(&key);
+        } else {
+            engine.put(&key, &index.to_le_bytes()).unwrap();
+            expected.insert(key, ());
+        }
+    }
+    engine.flush().unwrap();
+    for limit in [1usize, 3, 64, 1_000] {
+        let mut keys = Vec::new();
+        let mut next = Some(Vec::new());
+        while let Some(start) = next {
+            let batch = engine.scan_keys_batch(&start, None, limit).unwrap();
+            assert!(batch.keys.len() <= limit);
+            if let (Some(last), Some(resume)) = (batch.keys.last(), &batch.resume) {
+                assert!(last < resume, "the next key batch would repeat a key");
+            }
+            keys.extend(batch.keys);
+            next = batch.resume;
+        }
+        assert_eq!(
+            keys,
+            expected.keys().cloned().collect::<Vec<_>>(),
+            "limit {limit}"
+        );
+    }
+}
+
+#[test]
 fn batches_of_every_size_return_exactly_what_the_store_holds() {
     let directory = TempDir::new().unwrap();
     let engine = StorageEngine::open(&config(directory.path())).unwrap();

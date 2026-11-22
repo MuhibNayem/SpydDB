@@ -18,6 +18,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use sonic_core::error::StorageError;
 use sonic_core::{PageId, SonicError, SonicResult};
 
+use crate::access::AccessTracker;
 use crate::double_write::{DoubleWriteBuffer, StagedCheckpoint};
 use crate::mmap::MmapRegion;
 use crate::page::{PAGE_SIZE, Page, PageType};
@@ -400,6 +401,7 @@ pub struct BufferPool {
     hits: StripedCounter,
     misses: StripedCounter,
     flushed_pages: AtomicU64,
+    access: AccessTracker,
 
     /// The staging area that takes the pages that the pool evicts.
     ///
@@ -458,6 +460,7 @@ impl BufferPool {
             hits: StripedCounter::new(),
             misses: StripedCounter::new(),
             flushed_pages: AtomicU64::new(0),
+            access: AccessTracker::new(),
             staging: OnceLock::new(),
             overlay: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
@@ -544,6 +547,7 @@ impl BufferPool {
         }
 
         self.hits.increment();
+        self.access.record_read(page_id);
         Some(PageGuard { frame })
     }
 
@@ -631,6 +635,7 @@ impl BufferPool {
         }
 
         frame.touch();
+        self.access.record_read(page_id);
 
         if read_ahead && self.prefetcher.observe(page_id) {
             self.prefetch_ahead(page_id);
@@ -845,6 +850,7 @@ impl BufferPool {
         };
 
         self.frames[frame_id].mark_dirty();
+        self.access.record_write(page_id);
         Ok(())
     }
 
@@ -911,6 +917,12 @@ impl BufferPool {
     /// The memory-mapped region that backs this pool.
     pub fn region(&self) -> &Arc<MmapRegion> {
         &self.region
+    }
+
+    /// A bounded snapshot of per-page read/write counters and hot/cold
+    /// classification.
+    pub fn access_stats(&self) -> Vec<crate::access::PageAccess> {
+        self.access.snapshot()
     }
 
     /// Snapshot of the pool counters.

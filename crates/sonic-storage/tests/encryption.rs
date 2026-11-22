@@ -95,6 +95,37 @@ fn encrypted_store_round_trips_and_contains_no_plaintext() {
 }
 
 #[test]
+fn a_storage_key_can_come_from_the_environment() {
+    let directory = TempDir::new().unwrap();
+    let data = directory.path().join("data");
+    let variable = format!("SONICDB_TEST_STORAGE_KEY_{}", std::process::id());
+    // SAFETY: the test names a process-unique variable and restores it below.
+    unsafe {
+        std::env::set_var(&variable, "41".repeat(32));
+    }
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = data.clone();
+    config.storage.encryption_key_path = Some(PathBuf::from(format!("env:{variable}")));
+    {
+        let mut engine = StorageEngine::open(&config).unwrap();
+        engine.put(b"env-key", b"value").unwrap();
+        engine.close().unwrap();
+    }
+    {
+        let mut engine = StorageEngine::open(&config).unwrap();
+        assert_eq!(
+            engine.get(b"env-key").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        engine.close().unwrap();
+    }
+    // SAFETY: the variable was set by this test above.
+    unsafe {
+        std::env::remove_var(&variable);
+    }
+}
+
+#[test]
 fn a_wrong_or_missing_key_refuses_the_store() {
     let directory = TempDir::new().unwrap();
     let key = key_file(&directory.path().join("storage.key"), 0x42);

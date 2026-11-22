@@ -37,6 +37,7 @@ pub struct Cursor<'pool> {
     lower: LowerBound,
     copied: bool,
     entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+    keys: VecDeque<Vec<u8>>,
 }
 
 impl<'pool> Cursor<'pool> {
@@ -53,6 +54,7 @@ impl<'pool> Cursor<'pool> {
             lower: LowerBound::Included(start.to_vec()),
             copied: false,
             entries: VecDeque::new(),
+            keys: VecDeque::new(),
         }
     }
 
@@ -69,6 +71,34 @@ impl<'pool> Cursor<'pool> {
 
             if !self.copied {
                 copy_leaf(guard, &mut self.lower, &mut self.entries)?;
+                self.copied = true;
+                continue;
+            }
+
+            let next_link = guard.read().right_link();
+            if next_link == NO_RIGHT_LINK {
+                self.leaf = None;
+                return Ok(None);
+            }
+
+            self.leaf = Some(self.pool.fetch(next_link)?);
+            self.copied = false;
+        }
+    }
+
+    /// Advance to the next key without copying its payload.
+    pub fn next_key(&mut self) -> SonicResult<Option<Vec<u8>>> {
+        loop {
+            if let Some(key) = self.keys.pop_front() {
+                return Ok(Some(key));
+            }
+
+            let Some(guard) = self.leaf.as_ref() else {
+                return Ok(None);
+            };
+
+            if !self.copied {
+                copy_leaf_keys(guard, &mut self.lower, &mut self.keys)?;
                 self.copied = true;
                 continue;
             }
@@ -111,6 +141,37 @@ fn copy_leaf(
     // Every copied entry is returned before the cursor visits a leaf again,
     // so the last copied key is the bound of the next visit.
     if let Some((key, _)) = entries.back() {
+        *lower = LowerBound::Excluded(key.clone());
+    }
+
+    Ok(())
+}
+
+/// Copy the keys of the leaf that lie above the lower bound, without reading
+/// or copying their payloads.
+fn copy_leaf_keys(
+    guard: &PageGuard<'_>,
+    lower: &mut LowerBound,
+    keys: &mut VecDeque<Vec<u8>>,
+) -> SonicResult<()> {
+    let page = guard.read();
+    let count = page.slot_count();
+
+    let first = match lower {
+        LowerBound::Included(key) => match page.find_slot(key)? {
+            SlotPosition::Found(slot) | SlotPosition::Absent(slot) => slot,
+        },
+        LowerBound::Excluded(key) => match page.find_slot(key)? {
+            SlotPosition::Found(slot) => slot + 1,
+            SlotPosition::Absent(slot) => slot,
+        },
+    };
+
+    for slot in first..count {
+        keys.push_back(page.key(slot)?.to_vec());
+    }
+
+    if let Some(key) = keys.back() {
         *lower = LowerBound::Excluded(key.clone());
     }
 

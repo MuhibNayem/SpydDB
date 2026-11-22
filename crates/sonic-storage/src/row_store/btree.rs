@@ -407,6 +407,49 @@ impl BTree {
         self.lookup(key, MAX_TREE_DEPTH)
     }
 
+    /// Read the values under `keys`, in the order they are given.
+    ///
+    /// The keys are visited in key order, so a run of them that share a leaf
+    /// reads that leaf from the pool once: an index scan resolving its entries
+    /// asks for thousands of keys, and fetching the same page for each of them
+    /// is most of what the scan costs. The answer is what `get` would return
+    /// for each key, in the caller's order.
+    pub fn get_many(&self, keys: &[&[u8]]) -> SonicResult<Vec<Option<Vec<u8>>>> {
+        let routing = self.routing.load();
+        let mut answer: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|left, right| keys[*left].cmp(keys[*right]));
+        let mut resolved = 0usize;
+        for index in order.iter().copied() {
+            let key = keys[index];
+            if let Some(leaf_id) = routing.leaf_for(key)
+                && let Some(LeafAnswer::Found(value)) = self.lookup_leaf(leaf_id, key)
+            {
+                answer[index] = Some(value);
+                resolved += 1;
+                continue;
+            }
+            // The routing snapshot does not name the leaf: fall back to the
+            // guarded descent for this key alone, which is what `get` does.
+            if let Some(value) = self.lookup(key, MAX_UNGUARDED_DEPTH)? {
+                answer[index] = Some(value);
+                resolved += 1;
+            }
+        }
+        if resolved == keys.len() {
+            return Ok(answer);
+        }
+        let _structure = self.structure.read();
+        for index in order {
+            if answer[index].is_none()
+                && let Some(value) = self.lookup(keys[index], MAX_TREE_DEPTH)?
+            {
+                answer[index] = Some(value);
+            }
+        }
+        Ok(answer)
+    }
+
     /// Read `key` from the page that the routing snapshot names, or `None`
     /// when that page is no longer a leaf of the tree, or cannot be read.
     fn lookup_leaf(&self, leaf_id: PageId, key: &[u8]) -> Option<LeafAnswer> {
@@ -1000,6 +1043,35 @@ impl BTree {
         }
 
         Ok((entries, false))
+    }
+
+    /// Return at most `limit` keys whose entries fall in `[start, end)`, in
+    /// key order, and whether the range holds more after them. Payloads are
+    /// never read or copied.
+    pub fn scan_keys_limited(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SonicResult<(Vec<Vec<u8>>, bool)> {
+        let _structure = self.structure.read();
+        let mut keys = Vec::with_capacity(limit.min(1024));
+        let mut cursor = self.seek(start)?;
+
+        while let Some(key) = cursor.next_key()? {
+            if let Some(end) = end
+                && key.as_slice() >= end
+            {
+                break;
+            }
+            if keys.len() == limit {
+                break;
+            }
+            keys.push(key);
+        }
+        let more = keys.len() == limit;
+
+        Ok((keys, more))
     }
 
     /// Position a cursor at the first entry whose key is not less than `key`.

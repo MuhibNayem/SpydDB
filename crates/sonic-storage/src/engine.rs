@@ -50,11 +50,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{LogSequenceNumber, SonicError, SonicResult};
 
@@ -211,7 +213,7 @@ pub struct EngineStats {
 }
 
 /// The shared state of an open engine.
-struct EngineInner {
+pub(crate) struct EngineInner {
     pool: Arc<BufferPool>,
     tree: Arc<BTree>,
 
@@ -252,6 +254,7 @@ struct EngineInner {
     /// Holding this lock across the log append and the memtable insert is
     /// what makes the log order and the visible order of writes agree.
     write_lock: Mutex<()>,
+    replica_apply_lock: Mutex<()>,
 
     /// Serialises a flush against any other flush.
     flush_lock: Mutex<()>,
@@ -311,6 +314,75 @@ struct EngineInner {
 }
 
 impl EngineInner {
+    pub(crate) fn apply_batch(&self, operations: &[BatchOperation]) -> SonicResult<()> {
+        self.ensure_serviceable()?;
+        let mut payload = 4usize;
+        for operation in operations {
+            validate_entry(operation.key(), operation.value().unwrap_or(&[]))?;
+            payload = payload.saturating_add(operation.encoded_len());
+        }
+        if payload > MAX_BATCH_PAYLOAD {
+            return Err(SonicError::InvalidArgument(
+                "the local batch exceeds the WAL payload limit".to_owned(),
+            ));
+        }
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let record = Record::Batch {
+            operations: operations.to_vec(),
+        };
+        self.publish(&record, |lsn| {
+            for operation in operations {
+                match operation {
+                    BatchOperation::Put { key, value } => self.memtables.put(key, value, lsn)?,
+                    BatchOperation::Delete { key } => self.memtables.delete(key, lsn)?,
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn replica_get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
+        self.ensure_readable()?;
+        if let Some(value) = self.memtables.get(key) {
+            return Ok(payload_of(&value).map(|payload| payload.to_vec()));
+        }
+        self.tree.get(key)
+    }
+
+    pub(crate) fn replica_apply(
+        &self,
+        index: u64,
+        operations: &[BatchOperation],
+    ) -> SonicResult<()> {
+        let _apply = self.replica_apply_lock.lock();
+        let previous =
+            crate::replication::decode_index(self.replica_get(crate::replication::APPLIED_KEY)?)?;
+        if index <= previous {
+            return Ok(());
+        }
+        if index != previous.saturating_add(1) {
+            return Err(SonicError::Corruption(
+                "committed consensus entries must apply consecutively".to_owned(),
+            ));
+        }
+        if operations
+            .iter()
+            .any(|op| op.key().first() == Some(&crate::replication::LOCAL_NAMESPACE))
+        {
+            return Err(SonicError::InvalidArgument(
+                "a state-machine batch cannot modify consensus metadata".to_owned(),
+            ));
+        }
+        let mut all = operations.to_vec();
+        all.push(BatchOperation::Put {
+            key: crate::replication::APPLIED_KEY.to_vec(),
+            value: index.to_le_bytes().to_vec(),
+        });
+        self.apply_batch(&all)
+    }
+
     /// The log of the store.
     ///
     /// A store that is opened for reading holds no log, and every write on it
@@ -704,6 +776,11 @@ pub struct StorageEngine {
     /// and refuses every write. The flag lets the refusal name the reason,
     /// instead of reporting a failure of the log that the store does not have.
     read_only: bool,
+    replication_required: AtomicBool,
+    replication_fault_epoch: AtomicU64,
+    replication_write_epoch: AtomicU64,
+    replication_probe_error: Option<String>,
+    replication: RwLock<Option<Arc<dyn crate::replication::StorageReplication>>>,
 
     /// The exclusive lock of the store, released when the engine is dropped.
     ///
@@ -905,6 +982,7 @@ impl StorageEngine {
             reserve_bytes: config.storage.reserve_bytes,
             data_directory: data_directory.clone(),
             write_lock: Mutex::new(()),
+            replica_apply_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             flush_signal: Condvar::new(),
             flush_gate: Mutex::new(()),
@@ -932,7 +1010,7 @@ impl StorageEngine {
             summary.last_lsn,
         );
 
-        Ok(Self {
+        let mut engine = Self {
             inner,
             flusher: Some(flusher),
             recovery: RecoveryReport {
@@ -946,8 +1024,28 @@ impl StorageEngine {
             },
             closed: false,
             read_only: false,
+            replication_required: AtomicBool::new(false),
+            replication_fault_epoch: AtomicU64::new(0),
+            replication_write_epoch: AtomicU64::new(0),
+            replication_probe_error: None,
+            replication: RwLock::new(None),
             _lock: lock,
-        })
+        };
+        let required = match engine.get(crate::replication::BINDING_KEY) {
+            Ok(binding) => binding.is_some(),
+            Err(SonicError::Corruption(reason)) => {
+                // Page payload corruption has historically been reported on
+                // the read that reaches it. Preserve that contract, but fence
+                // all writes when the cluster binding cannot be verified.
+                engine.replication_probe_error = Some(reason);
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        engine
+            .replication_required
+            .store(required, Ordering::Release);
+        Ok(engine)
     }
 
     /// Open the store for reading.
@@ -1067,6 +1165,7 @@ impl StorageEngine {
             reserve_bytes: config.storage.reserve_bytes,
             data_directory: data_directory.clone(),
             write_lock: Mutex::new(()),
+            replica_apply_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             flush_signal: Condvar::new(),
             flush_gate: Mutex::new(()),
@@ -1088,7 +1187,7 @@ impl StorageEngine {
             meta.last_lsn,
         );
 
-        Ok(Self {
+        let mut engine = Self {
             inner,
             flusher: None,
             recovery: RecoveryReport {
@@ -1102,8 +1201,28 @@ impl StorageEngine {
             },
             closed: false,
             read_only: true,
+            replication_required: AtomicBool::new(false),
+            replication_fault_epoch: AtomicU64::new(0),
+            replication_write_epoch: AtomicU64::new(0),
+            replication_probe_error: None,
+            replication: RwLock::new(None),
             _lock: lock,
-        })
+        };
+        let required = match engine.get(crate::replication::BINDING_KEY) {
+            Ok(binding) => binding.is_some(),
+            Err(SonicError::Corruption(reason)) => {
+                // Page payload corruption has historically been reported on
+                // the read that reaches it. Preserve that contract, but fence
+                // all writes when the cluster binding cannot be verified.
+                engine.replication_probe_error = Some(reason);
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        engine
+            .replication_required
+            .store(required, Ordering::Release);
+        Ok(engine)
     }
 
     /// Store `value` under `key`, replacing any previous value.
@@ -1111,6 +1230,12 @@ impl StorageEngine {
     /// The write is acknowledged only after the log record that describes it
     /// is durable.
     pub fn put(&self, key: &[u8], value: &[u8]) -> SonicResult<()> {
+        if self.replication_required.load(Ordering::Acquire) {
+            return self.write_batch(&[BatchOperation::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }]);
+        }
         self.inner.ensure_serviceable()?;
         validate_entry(key, value)?;
 
@@ -1130,6 +1255,11 @@ impl StorageEngine {
     /// The answer reflects the state observed before the delete was applied
     /// and is advisory under concurrent writes.
     pub fn delete(&self, key: &[u8]) -> SonicResult<bool> {
+        if self.replication_required.load(Ordering::Acquire) {
+            let existed = self.get(key)?.is_some();
+            self.write_batch(&[BatchOperation::Delete { key: key.to_vec() }])?;
+            return Ok(existed);
+        }
         self.inner.ensure_serviceable()?;
         validate_entry(key, &[])?;
 
@@ -1157,6 +1287,11 @@ impl StorageEngine {
     /// [`MAX_BATCH_PAYLOAD`] bytes is refused whole, and so is one that holds
     /// an invalid entry. An empty batch does nothing.
     pub fn write_batch(&self, operations: &[BatchOperation]) -> SonicResult<()> {
+        if let Some(reason) = &self.replication_probe_error {
+            return Err(SonicError::Corruption(format!(
+                "cannot verify the cluster binding: {reason}"
+            )));
+        }
         self.inner.ensure_serviceable()?;
         if operations.is_empty() {
             return Ok(());
@@ -1174,20 +1309,124 @@ impl StorageEngine {
             )));
         }
 
-        let record = Record::Batch {
-            operations: operations.to_vec(),
-        };
-        self.inner.publish(&record, |lsn| {
-            for operation in operations {
-                match operation {
-                    BatchOperation::Put { key, value } => {
-                        self.inner.memtables.put(key, value, lsn)?;
-                    }
-                    BatchOperation::Delete { key } => self.inner.memtables.delete(key, lsn)?,
-                }
+        if let Some(replication) = self.replication.read().clone() {
+            if operations
+                .iter()
+                .any(|op| op.key().first() == Some(&crate::replication::LOCAL_NAMESPACE))
+            {
+                return Err(SonicError::InvalidArgument(
+                    "replicated writes cannot change node-local consensus metadata".to_owned(),
+                ));
             }
-            Ok(())
+            return replication
+                .commit(operations, crate::replication::expected_term(&self.inner))
+                .inspect(|_| {
+                    self.replication_write_epoch.fetch_add(1, Ordering::AcqRel);
+                })
+                .inspect_err(|_| {
+                    self.replication_fault_epoch.fetch_add(1, Ordering::AcqRel);
+                });
+        }
+        if self.replication_required.load(Ordering::Acquire) {
+            return Err(SonicError::InvalidArgument(
+                "this store requires its configured consensus node before accepting writes"
+                    .to_owned(),
+            ));
+        }
+        self.inner.apply_batch(operations)
+    }
+
+    /// Install a consensus writer for a permanently cluster-bound store.
+    /// The binding is node-local and survives restart; opening the store
+    /// without its consensus service never falls back to standalone writes.
+    pub fn attach_replication(
+        &mut self,
+        binding: &[u8],
+        replication: Arc<dyn crate::replication::StorageReplication>,
+    ) -> SonicResult<()> {
+        if binding.is_empty() || binding.len() > 128 {
+            return Err(SonicError::InvalidArgument(
+                "a cluster binding must contain 1..=128 bytes".to_owned(),
+            ));
+        }
+        let _apply = self.inner.replica_apply_lock.lock();
+        let mut installed = self.replication.write();
+        if installed.is_some() {
+            return Err(SonicError::InvalidArgument(
+                "a consensus writer is already attached".to_owned(),
+            ));
+        }
+        if !self.inner.wal()?.synchronous_durability() {
+            return Err(SonicError::InvalidArgument(
+                "consensus requires synchronous or group-commit WAL durability".to_owned(),
+            ));
+        }
+        if let Some(stored) = self.get(crate::replication::BINDING_KEY)? {
+            if stored != binding {
+                return Err(SonicError::InvalidArgument(
+                    "the cluster binding does not match this store".to_owned(),
+                ));
+            }
+        } else {
+            self.replication_required.store(true, Ordering::Release);
+            self.inner.apply_batch(&[BatchOperation::Put {
+                key: crate::replication::BINDING_KEY.to_vec(),
+                value: binding.to_vec(),
+            }])?;
+        }
+        self.replication_required.store(true, Ordering::Release);
+        *installed = Some(replication);
+        Ok(())
+    }
+
+    /// Trusted state-machine/persistence capability. It bypasses proposal
+    /// submission, but applies only committed entries with an atomic index.
+    pub fn replica_apply_handle(&self) -> SonicResult<crate::replication::ReplicaApply> {
+        if !self.inner.wal()?.synchronous_durability() {
+            return Err(SonicError::InvalidArgument(
+                "consensus requires a durable WAL".to_owned(),
+            ));
+        }
+        Ok(crate::replication::ReplicaApply {
+            inner: Arc::clone(&self.inner),
         })
+    }
+
+    /// Whether normal access requires the consensus service, including after
+    /// restart before attachment.
+    pub fn replication_required(&self) -> bool {
+        self.replication_required.load(Ordering::Acquire)
+    }
+
+    /// Changes after a failed consensus write. Query layers must synchronize
+    /// durable state after a possibly ambiguous commit before planning again.
+    pub fn replication_fault_epoch(&self) -> u64 {
+        self.replication_fault_epoch.load(Ordering::Acquire)
+    }
+
+    /// Successful physical consensus writes, used to retain outcome ambiguity
+    /// when a later completion barrier or multi-step operation fails.
+    pub fn replication_write_epoch(&self) -> u64 {
+        self.replication_write_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn replication_term_scope(&self, term: u64) -> crate::replication::ReplicationTermScope {
+        crate::replication::ReplicationTermScope::enter(&self.inner, term)
+    }
+
+    /// Complete a quorum read barrier. Zero denotes a standalone engine;
+    /// cluster callers receive the leadership term or an explicit refusal.
+    pub fn replication_read_barrier(&self) -> SonicResult<u64> {
+        if let Some(replication) = self.replication.read().clone() {
+            return replication.read_barrier();
+        }
+        if self.replication_required.load(Ordering::Acquire) {
+            return Err(SonicError::Replication {
+                message: "the consensus service is not attached".to_owned(),
+                outcome_unknown: false,
+            });
+        }
+        Ok(0)
     }
 
     /// Look up the value stored under `key`.
@@ -1206,6 +1445,44 @@ impl StorageEngine {
     /// Whether a value is stored under `key`.
     pub fn contains_key(&self, key: &[u8]) -> SonicResult<bool> {
         Ok(self.get(key)?.is_some())
+    }
+
+    /// Read the values under `keys`, in the order the keys are given.
+    ///
+    /// A reader that resolves many keys at once — an index scan resolving its
+    /// entries to rows — pays a `get` for each, and each `get` fetches a page
+    /// from the buffer pool and copies the payload out of it. This orders the
+    /// keys once and walks the leaves in key order instead, so a run of keys
+    /// that share a leaf is fetched from the pool once. The answer is exactly
+    /// what a `get` per key would return, in the order asked for: a key with
+    /// no stored value reports `None`.
+    pub fn get_many(&self, keys: &[Vec<u8>]) -> SonicResult<Vec<Option<Vec<u8>>>> {
+        self.inner.ensure_readable()?;
+        let mut answer: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        // The order the caller asked in, by key, so the walk is in key order
+        // and the caller's order is restored at the end.
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|left, right| keys[*left].cmp(&keys[*right]));
+        let mut missing: Vec<usize> = Vec::new();
+        for index in order {
+            match self.inner.memtables.get(&keys[index]) {
+                Some(value) => {
+                    answer[index] = payload_of(&value).map(|payload| payload.to_vec());
+                }
+                None => missing.push(index),
+            }
+        }
+        if !missing.is_empty() {
+            let wanted: Vec<&[u8]> = missing
+                .iter()
+                .map(|index| keys[*index].as_slice())
+                .collect();
+            let found = self.inner.tree.get_many(&wanted)?;
+            for (slot, value) in missing.into_iter().zip(found) {
+                answer[slot] = value;
+            }
+        }
+        Ok(answer)
     }
 
     /// Return the entries whose keys fall in `[start, end)` in key order.
@@ -1341,6 +1618,85 @@ impl StorageEngine {
 
         Ok(ScanBatch {
             entries,
+            resume: frontier.map(|frontier| successor(&frontier)),
+        })
+    }
+
+    /// Return at most `limit` keys whose entries fall in `[start, end)`, in
+    /// key order, and where the next batch starts. Payloads in the tree are
+    /// not read or copied.
+    pub fn scan_keys_batch(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SonicResult<ScanKeysBatch> {
+        self.inner.ensure_readable()?;
+        let limit = limit.max(1);
+        if end.is_some_and(|end| end <= start) {
+            return Ok(ScanKeysBatch::default());
+        }
+
+        let (buffered, buffered_frontier) = self.inner.memtables.range_limited(start, end, limit);
+        let (persisted, persisted_more) = self.inner.tree.scan_keys_limited(start, end, limit)?;
+
+        let persisted_frontier = if persisted_more {
+            persisted.last().cloned()
+        } else {
+            None
+        };
+        let frontier = match (buffered_frontier, persisted_frontier) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let within = |key: &Vec<u8>| frontier.as_ref().is_none_or(|frontier| key <= frontier);
+
+        let mut keys = Vec::with_capacity(limit.min(1024));
+        let mut buffered = buffered
+            .into_iter()
+            .filter(|(key, _)| within(key))
+            .peekable();
+        let mut persisted = persisted.into_iter().filter(|key| within(key)).peekable();
+        loop {
+            let order = match (buffered.peek(), persisted.peek()) {
+                (None, None) => break,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some((a, _)), Some(b)) => a.cmp(b),
+            };
+            let mut take = None;
+            match order {
+                std::cmp::Ordering::Equal => {
+                    let (key, value) = buffered.next().expect("peeked entry must exist");
+                    persisted.next();
+                    if value.is_some() {
+                        take = Some(key);
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    let (key, value) = buffered.next().expect("peeked entry must exist");
+                    if value.is_some() {
+                        take = Some(key);
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    take = persisted.next();
+                }
+            }
+            if let Some(key) = take {
+                keys.push(key);
+                if keys.len() == limit {
+                    let resume = successor(&keys[limit - 1]);
+                    return Ok(ScanKeysBatch {
+                        keys,
+                        resume: Some(resume),
+                    });
+                }
+            }
+        }
+
+        Ok(ScanKeysBatch {
+            keys,
             resume: frontier.map(|frontier| successor(&frontier)),
         })
     }
@@ -1634,6 +1990,11 @@ impl StorageEngine {
         Ok(rewritten)
     }
 
+    /// The bounded per-page access history maintained by the buffer pool.
+    pub fn access_stats(&self) -> Vec<crate::access::PageAccess> {
+        self.inner.pool.access_stats()
+    }
+
     /// Snapshot of the engine counters.
     pub fn stats(&self) -> EngineStats {
         let pool_stats = self.inner.pool.stats();
@@ -1707,6 +2068,16 @@ impl Drop for StorageEngine {
 pub struct ScanBatch {
     /// The entries of the batch, in key order.
     pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where the next batch starts, or `None` when the range is exhausted.
+    pub resume: Option<Vec<u8>>,
+}
+
+/// One batch of a key-only bounded scan, see
+/// [`StorageEngine::scan_keys_batch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanKeysBatch {
+    /// The keys of the batch, in key order.
+    pub keys: Vec<Vec<u8>>,
     /// Where the next batch starts, or `None` when the range is exhausted.
     pub resume: Option<Vec<u8>>,
 }
@@ -1814,7 +2185,10 @@ fn flusher_run(inner: Arc<EngineInner>) {
         }
 
         #[cfg(test)]
-        if PANIC_FLUSHER.swap(false, Ordering::AcqRel) {
+        if PANIC_FLUSHER.load(Ordering::Acquire)
+            && PANIC_TARGET.load(Ordering::Acquire) == Arc::as_ptr(&inner) as usize
+        {
+            PANIC_FLUSHER.store(false, Ordering::Release);
             panic!("the background flusher was told to panic by a test");
         }
 
@@ -1832,6 +2206,11 @@ fn flusher_run(inner: Arc<EngineInner>) {
 /// the way the engine reports a flusher that is gone.
 #[cfg(test)]
 pub(crate) static PANIC_FLUSHER: AtomicBool = AtomicBool::new(false);
+
+/// The one engine whose flusher the panic test may target. A process-global
+/// boolean alone would let a parallel test's flusher consume the fault.
+#[cfg(test)]
+static PANIC_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 /// Load the metadata page of an existing store, or create a new store.
 ///
@@ -2001,7 +2380,9 @@ mod tests {
         // The flusher is told to panic while it flushes. Before the engine
         // noticed a flusher that died, it went on accepting writes that the
         // row store never received, and every writer that filled the memtable
-        // waited for a flusher that was gone.
+        // waited for a flusher that was gone. Target this engine only: the
+        // test must not trip a flusher in a parallel test.
+        PANIC_TARGET.store(Arc::as_ptr(&engine.inner) as usize, Ordering::Release);
         PANIC_FLUSHER.store(true, Ordering::Release);
 
         let value = vec![0x5A; 256];

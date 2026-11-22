@@ -9,6 +9,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -103,6 +104,11 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
+    /// Whether an acknowledged write waits for WAL synchronization.
+    pub fn synchronous_durability(&self) -> bool {
+        self.durability != WalDurability::Async
+    }
+
     /// Open or create a write-ahead log rooted at `directory`.
     ///
     /// The tail of an existing log is repaired before the log is opened for
@@ -194,15 +200,27 @@ impl WalWriter {
         let handle = thread::Builder::new()
             .name("sonic-wal-flusher".into())
             .spawn(move || {
-                flusher_loop(
-                    flusher_shared,
-                    flusher_directory,
-                    flusher_durability,
-                    flusher_interval,
-                    flusher_segment_size,
-                    Some(active),
-                    flusher_segments,
-                )
+                let inner = Arc::clone(&flusher_shared);
+                let panicked = catch_unwind(AssertUnwindSafe(move || {
+                    flusher_loop(
+                        inner,
+                        flusher_directory,
+                        flusher_durability,
+                        flusher_interval,
+                        flusher_segment_size,
+                        Some(active),
+                        flusher_segments,
+                    );
+                }))
+                .is_err();
+                if panicked {
+                    let mut state = flusher_shared.state.lock();
+                    if state.failure.is_none() {
+                        state.failure = Some("the write-ahead log flusher panicked".to_owned());
+                    }
+                    drop(state);
+                    flusher_shared.sync_signal.notify_all();
+                }
             })?;
         *writer.flusher.lock() = Some(handle);
 

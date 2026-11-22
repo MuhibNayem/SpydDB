@@ -248,6 +248,14 @@ impl StorageCipher {
 }
 
 fn read_key_file(path: &Path) -> SonicResult<[u8; KEY_SIZE]> {
+    if let Some(variable) = path.to_str().and_then(|path| path.strip_prefix("env:")) {
+        let value = std::env::var(variable).map_err(|error| {
+            SonicError::InvalidArgument(format!(
+                "the storage key environment variable `{variable}` cannot be read: {error}"
+            ))
+        })?;
+        return decode_key(value.as_bytes(), variable);
+    }
     let mut file = File::open(path).map_err(|error| {
         SonicError::InvalidArgument(format!(
             "cannot open storage encryption key {}: {error}",
@@ -291,6 +299,32 @@ fn read_key_file(path: &Path) -> SonicResult<[u8; KEY_SIZE]> {
         }
     }
     Ok(key)
+}
+
+fn decode_key(value: &[u8], variable: &str) -> SonicResult<[u8; KEY_SIZE]> {
+    let mut key = [0u8; KEY_SIZE];
+    if value.len() == KEY_SIZE {
+        key.copy_from_slice(value);
+        return Ok(key);
+    }
+    if value.len() == KEY_SIZE * 2 {
+        for (index, pair) in value.chunks_exact(2).enumerate() {
+            let text = std::str::from_utf8(pair).map_err(|_| {
+                SonicError::InvalidArgument(format!(
+                    "the storage key environment variable `{variable}` is not hexadecimal"
+                ))
+            })?;
+            key[index] = u8::from_str_radix(text, 16).map_err(|_| {
+                SonicError::InvalidArgument(format!(
+                    "the storage key environment variable `{variable}` is not hexadecimal"
+                ))
+            })?;
+        }
+        return Ok(key);
+    }
+    Err(SonicError::InvalidArgument(format!(
+        "the storage key environment variable `{variable}` is not 32 raw bytes or 64 hexadecimal characters"
+    )))
 }
 
 fn seal_with(
