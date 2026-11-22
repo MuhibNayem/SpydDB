@@ -42,6 +42,7 @@ pub mod plan;
 pub mod replication;
 pub mod row;
 pub mod search;
+pub mod stream;
 pub mod security;
 mod serialization;
 mod simd;

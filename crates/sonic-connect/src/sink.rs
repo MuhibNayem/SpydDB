@@ -14,6 +14,12 @@ pub struct SinkBatch {
     /// use it to drop a row it already wrote, because an at-least-once
     /// delivery that is not idempotent at the sink is a duplicate.
     pub checkpoint: Option<Vec<u8>>,
+    /// What happened to the rows, when the sink publishes a change stream.
+    ///
+    /// A changefeed needs it: a consumer that reads a published row has to know
+    /// whether it was inserted, updated or deleted, and a sink that guessed
+    /// `insert` for all three would publish a wrong history.
+    pub action: Option<String>,
 }
 
 impl SinkBatch {
@@ -22,6 +28,7 @@ impl SinkBatch {
         SinkBatch {
             rows,
             checkpoint: None,
+            action: None,
         }
     }
 

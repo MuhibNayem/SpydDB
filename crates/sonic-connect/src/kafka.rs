@@ -137,7 +137,7 @@ pub struct Change {
     /// The collection it happened to.
     pub collection: String,
     /// `insert`, `update` or `delete`.
-    pub action: &'static str,
+    pub action: String,
     /// The rows as they are after the write, which for a delete is the key
     /// alone.
     pub rows: Vec<Vec<Value>>,
@@ -252,10 +252,13 @@ impl Sink for ChangeSink {
             // makes the producer idempotent.
             return Ok(());
         }
+        // The action comes from the batch: a sink that wrote `insert` for an
+        // update would publish a wrong history.
+        let action = batch.action.clone().unwrap_or_else(|| "insert".to_owned());
         for row in &batch.rows {
             let change = Change {
                 collection: self.topic.clone(),
-                action: "insert",
+                action: action.clone(),
                 rows: vec![row.clone()],
                 sequence: sequence.unwrap_or(0),
             };

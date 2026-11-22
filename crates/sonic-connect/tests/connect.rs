@@ -539,7 +539,7 @@ fn a_changefeed_publishes_a_new_row_and_drops_a_replay() {
 fn a_change_body_is_the_documented_shape() {
     let change = Change {
         collection: "orders".to_owned(),
-        action: "insert",
+        action: "insert".to_owned(),
         rows: vec![vec![Value::U64(7), Value::Text("a".into())]],
         sequence: 3,
     };

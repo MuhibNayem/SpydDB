@@ -285,7 +285,11 @@ impl Producer {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = SinkBatch { rows, checkpoint };
+        let batch = SinkBatch {
+            rows,
+            checkpoint,
+            action: None,
+        };
         self.sink.write(&batch)?;
         let written = batch.len() as u64;
         self.checkpoint = batch.checkpoint.clone();

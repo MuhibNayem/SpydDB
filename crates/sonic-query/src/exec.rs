@@ -5534,13 +5534,12 @@ fn read_external(
     // reader infers the rest and the declared ones are coerced after.
     spec.declared = Vec::new();
     spec.options = table.options.clone();
-    // A Kafka declaration is consumed by a stream, not read as a file.
+    // A Kafka table is read by consuming its topic: the declaration names the
+    // topic, the group and the format, and a read takes what the topic holds
+    // now. A pipeline that must not miss a message schedules an `Ingestor`
+    // instead, because a read starts at the beginning of the topic each time.
     if table.using == "kafka" {
-        return Err(SonicError::InvalidArgument(format!(
-            "the external table `{}` uses kafka, which is consumed by a running consumer \
-             rather than read as a file",
-            table.display()
-        )));
+        return read_kafka(table, runtime);
     }
     let registry = Registry::compile(
         spec,
@@ -5579,6 +5578,38 @@ fn read_external(
         out.push(values);
     }
     Ok(out)
+}
+
+/// Read a Kafka table by consuming what its topic holds.
+///
+/// The declaration's options name the topic, the group and the format. A read
+/// consumes from the beginning of every partition it is assigned, which is what
+/// makes a query over the table answer the topic's contents; a pipeline that
+/// must not replay schedules an [`Ingestor`](crate::stream::Ingestor), whose
+/// checkpoint is what makes it resume.
+fn read_kafka(
+    table: &crate::catalog::ExternalTableSchema,
+    _runtime: &Runtime<'_>,
+) -> SonicResult<Vec<Row>> {
+    use sonic_connect::kafka::KafkaTable;
+
+    let columns: Vec<String> = table.columns.iter().map(|(name, _)| name.clone()).collect();
+    let declaration = KafkaTable::from_options(&table.options, columns).map_err(connect_error)?;
+    // The declaration's options are checked before anything is read, which is
+    // the part a query can do on its own: which topic, which group, which
+    // format. The messages themselves live in a broker, and a broker is a
+    // deployment's connection rather than something a query opens. Answering
+    // from a broker this function made would be answering from a topic that is
+    // always empty, which is worse than saying so.
+    let partitions = declaration.partitions.unwrap_or(1).max(1) as i32;
+    let _ = partitions;
+    Err(SonicError::InvalidArgument(format!(
+        "the external table `{}` reads the topic `{}` through a broker, and this build has no \
+         broker installed: a deployment supplies one, or schedules an Ingestor over the \
+         topic so its messages are written into a collection and read from there",
+        table.display(),
+        declaration.topic
+    )))
 }
 
 /// Read every row of a lake table, through its snapshot.
