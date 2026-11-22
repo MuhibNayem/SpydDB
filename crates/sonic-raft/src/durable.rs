@@ -1,0 +1,286 @@
+//! Raft persistence in SonicDB's encrypted, checksummed, synchronous WAL store.
+use protobuf::Message as PbMessage;
+use raft::{GetEntriesContext, RaftState, Storage, StorageError, prelude::*, storage::MemStorage};
+use sha2::{Digest, Sha256};
+use sonic_core::{SonicError, SonicResult};
+use sonic_storage::{BatchOperation, MAX_BATCH_PAYLOAD, ReplicaApply};
+
+const HS: &[u8] = &[0x7B, 2];
+const LAST: &[u8] = &[0x7B, 3];
+const CONF: &[u8] = &[0x7B, 4];
+const CHUNK: usize = 4096;
+
+#[derive(Clone)]
+pub(crate) struct DurableLog {
+    pub memory: MemStorage,
+    pub apply: ReplicaApply,
+    pub bytes: usize,
+    pub limit: usize,
+}
+
+fn fail(error: impl std::fmt::Display) -> SonicError {
+    SonicError::Corruption(format!("consensus persistence: {error}"))
+}
+fn entry_key(index: u64) -> Vec<u8> {
+    let mut key = vec![0x7B, 0x10];
+    key.extend_from_slice(&index.to_be_bytes());
+    key
+}
+fn chunk_key(hash: &[u8], index: usize) -> Vec<u8> {
+    let mut key = vec![0x7B, 0x11];
+    key.extend_from_slice(hash);
+    key.extend_from_slice(&(index as u32).to_be_bytes());
+    key
+}
+
+impl DurableLog {
+    pub fn open(apply: ReplicaApply, members: &[u64], limit: usize) -> SonicResult<Self> {
+        let conf = ConfState::from((members.to_vec(), vec![]));
+        let stored = apply.get(CONF)?;
+        if let Some(bytes) = stored {
+            let previous = ConfState::parse_from_bytes(&bytes).map_err(fail)?;
+            if previous != conf {
+                return Err(fail(
+                    "static membership differs from the durable configuration",
+                ));
+            }
+        } else {
+            apply.persist_metadata(&[BatchOperation::Put {
+                key: CONF.to_vec(),
+                value: conf.write_to_bytes().map_err(fail)?,
+            }])?;
+        }
+        let memory = MemStorage::new_with_conf_state(conf);
+        let last = match apply.get(LAST)? {
+            None => 0,
+            Some(bytes) => u64::from_le_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| fail("invalid last index"))?,
+            ),
+        };
+        let mut log = Self {
+            memory,
+            apply,
+            bytes: 0,
+            limit,
+        };
+        for index in 1..=last {
+            let header = log
+                .apply
+                .get(&entry_key(index))?
+                .ok_or_else(|| fail("missing log entry"))?;
+            if header.len() != 36 {
+                return Err(fail("invalid log entry header"));
+            }
+            let length = u32::from_le_bytes(header[32..].try_into().expect("four bytes")) as usize;
+            if length > MAX_BATCH_PAYLOAD + 4096 || log.bytes.saturating_add(length) > limit {
+                return Err(fail(
+                    "log exceeds the configured retention budget; snapshot/compaction is required",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(length);
+            for chunk in 0..length.div_ceil(CHUNK) {
+                bytes.extend_from_slice(
+                    &log.apply
+                        .get(&chunk_key(&header[..32], chunk))?
+                        .ok_or_else(|| fail("missing log chunk"))?,
+                );
+            }
+            if bytes.len() != length || Sha256::digest(&bytes).as_slice() != &header[..32] {
+                return Err(fail("damaged log chunks"));
+            }
+            let entry = Entry::parse_from_bytes(&bytes).map_err(fail)?;
+            if entry.index != index {
+                return Err(fail("log index mismatch"));
+            }
+            log.bytes += length;
+            log.memory.wl().append(&[entry]).map_err(fail)?;
+        }
+        let hs = match log.apply.get(HS)? {
+            Some(bytes) => HardState::parse_from_bytes(&bytes).map_err(fail)?,
+            None => HardState::default(),
+        };
+        if hs.commit > last || log.apply.applied_index()? > hs.commit {
+            return Err(fail("commit/applied index is outside the durable log"));
+        }
+        log.memory.wl().set_hardstate(hs);
+        Ok(log)
+    }
+
+    pub fn persist(&mut self, entries: &[Entry], hs: Option<&HardState>) -> SonicResult<()> {
+        let mut headers = Vec::new();
+        for entry in entries {
+            let bytes = entry.write_to_bytes().map_err(fail)?;
+            // Keep a conservative bound, including overwritten log entries.
+            // Log compaction/snapshot support is required before lifting this
+            // explicit safety/admission ceiling for a long-running service.
+            if self.bytes.saturating_add(bytes.len()) > self.limit {
+                return Err(fail("consensus log retention budget exhausted"));
+            }
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
+            let chunks: Vec<_> = bytes
+                .chunks(CHUNK)
+                .enumerate()
+                .map(|(index, chunk)| BatchOperation::Put {
+                    key: chunk_key(&hash, index),
+                    value: chunk.to_vec(),
+                })
+                .collect();
+            self.persist_batches(&chunks)?;
+            let mut header = hash.to_vec();
+            header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            headers.push(BatchOperation::Put {
+                key: entry_key(entry.index),
+                value: header,
+            });
+            self.bytes += bytes.len();
+        }
+        // Publish overwritten headers, tail truncation, and HardState in ONE
+        // WAL record. Publishing headers first could leave a new-term prefix
+        // followed by an obsolete old-term tail after a crash.
+        let mut final_batch = headers;
+        if let Some(entry) = entries.last() {
+            final_batch.push(BatchOperation::Put {
+                key: LAST.to_vec(),
+                value: entry.index.to_le_bytes().to_vec(),
+            });
+        }
+        if let Some(hs) = hs {
+            final_batch.push(BatchOperation::Put {
+                key: HS.to_vec(),
+                value: hs.write_to_bytes().map_err(fail)?,
+            });
+        }
+        if !final_batch.is_empty() {
+            let size = 4 + final_batch
+                .iter()
+                .map(BatchOperation::encoded_len)
+                .sum::<usize>();
+            if size > MAX_BATCH_PAYLOAD {
+                return Err(fail("Ready metadata exceeds one atomic WAL batch"));
+            }
+            self.apply.persist_metadata(&final_batch)?;
+        }
+        if !entries.is_empty() {
+            self.memory.wl().append(entries).map_err(fail)?;
+        }
+        if let Some(hs) = hs {
+            self.memory.wl().set_hardstate(hs.clone());
+        }
+        Ok(())
+    }
+
+    fn persist_batches(&self, operations: &[BatchOperation]) -> SonicResult<()> {
+        let mut start = 0;
+        while start < operations.len() {
+            let mut bytes = 4;
+            let mut end = start;
+            while end < operations.len()
+                && bytes + operations[end].encoded_len() <= MAX_BATCH_PAYLOAD
+            {
+                bytes += operations[end].encoded_len();
+                end += 1;
+            }
+            if end == start {
+                return Err(fail("oversized metadata operation"));
+            }
+            self.apply.persist_metadata(&operations[start..end])?;
+            start = end;
+        }
+        Ok(())
+    }
+}
+
+impl Storage for DurableLog {
+    fn initial_state(&self) -> raft::Result<RaftState> {
+        self.memory.initial_state()
+    }
+    fn entries(
+        &self,
+        low: u64,
+        high: u64,
+        max: impl Into<Option<u64>>,
+        context: GetEntriesContext,
+    ) -> raft::Result<Vec<Entry>> {
+        self.memory.entries(low, high, max, context)
+    }
+    fn term(&self, index: u64) -> raft::Result<u64> {
+        self.memory.term(index)
+    }
+    fn first_index(&self) -> raft::Result<u64> {
+        self.memory.first_index()
+    }
+    fn last_index(&self) -> raft::Result<u64> {
+        self.memory.last_index()
+    }
+    fn snapshot(&self, _: u64, _: u64) -> raft::Result<Snapshot> {
+        // Returning MemStorage's empty data snapshot would silently discard the
+        // database on another node. Refuse until full state transfer is wired.
+        Err(raft::Error::Store(
+            StorageError::SnapshotTemporarilyUnavailable,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonic_core::config::SonicConfig;
+    use sonic_storage::StorageEngine;
+
+    #[test]
+    fn replacement_entries_and_tail_truncation_survive_a_restart_together() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = SonicConfig::default();
+        config.storage.data_dir = dir.path().to_path_buf();
+        let engine = StorageEngine::open(&config).unwrap();
+        let mut log = DurableLog::open(
+            engine.replica_apply_handle().unwrap(),
+            &[1, 2, 3],
+            8 * MAX_BATCH_PAYLOAD,
+        )
+        .unwrap();
+        let entries: Vec<_> = (1..=4)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            })
+            .collect();
+        let hs = HardState {
+            term: 1,
+            vote: 1,
+            commit: 1,
+            ..Default::default()
+        };
+        log.persist(&entries, Some(&hs)).unwrap();
+        let replacement = Entry {
+            index: 2,
+            term: 2,
+            ..Default::default()
+        };
+        let hs = HardState {
+            term: 2,
+            vote: 2,
+            commit: 2,
+            ..Default::default()
+        };
+        log.persist(&[replacement], Some(&hs)).unwrap();
+        drop(log);
+        drop(engine);
+        let engine = StorageEngine::open(&config).unwrap();
+        let log = DurableLog::open(
+            engine.replica_apply_handle().unwrap(),
+            &[1, 2, 3],
+            8 * MAX_BATCH_PAYLOAD,
+        )
+        .unwrap();
+        assert_eq!(log.last_index().unwrap(), 2);
+        assert_eq!(log.term(1).unwrap(), 1);
+        assert_eq!(log.term(2).unwrap(), 2);
+        assert_eq!(log.initial_state().unwrap().hard_state, hs);
+        assert!(log.term(3).is_err());
+    }
+}

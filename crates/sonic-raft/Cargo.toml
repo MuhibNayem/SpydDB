@@ -1,0 +1,31 @@
+[package]
+name = "sonic-raft"
+description = "Durable consensus for SonicDB storage batches"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+sonic-storage = { path = "../sonic-storage" }
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+protobuf = "2.28"
+slog = "2"
+parking_lot.workspace = true
+sha2.workspace = true
+log.workspace = true
+crc32c.workspace = true
+getrandom = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = "0.13"
+
+[features]
+default = []
+failpoints = []
