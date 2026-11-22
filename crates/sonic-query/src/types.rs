@@ -8,15 +8,27 @@
 //! the position of its variant, and numbers compare by value across every
 //! numeric type, exactly, without passing through a float where an integer
 //! or a decimal would lose digits.
+//!
+//! A text field may instead be declared `collation nocase`, and every
+//! comparison, sort, grouping, and join that reads it then compares the
+//! folded forms of both texts: `Alice`, `alice`, and `ALICE` are one value.
+//! The folding is Unicode-aware; see [`crate::collation`]. The functions of
+//! this module take the collation explicitly, so that a caller cannot forget
+//! which one a comparison runs under: [`compare`] and its siblings are the
+//! binary ones, and [`compare_with`] and its siblings take the collation that
+//! the analyzer decided for the comparison.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::{DataType, Value};
+use sonic_core::types::network::Network;
 use sonic_core::{SonicError, SonicResult};
 
+use crate::collation::{Collation, compare_nocase, fold};
 use crate::keys::rescale;
 
 /// The static type of an expression.
@@ -173,8 +185,30 @@ pub fn comparable(left: &Type, right: &Type) -> bool {
                             DataType::Timestamp | DataType::Date
                         )
                         | (DataType::Json, DataType::Json)
+                        | (DataType::Json | DataType::Hstore, DataType::Hstore)
                         | (DataType::GeoPoint, DataType::GeoPoint)
+                        | (DataType::Uuid, DataType::Uuid)
+                        | (DataType::Inet, DataType::Inet)
+                        | (DataType::Cidr, DataType::Cidr)
+                        | (DataType::Macaddr, DataType::Macaddr)
+                        | (DataType::Xml, DataType::Xml)
+                        | (
+                            DataType::Bit { .. } | DataType::VarBit { .. },
+                            DataType::Bit { .. } | DataType::VarBit { .. }
+                        )
                         | (DataType::Vector { .. }, DataType::Vector { .. })
+                )
+                // Two ranges compare when they are ranges of one kind: a
+                // range of one kind shares no value with a range of another.
+                || matches!(
+                    (a, b),
+                    (DataType::Range { kind: x }, DataType::Range { kind: y }) if x == y
+                )
+                // Two arrays compare when their elements do, which for a
+                // declared type means when the element types are one type.
+                || matches!(
+                    (a, b),
+                    (DataType::Array { element: x }, DataType::Array { element: y }) if x == y
                 )
                 || matches!((a, b), (DataType::Enum { variants: x }, DataType::Enum { variants: y }) if x == y)
         }
@@ -333,7 +367,21 @@ fn as_instant(value: &Value) -> Option<i64> {
 /// Compare two values, or `None` when either is null or the two cannot be
 /// compared. Ordering comparisons on documents, vectors and points are
 /// refused by the analyzer; here they compare equal or not.
+///
+/// This is the binary comparison, which is what every comparison of text
+/// values that no collation reaches uses. [`compare_with`] is the comparison
+/// under a collation.
 pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    compare_with(Collation::Binary, a, b)
+}
+
+/// Compare two values under `collation`.
+///
+/// The collation only changes how two texts compare: every other pair of
+/// values compares as it does under `binary`, because only text has a case to
+/// fold. Two texts that are not both text compare as they always do, so a
+/// comparison of a text with a number is still refused.
+pub fn compare_with(collation: Collation, a: &Value, b: &Value) -> Option<Ordering> {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return None;
     }
@@ -351,7 +399,13 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         return Some(compare_numbers(x, y));
     }
     if let (Some(x), Some(y)) = (as_text(a), as_text(b)) {
-        return Some(x.as_bytes().cmp(y.as_bytes()));
+        return Some(match collation {
+            Collation::Binary => x.as_bytes().cmp(y.as_bytes()),
+            Collation::Nocase => compare_nocase(x, y),
+            Collation::Locale(_) => collation
+                .compare_locale(x, y)
+                .unwrap_or_else(|| x.as_bytes().cmp(y.as_bytes())),
+        });
     }
     if let (Some(x), Some(y)) = (as_instant(a), as_instant(b)) {
         return Some(x.cmp(&y));
@@ -359,7 +413,19 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
+        (Value::Uuid(x), Value::Uuid(y)) => Some(x.cmp(y)),
         (Value::Enum(x), Value::Enum(y)) => Some(x.cmp(y)),
+        // An address keeps every bit it was written with, so two addresses
+        // compare by their family, their bytes, and their prefix, exactly as
+        // the key of a column of that type orders them.
+        (Value::Inet(x), Value::Inet(y)) => Some(x.cmp(y)),
+        (Value::Cidr(x), Value::Cidr(y)) => Some(x.cmp(y)),
+        (Value::Macaddr(x), Value::Macaddr(y)) => Some(x.cmp(y)),
+        (Value::Bit(x), Value::Bit(y)) => Some(x.cmp(y)),
+        (Value::Xml(x), Value::Xml(y)) => Some(x.as_str().as_bytes().cmp(y.as_str().as_bytes())),
+        // Two ranges of one kind compare in the order of their bounds; two
+        // ranges of different kinds share no value and are not comparable.
+        (Value::Range(x), Value::Range(y)) => x.compare(y),
         (Value::Json(x), Value::Json(y)) => {
             // Documents are compared by their canonical text, which is the
             // same form that a group key uses. The comparison is therefore a
@@ -383,6 +449,24 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::GeoPoint { lat: a, lng: b }, Value::GeoPoint { lat: c, lng: d }) => {
             Some(compare_floats(*a, *c).then(compare_floats(*b, *d)))
         }
+        // Two arrays compare element by element: a null element is greater
+        // than every value of the element type, and an array that is a prefix
+        // of another sorts before it. That is the order of an array key, so a
+        // range of keys and a row-by-row comparison answer the same.
+        (Value::Array(x), Value::Array(y)) => {
+            for (a, b) in x.iter().zip(y.iter()) {
+                let order = match (a, b) {
+                    (Value::Null, Value::Null) => Ordering::Equal,
+                    (Value::Null, _) => Ordering::Greater,
+                    (_, Value::Null) => Ordering::Less,
+                    (a, b) => compare_with(collation, a, b)?,
+                };
+                if order != Ordering::Equal {
+                    return Some(order);
+                }
+            }
+            Some(x.len().cmp(&y.len()))
+        }
         _ => None,
     }
 }
@@ -392,20 +476,31 @@ pub fn equals(a: &Value, b: &Value) -> Option<bool> {
     compare(a, b).map(|order| order == Ordering::Equal)
 }
 
+/// Whether two values are equal under `collation`, `None` when either is null.
+pub fn equals_with(collation: Collation, a: &Value, b: &Value) -> Option<bool> {
+    compare_with(collation, a, b).map(|order| order == Ordering::Equal)
+}
+
 /// The order of two values in a sort: nulls first, and values that cannot be
 /// compared in a fixed order of their kinds, so that every sort is total.
 pub fn sort_order(a: &Value, b: &Value) -> Ordering {
+    sort_order_with(Collation::Binary, a, b)
+}
+
+/// The order of two values in a sort under `collation`.
+pub fn sort_order_with(collation: Collation, a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
-        _ => compare(a, b).unwrap_or_else(|| kind_rank(a).cmp(&kind_rank(b))),
+        _ => compare_with(collation, a, b).unwrap_or_else(|| kind_rank(a).cmp(&kind_rank(b))),
     }
 }
 
 fn kind_rank(value: &Value) -> u8 {
     match value {
         Value::Null => 0,
+        Value::Composite(_) => 19,
         Value::Bool(_) => 1,
         Value::U8(_)
         | Value::U16(_)
@@ -420,10 +515,18 @@ fn kind_rank(value: &Value) -> u8 {
         Value::String(_) | Value::Text(_) => 5,
         Value::Bytes(_) => 6,
         Value::Timestamp(_) | Value::Date(_) => 7,
-        Value::Enum(_) => 8,
-        Value::Json(_) => 9,
-        Value::Vector(_) => 10,
-        Value::GeoPoint { .. } => 11,
+        Value::Uuid(_) => 8,
+        Value::Enum(_) => 9,
+        Value::Json(_) => 10,
+        Value::Vector(_) => 11,
+        Value::GeoPoint { .. } => 12,
+        Value::Inet(_) => 13,
+        Value::Cidr(_) => 14,
+        Value::Macaddr(_) => 15,
+        Value::Bit(_) => 16,
+        Value::Xml(_) => 17,
+        Value::Array(_) => 18,
+        Value::Range(_) => 20,
     }
 }
 
@@ -431,11 +534,34 @@ fn kind_rank(value: &Value) -> u8 {
 /// [`equals`] says so, or both are null: the key of a group or of a distinct
 /// row.
 pub fn group_key(out: &mut Vec<u8>, value: &Value) {
+    group_key_with(out, value, Collation::Binary);
+}
+
+/// Append bytes to `out` that are equal for two values exactly when
+/// [`equals_with`] says so under `collation`, or both are null.
+///
+/// A nocase key holds the folded form of a text, so two texts that differ only
+/// in case share a key. A key of one collation is never compared with a key of
+/// the other: the structures that hold keys are built for one comparison, and
+/// the collation of that comparison is fixed when the plan is built.
+pub fn group_key_with(out: &mut Vec<u8>, value: &Value, collation: Collation) {
     match value {
         Value::Null => out.push(0),
         Value::Bool(value) => out.extend_from_slice(&[1, u8::from(*value)]),
         Value::String(text) | Value::Text(text) => {
             out.push(3);
+            let text = match collation {
+                Collation::Binary => Cow::Borrowed(text.as_ref()),
+                Collation::Nocase => fold(text),
+                Collation::Locale(_) => {
+                    if let Some(key) = collation.locale_sort_key(text) {
+                        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                        out.extend_from_slice(&key);
+                        return;
+                    }
+                    Cow::Borrowed(text.as_ref())
+                }
+            };
             out.extend_from_slice(&(text.len() as u64).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
         }
@@ -471,6 +597,49 @@ pub fn group_key(out: &mut Vec<u8>, value: &Value) {
                 out.extend_from_slice(&canonical_float(*part).to_bits().to_le_bytes());
             }
         }
+        Value::Uuid(bytes) => {
+            out.push(10);
+            out.extend_from_slice(bytes);
+        }
+        Value::Inet(value) => {
+            out.push(11);
+            group_key_network(out, &value.network());
+        }
+        Value::Cidr(value) => {
+            out.push(12);
+            group_key_network(out, &value.network());
+        }
+        Value::Macaddr(value) => {
+            out.push(13);
+            out.extend_from_slice(value.bytes());
+        }
+        Value::Bit(value) => {
+            out.push(14);
+            out.extend_from_slice(&value.len().to_le_bytes());
+            out.extend_from_slice(value.bytes());
+        }
+        Value::Xml(value) => {
+            out.push(15);
+            let text = value.as_str();
+            out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        // A range keys as its canonical form, so two ranges share a group key
+        // exactly when they hold the same values.
+        Value::Range(value) => {
+            out.push(17);
+            value.write_canonical(out);
+        }
+        // An array keys as its length and then the key of each element, so
+        // two arrays share a key exactly when they hold equal elements in the
+        // same order.
+        Value::Array(items) => {
+            out.push(16);
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items.iter() {
+                group_key_with(out, item, collation);
+            }
+        }
         _ => {
             // Every number is written as the decimal it equals, with the
             // trailing zeros of its fraction removed, so that equal numbers
@@ -503,6 +672,13 @@ fn write_decimal(out: &mut Vec<u8>, mut mantissa: i128, mut scale: u8) {
     out.push(0);
     out.push(scale);
     out.extend_from_slice(&mantissa.to_le_bytes());
+}
+
+/// Append a network so that two equal networks have equal bytes.
+fn group_key_network(out: &mut Vec<u8>, network: &Network) {
+    out.push(network.family().tag());
+    out.extend_from_slice(network.address());
+    out.push(network.prefix());
 }
 
 fn canonical_float(value: f64) -> f64 {
@@ -640,7 +816,170 @@ pub fn coerce(value: &Value, target: &DataType) -> SonicResult<Value> {
             Value::String(text) | Value::Text(text) => parse_date(text).map(Value::Date),
             _ => Err(refuse()),
         },
+        DataType::Uuid => match value {
+            Value::Uuid(bytes) => Ok(Value::Uuid(*bytes)),
+            Value::String(text) | Value::Text(text) => sonic_core::types::uuid::parse(text)
+                .map(Value::Uuid)
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "\"{text}\" is not a uuid; write one as the canonical form, such as \
+                         550e8400-e29b-41d4-a716-446655440000"
+                    ))
+                }),
+            _ => Err(refuse()),
+        },
+        DataType::Inet => match value {
+            Value::Inet(address) => Ok(Value::Inet(*address)),
+            Value::String(text) | Value::Text(text) => {
+                sonic_core::types::network::Inet::parse(text)
+                    .map(Value::Inet)
+                    .ok_or_else(|| {
+                        type_error(format!(
+                            "\"{text}\" is not an inet address; write one as 192.168.0.1 or \
+                             2001:db8::1, with an optional prefix such as /24"
+                        ))
+                    })
+            }
+            _ => Err(refuse()),
+        },
+        DataType::Cidr => match value {
+            Value::Cidr(network) => Ok(Value::Cidr(*network)),
+            Value::String(text) | Value::Text(text) => {
+                sonic_core::types::network::Cidr::parse(text)
+                    .map(Value::Cidr)
+                    .ok_or_else(|| {
+                        type_error(format!(
+                            "\"{text}\" is not a cidr network; a network has no bit set beyond \
+                             its prefix, as in 192.168.1.0/24"
+                        ))
+                    })
+            }
+            _ => Err(refuse()),
+        },
+        DataType::Macaddr => match value {
+            Value::Macaddr(address) => Ok(Value::Macaddr(*address)),
+            Value::String(text) | Value::Text(text) => {
+                sonic_core::types::network::Macaddr::parse(text)
+                    .map(Value::Macaddr)
+                    .ok_or_else(|| {
+                        type_error(format!(
+                            "\"{text}\" is not a mac address; write one as six groups of two \
+                             hexadecimal digits, such as 08:00:2b:01:02:03"
+                        ))
+                    })
+            }
+            _ => Err(refuse()),
+        },
+        DataType::Bit { length } => {
+            let bits = match value {
+                Value::Bit(bits) => bits.clone(),
+                Value::String(text) | Value::Text(text) => {
+                    sonic_core::types::bits::BitString::parse(text).ok_or_else(|| {
+                        type_error(format!(
+                            "\"{text}\" is not a bit string; write one as a run of 0 and 1"
+                        ))
+                    })?
+                }
+                _ => return Err(refuse()),
+            };
+            if bits.len() != *length {
+                return Err(type_error(format!(
+                    "a bit string of {} bits cannot be stored as {target}, which holds exactly \
+                     {length}",
+                    bits.len()
+                )));
+            }
+            Ok(Value::Bit(bits))
+        }
+        DataType::VarBit { max_len } => {
+            let bits = match value {
+                Value::Bit(bits) => bits.clone(),
+                Value::String(text) | Value::Text(text) => {
+                    sonic_core::types::bits::BitString::parse(text).ok_or_else(|| {
+                        type_error(format!(
+                            "\"{text}\" is not a bit string; write one as a run of 0 and 1"
+                        ))
+                    })?
+                }
+                _ => return Err(refuse()),
+            };
+            let limit = max_len.unwrap_or(sonic_core::types::bits::MAX_BITS);
+            if bits.len() > limit {
+                return Err(type_error(format!(
+                    "a bit string of {} bits does not fit {target}, which holds at most {limit}",
+                    bits.len()
+                )));
+            }
+            Ok(Value::Bit(bits))
+        }
+        DataType::Xml => match value {
+            Value::Xml(document) => Ok(Value::Xml(document.clone())),
+            Value::String(text) | Value::Text(text) => sonic_core::types::xml::Xml::parse(text)
+                .map(Value::Xml)
+                .map_err(|error| {
+                    type_error(format!(
+                        "\"{text}\" is not a well-formed xml document: {error}"
+                    ))
+                }),
+            _ => Err(refuse()),
+        },
+        DataType::Range { kind } => match value {
+            Value::Range(range) if range.kind() == *kind => Ok(Value::Range(Arc::clone(range))),
+            Value::String(text) | Value::Text(text) => {
+                sonic_core::types::range::RangeValue::parse(*kind, text)
+                    .map(|range| Value::Range(Arc::new(range)))
+            }
+            _ => Err(refuse()),
+        },
         DataType::Json => Ok(Value::Json(to_json(value))),
+        DataType::Composite { fields, .. } => match value {
+            Value::Json(serde_json::Value::Object(object)) => {
+                for key in object.keys() {
+                    if !fields.iter().any(|field| field.name.as_ref() == key) {
+                        return Err(type_error(format!("the composite has no field \"{key}\"")));
+                    }
+                }
+                for field in fields.iter() {
+                    if let Some(item) = object.get(field.name.as_ref()) {
+                        if item.is_null() {
+                            continue;
+                        }
+                        match &field.data_type {
+                            // A nested composite, array, document, or hstore
+                            // is already a JSON container; validate it with
+                            // its declared type rather than turning it into a
+                            // scalar first.
+                            DataType::Composite { .. }
+                            | DataType::Array { .. }
+                            | DataType::Vector { .. }
+                            | DataType::Json
+                            | DataType::Hstore => {
+                                coerce(&Value::Json(item.clone()), &field.data_type)?;
+                            }
+                            _ => {
+                                let item = array_element_of_json(item)?;
+                                coerce(&item, &field.data_type)?;
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Json(serde_json::Value::Object(object.clone())))
+            }
+            _ => Err(refuse()),
+        },
+        DataType::Hstore => match value {
+            Value::Json(serde_json::Value::Object(object)) => {
+                for (key, item) in object {
+                    if !matches!(item, serde_json::Value::Null | serde_json::Value::String(_)) {
+                        return Err(type_error(format!(
+                            "the hstore value of \"{key}\" is not text or null"
+                        )));
+                    }
+                }
+                Ok(Value::Json(serde_json::Value::Object(object.clone())))
+            }
+            _ => Err(refuse()),
+        },
         DataType::Enum { variants } => match value {
             Value::Enum(index) if usize::from(*index) < variants.len() => Ok(Value::Enum(*index)),
             Value::String(text) | Value::Text(text) => variants
@@ -676,7 +1015,106 @@ pub fn coerce(value: &Value, target: &DataType) -> SonicResult<Value> {
             }),
             _ => Err(refuse()),
         },
+        DataType::GeoPolygon => match value {
+            Value::Json(document) if crate::geo::Polygon::from_json(document).is_some() => {
+                Ok(Value::Json(document.clone()))
+            }
+            _ => Err(type_error(
+                "a geo_polygon is a GeoJSON Polygon object with closed coordinate rings".to_owned(),
+            )),
+        },
+        // An array is written from an array value, or from the list literal
+        // `[...]`. Every element is written as the element type of the
+        // column, and an element that is not one is refused by its position
+        // rather than silently turned into one. A nested list is an element
+        // of an array element type, so it is walked the same way.
+        DataType::Array { element } => {
+            let items: Vec<Value> = match value {
+                Value::Array(items) => items.to_vec(),
+                Value::Json(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .map(|item| array_element_from_json(item, element))
+                    .collect::<SonicResult<Vec<Value>>>()?,
+                _ => return Err(refuse()),
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                if item.is_null() {
+                    out.push(Value::Null);
+                    continue;
+                }
+                let coerced = coerce(item, element).map_err(|error| {
+                    type_error(format!(
+                        "element {} of the array is not a value of the element type {element}: {}",
+                        index + 1,
+                        message(&error)
+                    ))
+                })?;
+                out.push(coerced);
+            }
+            Ok(Value::Array(out.into()))
+        }
         _ => Err(refuse()),
+    }
+}
+
+/// The value that one element of a JSON list stands for when a list literal
+/// is written as an array of `element`.
+///
+/// A scalar is read from its JSON form; a nested list, composite object,
+/// document, or hstore is kept as a JSON container and validated by
+/// [`coerce`] against the declared element type.
+fn array_element_from_json(item: &serde_json::Value, element: &DataType) -> SonicResult<Value> {
+    if item.is_null() {
+        return Ok(Value::Null);
+    }
+    match element {
+        DataType::Array { .. } | DataType::Composite { .. } | DataType::Json | DataType::Hstore => {
+            Ok(Value::Json(item.clone()))
+        }
+        _ => array_element_of_json(item),
+    }
+}
+
+/// The value that one element of a JSON list stands for when a list literal
+/// is written as an array.
+///
+/// The element of a list that lists the engine writes is a scalar; a document
+/// or a nested list inside it is refused here rather than flattened or
+/// dropped, and an element that the column cannot hold is refused by
+/// [`coerce`] once it is a value.
+fn array_element_of_json(item: &serde_json::Value) -> SonicResult<Value> {
+    Ok(match item {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Bool(*value),
+        serde_json::Value::Number(number) => match (number.as_i64(), number.as_u64()) {
+            (Some(integer), _) => Value::I64(integer),
+            (None, Some(integer)) => Value::U64(integer),
+            _ => match number.as_f64() {
+                Some(float) if float.is_finite() => Value::F64(float),
+                _ => {
+                    return Err(type_error(format!(
+                        "{number} is not a number that an array can hold"
+                    )));
+                }
+            },
+        },
+        serde_json::Value::String(text) => Value::Text(Arc::from(text.as_str())),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            return Err(type_error(
+                "an array element is a scalar; a list or an object inside it cannot be a value \
+                 of this element type"
+                    .to_owned(),
+            ));
+        }
+    })
+}
+
+/// The message of an error without the prefix of its kind.
+fn message(error: &SonicError) -> String {
+    match error {
+        SonicError::Query(QueryError::TypeError(message)) => message.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -731,6 +1169,25 @@ pub fn parse_date(text: &str) -> SonicResult<i32> {
         .map_err(|_| type_error(format!("\"{text}\" is out of range")))
 }
 
+/// The bounds that `text` writes: whether the lower and the upper bound of a
+/// range belong to it.
+///
+/// The pairs are the four that a range is written with: `[)` holds its lower
+/// bound and not its upper one, which is the default; `[]` holds both; `()`
+/// holds neither; and `(]` holds its upper bound and not its lower one.
+pub fn parse_range_bounds(text: &str) -> SonicResult<(bool, bool)> {
+    match text.trim() {
+        "[)" => Ok((true, false)),
+        "[]" => Ok((true, true)),
+        "()" => Ok((false, false)),
+        "(]" => Ok((false, true)),
+        other => Err(type_error(format!(
+            "\"{other}\" is not a pair of range bounds; write one as \"[)\", \"[]\", \"()\", or \
+             \"(]\""
+        ))),
+    }
+}
+
 /// The JSON document that `value` stands for.
 pub fn to_json(value: &Value) -> serde_json::Value {
     use serde_json::Value as Json;
@@ -763,6 +1220,14 @@ pub fn to_json(value: &Value) -> serde_json::Value {
                 })
                 .collect(),
         ),
+        Value::Uuid(bytes) => Json::String(sonic_core::types::uuid::format(bytes)),
+        Value::Inet(address) => Json::String(address.text()),
+        Value::Cidr(network) => Json::String(network.text()),
+        Value::Macaddr(address) => Json::String(address.text()),
+        Value::Bit(bits) => Json::String(bits.text()),
+        Value::Xml(document) => Json::String(document.as_str().to_owned()),
+        Value::Range(range) => Json::String(range.to_string()),
+        Value::Array(items) => Json::Array(items.iter().map(to_json).collect()),
         other => Json::String(display(other)),
     }
 }
@@ -771,6 +1236,7 @@ pub fn to_json(value: &Value) -> serde_json::Value {
 pub fn value_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
+        Value::Composite(_) => "composite",
         Value::Bool(_) => "bool",
         Value::U8(_) => "u8",
         Value::U16(_) => "u16",
@@ -788,10 +1254,18 @@ pub fn value_type(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::Timestamp(_) => "timestamp",
         Value::Date(_) => "date",
+        Value::Uuid(_) => "uuid",
         Value::Json(_) => "json",
         Value::Vector(_) => "vector",
         Value::GeoPoint { .. } => "geo_point",
         Value::Enum(_) => "enum",
+        Value::Inet(_) => "inet",
+        Value::Cidr(_) => "cidr",
+        Value::Macaddr(_) => "macaddr",
+        Value::Bit(_) => "bit",
+        Value::Xml(_) => "xml",
+        Value::Range(_) => "range",
+        Value::Array(_) => "array",
     }
 }
 
@@ -810,10 +1284,21 @@ pub fn display(value: &Value) -> String {
             .and_then(|epoch| epoch.checked_add_signed(chrono::Duration::days(i64::from(*days))))
             .map_or_else(|| days.to_string(), |date| date.to_string()),
         Value::Json(document) => document.to_string(),
+        Value::Uuid(bytes) => sonic_core::types::uuid::format(bytes),
         Value::Bytes(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
         Value::Enum(index) => format!("#{index}"),
         Value::GeoPoint { lat, lng } => format!("({lat}, {lng})"),
         Value::Vector(items) => format!("{items:?}"),
+        Value::Inet(address) => address.text(),
+        Value::Cidr(network) => network.text(),
+        Value::Macaddr(address) => address.text(),
+        Value::Bit(bits) => bits.text(),
+        Value::Xml(document) => document.as_str().to_owned(),
+        Value::Range(range) => range.to_string(),
+        Value::Array(items) => {
+            let shown: Vec<String> = items.iter().map(display).collect();
+            format!("[{}]", shown.join(", "))
+        }
         other => match Number::of(other) {
             Some(Number::Integer(integer)) => integer.to_string(),
             Some(Number::Float(float)) => float.to_string(),
@@ -1031,6 +1516,119 @@ mod tests {
                 if !decimal_and_float {
                     assert_eq!(x == y, same, "{a:?} {b:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn nocase_compares_sorts_and_groups_by_the_folded_text() {
+        let text = |value: &str| Value::Text(Arc::from(value));
+        // Equality and order fold the case, and every operator agrees.
+        let pairs = [
+            ("Alice", "alice", Ordering::Equal),
+            ("ALICE", "Alice", Ordering::Equal),
+            ("Élodie", "élodie", Ordering::Equal),
+            ("apple", "Banana", Ordering::Less),
+            ("Banana", "apple", Ordering::Greater),
+            ("a", "aa", Ordering::Less),
+        ];
+        for (left, right, expected) in pairs {
+            assert_eq!(
+                compare_with(Collation::Nocase, &text(left), &text(right)),
+                Some(expected),
+                "{left} vs {right}"
+            );
+            assert_eq!(
+                compare_with(Collation::Nocase, &text(right), &text(left)),
+                Some(expected.reverse())
+            );
+            // A nocase comparison of a value with itself is equal, and it is
+            // symmetric with the binary one on the same pair.
+            assert_eq!(
+                equals_with(Collation::Nocase, &text(left), &text(left)),
+                Some(true)
+            );
+            assert_eq!(
+                sort_order_with(Collation::Nocase, &Value::Null, &text(left)),
+                Ordering::Less
+            );
+            assert_eq!(
+                sort_order_with(Collation::Nocase, &text(left), &Value::Null),
+                Ordering::Greater
+            );
+        }
+        // The binary comparison is unchanged: `A` sorts before `a`.
+        assert_eq!(
+            compare(&text("Alice"), &text("alice")),
+            Some(Ordering::Less)
+        );
+        assert_eq!(equals(&text("Alice"), &text("alice")), Some(false));
+        // Values that are not text are compared exactly as before.
+        assert_eq!(
+            compare_with(Collation::Nocase, &Value::I64(2), &Value::I64(10)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_with(Collation::Nocase, &Value::Bool(false), &Value::Bool(true)),
+            Some(Ordering::Less)
+        );
+        // A comparison with a null is unknown whatever the collation is.
+        assert_eq!(
+            compare_with(Collation::Nocase, &Value::Null, &text("a")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_nocase_group_key_folds_and_agrees_with_equality() {
+        let text = |value: &str| Value::Text(Arc::from(value));
+        let key = |value: &Value, collation: Collation| {
+            let mut out = Vec::new();
+            group_key_with(&mut out, value, collation);
+            out
+        };
+        // Two texts that differ only in case share a nocase key, and differ in
+        // a binary one.
+        assert_eq!(
+            key(&text("Alice"), Collation::Nocase),
+            key(&text("ALICE"), Collation::Nocase)
+        );
+        assert_ne!(
+            key(&text("Alice"), Collation::Binary),
+            key(&text("ALICE"), Collation::Binary)
+        );
+        assert_eq!(
+            key(&text("Élodie"), Collation::Nocase),
+            key(&text("élodie"), Collation::Nocase)
+        );
+        assert_eq!(
+            key(&Value::Null, Collation::Nocase),
+            key(&Value::Null, Collation::Binary)
+        );
+        assert_eq!(
+            key(&Value::I64(1), Collation::Nocase),
+            key(&Value::U8(1), Collation::Nocase)
+        );
+        // The key of a value that cannot be compared with a text is not the
+        // key of a text, so a nocase key stays unambiguous.
+        assert_ne!(
+            key(&text("1"), Collation::Nocase),
+            key(&Value::I64(1), Collation::Nocase)
+        );
+
+        // A nocase group key is the shared key exactly when two texts are
+        // equal under the collation.
+        let values = [
+            "", "a", "A", "aa", "AA", "Ab", "aB", "é", "É", "Σ", "σ", "ß",
+        ];
+        for left in values {
+            for right in values {
+                let equal = equals_with(Collation::Nocase, &text(left), &text(right)) == Some(true);
+                assert_eq!(
+                    key(&text(left), Collation::Nocase) == key(&text(right), Collation::Nocase),
+                    equal,
+                    "{left:?} {right:?}"
+                );
             }
         }
     }

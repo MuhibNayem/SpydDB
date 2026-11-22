@@ -15,7 +15,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use serde::{Deserialize, Serialize};
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::{DataType, Value};
 use sonic_core::{SonicError, SonicResult};
@@ -24,6 +29,106 @@ use crate::exec::{Operator, Runtime, compare_keys, row_size};
 use crate::expr::{Context, Expr};
 use crate::plan::{AggregateFunction, FrameEdge, WindowFunction, WindowKind};
 use crate::types::{Number, group_key, sort_order};
+
+static WINDOW_SPILL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize, Deserialize)]
+struct WindowRow {
+    index: usize,
+    row: Vec<Value>,
+}
+
+struct WindowSpill {
+    directory: PathBuf,
+    files: HashMap<Vec<u8>, PathBuf>,
+}
+
+impl WindowSpill {
+    fn new() -> SonicResult<WindowSpill> {
+        let sequence = WINDOW_SPILL_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let directory = std::env::temp_dir().join(format!(
+            "sonicdb-window-spill-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
+        sonic_storage::security::create_private_directory(&directory)?;
+        Ok(WindowSpill {
+            directory,
+            files: HashMap::new(),
+        })
+    }
+
+    fn push(&mut self, key: Vec<u8>, index: usize, row: Vec<Value>) -> SonicResult<()> {
+        let path = match self.files.get(&key) {
+            Some(path) => path.clone(),
+            None => {
+                let path = self
+                    .directory
+                    .join(format!("partition-{}", self.files.len()));
+                self.files.insert(key, path.clone());
+                path
+            }
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(SonicError::Io)?;
+        let body = serde_json::to_vec(&WindowRow { index, row }).map_err(|error| {
+            SonicError::Internal(format!("a window spill row cannot be encoded: {error}"))
+        })?;
+        file.write_all(&(body.len() as u32).to_le_bytes())
+            .and_then(|()| file.write_all(&body))
+            .map_err(SonicError::Io)
+    }
+}
+
+impl Drop for WindowSpill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn read_spill(path: &Path) -> SonicResult<Vec<WindowRow>> {
+    let file = File::open(path).map_err(SonicError::Io)?;
+    let mut reader = BufReader::new(file);
+    let mut rows = Vec::new();
+    loop {
+        let mut length = [0u8; 4];
+        match reader.read_exact(&mut length) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(SonicError::Io(error)),
+        }
+        let length = u32::from_le_bytes(length) as usize;
+        if length > 64 * 1024 * 1024 {
+            return Err(SonicError::Corruption(
+                "a window spill record is larger than the spill bound".to_owned(),
+            ));
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).map_err(SonicError::Io)?;
+        rows.push(serde_json::from_slice(&body).map_err(|error| {
+            SonicError::Corruption(format!("a window spill record is damaged: {error}"))
+        })?);
+    }
+    Ok(rows)
+}
+
+fn partition_key(
+    function: &WindowFunction,
+    row: &[Value],
+    runtime: &Runtime<'_>,
+) -> SonicResult<Vec<u8>> {
+    let mut key = Vec::new();
+    for expression in &function.partition {
+        group_key(&mut key, &expression.eval(row, &runtime.context)?);
+    }
+    Ok(key)
+}
 
 /// A window operator that has read its input and is ready to hand out rows.
 pub(crate) struct WindowOperator<'a> {
@@ -63,17 +168,80 @@ impl Drop for WindowOperator<'_> {
 }
 
 impl WindowOperator<'_> {
+    fn run_spilled(&mut self, spill: WindowSpill) -> SonicResult<()> {
+        let paths: Vec<PathBuf> = spill.files.values().cloned().collect();
+        let mut output = Vec::new();
+        for path in paths {
+            let records = read_spill(&path)?;
+            let rows: Vec<Vec<Value>> = records.iter().map(|record| record.row.clone()).collect();
+            let mut results = Vec::with_capacity(self.functions.len());
+            for function in self.functions {
+                results.push(compute(function, &rows, self.runtime)?);
+            }
+            for (position, record) in records.iter().enumerate() {
+                let mut row = record.row.clone();
+                for result in &results {
+                    row.push(result[position].clone());
+                }
+                output.push((record.index, row));
+            }
+        }
+        output.sort_by_key(|(index, _)| *index);
+        for (_, row) in output {
+            self.output.push_back(row);
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> SonicResult<()> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
 
-        let mut rows = Vec::new();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut index = 0;
         while let Some(row) = input.next()? {
             let size = row_size(&row);
+            if self.runtime.budget.used().saturating_add(size) > self.runtime.budget.limit() {
+                let partition = self
+                    .functions
+                    .first()
+                    .map(|function| &function.partition)
+                    .cloned()
+                    .unwrap_or_default();
+                if self
+                    .functions
+                    .iter()
+                    .any(|function| format!("{:?}", function.partition) != format!("{partition:?}"))
+                {
+                    return Err(QueryError::ResourceBudgetExceeded(
+                        "window functions with different partitions cannot spill".to_owned(),
+                    )
+                    .into());
+                }
+                let key_function = self
+                    .functions
+                    .first()
+                    .ok_or_else(|| SonicError::Internal("a window has no function".to_owned()))?;
+                let mut spill = WindowSpill::new()?;
+                for (position, row) in rows.drain(..).enumerate() {
+                    let key = partition_key(key_function, &row, self.runtime)?;
+                    spill.push(key, position, row)?;
+                }
+                let key = partition_key(key_function, &row, self.runtime)?;
+                spill.push(key, index, row)?;
+                index += 1;
+                while let Some(row) = input.next()? {
+                    let key = partition_key(key_function, &row, self.runtime)?;
+                    spill.push(key, index, row)?;
+                    index += 1;
+                }
+                return self.run_spilled(spill);
+            }
             self.runtime.budget.take(size)?;
             self.held += size;
             rows.push(row);
+            index += 1;
         }
 
         let mut results = Vec::with_capacity(self.functions.len());
@@ -259,6 +427,8 @@ fn compute_partition(
         Some(AggregateFunction::Sum | AggregateFunction::Avg) => {
             Some(prefix_sum(function, &sorted, rows, runtime)?)
         }
+        // A fit reads every row of the frame at once, so it has no running
+        // prefix to keep.
         Some(AggregateFunction::Min | AggregateFunction::Max) => None,
         None => None,
     };
@@ -1248,10 +1418,7 @@ mod tests {
 
     #[test]
     fn an_unknown_frame_edge_is_rejected() {
-        let context = Context {
-            parameters: &[],
-            now: 0,
-        };
+        let context = Context::new(&[], 0);
         assert!(resolve_offset(&Expr::Literal(Value::I64(-1)), &context).is_err());
         assert!(resolve_offset(&Expr::Literal(Value::Text("1".into())), &context).is_err());
     }

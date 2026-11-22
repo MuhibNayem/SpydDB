@@ -13,6 +13,9 @@
 
 use sonic_core::SonicResult;
 use sonic_core::error::QueryError;
+use sonic_core::types::datum::MAX_ARRAY_DEPTH;
+
+use std::collections::BTreeMap;
 
 use crate::ast::*;
 use crate::lexer::tokenize;
@@ -53,6 +56,23 @@ pub fn parse_expression(source: &str) -> SonicResult<Expression> {
     Ok(expression)
 }
 
+/// Parse a procedure body: zero or more `let` variables and one pipeline,
+/// loop, or `transaction { ... }` block.
+pub fn parse_procedure_body(source: &str) -> SonicResult<ProcedureBody> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser {
+        source,
+        tokens,
+        position: 0,
+        depth: 0,
+    };
+    let body = parser.procedure_body()?;
+    if !parser.at(&TokenKind::End) {
+        return parser.unexpected("the end of the procedure body");
+    }
+    Ok(body)
+}
+
 /// Parse `source`, which has to hold exactly one statement.
 pub fn parse_statement(source: &str) -> SonicResult<Statement> {
     let mut script = parse(source)?;
@@ -83,6 +103,8 @@ struct Parser<'a> {
     position: usize,
     depth: usize,
 }
+
+type PrivilegeList = (Vec<Name>, BTreeMap<String, Vec<Name>>);
 
 impl Parser<'_> {
     // ------------------------------------------------------------- tokens
@@ -213,10 +235,7 @@ impl Parser<'_> {
         match self.kind().clone() {
             TokenKind::Identifier { name, .. } => {
                 let token = self.advance();
-                Ok(Name {
-                    value: name,
-                    span: token.span,
-                })
+                Ok(Name::new(name, token.span))
             }
             TokenKind::Keyword(keyword) => {
                 let span = self.peek().span;
@@ -233,23 +252,57 @@ impl Parser<'_> {
         }
     }
 
+    /// A name of an object that a schema holds, such as a collection, a view,
+    /// a function, or a sequence: `name` or `schema.name`.
+    ///
+    /// A dot is part of the name only when a name follows it, so a pipeline
+    /// that names a collection stays what it is.
+    fn object_name(&mut self, what: &str) -> SonicResult<Name> {
+        let first = self.name(what)?;
+        if !self.at(&TokenKind::Dot)
+            || !matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+        {
+            return Ok(first);
+        }
+        self.advance();
+        let second = self.name(what)?;
+        let span = first.span.to(second.span);
+        Ok(Name::qualified(first, second.value, span))
+    }
+
+    /// A collation name, written as an identifier or a quoted locale tag.
+    fn collation_value(
+        &mut self,
+    ) -> SonicResult<(crate::collation::Collation, crate::token::Span)> {
+        let (written, span) = match self.kind().clone() {
+            TokenKind::Identifier { name, .. } => (name, self.peek().span),
+            TokenKind::String(text) => (text, self.peek().span),
+            _ => return self.unexpected("a collation"),
+        };
+        self.advance();
+        let collation = crate::collation::Collation::parse(&written).ok_or_else(|| {
+            self.error_at(
+                span,
+                format!(
+                    "there is no collation `{written}`; write `binary`, `nocase`, or a built-in \
+                     locale such as \"de-DE\""
+                ),
+            )
+        })?;
+        Ok((collation, span))
+    }
+
     /// A name where any word, reserved or not, is accepted, such as a
     /// privilege or an audited action.
     fn word_name(&mut self, what: &str) -> SonicResult<Name> {
         match self.kind().clone() {
             TokenKind::Identifier { name, .. } => {
                 let token = self.advance();
-                Ok(Name {
-                    value: name,
-                    span: token.span,
-                })
+                Ok(Name::new(name, token.span))
             }
             TokenKind::Keyword(keyword) => {
                 let token = self.advance();
-                Ok(Name {
-                    value: keyword.as_str().to_owned(),
-                    span: token.span,
-                })
+                Ok(Name::new(keyword.as_str(), token.span))
             }
             _ => self.unexpected(what),
         }
@@ -274,12 +327,41 @@ impl Parser<'_> {
     fn word_name_or_star(&mut self, what: &str) -> SonicResult<Name> {
         if self.at(&TokenKind::Star) {
             let token = self.advance();
-            return Ok(Name {
-                value: "*".to_owned(),
-                span: token.span,
-            });
+            return Ok(Name::new("*", token.span));
         }
         self.word_name(what)
+    }
+
+    fn parenthesized_word_names(&mut self, what: &str) -> SonicResult<Vec<Name>> {
+        self.expect(&TokenKind::LeftParen, "`(`")?;
+        let mut names = vec![self.word_name(what)?];
+        while self.eat(&TokenKind::Comma) {
+            names.push(self.word_name(what)?);
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(names)
+    }
+
+    /// The privileges of a role rule, and the fields named after each one:
+    /// `select(email, name), update(phone)`.
+    fn privilege_list(&mut self) -> SonicResult<PrivilegeList> {
+        let mut privileges = Vec::new();
+        let mut fields: BTreeMap<String, Vec<Name>> = BTreeMap::new();
+        loop {
+            let privilege = self.word_name("a privilege")?;
+            if self.at(&TokenKind::LeftParen) {
+                let names = self.parenthesized_word_names("a field")?;
+                fields
+                    .entry(privilege.value.clone())
+                    .or_default()
+                    .extend(names);
+            }
+            privileges.push(privilege);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok((privileges, fields))
     }
 
     fn parenthesized_names(&mut self, what: &str) -> SonicResult<Vec<Name>> {
@@ -352,7 +434,50 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Policy) => StatementKind::Policy(self.collection_policy()?),
             TokenKind::Keyword(Keyword::Audit) => StatementKind::Audit(self.audit()?),
+            _ if self.at_word("nextval") => {
+                self.advance();
+                StatementKind::NextVal {
+                    name: self.object_name("a sequence")?,
+                }
+            }
+            _ if self.at_merge() => StatementKind::Merge(Box::new(self.merge(Vec::new())?)),
+            // A `with` block is followed by the statement that reads it: a
+            // pipeline, or a merge whose source names a definition.
+            _ if self.at_cte() => self.nested(|parser| {
+                let ctes = parser.ctes()?;
+                parser.expect(
+                    &TokenKind::Pipe,
+                    "`|` and the statement that reads the common table expressions",
+                )?;
+                if parser.at_merge() {
+                    return Ok(StatementKind::Merge(Box::new(parser.merge(ctes)?)));
+                }
+                Ok(StatementKind::Query(
+                    parser.pipeline_after_ctes(ctes, start)?,
+                ))
+            })?,
             _ if self.at_word("drop") && self.ddl_follows() => self.drop()?,
+            _ if self.at_word("reindex")
+                && (self.peek_at(1).kind == TokenKind::Keyword(Keyword::Index)
+                    || self.peek_at(1).kind == TokenKind::Keyword(Keyword::Collection)) =>
+            {
+                self.reindex()?
+            }
+            _ if self.at_word("maintain") && self.peek_at(1).kind != TokenKind::Pipe => {
+                self.advance();
+                StatementKind::Maintain
+            }
+            _ if self.at_word("refresh") && self.word_at(1, "materialized") => {
+                self.advance();
+                self.advance();
+                self.expect_word("view")?;
+                let name = self.object_name("a materialized view")?;
+                StatementKind::RefreshMaterializedView {
+                    name,
+                    full: self.eat_word("full"),
+                }
+            }
+            _ if self.at_procedure_call() => self.call_procedure()?,
             _ if self.at_word("alter")
                 && self.peek_at(1).kind == TokenKind::Keyword(Keyword::Collection) =>
             {
@@ -366,7 +491,7 @@ impl Parser<'_> {
                 self.advance();
                 self.advance();
                 StatementKind::TruncateCollection {
-                    name: self.name("a collection")?,
+                    name: self.object_name("a collection")?,
                 }
             }
             _ if self.transaction_word().is_some() => {
@@ -402,10 +527,224 @@ impl Parser<'_> {
     }
 
     fn ddl_follows(&self) -> bool {
-        matches!(
-            self.peek_at(1).kind,
-            TokenKind::Keyword(Keyword::Collection | Keyword::Index)
-        )
+        self.word_at(1, "view")
+            || self.word_at(1, "function")
+            || self.word_at(1, "procedure")
+            || self.word_at(1, "type")
+            || self.word_at(1, "trigger")
+            || self.word_at(1, "sequence")
+            || self.word_at(1, "schema")
+            || self.word_at(1, "materialized")
+            || matches!(
+                self.peek_at(1).kind,
+                TokenKind::Keyword(Keyword::Collection | Keyword::Index)
+            )
+    }
+
+    /// Whether the tokens start `call name(...)` rather than a pipeline that
+    /// reads a collection called `call`.
+    fn at_procedure_call(&self) -> bool {
+        if !self.at_word("call") || !matches!(self.peek_at(1).kind, TokenKind::Identifier { .. }) {
+            return false;
+        }
+        self.peek_at(2).kind == TokenKind::LeftParen
+            || (self.peek_at(2).kind == TokenKind::Dot
+                && matches!(self.peek_at(3).kind, TokenKind::Identifier { .. })
+                && self.peek_at(4).kind == TokenKind::LeftParen)
+    }
+
+    fn call_procedure(&mut self) -> SonicResult<StatementKind> {
+        self.expect_word("call")?;
+        let name = self.object_name("the name of the procedure")?;
+        self.expect(
+            &TokenKind::LeftParen,
+            "`(` and the arguments of the procedure",
+        )?;
+        let mut arguments = Vec::new();
+        if !self.at(&TokenKind::RightParen) {
+            loop {
+                arguments.push(self.expression()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`,` or `)`")?;
+        Ok(StatementKind::CallProcedure { name, arguments })
+    }
+
+    fn procedure_definition(&mut self) -> SonicResult<StatementKind> {
+        let name = self.object_name("the name of the procedure")?;
+        self.expect(
+            &TokenKind::LeftParen,
+            "`(` and the parameters of the procedure",
+        )?;
+        let mut parameters = Vec::new();
+        if !self.at(&TokenKind::RightParen) {
+            loop {
+                let start = self.peek().span;
+                let parameter = self.name("the name of a parameter")?;
+                self.expect(&TokenKind::Colon, "`:` and the type of the parameter")?;
+                let data_type = self.type_name()?;
+                parameters.push(ProcedureParameterDefinition {
+                    name: parameter,
+                    data_type,
+                    span: self.since(start),
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`,` or `)`")?;
+        let security = if self.eat_word("security") {
+            if self.eat_word("definer") {
+                ProcedureSecurity::Definer
+            } else if self.eat_word("invoker") {
+                ProcedureSecurity::Invoker
+            } else {
+                return self.unexpected("`definer` or `invoker`");
+            }
+        } else {
+            ProcedureSecurity::Invoker
+        };
+        self.expect_keyword(Keyword::As)?;
+        let body = self.procedure_body()?;
+        let source = self
+            .source
+            .get(body.span.start..body.span.end)
+            .ok_or_else(|| self.error_at(body.span, "the procedure source is out of range"))?
+            .to_owned();
+        Ok(StatementKind::CreateProcedure {
+            name,
+            parameters,
+            security,
+            source,
+        })
+    }
+
+    fn procedure_body(&mut self) -> SonicResult<ProcedureBody> {
+        let start = self.peek().span;
+        let mut variables = Vec::new();
+        while self.at_word("let") {
+            let variable_start = self.peek().span;
+            self.advance();
+            let name = self.name("the name of a variable")?;
+            self.expect(
+                &TokenKind::Assign,
+                "`=` and the value of the procedure variable",
+            )?;
+            let expression = self.expression()?;
+            let span = variable_start.to(expression.span);
+            self.expect(&TokenKind::Semicolon, "`;` after the procedure variable")?;
+            variables.push(ProcedureVariableDefinition {
+                name,
+                expression,
+                span,
+            });
+        }
+        let kind = if self.at_word("repeat") {
+            let kind_start = self.peek().span;
+            self.advance();
+            let count = self.expression()?;
+            self.expect(&TokenKind::LeftBrace, "`{` and the body of the repeat")?;
+            let query = self.query()?;
+            let end = self.expect(&TokenKind::RightBrace, "`}` after the body of the repeat")?;
+            ProcedureBodyKind::Repeat {
+                count,
+                query,
+                span: kind_start.to(end.span),
+            }
+        } else if self.at_word("for") {
+            let kind_start = self.peek().span;
+            self.advance();
+            let variable = self.name("the name of the loop variable")?;
+            self.expect_keyword(Keyword::In)?;
+            self.expect(&TokenKind::LeftParen, "`(` and the source of the for loop")?;
+            let source = self.query()?;
+            self.expect(
+                &TokenKind::RightParen,
+                "`)` after the source of the for loop",
+            )?;
+            self.expect(&TokenKind::LeftBrace, "`{` and the body of the for loop")?;
+            let body = self.query()?;
+            let end = self.expect(&TokenKind::RightBrace, "`}` after the body of the for loop")?;
+            ProcedureBodyKind::For {
+                variable,
+                source,
+                body,
+                span: kind_start.to(end.span),
+            }
+        } else if self.at_word("while") {
+            let kind_start = self.peek().span;
+            self.advance();
+            let condition = self.expression()?;
+            self.expect(&TokenKind::LeftBrace, "`{` and the body of the while")?;
+            let mut assignments = Vec::new();
+            loop {
+                let start = self.peek().span;
+                if !self.eat_keyword(Keyword::Set) {
+                    break;
+                }
+                let variable = self.name("the name of the variable to set")?;
+                self.expect(&TokenKind::Assign, "`=` and the value of the variable")?;
+                let expression = self.expression()?;
+                let span = start.to(expression.span);
+                self.expect(&TokenKind::Semicolon, "`;` after the assignment")?;
+                assignments.push(ProcedureAssignmentDefinition {
+                    variable,
+                    expression,
+                    span,
+                });
+            }
+            let query = self.query()?;
+            let end = self.expect(&TokenKind::RightBrace, "`}` after the body of the while")?;
+            ProcedureBodyKind::While {
+                condition,
+                assignments,
+                query,
+                span: kind_start.to(end.span),
+            }
+        } else if self.at_word("transaction") && self.peek_at(1).kind == TokenKind::LeftBrace {
+            let kind_start = self.peek().span;
+            self.advance();
+            self.expect(
+                &TokenKind::LeftBrace,
+                "`{` and the statements of the procedure transaction",
+            )?;
+            let mut statements = Vec::new();
+            loop {
+                if self.at(&TokenKind::RightBrace) {
+                    break;
+                }
+                statements.push(self.query()?);
+                if self.eat(&TokenKind::Semicolon) {
+                    continue;
+                }
+                break;
+            }
+            let end = self.expect(
+                &TokenKind::RightBrace,
+                "`}` after the statements of the procedure transaction",
+            )?;
+            if statements.is_empty() {
+                return Err(self.error_at(
+                    kind_start,
+                    "a procedure transaction needs at least one statement",
+                ));
+            }
+            ProcedureBodyKind::Transaction {
+                statements,
+                span: kind_start.to(end.span),
+            }
+        } else {
+            ProcedureBodyKind::Query(self.query()?)
+        };
+        Ok(ProcedureBody {
+            span: start.to(kind.span()),
+            variables,
+            kind,
+        })
     }
 
     fn create(&mut self) -> SonicResult<StatementKind> {
@@ -416,6 +755,14 @@ impl Parser<'_> {
                 Ok(StatementKind::CreateCollection(
                     self.collection_definition()?,
                 ))
+            }
+            _ if self.at_word("schema") => {
+                self.advance();
+                let if_not_exists = self.if_not_exists()?;
+                Ok(StatementKind::CreateSchema {
+                    name: self.name("the name of the schema")?,
+                    if_not_exists,
+                })
             }
             TokenKind::Keyword(Keyword::Index) => {
                 self.advance();
@@ -432,6 +779,120 @@ impl Parser<'_> {
                 self.advance();
                 self.create_index(true)
             }
+            _ if self.at_word("sequence") => {
+                self.advance();
+                Ok(StatementKind::CreateSequence {
+                    name: self.object_name("the name of the sequence")?,
+                })
+            }
+            _ if self.at_word("function") => {
+                self.advance();
+                let name = self.object_name("the name of the function")?;
+                self.expect_keyword(Keyword::As)?;
+                let expression = self.expression()?;
+                let source = self
+                    .source
+                    .get(expression.span.start..expression.span.end)
+                    .ok_or_else(|| {
+                        self.error_at(expression.span, "the function source is out of range")
+                    })?
+                    .to_owned();
+                Ok(StatementKind::CreateFunction { name, source })
+            }
+            _ if self.at_word("procedure") => {
+                self.advance();
+                self.procedure_definition()
+            }
+            _ if self.at_word("type") => {
+                self.advance();
+                let name = self.object_name("the name of the type")?;
+                self.expect_keyword(Keyword::As)?;
+                let fields = self.type_fields()?;
+                Ok(StatementKind::CreateType { name, fields })
+            }
+            _ if self.at_word("trigger") => {
+                self.advance();
+                let name = self.object_name("the name of the trigger")?;
+                let timing = if self.eat_word("before") {
+                    TriggerTiming::Before
+                } else if self.eat_word("after") {
+                    TriggerTiming::After
+                } else {
+                    return self.unexpected("`before` or `after`");
+                };
+                let action = if self.eat_keyword(Keyword::Insert) {
+                    TriggerAction::Insert
+                } else if self.at_word("update") {
+                    self.advance();
+                    TriggerAction::Update
+                } else if self.eat_keyword(Keyword::Delete) {
+                    TriggerAction::Delete
+                } else {
+                    return self.unexpected("`insert`, `update`, or `delete`");
+                };
+                self.expect_keyword(Keyword::On)?;
+                let collection = self.object_name("the collection of the trigger")?;
+                let for_each_row = if self.at_word("for") {
+                    self.advance();
+                    self.expect_word("each")?;
+                    self.expect_word("row")?;
+                    true
+                } else {
+                    false
+                };
+                self.expect_keyword(Keyword::As)?;
+                let query = self.query()?;
+                let source = self
+                    .source
+                    .get(query.span.start..query.span.end)
+                    .ok_or_else(|| self.error_at(query.span, "the trigger source is out of range"))?
+                    .to_owned();
+                Ok(StatementKind::CreateTrigger {
+                    name,
+                    collection,
+                    action,
+                    timing,
+                    for_each_row,
+                    source,
+                })
+            }
+            _ if self.at_word("view") => {
+                self.advance();
+                let name = self.object_name("the name of the view")?;
+                self.expect_keyword(Keyword::As)?;
+                let query = self.query()?;
+                let source = self
+                    .source
+                    .get(query.span.start..query.span.end)
+                    .ok_or_else(|| self.error_at(query.span, "the view source is out of range"))?
+                    .to_owned();
+                Ok(StatementKind::CreateView { name, source })
+            }
+            _ if self.at_word("materialized") => {
+                self.advance();
+                self.expect_word("view")?;
+                let name = self.object_name("the name of the materialized view")?;
+                let incremental = if self.eat_word("incremental") {
+                    self.expect_keyword(Keyword::On)?;
+                    Some(self.object_name("the watermark field")?)
+                } else {
+                    None
+                };
+                self.expect_keyword(Keyword::As)?;
+                let query = self.query()?;
+                let source = self
+                    .source
+                    .get(query.span.start..query.span.end)
+                    .ok_or_else(|| {
+                        self.error_at(query.span, "the materialized view source is out of range")
+                    })?
+                    .to_owned();
+                Ok(StatementKind::CreateMaterializedView {
+                    name,
+                    source,
+                    incremental,
+                })
+            }
             _ if self.at_word("continuous") => {
                 self.advance();
                 self.expect_keyword(Keyword::Agg)?;
@@ -444,27 +905,95 @@ impl Parser<'_> {
                 Ok(StatementKind::CreateRole(self.role()?))
             }
             _ => self.unexpected(
-                "`collection`, `index`, `unique index`, `continuous agg`, `role`, or `policy`",
+                "`collection`, `index`, `unique index`, `view`, `materialized view`, `procedure`, \
+                 `type`, `trigger`, `continuous agg`, `role`, or `policy`",
             ),
         }
     }
 
     fn drop(&mut self) -> SonicResult<StatementKind> {
         self.expect_word("drop")?;
+        if self.at_word("materialized") {
+            self.advance();
+            self.expect_word("view")?;
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropMaterializedView {
+                name: self.object_name("a materialized view")?,
+                if_exists,
+            });
+        }
+        if self.at_word("schema") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            let name = self.name("the name of the schema")?;
+            let cascade = if self.eat_word("cascade") {
+                true
+            } else {
+                self.eat_word("restrict");
+                false
+            };
+            return Ok(StatementKind::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_keyword(Keyword::Collection) {
             let if_exists = self.if_exists()?;
             Ok(StatementKind::DropCollection {
-                name: self.name("a collection")?,
+                name: self.object_name("a collection")?,
+                if_exists,
+            })
+        } else if self.at_word("view") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropView {
+                name: self.object_name("a view")?,
+                if_exists,
+            })
+        } else if self.at_word("function") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropFunction {
+                name: self.object_name("a function")?,
+                if_exists,
+            })
+        } else if self.at_word("procedure") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropProcedure {
+                name: self.object_name("a procedure")?,
+                if_exists,
+            })
+        } else if self.at_word("type") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropType {
+                name: self.object_name("a type")?,
+                if_exists,
+            })
+        } else if self.at_word("trigger") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropTrigger {
+                name: self.object_name("a trigger")?,
+                if_exists,
+            })
+        } else if self.at_word("sequence") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropSequence {
+                name: self.object_name("a sequence")?,
                 if_exists,
             })
         } else {
             self.expect_keyword(Keyword::Index)?;
             let if_exists = self.if_exists()?;
-            let name = self.name("an index")?;
+            let name = self.object_name("an index")?;
             self.expect_keyword(Keyword::On)?;
             Ok(StatementKind::DropIndex {
                 name,
-                collection: self.name("a collection")?,
+                collection: self.object_name("a collection")?,
                 if_exists,
             })
         }
@@ -489,12 +1018,28 @@ impl Parser<'_> {
         Ok(false)
     }
 
+    fn reindex(&mut self) -> SonicResult<StatementKind> {
+        self.advance();
+        if self.eat_keyword(Keyword::Index) {
+            let name = self.object_name("the name of the index")?;
+            self.expect_keyword(Keyword::On)?;
+            let collection = self.object_name("a collection")?;
+            Ok(StatementKind::ReindexIndex { name, collection })
+        } else if self.eat_keyword(Keyword::Collection) {
+            Ok(StatementKind::ReindexCollection {
+                name: self.object_name("a collection")?,
+            })
+        } else {
+            self.unexpected("`index` or `collection`")
+        }
+    }
+
     fn create_index(&mut self, unique: bool) -> SonicResult<StatementKind> {
         let start = self.peek().span;
-        let name = self.name("the name of the index")?;
+        let name = self.object_name("the name of the index")?;
         self.expect_keyword(Keyword::On)?;
-        let collection = self.name("a collection")?;
-        let fields = self.parenthesized_names("a field")?;
+        let collection = self.object_name("a collection")?;
+        let (fields, directions) = self.index_field_list()?;
         let using = if self.eat_word("using") {
             Some(self.name("an index kind")?)
         } else {
@@ -505,6 +1050,7 @@ impl Parser<'_> {
             index: IndexDefinition {
                 name,
                 fields,
+                directions,
                 using,
                 unique,
                 span: self.since(start),
@@ -516,7 +1062,7 @@ impl Parser<'_> {
 
     fn collection_definition(&mut self) -> SonicResult<CollectionDefinition> {
         let if_not_exists = self.if_not_exists()?;
-        let name = self.name("the name of the collection")?;
+        let name = self.object_name("the name of the collection")?;
         self.expect(&TokenKind::LeftBrace, "`{`")?;
         let mut items = Vec::new();
         while !self.at(&TokenKind::RightBrace) {
@@ -567,9 +1113,78 @@ impl Parser<'_> {
                 span: self.since(start),
             });
         }
+        if self.item_word("partition") {
+            self.advance();
+            self.expect_keyword(Keyword::By)?;
+            if self.eat_word("range") {
+                let fields = self.parenthesized_names("a partition field")?;
+                if fields.len() != 1 {
+                    return Err(self.error_at(
+                        fields.first().map_or(self.peek().span, |field| field.span),
+                        "a range partition has one partition field",
+                    ));
+                }
+                self.expect(&TokenKind::LeftParen, "`(`")?;
+                let mut boundaries = Vec::new();
+                while !self.at(&TokenKind::RightParen) {
+                    boundaries.push(self.expression()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RightParen, "`)`")?;
+                return Ok(CollectionItem::PartitionRange {
+                    field: fields.into_iter().next().expect("one field"),
+                    boundaries,
+                });
+            }
+            if self.eat_word("list") {
+                let fields = self.parenthesized_names("a partition field")?;
+                if fields.len() != 1 {
+                    return Err(self.error_at(
+                        fields.first().map_or(self.peek().span, |field| field.span),
+                        "a list partition has one partition field",
+                    ));
+                }
+                self.expect(&TokenKind::LeftParen, "`(`")?;
+                let mut values = Vec::new();
+                while !self.at(&TokenKind::RightParen) {
+                    values.push(self.expression()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RightParen, "`)`")?;
+                return Ok(CollectionItem::PartitionList {
+                    field: fields.into_iter().next().expect("one field"),
+                    values,
+                });
+            }
+            return Ok(CollectionItem::Partition(
+                self.parenthesized_names("a partition field")?,
+            ));
+        }
+        if self.item_word("foreign") && self.word_at(1, "key") {
+            self.advance();
+            return Ok(CollectionItem::ForeignKey(self.foreign_key(start)?));
+        }
+        if self.item_word("exclude") {
+            self.advance();
+            return Ok(CollectionItem::Exclusion(self.exclusion(start)?));
+        }
         if self.item_word("retention") {
             self.advance();
             return Ok(CollectionItem::Retention(self.expression()?));
+        }
+        if self.item_word("timeseries") {
+            self.advance();
+            self.expect(&TokenKind::LeftParen, "`(`")?;
+            let field = self.object_name("a timestamp field")?;
+            self.expect(&TokenKind::Comma, "`,`")?;
+            self.expect_word("bucket")?;
+            let bucket = self.expression()?;
+            self.expect(&TokenKind::RightParen, "`)`")?;
+            return Ok(CollectionItem::TimeSeries { field, bucket });
         }
         if self.item_word("downsample") {
             self.advance();
@@ -599,14 +1214,64 @@ impl Parser<'_> {
         Ok(CollectionItem::Field(self.field_definition()?))
     }
 
+    /// `(field [asc|desc], ...)` for an index, with the direction of every
+    /// field.
+    ///
+    /// `asc` is the default and may be written out; `desc` makes the index
+    /// store the field in reverse, so a forward scan of the index delivers
+    /// `order by field desc` without a sort.
+    fn index_field_list(&mut self) -> SonicResult<(Vec<Name>, Vec<crate::keys::Direction>)> {
+        let mut fields = Vec::new();
+        let mut directions = Vec::new();
+        self.expect(&TokenKind::LeftParen, "`(` before the fields of the index")?;
+        loop {
+            fields.push(self.name("a field")?);
+            if self.eat_word("desc") || self.eat_word("descending") {
+                directions.push(crate::keys::Direction::Descending);
+            } else {
+                let _ = self.eat_word("asc") || self.eat_word("ascending");
+                directions.push(crate::keys::Direction::Ascending);
+            }
+            if self.at(&TokenKind::Comma) {
+                self.advance();
+                continue;
+            }
+            break;
+        }
+        self.expect(&TokenKind::RightParen, "`)` after the fields of the index")?;
+        Ok((fields, directions))
+    }
+
     fn inline_index(&mut self, unique: bool, start: Span) -> SonicResult<IndexDefinition> {
         let name = self.name("the name of the index")?;
         self.expect_keyword(Keyword::On)?;
-        let fields = if self.at(&TokenKind::LeftParen) {
-            self.parenthesized_names("a field")?
+        if self.at(&TokenKind::LeftParen) {
+            let (fields, directions) = self.index_field_list()?;
+            let using = if self.eat_word("using") {
+                Some(self.name("an index kind")?)
+            } else {
+                None
+            };
+            return Ok(IndexDefinition {
+                name,
+                fields,
+                directions,
+                using,
+                unique,
+                span: self.since(start),
+            });
+        }
+        // An unparenthesized inline index names one field, which may still
+        // carry a direction: `index by_n on n desc`.
+        let field = self.name("a field")?;
+        let direction = if self.eat_word("desc") || self.eat_word("descending") {
+            crate::keys::Direction::Descending
         } else {
-            vec![self.name("a field")?]
+            let _ = self.eat_word("asc") || self.eat_word("ascending");
+            crate::keys::Direction::Ascending
         };
+        let fields = vec![field];
+        let directions = vec![direction];
         let using = if self.eat_word("using") {
             Some(self.name("an index kind")?)
         } else {
@@ -614,9 +1279,108 @@ impl Parser<'_> {
         };
         Ok(IndexDefinition {
             name,
+            directions,
             fields,
             using,
             unique,
+            span: self.since(start),
+        })
+    }
+
+    /// `foreign key [name] (fields) references collection [(fields)]
+    /// [on delete restrict] [on update restrict]`, after `foreign`.
+    ///
+    /// The keys of a parent are the ones that identify one of its rows, so
+    /// only `restrict` is offered: a child row that names a parent row keeps
+    /// that row, rather than removing or rewriting the child row behind the
+    /// back of the statement that changed the parent.
+    fn foreign_key(&mut self, start: Span) -> SonicResult<ForeignKeyDefinition> {
+        self.expect_word("key")?;
+        let name = if self.at(&TokenKind::LeftParen) {
+            None
+        } else {
+            Some(self.name("the name of the constraint")?)
+        };
+        let fields = self.parenthesized_names("a field")?;
+        self.expect_word("references")?;
+        let parent = self.object_name("the collection that the constraint references")?;
+        let parent_fields = if self.at(&TokenKind::LeftParen) {
+            self.parenthesized_names("a field of the collection it references")?
+        } else {
+            Vec::new()
+        };
+        while self.at_keyword(Keyword::On) {
+            self.advance();
+            if !(self.eat_keyword(Keyword::Delete) || self.eat_word("update")) {
+                return self.unexpected("`delete` or `update`");
+            }
+            let action = self.peek().span;
+            let restrict = if self.eat_word("restrict") {
+                true
+            } else if self.eat_word("no") {
+                self.expect_word("action")?;
+                true
+            } else {
+                self.eat_word("cascade")
+                    || (self.eat_word("set") && (self.eat_word("null") || self.eat_word("default")))
+            };
+            if !restrict {
+                return Err(self.error_at(
+                    action,
+                    "a foreign key is enforced with `restrict`, or `no action`; `cascade` and \
+                     `set null` would change rows that the statement did not name",
+                ));
+            }
+        }
+        Ok(ForeignKeyDefinition {
+            name,
+            fields,
+            parent,
+            parent_fields,
+            span: self.since(start),
+        })
+    }
+
+    /// `exclude [name] (field with =, ...)`, after `exclude`.
+    ///
+    /// Only equality is implemented. The operator is written out, as it is
+    /// in the SQL that the syntax follows, so that a definition that asks for
+    /// a range or an overlap is refused here instead of being accepted and
+    /// enforced as an equality that it does not mean.
+    fn exclusion(&mut self, start: Span) -> SonicResult<ExclusionDefinition> {
+        let name = if self.at(&TokenKind::LeftParen) {
+            None
+        } else {
+            Some(self.name("the name of the constraint")?)
+        };
+        self.expect(&TokenKind::LeftParen, "`(`")?;
+        let mut fields = Vec::with_capacity(1);
+        loop {
+            fields.push(self.name("a field")?);
+            self.expect_word("with")?;
+            let token = self.advance();
+            match token.kind {
+                TokenKind::Assign | TokenKind::Equal => {}
+                other => {
+                    return Err(self.error_at(
+                        token.span,
+                        format!(
+                            "an exclusion constraint compares fields with `=`, as in `exclude \
+                             ({} with =)`; the operator `{other}` (a range or an overlap) is not \
+                             implemented",
+                            fields.last().expect("a field").value
+                        ),
+                    ));
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(ExclusionDefinition {
+            name,
+            fields,
             span: self.since(start),
         })
     }
@@ -647,8 +1411,13 @@ impl Parser<'_> {
                 constraints.push(FieldConstraint::Unique(span));
             } else if self.eat_word("encrypted") {
                 constraints.push(FieldConstraint::Encrypted(span));
+            } else if self.eat_word("collation") {
+                let (collation, span) = self.collation_value()?;
+                constraints.push(FieldConstraint::Collation { collation, span });
             } else if self.eat_word("default") {
                 constraints.push(FieldConstraint::Default(self.expression()?));
+            } else if self.eat_word("check") {
+                constraints.push(FieldConstraint::Check(self.expression()?));
             } else {
                 break;
             }
@@ -663,7 +1432,14 @@ impl Parser<'_> {
 
     fn type_name(&mut self) -> SonicResult<TypeName> {
         let start = self.peek().span;
-        let name = self.name("a type")?;
+        let mut name = self.object_name("a type")?;
+        // `bit varying` is two words, and the catalog knows it as one name.
+        if name.value.eq_ignore_ascii_case("bit") && self.at_word("varying") {
+            let end = self.peek().span;
+            self.advance();
+            name.value = "bit varying".to_owned();
+            name.span = name.span.to(end);
+        }
         let mut arguments = Vec::new();
         if self.eat(&TokenKind::LeftParen) {
             if !self.at(&TokenKind::RightParen) {
@@ -674,15 +1450,54 @@ impl Parser<'_> {
             }
             self.expect(&TokenKind::RightParen, "`)`")?;
         }
+        let mut fields = Vec::new();
+        if self.at(&TokenKind::LeftBrace) {
+            fields = self.type_fields()?;
+        }
+        let mut array_depth = 0u8;
+        while self.eat(&TokenKind::LeftBracket) {
+            self.expect(&TokenKind::RightBracket, "`]`")?;
+            array_depth = array_depth.saturating_add(1);
+            if usize::from(array_depth) > MAX_ARRAY_DEPTH {
+                return Err(self.error_at(
+                    self.peek().span,
+                    format!("arrays nest at most {MAX_ARRAY_DEPTH} levels"),
+                ));
+            }
+        }
         Ok(TypeName {
             name,
             arguments,
+            array_depth,
+            fields,
             span: self.since(start),
         })
     }
 
+    /// Parse `{ field: type, ... }` of an inline or named composite type.
+    fn type_fields(&mut self) -> SonicResult<Vec<crate::ast::TypeFieldDefinition>> {
+        self.expect(&TokenKind::LeftBrace, "`{` and the fields of the type")?;
+        let mut fields = Vec::new();
+        while !self.at(&TokenKind::RightBrace) {
+            let field_start = self.peek().span;
+            let field_name = self.name("a field")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let data_type = self.type_name()?;
+            fields.push(crate::ast::TypeFieldDefinition {
+                name: field_name,
+                data_type,
+                span: self.since(field_start),
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightBrace, "`}`")?;
+        Ok(fields)
+    }
+
     fn alter_collection(&mut self) -> SonicResult<AlterCollection> {
-        let name = self.name("a collection")?;
+        let name = self.object_name("a collection")?;
         self.expect(&TokenKind::LeftBrace, "`{`")?;
         let mut changes = Vec::new();
         while !self.at(&TokenKind::RightBrace) {
@@ -697,12 +1512,25 @@ impl Parser<'_> {
                     self.advance();
                     self.advance();
                     CollectionChange::AddIndex(self.inline_index(true, start)?)
+                } else if self.word_at(0, "foreign") && self.word_at(1, "key") {
+                    self.advance();
+                    CollectionChange::AddForeignKey(self.foreign_key(start)?)
+                } else if self.item_word("exclude") {
+                    self.advance();
+                    CollectionChange::AddExclusion(self.exclusion(start)?)
                 } else {
                     CollectionChange::AddField(self.field_definition()?)
                 }
             } else if self.eat_word("drop") {
                 if self.eat_keyword(Keyword::Index) {
                     CollectionChange::DropIndex(self.name("an index")?)
+                } else if self.word_at(0, "foreign") && self.word_at(1, "key") {
+                    self.advance();
+                    self.advance();
+                    CollectionChange::DropForeignKey(self.name("a constraint")?)
+                } else if self.item_word("exclude") {
+                    self.advance();
+                    CollectionChange::DropExclusion(self.name("a constraint")?)
                 } else {
                     CollectionChange::DropField(self.name("a field")?)
                 }
@@ -735,10 +1563,19 @@ impl Parser<'_> {
             operations.push(self.operation()?);
         }
         self.expect(&TokenKind::RightBrace, "`|` or `}`")?;
+        let mut query = self.source[source.span.start..source.span.end].to_owned();
+        for operation in &operations {
+            if matches!(operation.kind, OperationKind::Refresh(_)) {
+                continue;
+            }
+            query.push('|');
+            query.push_str(&self.source[operation.span.start..operation.span.end]);
+        }
         Ok(ContinuousAggregate {
             name,
             source,
             operations,
+            query,
         })
     }
 
@@ -765,7 +1602,7 @@ impl Parser<'_> {
             } else {
                 return self.unexpected("`grant`, `deny`, or `}`");
             };
-            let privileges = self.word_list("a privilege")?;
+            let privileges = self.privilege_list()?;
             self.expect_keyword(Keyword::On)?;
             let object_kind = self.word_name("the kind of the objects")?;
             self.expect(&TokenKind::LeftParen, "`(`")?;
@@ -773,7 +1610,8 @@ impl Parser<'_> {
             self.expect(&TokenKind::RightParen, "`)`")?;
             rules.push(PrivilegeRule {
                 grant,
-                privileges,
+                privileges: privileges.0,
+                fields: privileges.1,
                 object_kind,
                 objects,
                 span: self.since(start),
@@ -824,7 +1662,7 @@ impl Parser<'_> {
         self.expect_keyword(Keyword::Policy)?;
         let name = self.name("the name of the policy")?;
         self.expect_keyword(Keyword::On)?;
-        let collection = self.name("a collection")?;
+        let collection = self.object_name("a collection")?;
         self.expect(&TokenKind::LeftBrace, "`{`")?;
         let mut items = Vec::new();
         loop {
@@ -934,17 +1772,235 @@ impl Parser<'_> {
     fn query(&mut self) -> SonicResult<Query> {
         self.nested(|parser| {
             let start = parser.peek().span;
-            let source = parser.source_of_query()?;
-            let mut operations = Vec::new();
-            while parser.eat(&TokenKind::Pipe) {
-                operations.push(parser.operation()?);
+            let ctes = parser.ctes()?;
+            if !ctes.is_empty() {
+                // The common table expressions are followed by the pipeline
+                // that reads them, `with a as (...) | a | ...`.
+                parser.expect(
+                    &TokenKind::Pipe,
+                    "`|` and the pipeline that reads the common table expressions",
+                )?;
             }
-            Ok(Query {
-                source,
-                operations,
-                span: parser.since(start),
-            })
+            parser.pipeline_after_ctes(ctes, start)
         })
+    }
+
+    /// The source and the operations of a pipeline whose `with` block, if it
+    /// has one, has already been read.
+    fn pipeline_after_ctes(&mut self, ctes: Vec<Cte>, start: Span) -> SonicResult<Query> {
+        let source = self.source_of_query()?;
+        let mut operations = Vec::new();
+        while self.eat(&TokenKind::Pipe) {
+            operations.push(self.operation()?);
+        }
+        Ok(Query {
+            ctes,
+            source,
+            operations,
+            span: self.since(start),
+        })
+    }
+
+    /// Whether a `merge` statement starts here.
+    ///
+    /// `merge` and `into` are not reserved words, so the statement is
+    /// recognised by its shape: `merge into <name>`. A pipeline over a
+    /// collection named `merge` is still read as a pipeline, because its name
+    /// is followed by `|` rather than by `into`.
+    fn at_merge(&self) -> bool {
+        self.at_word("merge")
+            && self.word_at(1, "into")
+            && matches!(self.peek_at(2).kind, TokenKind::Identifier { .. })
+    }
+
+    /// `merge into target [as alias] using <source> [as alias] on <condition>`
+    /// followed by its `when` clauses, and optionally `| returning ...`.
+    fn merge(&mut self, ctes: Vec<Cte>) -> SonicResult<Merge> {
+        let start = self.peek().span;
+        self.expect_word("merge")?;
+        self.expect_word("into")?;
+        let target = self.name("the collection to merge into")?;
+        let target_alias = if self.eat_keyword(Keyword::As) {
+            Some(self.name("an alias of the target")?)
+        } else {
+            None
+        };
+        self.expect_word("using")?;
+        let source = self.source_of_query()?;
+        let source_alias = if self.eat_keyword(Keyword::As) {
+            Some(self.name("an alias of the source")?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::On)?;
+        let condition = self.expression()?;
+        let mut matched = None;
+        let mut not_matched = None;
+        while self.at_keyword(Keyword::When) {
+            let clause = self.peek().span;
+            self.advance();
+            if self.eat_keyword(Keyword::Not) {
+                self.expect_word("matched")?;
+                if self.eat_keyword(Keyword::By) && !self.eat_word("target") {
+                    return Err(self.error_at(
+                        clause,
+                        "a merge inserts the rows that match nothing, `when not matched by \
+                         target`; `when not matched by source` is not supported, because it \
+                         would update or delete rows that the merge was not asked to match",
+                    ));
+                }
+                self.expect_keyword(Keyword::Then)?;
+                if self.at_keyword(Keyword::Delete) {
+                    return Err(self.error_at(
+                        self.peek().span,
+                        "`when not matched then delete` means nothing: a row that matches nothing \
+                         of the target has no row to remove",
+                    ));
+                }
+                self.expect_keyword(Keyword::Insert)?;
+                if not_matched.is_some() {
+                    return Err(self.error_at(
+                        clause,
+                        "a merge has one `when not matched then insert` clause",
+                    ));
+                }
+                not_matched = Some(self.insert_row()?);
+            } else {
+                self.expect_word("matched")?;
+                if self.at_keyword(Keyword::By) {
+                    return Err(self.error_at(
+                        self.peek().span,
+                        "only `when matched` and `when not matched by target` are supported",
+                    ));
+                }
+                if self.at_keyword(Keyword::And) {
+                    return Err(self.error_at(
+                        self.peek().span,
+                        "a `when` clause has no condition of its own; write the condition in \
+                         `on <condition>`",
+                    ));
+                }
+                self.expect_keyword(Keyword::Then)?;
+                if self.at_keyword(Keyword::Delete) {
+                    return Err(self.error_at(
+                        self.peek().span,
+                        "`when matched then delete` is not supported: a merge updates the rows \
+                         that it matches; remove rows with `delete`",
+                    ));
+                }
+                self.expect_word("update")?;
+                self.expect_keyword(Keyword::Set)?;
+                if matched.is_some() {
+                    return Err(
+                        self.error_at(clause, "a merge has one `when matched then update` clause")
+                    );
+                }
+                matched = Some(self.assignments()?);
+            }
+        }
+        if matched.is_none() && not_matched.is_none() {
+            return Err(self.error_at(
+                self.since(start),
+                "a merge needs a `when matched then update set { ... }` clause, a `when not \
+                 matched then insert { ... }` clause, or both",
+            ));
+        }
+        let returning = if self.eat(&TokenKind::Pipe) {
+            self.expect_word("returning")?;
+            self.projection_list(false)?
+        } else {
+            Vec::new()
+        };
+        Ok(Merge {
+            ctes,
+            target,
+            target_alias,
+            source,
+            source_alias,
+            condition,
+            matched,
+            not_matched,
+            returning,
+            span: self.since(start),
+        })
+    }
+
+    /// The row of `when not matched then insert`: `{ field: value, ... }`.
+    fn insert_row(&mut self) -> SonicResult<Vec<(Name, Expression)>> {
+        let object = self.object()?;
+        let ExpressionKind::Object(entries) = object.kind else {
+            return Err(self.error_at(object.span, "expected `{ field: value, ... }`"));
+        };
+        Ok(entries)
+    }
+
+    /// Whether a `with` block starts here.
+    ///
+    /// Neither `with` nor `as` is reserved, so the block is recognised by its
+    /// shape, `with <name> as (` or `with recursive <name> as (`. A pipeline
+    /// over a collection that is named `with` is still read as a collection,
+    /// because its name is followed by `|` rather than by `as`.
+    fn at_cte(&self) -> bool {
+        let named =
+            |offset: usize| matches!(self.peek_at(offset).kind, TokenKind::Identifier { .. });
+        if !self.at_word("with") || !named(1) {
+            return false;
+        }
+        if self.peek_at(2).kind == TokenKind::Keyword(Keyword::As) {
+            return true;
+        }
+        self.word_at(1, "recursive")
+            && named(2)
+            && self.peek_at(3).kind == TokenKind::Keyword(Keyword::As)
+    }
+
+    /// The common table expressions of a pipeline: `with [recursive] name as
+    /// (<query>)`, then `, name as (<query>)` for each further one.
+    ///
+    /// The `recursive` modifier applies to the whole block, so every
+    /// definition of such a block may read its own name in its recursive
+    /// term. A block without it is the one that non-recursive definitions
+    /// take, and a definition that reads itself there is refused by the
+    /// analyzer.
+    fn ctes(&mut self) -> SonicResult<Vec<Cte>> {
+        if !self.at_cte() {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        let recursive = self.at_word("recursive")
+            && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+            && self.peek_at(2).kind == TokenKind::Keyword(Keyword::As);
+        if recursive {
+            self.advance();
+        }
+        let mut ctes: Vec<Cte> = Vec::new();
+        loop {
+            let start = self.peek().span;
+            let name = self.name("the name of the common table expression")?;
+            if ctes.iter().any(|cte| cte.name.value == name.value) {
+                return Err(self.error_at(
+                    name.span,
+                    format!(
+                        "the common table expression `{}` is named twice; give each one its own \
+                         name",
+                        name.value
+                    ),
+                ));
+            }
+            self.expect_keyword(Keyword::As)?;
+            self.expect(&TokenKind::LeftParen, "`(`")?;
+            let query = self.query()?;
+            self.expect(&TokenKind::RightParen, "`)`")?;
+            ctes.push(Cte {
+                name,
+                recursive,
+                query: Box::new(query),
+                span: self.since(start),
+            });
+            if !self.eat(&TokenKind::Comma) {
+                return Ok(ctes);
+            }
+        }
     }
 
     fn source_of_query(&mut self) -> SonicResult<Source> {
@@ -957,7 +2013,7 @@ impl Parser<'_> {
             let token = self.advance();
             return Ok(Source::System(token.span));
         }
-        Ok(Source::Collection(self.name("a collection")?))
+        Ok(Source::Collection(self.object_name("a collection")?))
     }
 
     fn projection_list(&mut self, require_alias: bool) -> SonicResult<Vec<Projection>> {
@@ -966,6 +2022,101 @@ impl Parser<'_> {
             projections.push(self.projection(require_alias)?);
         }
         Ok(projections)
+    }
+
+    /// The items of a grouping: `a, rollup(b, c), cube(d), grouping sets ((e), ())`.
+    ///
+    /// `rollup`, `cube`, and `grouping` are not reserved words, so each one is
+    /// the modifier only when the parentheses of the form follow it; on its
+    /// own it is a field named `rollup`, `cube`, or `grouping`.
+    fn grouping_list(&mut self) -> SonicResult<Vec<GroupingItem>> {
+        let mut items = vec![self.grouping_item()?];
+        while self.eat(&TokenKind::Comma) {
+            items.push(self.grouping_item()?);
+        }
+        Ok(items)
+    }
+
+    fn grouping_item(&mut self) -> SonicResult<GroupingItem> {
+        let item = if self.at_word("rollup") && self.peek_at(1).kind == TokenKind::LeftParen {
+            self.advance();
+            self.advance();
+            GroupingItem::Rollup(self.grouping_keys("rollup")?)
+        } else if self.at_word("cube") && self.peek_at(1).kind == TokenKind::LeftParen {
+            self.advance();
+            self.advance();
+            GroupingItem::Cube(self.grouping_keys("cube")?)
+        } else if self.at_word("grouping")
+            && self.word_at(1, "sets")
+            && self.peek_at(2).kind == TokenKind::LeftParen
+        {
+            self.advance();
+            self.advance();
+            self.advance();
+            GroupingItem::Sets(self.grouping_sets()?)
+        } else {
+            GroupingItem::Key(self.projection(false)?)
+        };
+        Ok(item)
+    }
+
+    /// The keys between the parentheses of `rollup (...)` or `cube (...)`,
+    /// up to and including the closing parenthesis.
+    fn grouping_keys(&mut self, modifier: &str) -> SonicResult<Vec<Projection>> {
+        if self.at(&TokenKind::RightParen) {
+            return self.unexpected(&format!("a key of `{modifier}`"));
+        }
+        let keys = self.grouping_key_list()?;
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(keys)
+    }
+
+    /// Keys separated by commas, ending before a closing parenthesis.
+    fn grouping_key_list(&mut self) -> SonicResult<Vec<Projection>> {
+        let mut keys = vec![self.projection(false)?];
+        while self.eat(&TokenKind::Comma) {
+            keys.push(self.projection(false)?);
+        }
+        Ok(keys)
+    }
+
+    /// The sets between the parentheses of `grouping sets (...)`, up to and
+    /// including the closing parenthesis. Every set is written in parentheses
+    /// of its own, so that the empty set is `()`.
+    fn grouping_sets(&mut self) -> SonicResult<Vec<Vec<Projection>>> {
+        if self.at(&TokenKind::RightParen) {
+            return self.unexpected("a grouping set such as `(a, b)` or `()`");
+        }
+        let mut sets = Vec::new();
+        loop {
+            let set = self.grouping_set()?;
+            sets.push(set);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(sets)
+    }
+
+    fn grouping_set(&mut self) -> SonicResult<Vec<Projection>> {
+        if !self.at(&TokenKind::LeftParen) {
+            return self.unexpected("a grouping set in parentheses, such as `(a, b)` or `()`");
+        }
+        self.advance();
+        if self.eat(&TokenKind::RightParen) {
+            return Ok(Vec::new());
+        }
+        if self.at_word("rollup") || self.at_word("cube") || self.at_word("grouping") {
+            return Err(self.error_at(
+                self.peek().span,
+                "a grouping set holds keys; write `rollup`, `cube`, and `grouping sets` as items \
+                 of the grouping, beside each other at the same level",
+            ));
+        }
+        let keys = self.grouping_key_list()?;
+        self.expect(&TokenKind::RightParen, "`)` or `,`")?;
+        Ok(keys)
     }
 
     fn projection(&mut self, require_alias: bool) -> SonicResult<Projection> {
@@ -1115,7 +2266,7 @@ impl Parser<'_> {
             Keyword::Group => {
                 self.advance();
                 self.expect_keyword(Keyword::By)?;
-                OperationKind::Group(self.projection_list(false)?)
+                OperationKind::Group(self.grouping_list()?)
             }
             Keyword::Agg => self.aggregate()?,
             Keyword::Join => self.join(JoinKind::Inner)?,
@@ -1127,7 +2278,17 @@ impl Parser<'_> {
             }
             Keyword::Insert => {
                 self.advance();
-                OperationKind::Insert(self.rows()?)
+                let if_not_exists = if self.eat_word("if") {
+                    self.expect_keyword(Keyword::Not)?;
+                    self.expect_keyword(Keyword::Exists)?;
+                    true
+                } else {
+                    false
+                };
+                OperationKind::Insert {
+                    rows: self.rows()?,
+                    if_not_exists,
+                }
             }
             Keyword::Upsert => self.upsert()?,
             Keyword::Set => self.set()?,
@@ -1158,6 +2319,34 @@ impl Parser<'_> {
             "count" => {
                 self.advance();
                 OperationKind::Count
+            }
+            "unnest" => {
+                self.advance();
+                let expression = self.expression()?;
+                self.expect_keyword(Keyword::As)?;
+                OperationKind::Unnest {
+                    expression,
+                    alias: self.name("a field")?,
+                }
+            }
+            "walk" => {
+                self.advance();
+                let hops = self.expression()?;
+                self.expect_word("over")?;
+                let from = self.name("the field an edge starts at")?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let to = self.name("the field an edge ends at")?;
+                let weight = if self.eat_word("weight") {
+                    Some(self.name("the field holding an edge's weight")?)
+                } else {
+                    None
+                };
+                OperationKind::Walk {
+                    hops,
+                    from,
+                    to,
+                    weight,
+                }
             }
             "right_join" => self.join(JoinKind::Right)?,
             "full_join" => self.join(JoinKind::Full)?,
@@ -1252,7 +2441,7 @@ impl Parser<'_> {
         self.expect_keyword(Keyword::Agg)?;
         let aggregates = self.projection_list(false)?;
         let by = if self.eat_keyword(Keyword::By) {
-            self.projection_list(false)?
+            self.grouping_list()?
         } else {
             Vec::new()
         };
@@ -1269,6 +2458,11 @@ impl Parser<'_> {
 
     fn set(&mut self) -> SonicResult<OperationKind> {
         self.expect_keyword(Keyword::Set)?;
+        Ok(OperationKind::Set(self.assignments()?))
+    }
+
+    /// The assignments of `set { field: value, ... }`, after the `set`.
+    fn assignments(&mut self) -> SonicResult<Vec<Assignment>> {
         let object = self.object()?;
         let ExpressionKind::Object(entries) = object.kind else {
             return Err(self.error_at(object.span, "expected `{ field: value, ... }`"));
@@ -1276,12 +2470,10 @@ impl Parser<'_> {
         if entries.is_empty() {
             return Err(self.error_at(object.span, "the update sets no field"));
         }
-        Ok(OperationKind::Set(
-            entries
-                .into_iter()
-                .map(|(field, value)| Assignment { field, value })
-                .collect(),
-        ))
+        Ok(entries
+            .into_iter()
+            .map(|(field, value)| Assignment { field, value })
+            .collect())
     }
 
     fn rename(&mut self) -> SonicResult<OperationKind> {
@@ -1302,7 +2494,9 @@ impl Parser<'_> {
         let operator = match word {
             "union" if self.eat_word("all") => SetOperator::UnionAll,
             "union" => SetOperator::Union,
+            "intersect" if self.eat_word("all") => SetOperator::IntersectAll,
             "intersect" => SetOperator::Intersect,
+            "except" if self.eat_word("all") => SetOperator::ExceptAll,
             _ => SetOperator::Except,
         };
         let source = self.source_of_query()?;
@@ -1671,6 +2865,11 @@ impl Parser<'_> {
                 // Like an operator chain, every index deepens the tree.
                 self.charge()?;
                 expression = self.index(expression)?;
+            } else if self.at_word("collate")
+                && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+            {
+                self.charge()?;
+                expression = self.collate(expression)?;
             } else {
                 return Ok(expression);
             }
@@ -1697,6 +2896,19 @@ impl Parser<'_> {
             kind: ExpressionKind::Index {
                 operand: Box::new(operand),
                 index: Box::new(index),
+            },
+            span,
+        })
+    }
+
+    fn collate(&mut self, operand: Expression) -> SonicResult<Expression> {
+        self.expect_word("collate")?;
+        let (collation, collation_span) = self.collation_value()?;
+        let span = operand.span.to(collation_span);
+        Ok(Expression {
+            kind: ExpressionKind::Collate {
+                operand: Box::new(operand),
+                collation,
             },
             span,
         })
@@ -1743,6 +2955,17 @@ impl Parser<'_> {
         if self.at(&TokenKind::LeftParen) {
             return self.call(name);
         }
+        // `schema.function(...)`: a name followed by a member and then by the
+        // parentheses of a call is a function of that schema.
+        if self.at(&TokenKind::Dot)
+            && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+            && self.peek_at(2).kind == TokenKind::LeftParen
+        {
+            self.advance();
+            let function = self.name("a function")?;
+            let span = name.span.to(function.span);
+            return self.call(Name::qualified(name, function.value, span));
+        }
         Ok(Expression {
             span: name.span,
             kind: ExpressionKind::Field(vec![name]),
@@ -1751,10 +2974,11 @@ impl Parser<'_> {
 
     fn parenthesized(&mut self) -> SonicResult<Expression> {
         let start = self.expect(&TokenKind::LeftParen, "`(`")?.span;
-        // A name that a pipe follows is the source of a subquery; anything
-        // else is a parenthesized expression.
-        if matches!(self.kind(), TokenKind::Identifier { .. })
-            && self.peek_at(1).kind == TokenKind::Pipe
+        // A name that a pipe follows is the source of a subquery, and so is a
+        // `with` block; anything else is a parenthesized expression.
+        if self.at_cte()
+            || (matches!(self.kind(), TokenKind::Identifier { .. })
+                && self.peek_at(1).kind == TokenKind::Pipe)
         {
             let query = self.query()?;
             self.expect(&TokenKind::RightParen, "`)`")?;
@@ -1858,7 +3082,7 @@ impl Parser<'_> {
 
     fn call(&mut self, name: Name) -> SonicResult<Expression> {
         let start = name.span;
-        if name.value.eq_ignore_ascii_case("cast") {
+        if name.schema.is_none() && name.value.eq_ignore_ascii_case("cast") {
             return self.cast(start);
         }
         self.expect(&TokenKind::LeftParen, "`(`")?;

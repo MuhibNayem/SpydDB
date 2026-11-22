@@ -12,32 +12,69 @@ mod audit;
 mod cancel;
 pub mod catalog;
 mod catalog_image;
+pub mod collation;
 mod columnar;
+pub mod compile;
+mod jit;
+
+mod columnar_aggregate;
 pub mod database;
 pub mod diagnostic;
 mod encryption;
+mod exclusion;
 pub mod exec;
 pub mod expr;
+mod failpoints;
+mod foreign;
+pub mod fulltext;
+pub mod geo;
+pub mod graph_index;
+mod group_by;
+pub mod hnsw;
 pub mod keys;
 pub mod lexer;
+pub mod logical;
+mod materialized;
+pub mod ml;
 pub mod parser;
+pub mod partition;
 pub mod plan;
+pub mod replication;
 pub mod row;
+pub mod search;
 pub mod security;
 mod serialization;
-mod store;
+mod simd;
+pub mod sql;
+pub mod store;
 mod subquery;
 pub mod token;
 mod transaction;
 pub mod types;
+mod vector;
+pub mod vector_index;
 mod versioned;
 mod window;
 pub mod write;
+mod zonemap;
 
 pub use cancel::CancellationToken;
-pub use database::{Database, Limits, QueryResult, RestorePoint, ResultColumn, WalArchiveHandle};
+
+/// The current time in microseconds since the Unix epoch.
+pub(crate) fn now_micros() -> i64 {
+    chrono::Utc::now().timestamp_micros()
+}
+pub use database::{
+    Database, Limits, MigrationBatch, MigrationCursor, MigrationPolicy, PreparedStatement,
+    QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StorageTier, StorageTieringHandle,
+    VersionGcHandle, WalArchiveHandle,
+};
 pub use encryption::Keyring;
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
 pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
+pub use replication::{
+    ReplicationSpine, ReplicationStatus, promote_replica, replication_status,
+    start_replication_spine,
+};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
 pub use transaction::Transaction;

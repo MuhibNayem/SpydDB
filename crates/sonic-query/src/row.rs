@@ -227,7 +227,7 @@ pub(crate) fn encode_field(
             write_bytes(out, text.as_bytes());
         }
         (DataType::Bytes, Value::Bytes(bytes)) => write_bytes(out, bytes),
-        (DataType::Json, Value::Json(document)) => {
+        (DataType::Json | DataType::Hstore | DataType::Composite { .. }, Value::Json(document)) => {
             let text = serde_json::to_vec(document).map_err(|error| {
                 SonicError::Internal(format!("a document cannot be written: {error}"))
             })?;
@@ -248,6 +248,63 @@ pub(crate) fn encode_field(
         (DataType::GeoPoint, Value::GeoPoint { lat, lng }) => {
             out.extend_from_slice(&lat.to_le_bytes());
             out.extend_from_slice(&lng.to_le_bytes());
+        }
+        (DataType::GeoPolygon, Value::Json(document)) => {
+            if crate::geo::Polygon::from_json(document).is_none() {
+                return Err(mismatch(data_type));
+            }
+            let text = serde_json::to_vec(document).map_err(|error| {
+                SonicError::Internal(format!("a polygon cannot be written: {error}"))
+            })?;
+            write_bytes(out, &text);
+        }
+        (DataType::Uuid, Value::Uuid(bytes)) => out.extend_from_slice(bytes),
+        (DataType::Inet, Value::Inet(address)) => encode_network(out, &address.network()),
+        (DataType::Cidr, Value::Cidr(network)) => {
+            if !network.network().is_network() {
+                return Err(mismatch(data_type));
+            }
+            encode_network(out, &network.network());
+        }
+        (DataType::Macaddr, Value::Macaddr(address)) => out.extend_from_slice(address.bytes()),
+        (DataType::Bit { length }, Value::Bit(bits)) => {
+            if bits.len() != *length {
+                return Err(mismatch(data_type));
+            }
+            write_bit_string(out, bits);
+        }
+        (DataType::VarBit { max_len }, Value::Bit(bits)) => {
+            if bits.len() > max_len.unwrap_or(sonic_core::types::bits::MAX_BITS) {
+                return Err(mismatch(data_type));
+            }
+            write_bit_string(out, bits);
+        }
+        (DataType::Xml, Value::Xml(document)) => write_bytes(out, document.as_str().as_bytes()),
+        // A range is written as its value encoding, which carries its kind and
+        // its bounds and is framed by `write_bytes`, so that a field that a
+        // scan does not read can be stepped over without knowing its bounds.
+        (DataType::Range { kind }, Value::Range(range)) => {
+            if range.kind() != *kind {
+                return Err(mismatch(data_type));
+            }
+            let mut bytes = Vec::new();
+            Value::Range(Arc::clone(range)).encode(&mut bytes);
+            write_bytes(out, &bytes);
+        }
+        // An array is its length, then for each element a marker and the
+        // encoding of the element. A null element takes the marker and
+        // nothing else, so a sparse array costs only its markers.
+        (DataType::Array { element }, Value::Array(items)) => {
+            write_varint(out, items.len() as u64);
+            for item in items.iter() {
+                match item {
+                    Value::Null => out.push(0),
+                    other => {
+                        out.push(1);
+                        encode_field(out, other, element)?;
+                    }
+                }
+            }
         }
         (DataType::Enum { variants }, Value::Enum(index)) => {
             if usize::from(*index) >= variants.len() {
@@ -286,7 +343,7 @@ pub(crate) fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResu
         DataType::String { .. } => Value::String(Arc::from(utf8(read_bytes(input)?)?)),
         DataType::Text => Value::Text(Arc::from(utf8(read_bytes(input)?)?)),
         DataType::Bytes => Value::Bytes(Arc::from(read_bytes(input)?)),
-        DataType::Json => Value::Json(
+        DataType::Json | DataType::Hstore | DataType::Composite { .. } => Value::Json(
             serde_json::from_slice(read_bytes(input)?)
                 .map_err(|_| corrupt("a document is not valid JSON"))?,
         ),
@@ -308,6 +365,67 @@ pub(crate) fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResu
             lat: f64::from_le_bytes(take(input)?),
             lng: f64::from_le_bytes(take(input)?),
         },
+        DataType::GeoPolygon => {
+            let document: serde_json::Value = serde_json::from_slice(read_bytes(input)?)
+                .map_err(|_| corrupt("a polygon is not valid JSON"))?;
+            if crate::geo::Polygon::from_json(&document).is_none() {
+                return Err(corrupt("a stored polygon is not a valid closed ring set"));
+            }
+            Value::Json(document)
+        }
+        DataType::Uuid => Value::Uuid(take(input)?),
+        DataType::Inet | DataType::Cidr => {
+            let network = read_network(input)?;
+            if matches!(data_type, DataType::Cidr) {
+                Value::Cidr(
+                    sonic_core::types::network::Cidr::from_network(network)
+                        .ok_or_else(|| corrupt("a cidr value has a bit set beyond its prefix"))?,
+                )
+            } else {
+                Value::Inet(sonic_core::types::network::Inet::from_network(network))
+            }
+        }
+        DataType::Macaddr => Value::Macaddr(sonic_core::types::network::Macaddr::from_bytes(take(
+            input,
+        )?)),
+        DataType::Bit { length } => {
+            let bits = read_bit_string(input)?;
+            if bits.len() != *length {
+                return Err(corrupt("a bit string is not as long as its column"));
+            }
+            Value::Bit(bits)
+        }
+        DataType::VarBit { max_len } => {
+            let bits = read_bit_string(input)?;
+            if bits.len() > max_len.unwrap_or(sonic_core::types::bits::MAX_BITS) {
+                return Err(corrupt("a bit string is longer than its column"));
+            }
+            Value::Bit(bits)
+        }
+        DataType::Xml => {
+            let text = utf8(read_bytes(input)?)?;
+            Value::Xml(
+                sonic_core::types::xml::Xml::parse(text)
+                    .map_err(|error| corrupt(&format!("a document is not well formed: {error}")))?,
+            )
+        }
+        DataType::Range { kind } => {
+            let bytes = read_bytes(input)?;
+            let (value, consumed) = Value::decode(bytes)
+                .map_err(|error| corrupt(&format!("a stored range is not valid: {error}")))?;
+            let Value::Range(range) = value else {
+                return Err(corrupt("a stored range field holds another kind of value"));
+            };
+            if range.kind() != *kind {
+                return Err(corrupt(
+                    "a stored range field holds a range of another kind",
+                ));
+            }
+            if consumed != bytes.len() {
+                return Err(corrupt("a stored range field has trailing bytes"));
+            }
+            Value::Range(range)
+        }
         DataType::Enum { variants } => {
             let index = u16::from_le_bytes(take(input)?);
             if usize::from(index) >= variants.len() {
@@ -315,7 +433,21 @@ pub(crate) fn decode_field(input: &mut &[u8], data_type: &DataType) -> SonicResu
             }
             Value::Enum(index)
         }
-        DataType::GeoPolygon => return Err(corrupt("a polygon cannot be stored yet")),
+        DataType::Array { element } => {
+            let count = usize::try_from(read_varint(input)?)
+                .ok()
+                .filter(|&count| count <= input.len())
+                .ok_or_else(|| corrupt("an array declares more elements than its bytes hold"))?;
+            let mut items = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                match take::<1>(input)?[0] {
+                    0 => items.push(Value::Null),
+                    1 => items.push(decode_field(input, element)?),
+                    _ => return Err(corrupt("an array element has an unknown marker")),
+                }
+            }
+            Value::Array(items.into())
+        }
     })
 }
 
@@ -334,10 +466,34 @@ fn skip_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<()> {
         DataType::U64 | DataType::I64 | DataType::F64 | DataType::Timestamp => {
             let _ = take::<8>(input)?;
         }
-        DataType::Decimal { .. } | DataType::GeoPoint => {
+        DataType::Decimal { .. } | DataType::GeoPoint | DataType::Uuid => {
             let _ = take::<16>(input)?;
         }
-        DataType::String { .. } | DataType::Text | DataType::Bytes | DataType::Json => {
+        DataType::Macaddr => {
+            let _ = take::<6>(input)?;
+        }
+        DataType::Inet | DataType::Cidr => {
+            let tag = take::<1>(input)?[0];
+            let family = sonic_core::types::network::Family::from_tag(tag)
+                .ok_or_else(|| corrupt("an address names a family that does not exist"))?;
+            skip_bytes(input, family.bytes() + 1)?;
+        }
+        DataType::Bit { .. } | DataType::VarBit { .. } => {
+            let len = u32::from_le_bytes(take(input)?);
+            if len > sonic_core::types::bits::MAX_BITS {
+                return Err(corrupt("a bit string is longer than any value may be"));
+            }
+            skip_bytes(input, sonic_core::types::bits::packed_len(len))?;
+        }
+        DataType::String { .. }
+        | DataType::Text
+        | DataType::Bytes
+        | DataType::Json
+        | DataType::Hstore
+        | DataType::Composite { .. }
+        | DataType::Xml
+        | DataType::Range { .. }
+        | DataType::GeoPolygon => {
             let _ = read_bytes(input)?;
         }
         DataType::Vector { dimensions } => {
@@ -349,7 +505,19 @@ fn skip_field(input: &mut &[u8], data_type: &DataType) -> SonicResult<()> {
         DataType::Enum { .. } => {
             let _ = take::<2>(input)?;
         }
-        DataType::GeoPolygon => return Err(corrupt("a polygon cannot be stored yet")),
+        DataType::Array { element } => {
+            let count = usize::try_from(read_varint(input)?)
+                .ok()
+                .filter(|&count| count <= input.len())
+                .ok_or_else(|| corrupt("an array declares more elements than its bytes hold"))?;
+            for _ in 0..count {
+                match take::<1>(input)?[0] {
+                    0 => {}
+                    1 => skip_field(input, element)?,
+                    _ => return Err(corrupt("an array element has an unknown marker")),
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -360,6 +528,53 @@ fn skip_bytes(input: &mut &[u8], length: usize) -> SonicResult<()> {
     }
     *input = &input[length..];
     Ok(())
+}
+
+/// Take exactly `length` bytes and leave the rest.
+fn take_bytes(input: &mut &[u8], length: usize) -> SonicResult<Vec<u8>> {
+    if input.len() < length {
+        return Err(corrupt("the row ends inside a field"));
+    }
+    let (head, rest) = input.split_at(length);
+    *input = rest;
+    Ok(head.to_vec())
+}
+
+/// Append an address as its family, its bytes, and its prefix.
+fn encode_network(out: &mut Vec<u8>, network: &sonic_core::types::network::Network) {
+    out.push(network.family().tag());
+    out.extend_from_slice(network.address());
+    out.push(network.prefix());
+}
+
+/// Read an address and the prefix that follows it.
+fn read_network(input: &mut &[u8]) -> SonicResult<sonic_core::types::network::Network> {
+    use sonic_core::types::network::{Family, Network};
+    let tag = take::<1>(input)?[0];
+    let family =
+        Family::from_tag(tag).ok_or_else(|| corrupt("an address names an unknown family"))?;
+    let address = take_bytes(input, family.bytes())?;
+    let prefix = take::<1>(input)?[0];
+    Network::new(family, &address, prefix)
+        .ok_or_else(|| corrupt("an address has a prefix longer than its family allows"))
+}
+
+/// Append a bit string as its number of bits and its packed bits.
+fn write_bit_string(out: &mut Vec<u8>, bits: &sonic_core::types::bits::BitString) {
+    out.extend_from_slice(&bits.len().to_le_bytes());
+    out.extend_from_slice(bits.bytes());
+}
+
+/// Read the number of bits and the packed bits of a bit string.
+fn read_bit_string(input: &mut &[u8]) -> SonicResult<sonic_core::types::bits::BitString> {
+    use sonic_core::types::bits::{BitString, MAX_BITS, packed_len};
+    let len = u32::from_le_bytes(take(input)?);
+    if len > MAX_BITS {
+        return Err(corrupt("a bit string is longer than any value may be"));
+    }
+    let packed = take_bytes(input, packed_len(len))?;
+    BitString::from_packed(packed, len)
+        .ok_or_else(|| corrupt("a bit string has a bit set beyond its length"))
 }
 
 fn utf8(bytes: &[u8]) -> SonicResult<&str> {
@@ -491,9 +706,38 @@ mod tests {
             ),
             (12, DataType::U16, Value::Null),
             (
+                13,
+                DataType::Uuid,
+                Value::Uuid(
+                    sonic_core::types::uuid::parse("550e8400-e29b-41d4-a716-446655440000")
+                        .expect("a uuid"),
+                ),
+            ),
+            (
                 300,
                 DataType::Text,
                 Value::Text(Arc::from("a long field id")),
+            ),
+            (
+                301,
+                DataType::Array {
+                    element: Box::new(DataType::I64),
+                },
+                Value::Array(vec![Value::I64(1), Value::Null, Value::I64(-2)].into()),
+            ),
+            (
+                302,
+                DataType::Array {
+                    element: Box::new(DataType::Text),
+                },
+                Value::Array(vec![Value::Text(Arc::from("a\0b")), Value::Null].into()),
+            ),
+            (
+                303,
+                DataType::Array {
+                    element: Box::new(DataType::I64),
+                },
+                Value::Array(Vec::new().into()),
             ),
         ];
         let types = Types(

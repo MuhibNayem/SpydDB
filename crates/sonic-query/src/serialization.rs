@@ -108,6 +108,23 @@ impl SerializationGraph {
         }
     }
 
+    /// The set of keys that a transaction has written so far.
+    pub(crate) fn writes(&self, id: u64) -> HashSet<Vec<u8>> {
+        self.graph
+            .lock()
+            .nodes
+            .get(&id)
+            .map(|node| node.writes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Restore the write set of a transaction to a savepoint.
+    pub(crate) fn restore_writes(&self, id: u64, writes: HashSet<Vec<u8>>) {
+        if let Some(node) = self.graph.lock().nodes.get_mut(&id) {
+            node.writes = writes;
+        }
+    }
+
     /// Forget a transaction that rolled back or was dropped.
     pub(crate) fn abort(&self, id: u64) {
         let mut graph = self.graph.lock();

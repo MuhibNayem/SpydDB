@@ -1,0 +1,2581 @@
+//! PostgreSQL SQL compatibility for the pgwire listener.
+//!
+//! Standard clients send SQL, not SonicQL. This module parses PostgreSQL
+//! syntax, translates common data statements into SonicQL, answers the
+//! server/session queries every driver sends, and returns a PostgreSQL SQLSTATE
+//! for anything it cannot translate safely.
+
+use std::collections::HashMap;
+
+use crate::catalog::{Catalog, DEFAULT_SCHEMA};
+use crate::database::Database;
+use crate::security::Session;
+use sonic_core::types::datum::{DataType as SonicDataType, Value};
+use sqlparser::ast::Value as SqlValue;
+use sqlparser::ast::*;
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+#[derive(Debug, Clone)]
+pub struct SqlError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SqlError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> SqlError {
+        SqlError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn unsupported(feature: impl std::fmt::Display) -> SqlError {
+        SqlError::new(
+            "0A000",
+            format!("SonicDB does not support this PostgreSQL construct yet: {feature}"),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlColumn {
+    pub name: String,
+    pub data_type: SonicDataType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+    Snapshot,
+}
+
+impl IsolationLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadUncommitted => "read uncommitted",
+            IsolationLevel::ReadCommitted => "read committed",
+            IsolationLevel::RepeatableRead => "repeatable read",
+            IsolationLevel::Serializable => "serializable",
+            IsolationLevel::Snapshot => "snapshot",
+        }
+    }
+}
+
+impl From<TransactionIsolationLevel> for IsolationLevel {
+    fn from(level: TransactionIsolationLevel) -> IsolationLevel {
+        match level {
+            TransactionIsolationLevel::ReadUncommitted => IsolationLevel::ReadUncommitted,
+            TransactionIsolationLevel::ReadCommitted => IsolationLevel::ReadCommitted,
+            TransactionIsolationLevel::RepeatableRead => IsolationLevel::RepeatableRead,
+            TransactionIsolationLevel::Serializable => IsolationLevel::Serializable,
+            TransactionIsolationLevel::Snapshot => IsolationLevel::Snapshot,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFormat {
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyColumn {
+    pub name: String,
+    pub data_type: SonicDataType,
+}
+
+pub enum Command {
+    Sonic(String),
+    Catalog(String),
+    Rows {
+        columns: Vec<SqlColumn>,
+        rows: Vec<Vec<Value>>,
+        tag: String,
+    },
+    CopyOut {
+        table: String,
+        columns: Vec<CopyColumn>,
+        format: CopyFormat,
+        header: bool,
+    },
+    CopyOutFile {
+        table: String,
+        columns: Vec<CopyColumn>,
+        path: String,
+        format: CopyFormat,
+        header: bool,
+    },
+    CopyOutQuery {
+        source: String,
+        format: CopyFormat,
+        header: bool,
+    },
+    CopyIn {
+        table: String,
+        columns: Vec<CopyColumn>,
+        format: CopyFormat,
+        header: bool,
+    },
+    CopyInFile {
+        table: String,
+        columns: Vec<CopyColumn>,
+        path: String,
+        format: CopyFormat,
+        header: bool,
+    },
+    DeclareCursor {
+        name: String,
+        source: String,
+    },
+    FetchCursor {
+        name: String,
+        count: usize,
+    },
+    CloseCursor {
+        name: Option<String>,
+    },
+    Begin {
+        isolation: Option<IsolationLevel>,
+    },
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+    ReleaseSavepoint(String),
+    Set,
+    SetSearchPath(Vec<String>),
+    SetTransaction {
+        isolation: IsolationLevel,
+        session: bool,
+    },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    Empty(&'static str),
+}
+
+pub fn translate(
+    database: &Database,
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<Command>, SqlError> {
+    database
+        .synchronize_replication()
+        .map_err(|error| SqlError::new("57P03", error.to_string()))?;
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|error| SqlError::new("42601", format!("syntax error: {error}")))?;
+    let catalog = database.catalog();
+    let mut commands = Vec::with_capacity(statements.len());
+    let mut search_session = session.clone();
+    for statement in statements {
+        let command = translate_statement(&search_session, &catalog, statement)?;
+        match &command {
+            Command::SetSearchPath(path) => {
+                search_session = search_session.clone().with_search_path(path.clone());
+            }
+            Command::Begin {
+                isolation: Some(level),
+            }
+            | Command::SetTransaction {
+                isolation: level,
+                session: false,
+            } => {
+                search_session = search_session
+                    .clone()
+                    .with_transaction_isolation(level.as_str());
+            }
+            Command::SetTransaction {
+                isolation: level,
+                session: true,
+            } => {
+                search_session = search_session
+                    .clone()
+                    .with_default_transaction_isolation(level.as_str());
+            }
+            Command::Commit | Command::Rollback => {
+                let default = search_session.default_transaction_isolation().to_owned();
+                search_session = search_session.clone().with_transaction_isolation(default);
+            }
+            _ => {}
+        }
+        commands.push(command);
+    }
+    if commands.is_empty() {
+        commands.push(Command::Empty("EMPTY"));
+    }
+    Ok(commands)
+}
+
+fn translate_statement(
+    session: &Session,
+    catalog: &Catalog,
+    statement: Statement,
+) -> Result<Command, SqlError> {
+    match statement {
+        Statement::Query(query) => translate_query(session, catalog, &query),
+        Statement::Insert(insert) => translate_insert(session, catalog, &insert),
+        Statement::Update(update) => translate_update(session, catalog, &update),
+        Statement::Delete(delete) => translate_delete(session, catalog, &delete),
+        Statement::CreateTable(create) => translate_create_table(session, catalog, &create),
+        Statement::CreateIndex(create) => translate_create_index(session, catalog, &create),
+        Statement::Drop {
+            object_type,
+            names,
+            if_exists,
+            cascade,
+            restrict,
+            purge,
+            temporary,
+            table,
+        } => {
+            if names.len() != 1 {
+                return Err(SqlError::unsupported("DROP of several objects"));
+            }
+            let Some(name) = names.first() else {
+                return Err(SqlError::new("42601", "DROP names no object"));
+            };
+            match object_type {
+                ObjectType::Table => {
+                    if purge || temporary || table.is_some() {
+                        return Err(SqlError::unsupported("DROP TABLE options"));
+                    }
+                    let name = match resolve_relation(session, catalog, name) {
+                        Ok(name) => name,
+                        Err(_) if if_exists => return Ok(Command::Empty("DROP TABLE")),
+                        Err(error) => return Err(error),
+                    };
+                    Ok(Command::Sonic(format!(
+                        "drop collection {}{}",
+                        if if_exists { "if exists " } else { "" },
+                        name
+                    )))
+                }
+                ObjectType::Schema => {
+                    if purge || temporary || table.is_some() {
+                        return Err(SqlError::unsupported("DROP SCHEMA options"));
+                    }
+                    let schema = schema_identifier(name)?;
+                    let behavior = if cascade {
+                        " cascade"
+                    } else if restrict {
+                        " restrict"
+                    } else {
+                        ""
+                    };
+                    Ok(Command::Sonic(format!(
+                        "drop schema {}{}{}",
+                        if if_exists { "if exists " } else { "" },
+                        quote_ident(&schema),
+                        behavior
+                    )))
+                }
+                ObjectType::Index => Err(SqlError::new(
+                    "0A000",
+                    "dropping an index is not exposed by SonicDB yet",
+                )),
+                ObjectType::Database => {
+                    if cascade || restrict || purge || temporary || table.is_some() {
+                        return Err(SqlError::unsupported("DROP DATABASE options"));
+                    }
+                    let database = schema_identifier(name)?;
+                    Ok(Command::DropDatabase {
+                        name: database,
+                        if_exists,
+                    })
+                }
+                other => Err(SqlError::unsupported(format!("DROP {other}"))),
+            }
+        }
+        Statement::Copy {
+            source,
+            to,
+            target,
+            options,
+            legacy_options,
+            values,
+        } => translate_copy(
+            session,
+            catalog,
+            source,
+            to,
+            target,
+            options,
+            legacy_options,
+            values,
+        ),
+        Statement::AlterTable(alter) => translate_alter_table(session, catalog, &alter),
+        Statement::Declare { stmts } => translate_declare(session, catalog, &stmts),
+        Statement::Fetch {
+            name,
+            direction,
+            into,
+            ..
+        } => translate_fetch(&name, direction, into),
+        Statement::Close { cursor } => Ok(Command::CloseCursor {
+            name: match cursor {
+                CloseCursor::All => None,
+                CloseCursor::Specific { name } => Some(name.value),
+            },
+        }),
+        Statement::StartTransaction { modes, .. } => Ok(Command::Begin {
+            isolation: transaction_isolation(&modes)?,
+        }),
+        Statement::Commit { .. } => Ok(Command::Commit),
+        Statement::Rollback { savepoint, .. } => Ok(match savepoint {
+            Some(name) => Command::RollbackToSavepoint(name.value),
+            None => Command::Rollback,
+        }),
+        Statement::Set(set) => translate_set(&set),
+        Statement::ShowVariable { variable } => {
+            let name = variable
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            Ok(show_variable(session, &name))
+        }
+        Statement::CreateSchema {
+            schema_name,
+            or_replace,
+            if_not_exists,
+            with,
+            options,
+            default_collate_spec,
+            clone,
+        } => {
+            if or_replace
+                || with.is_some()
+                || options.as_ref().is_some_and(|options| !options.is_empty())
+                || default_collate_spec.is_some()
+                || clone.is_some()
+            {
+                return Err(SqlError::unsupported("CREATE SCHEMA options"));
+            }
+            let SchemaName::Simple(name) = schema_name else {
+                return Err(SqlError::unsupported("schema authorization"));
+            };
+            let name = schema_identifier(&name)?;
+            Ok(Command::Sonic(format!(
+                "create schema {}{}",
+                if if_not_exists { "if not exists " } else { "" },
+                quote_ident(&name)
+            )))
+        }
+        Statement::CreateDatabase {
+            db_name,
+            if_not_exists,
+            location,
+            managed_location,
+            or_replace,
+            transient,
+            clone,
+            data_retention_time_in_days,
+            max_data_extension_time_in_days,
+            external_volume,
+            catalog,
+            replace_invalid_characters,
+            default_ddl_collation,
+            storage_serialization_policy,
+            comment,
+            default_charset,
+            default_collation,
+            catalog_sync,
+            catalog_sync_namespace_mode,
+            catalog_sync_namespace_flatten_delimiter,
+            with_tags,
+            with_contacts,
+        } => {
+            if location.is_some()
+                || managed_location.is_some()
+                || or_replace
+                || transient
+                || clone.is_some()
+                || data_retention_time_in_days.is_some()
+                || max_data_extension_time_in_days.is_some()
+                || external_volume.is_some()
+                || catalog.is_some()
+                || replace_invalid_characters.is_some()
+                || default_ddl_collation.is_some()
+                || storage_serialization_policy.is_some()
+                || comment.is_some()
+                || default_charset.is_some()
+                || default_collation.is_some()
+                || catalog_sync.is_some()
+                || catalog_sync_namespace_mode.is_some()
+                || catalog_sync_namespace_flatten_delimiter.is_some()
+                || with_tags.is_some()
+                || with_contacts.is_some()
+            {
+                return Err(SqlError::unsupported("CREATE DATABASE options"));
+            }
+            Ok(Command::CreateDatabase {
+                name: schema_identifier(&db_name)?,
+                if_not_exists,
+            })
+        }
+        Statement::CreateExtension { .. } => Ok(Command::Empty("CREATE EXTENSION")),
+        Statement::DropExtension { .. } => Ok(Command::Empty("DROP EXTENSION")),
+        Statement::Discard { .. } => Ok(Command::Empty("DISCARD")),
+        Statement::Deallocate { .. } => Ok(Command::Empty("DEALLOCATE")),
+        Statement::Savepoint { name } => Ok(Command::Savepoint(name.value)),
+        Statement::ReleaseSavepoint { name } => Ok(Command::ReleaseSavepoint(name.value)),
+        other => Err(SqlError::unsupported(
+            format!("{other}").chars().take(120).collect::<String>(),
+        )),
+    }
+}
+
+fn translate_query(
+    session: &Session,
+    catalog: &Catalog,
+    query: &Query,
+) -> Result<Command, SqlError> {
+    if query.with.is_some() || query.fetch.is_some() || !query.locks.is_empty() {
+        return Err(SqlError::unsupported("WITH, FETCH, or locking"));
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(SqlError::unsupported("set operations"));
+    };
+    if select.from.is_empty() {
+        return constant_select(session, catalog, select);
+    }
+    if select_tables(select)
+        .iter()
+        .any(|table| is_catalog_table(table))
+    {
+        return Ok(Command::Catalog(query.to_string()));
+    }
+
+    let mut context = Context::new();
+    let mut source = context.source(select, session, catalog)?;
+    if let Some(selection) = &select.selection {
+        source.push_str(" | where ");
+        source.push_str(&context.expr(selection)?);
+    }
+    let group = match &select.group_by {
+        GroupByExpr::Expressions(group, _) => group.as_slice(),
+        GroupByExpr::All(_) => return Err(SqlError::unsupported("GROUP BY ALL")),
+    };
+    let aggregate = !group.is_empty()
+        || select
+            .projection
+            .iter()
+            .any(|item| item_expr(item).is_some_and(has_aggregate));
+    // Keep source columns available to ORDER BY in a non-aggregate SELECT;
+    // the final projection must not erase a non-selected sort expression.
+    let deferred_projection = !aggregate && select.distinct.is_none() && query.order_by.is_some();
+    if aggregate {
+        if !group.is_empty() {
+            source.push_str(" | group by ");
+            source.push_str(&context.expr_list(group)?);
+        }
+        source.push_str(" | agg ");
+        let mut written = 0;
+        for item in &select.projection {
+            let Some(expr) = item_expr(item) else {
+                return Err(SqlError::unsupported("wildcard beside an aggregate"));
+            };
+            if !has_aggregate(expr) {
+                continue;
+            }
+            if written > 0 {
+                source.push_str(", ");
+            }
+            source.push_str(&context.expr(expr)?);
+            source.push_str(" as ");
+            let alias = projection_alias(item).unwrap_or_else(|| aggregate_name(expr).to_owned());
+            source.push_str(&quote_ident(&alias));
+            written += 1;
+        }
+        if written == 0 {
+            return Err(SqlError::unsupported(
+                "aggregate query without an aggregate",
+            ));
+        }
+        if let Some(having) = &select.having {
+            source.push_str(" | where ");
+            source.push_str(&context.expr(having)?);
+        }
+        if projection_order_needs_pick(select) {
+            source.push_str(" | pick ");
+            source.push_str(&context.projection_list(&select.projection)?);
+        }
+    } else if select.distinct.is_some() {
+        source.push_str(" | distinct ");
+        let mut expressions = Vec::new();
+        for item in &select.projection {
+            let Some(expr) = item_expr(item) else {
+                return Err(SqlError::unsupported("SELECT DISTINCT *"));
+            };
+            expressions.push(expr.clone());
+        }
+        source.push_str(&context.expr_list(&expressions)?);
+    } else if !deferred_projection
+        && !matches!(
+            select.projection.as_slice(),
+            [SelectItem::Wildcard(_)] | [SelectItem::QualifiedWildcard(_, _)]
+        )
+    {
+        source.push_str(" | pick ");
+        source.push_str(&context.projection_list(&select.projection)?);
+    }
+
+    if let Some(order) = &query.order_by {
+        let OrderByKind::Expressions(expressions) = &order.kind else {
+            return Err(SqlError::unsupported("ORDER BY ALL"));
+        };
+        source.push_str(" | sort ");
+        for (index, item) in expressions.iter().enumerate() {
+            if index > 0 {
+                source.push_str(", ");
+            }
+            if matches!(item.options.sort, Some(OrderBySort::Desc)) {
+                source.push('-');
+            }
+            let expression = if deferred_projection {
+                if let Expr::Identifier(name) = &item.expr {
+                    let normalize = |ident: &Ident| {
+                        if ident.quote_style.is_some() {
+                            ident.value.clone()
+                        } else {
+                            ident.value.to_ascii_lowercase()
+                        }
+                    };
+                    select
+                        .projection
+                        .iter()
+                        .find_map(|projection| match projection {
+                            SelectItem::ExprWithAlias { expr, alias }
+                                if normalize(alias) == normalize(name) =>
+                            {
+                                Some(expr)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(&item.expr)
+                } else {
+                    &item.expr
+                }
+            } else {
+                &item.expr
+            };
+            source.push_str(&context.expr(expression)?);
+        }
+    }
+    if deferred_projection
+        && !matches!(
+            select.projection.as_slice(),
+            [SelectItem::Wildcard(_)] | [SelectItem::QualifiedWildcard(_, _)]
+        )
+    {
+        source.push_str(" | pick ");
+        source.push_str(&context.projection_list(&select.projection)?);
+    }
+    let (offset, limit) = match &query.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            (offset.as_ref().map(|offset| &offset.value), limit.as_ref())
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => (Some(offset), Some(limit)),
+        None => (None, None),
+    };
+    if let Some(offset) = offset {
+        source.push_str(" | skip ");
+        source.push_str(&context.expr(offset)?);
+    }
+    if let Some(limit) = limit {
+        source.push_str(" | take ");
+        source.push_str(&context.expr(limit)?);
+    }
+    Ok(Command::Sonic(source))
+}
+
+fn item_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+fn projection_alias(item: &SelectItem) -> Option<String> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+        _ => None,
+    }
+}
+
+fn aggregate_name(expr: &Expr) -> String {
+    if let Expr::Function(function) = expr {
+        object_name(&function.name).to_ascii_lowercase()
+    } else {
+        "column".to_owned()
+    }
+}
+
+fn has_aggregate(expr: &Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |expr| {
+        if let Expr::Function(function) = expr
+            && matches!(
+                object_name(&function.name).to_ascii_lowercase().as_str(),
+                "count" | "sum" | "avg" | "min" | "max"
+            )
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn walk_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            walk_expr(left, visit);
+            walk_expr(right, visit);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            walk_expr(expr, visit)
+        }
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::IsTrue(expr) | Expr::IsFalse(expr) => {
+            walk_expr(expr, visit)
+        }
+        Expr::InList { expr, list, .. } => {
+            walk_expr(expr, visit);
+            for item in list {
+                walk_expr(item, visit);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            walk_expr(expr, visit);
+            walk_expr(low, visit);
+            walk_expr(high, visit);
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            walk_expr(expr, visit);
+            walk_expr(pattern, visit);
+        }
+        Expr::Function(function) => {
+            for arg in function_args(&function.args) {
+                if let Some(expr) = arg_expr(arg) {
+                    walk_expr(expr, visit);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                walk_expr(operand, visit);
+            }
+            for arm in conditions {
+                walk_expr(&arm.condition, visit);
+                walk_expr(&arm.result, visit);
+            }
+            if let Some(expr) = else_result {
+                walk_expr(expr, visit);
+            }
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                walk_expr(item, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn function_args(arguments: &FunctionArguments) -> &[FunctionArg] {
+    match arguments {
+        FunctionArguments::List(list) => &list.args,
+        _ => &[],
+    }
+}
+
+fn arg_expr(arg: &FunctionArg) -> Option<&Expr> {
+    match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+fn projection_order_needs_pick(select: &Select) -> bool {
+    let group = match &select.group_by {
+        GroupByExpr::Expressions(group, _) => group,
+        GroupByExpr::All(_) => return true,
+    };
+    select.projection.iter().any(|item| {
+        item_expr(item).is_some_and(|expr| {
+            !has_aggregate(expr)
+                && !group
+                    .iter()
+                    .any(|group| group.to_string() == expr.to_string())
+        })
+    })
+}
+
+struct Context {
+    aliases: HashMap<String, String>,
+    base_alias: Option<String>,
+    joins: bool,
+}
+
+impl Context {
+    fn new() -> Context {
+        Context {
+            aliases: HashMap::new(),
+            base_alias: None,
+            joins: false,
+        }
+    }
+
+    fn source(
+        &mut self,
+        select: &Select,
+        session: &Session,
+        catalog: &Catalog,
+    ) -> Result<String, SqlError> {
+        if select.from.len() != 1 {
+            return Err(SqlError::unsupported("comma-separated FROM"));
+        }
+        let table = &select.from[0];
+        let TableFactor::Table { name, alias, .. } = &table.relation else {
+            return Err(SqlError::unsupported("derived tables and table functions"));
+        };
+        let base = resolve_relation(session, catalog, name)?;
+        let mut source = base.clone();
+        if let Some(alias) = alias {
+            self.base_alias = Some(alias.name.value.clone());
+            self.aliases
+                .insert(alias.name.value.clone(), alias.name.value.clone());
+        }
+        self.joins = !table.joins.is_empty();
+        for join in &table.joins {
+            let (keyword, constraint) = match &join.join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) => ("join", c),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ("left_join", c),
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ("right_join", c),
+                JoinOperator::FullOuter(c) => ("full_join", c),
+                JoinOperator::CrossJoin(c) => ("cross_join", c),
+                JoinOperator::Semi(c) | JoinOperator::LeftSemi(c) => ("semi_join", c),
+                JoinOperator::Anti(c) | JoinOperator::LeftAnti(c) => ("anti_join", c),
+                _ => return Err(SqlError::unsupported("this JOIN kind")),
+            };
+            let TableFactor::Table { name, alias, .. } = &join.relation else {
+                return Err(SqlError::unsupported("a non-table join relation"));
+            };
+            let joined = resolve_relation(session, catalog, name)?;
+            source.push_str(" | ");
+            source.push_str(keyword);
+            source.push(' ');
+            source.push_str(&joined);
+            let alias_name = alias.as_ref().map(|alias| alias.name.value.clone());
+            if let Some(alias) = &alias_name {
+                self.aliases.insert(alias.clone(), alias.clone());
+                source.push_str(" as ");
+                source.push_str(&quote_ident(alias));
+            }
+            match constraint {
+                JoinConstraint::On(expr) => {
+                    source.push_str(" on ");
+                    source.push_str(&self.expr(expr)?);
+                }
+                JoinConstraint::Using(columns) => {
+                    source.push_str(" on ");
+                    for (index, column) in columns.iter().enumerate() {
+                        if index > 0 {
+                            source.push_str(" and ");
+                        }
+                        let column = object_name(column);
+                        let left = self.base_alias.as_deref().unwrap_or(&base);
+                        source.push_str(&quote_ident(&column));
+                        source.push_str(" == ");
+                        source.push_str(&quote_ident(left));
+                        source.push('.');
+                        source.push_str(&quote_ident(&column));
+                    }
+                }
+                JoinConstraint::Natural => {
+                    return Err(SqlError::unsupported("NATURAL JOIN"));
+                }
+                JoinConstraint::None => {}
+            }
+        }
+        Ok(source)
+    }
+
+    fn projection_list(&mut self, items: &[SelectItem]) -> Result<String, SqlError> {
+        let mut out = String::new();
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let expr = item_expr(item)
+                .ok_or_else(|| SqlError::unsupported("wildcard in this projection"))?;
+            out.push_str(&self.expr(expr)?);
+            if let Some(alias) = projection_alias(item) {
+                out.push_str(" as ");
+                out.push_str(&quote_ident(&alias));
+            }
+        }
+        Ok(out)
+    }
+
+    fn expr_list(&mut self, expressions: &[Expr]) -> Result<String, SqlError> {
+        let mut out = String::new();
+        for (index, expr) in expressions.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.expr(expr)?);
+        }
+        Ok(out)
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Result<String, SqlError> {
+        match expr {
+            Expr::Identifier(identifier) => Ok(quote_ident(&identifier.value)),
+            Expr::CompoundIdentifier(parts) => Ok(self.compound(parts)),
+            Expr::Value(value) => literal(&value.value),
+            Expr::Nested(inner) => Ok(format!("({})", self.expr(inner)?)),
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::Not => Ok(format!("not ({})", self.expr(expr)?)),
+                UnaryOperator::Minus => Ok(format!("-({})", self.expr(expr)?)),
+                UnaryOperator::Plus => self.expr(expr),
+                _ => Err(SqlError::unsupported(format!("unary {op}"))),
+            },
+            Expr::BinaryOp { left, op, right } => {
+                let left = self.expr(left)?;
+                let right = self.expr(right)?;
+                if matches!(op, BinaryOperator::StringConcat) {
+                    return Ok(format!("concat({left}, {right})"));
+                }
+                let operator = match op {
+                    BinaryOperator::Eq => "==",
+                    BinaryOperator::NotEq => "!=",
+                    BinaryOperator::Lt => "<",
+                    BinaryOperator::LtEq => "<=",
+                    BinaryOperator::Gt => ">",
+                    BinaryOperator::GtEq => ">=",
+                    BinaryOperator::Plus => "+",
+                    BinaryOperator::Minus => "-",
+                    BinaryOperator::Multiply => "*",
+                    BinaryOperator::Divide => "/",
+                    BinaryOperator::Modulo => "%",
+                    BinaryOperator::And => "and",
+                    BinaryOperator::Or => "or",
+                    other => return Err(SqlError::unsupported(format!("operator {other}"))),
+                };
+                Ok(format!("({left} {operator} {right})"))
+            }
+            Expr::IsNull(inner) => Ok(format!("({} is null)", self.expr(inner)?)),
+            Expr::IsNotNull(inner) => Ok(format!("({} is not null)", self.expr(inner)?)),
+            Expr::IsTrue(inner) => Ok(format!("({} == true)", self.expr(inner)?)),
+            Expr::IsFalse(inner) => Ok(format!("({} == false)", self.expr(inner)?)),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let mut out = format!(
+                    "({} {}in [",
+                    self.expr(expr)?,
+                    if *negated { "not " } else { "" }
+                );
+                for (index, item) in list.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&self.expr(item)?);
+                }
+                out.push_str("])");
+                Ok(out)
+            }
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => Ok(format!(
+                "({} {}between {} and {})",
+                self.expr(expr)?,
+                if *negated { "not " } else { "" },
+                self.expr(low)?,
+                self.expr(high)?
+            )),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                ..
+            } => Ok(format!(
+                "({} {}like {})",
+                self.expr(expr)?,
+                if *negated { "not " } else { "" },
+                self.expr(pattern)?
+            )),
+            Expr::ILike {
+                expr,
+                pattern,
+                negated,
+                ..
+            } => Ok(format!(
+                "(lower({}) {}like lower({}))",
+                self.expr(expr)?,
+                if *negated { "not " } else { "" },
+                self.expr(pattern)?
+            )),
+            Expr::Cast {
+                expr, data_type, ..
+            } => Ok(format!(
+                "cast({} as {})",
+                self.expr(expr)?,
+                sonic_type(data_type)?
+            )),
+            Expr::Function(function) => self.function(function),
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if operand.is_some() {
+                    return Err(SqlError::unsupported("CASE with an operand"));
+                }
+                let mut out = String::from("case");
+                for arm in conditions {
+                    out.push_str(" when ");
+                    out.push_str(&self.expr(&arm.condition)?);
+                    out.push_str(" then ");
+                    out.push_str(&self.expr(&arm.result)?);
+                }
+                if let Some(otherwise) = else_result {
+                    out.push_str(" else ");
+                    out.push_str(&self.expr(otherwise)?);
+                }
+                out.push_str(" end");
+                Ok(out)
+            }
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                let start = substring_from
+                    .as_ref()
+                    .map(|expr| self.expr(expr))
+                    .transpose()?
+                    .unwrap_or_else(|| "1".to_owned());
+                let mut out = format!("substring({}, {start}", self.expr(expr)?);
+                if let Some(length) = substring_for {
+                    out.push_str(", ");
+                    out.push_str(&self.expr(length)?);
+                }
+                out.push(')');
+                Ok(out)
+            }
+            other => Err(SqlError::unsupported(other)),
+        }
+    }
+
+    fn function(&mut self, function: &Function) -> Result<String, SqlError> {
+        let name = object_name(&function.name)
+            .to_ascii_lowercase()
+            .trim_start_matches("pg_catalog.")
+            .to_owned();
+        if matches!(
+            name.as_str(),
+            "now" | "current_timestamp" | "current_date" | "current_time"
+        ) {
+            return Ok("now()".to_owned());
+        }
+        let mut args = Vec::new();
+        for arg in function_args(&function.args) {
+            match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => args.push("*".to_owned()),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => args.push(self.expr(expr)?),
+                _ => return Err(SqlError::unsupported("this function argument")),
+            }
+        }
+        Ok(format!("{name}({})", args.join(", ")))
+    }
+
+    fn compound(&self, parts: &[Ident]) -> String {
+        let Some(last) = parts.last() else {
+            return String::new();
+        };
+        if parts.len() == 1 {
+            return quote_ident(&last.value);
+        }
+        let qualifier = &parts[parts.len() - 2].value;
+        if !self.joins || self.base_alias.as_deref() == Some(qualifier.as_str()) {
+            return quote_ident(&last.value);
+        }
+        if self.aliases.contains_key(qualifier) {
+            return format!("{}.{}", quote_ident(qualifier), quote_ident(&last.value));
+        }
+        quote_ident(&last.value)
+    }
+}
+
+fn literal(value: &SqlValue) -> Result<String, SqlError> {
+    match value {
+        SqlValue::Null => Ok("null".to_owned()),
+        SqlValue::Boolean(value) => Ok(value.to_string()),
+        SqlValue::Number(value, _) => Ok(value.clone()),
+        SqlValue::SingleQuotedString(value)
+        | SqlValue::TripleSingleQuotedString(value)
+        | SqlValue::EscapedStringLiteral(value)
+        | SqlValue::NationalStringLiteral(value)
+        | SqlValue::DoubleQuotedString(value)
+        | SqlValue::SingleQuotedByteStringLiteral(value)
+        | SqlValue::DoubleQuotedByteStringLiteral(value)
+        | SqlValue::TripleSingleQuotedByteStringLiteral(value)
+        | SqlValue::TripleDoubleQuotedByteStringLiteral(value)
+        | SqlValue::SingleQuotedRawStringLiteral(value)
+        | SqlValue::DoubleQuotedRawStringLiteral(value)
+        | SqlValue::TripleSingleQuotedRawStringLiteral(value)
+        | SqlValue::TripleDoubleQuotedRawStringLiteral(value)
+        | SqlValue::UnicodeStringLiteral(value)
+        | SqlValue::HexStringLiteral(value) => Ok(quote_string(value)),
+        SqlValue::Placeholder(value) => Ok(value.clone()),
+        other => Err(SqlError::unsupported(format!("literal {other}"))),
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    if !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '$'
+        })
+        && !name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+    {
+        name.to_owned()
+    } else {
+        format!("`{}`", name.replace('`', "``"))
+    }
+}
+
+fn quote_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn object_name(name: &ObjectName) -> String {
+    name.0
+        .last()
+        .and_then(|part| part.as_ident())
+        .map(|identifier| identifier.value.clone())
+        .unwrap_or_default()
+}
+
+/// The collection that a one- or two-part relation name resolves to.
+fn catalog_collection<'a>(
+    catalog: &'a Catalog,
+    session: &Session,
+    name: &ObjectName,
+) -> Option<&'a crate::catalog::CollectionSchema> {
+    match name.0.as_slice() {
+        [part] => {
+            let table = part.as_ident()?.value.as_str();
+            for schema in effective_search_path(session, catalog) {
+                if let Some(collection) = catalog.collection_in(&schema, table) {
+                    return Some(collection.as_ref());
+                }
+            }
+            None
+        }
+        [schema, table] => catalog
+            .collection_in(
+                schema.as_ident()?.value.as_str(),
+                table.as_ident()?.value.as_str(),
+            )
+            .map(AsRef::as_ref),
+        _ => None,
+    }
+}
+
+/// The schemas of `session` that exist, with `$user` expanded.
+fn effective_search_path(session: &Session, catalog: &Catalog) -> Vec<String> {
+    let mut path = Vec::new();
+    for schema in session.search_path() {
+        let schema = if schema == "$user" {
+            session.user()
+        } else {
+            schema.as_str()
+        };
+        if catalog.schema_exists(schema) && !path.iter().any(|known: &String| known == schema) {
+            path.push(schema.to_owned());
+        }
+    }
+    path
+}
+
+/// The first schema of the session search path, as `current_schema()` reports.
+fn current_schema(session: &Session, catalog: &Catalog) -> String {
+    effective_search_path(session, catalog)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_SCHEMA.to_owned())
+}
+
+fn qualified_relation(schema: &str, table: &str) -> String {
+    format!("{}.{}", quote_ident(schema), quote_ident(table))
+}
+
+/// Resolve an unqualified relation through the session search path.
+fn resolve_relation(
+    session: &Session,
+    catalog: &Catalog,
+    name: &ObjectName,
+) -> Result<String, SqlError> {
+    match name.0.as_slice() {
+        [part] => {
+            let table = part
+                .as_ident()
+                .ok_or_else(|| SqlError::unsupported("a relation name"))?
+                .value
+                .as_str();
+            for schema in effective_search_path(session, catalog) {
+                if catalog.collection_in(&schema, table).is_some() {
+                    return Ok(qualified_relation(&schema, table));
+                }
+            }
+            Err(SqlError::new(
+                "42P01",
+                format!("relation `{table}` does not exist"),
+            ))
+        }
+        [schema, table] => Ok(qualified_relation(
+            &schema
+                .as_ident()
+                .ok_or_else(|| SqlError::unsupported("a relation name"))?
+                .value,
+            &table
+                .as_ident()
+                .ok_or_else(|| SqlError::unsupported("a relation name"))?
+                .value,
+        )),
+        _ => Err(SqlError::unsupported("a three-part relation name")),
+    }
+}
+
+/// Resolve the relation that a `CREATE TABLE` writes: a schema-qualified name
+/// is kept, and an unqualified one goes to the current schema.
+fn creation_relation(
+    session: &Session,
+    catalog: &Catalog,
+    name: &ObjectName,
+) -> Result<String, SqlError> {
+    match name.0.as_slice() {
+        [part] => Ok(qualified_relation(
+            &current_schema(session, catalog),
+            &part
+                .as_ident()
+                .ok_or_else(|| SqlError::unsupported("a relation name"))?
+                .value,
+        )),
+        _ => relation_name(name),
+    }
+}
+
+fn format_search_path(path: &[String]) -> String {
+    path.iter()
+        .map(|schema| {
+            if schema == "$user" {
+                "\"$user\"".to_owned()
+            } else {
+                quote_ident(schema)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The isolation level named by transaction modes, if any.
+fn transaction_isolation(modes: &[TransactionMode]) -> Result<Option<IsolationLevel>, SqlError> {
+    let mut isolation = None;
+    for mode in modes {
+        match mode {
+            TransactionMode::IsolationLevel(level) => {
+                if isolation.is_some() {
+                    return Err(SqlError::new(
+                        "42601",
+                        "a transaction names its isolation level more than once",
+                    ));
+                }
+                isolation = Some(IsolationLevel::from(*level));
+            }
+            TransactionMode::AccessMode(TransactionAccessMode::ReadWrite) => {}
+            TransactionMode::AccessMode(TransactionAccessMode::ReadOnly) => {
+                return Err(SqlError::unsupported("read-only transactions"));
+            }
+        }
+    }
+    Ok(isolation)
+}
+
+/// Translate `SET search_path`.
+fn translate_set(set: &Set) -> Result<Command, SqlError> {
+    if let Set::SetTransaction {
+        modes,
+        snapshot,
+        session,
+    } = set
+    {
+        if snapshot.is_some() {
+            return Err(SqlError::unsupported("transaction snapshot identifiers"));
+        }
+        let Some(isolation) = transaction_isolation(modes)? else {
+            return Err(SqlError::new(
+                "42601",
+                "SET TRANSACTION needs an isolation level",
+            ));
+        };
+        return Ok(Command::SetTransaction {
+            isolation,
+            session: *session,
+        });
+    }
+    let Set::SingleAssignment {
+        variable, values, ..
+    } = set
+    else {
+        return Ok(Command::Set);
+    };
+    if !object_name(variable).eq_ignore_ascii_case("search_path") {
+        return Ok(Command::Set);
+    }
+    let mut path = Vec::with_capacity(values.len());
+    for value in values {
+        let schema = match value {
+            Expr::Identifier(identifier) => identifier.value.clone(),
+            Expr::Value(value) => match &value.value {
+                SqlValue::SingleQuotedString(value)
+                | SqlValue::TripleSingleQuotedString(value)
+                | SqlValue::EscapedStringLiteral(value)
+                | SqlValue::NationalStringLiteral(value)
+                | SqlValue::DoubleQuotedString(value) => value.clone(),
+                other => {
+                    return Err(SqlError::unsupported(format!(
+                        "a search-path entry {other}"
+                    )));
+                }
+            },
+            other => {
+                return Err(SqlError::unsupported(format!(
+                    "a search-path entry {other}"
+                )));
+            }
+        };
+        if schema.eq_ignore_ascii_case("default") {
+            return Ok(Command::SetSearchPath(vec![
+                "$user".to_owned(),
+                "public".to_owned(),
+            ]));
+        }
+        path.push(schema);
+    }
+    Ok(Command::SetSearchPath(path))
+}
+
+/// The name of a schema in a `CREATE SCHEMA` or `DROP SCHEMA`.
+fn schema_identifier(name: &ObjectName) -> Result<String, SqlError> {
+    let [part] = name.0.as_slice() else {
+        return Err(SqlError::unsupported("a qualified schema name"));
+    };
+    let Some(identifier) = part.as_ident() else {
+        return Err(SqlError::unsupported("a schema name"));
+    };
+    Ok(identifier.value.clone())
+}
+
+/// The name of a relation in a table statement, with its schema when written.
+///
+/// A one-part name is left unqualified, so it keeps the default-schema
+/// behavior; a two-part name keeps both identifiers and is quoted one part at
+/// a time. PostgreSQL has no third namespace here.
+fn relation_name(name: &ObjectName) -> Result<String, SqlError> {
+    if name.0.len() > 2 {
+        return Err(SqlError::unsupported("a three-part relation name"));
+    }
+    let mut parts = Vec::with_capacity(name.0.len());
+    for part in &name.0 {
+        let Some(identifier) = part.as_ident() else {
+            return Err(SqlError::unsupported("a relation name"));
+        };
+        parts.push(quote_ident(&identifier.value));
+    }
+    if parts.is_empty() {
+        return Err(SqlError::new("42601", "a relation name is empty"));
+    }
+    Ok(parts.join("."))
+}
+
+fn is_catalog_table(name: &str) -> bool {
+    name.starts_with("pg_") || name.starts_with("information_schema")
+}
+
+/// Result description for a catalog query, known before execution so Parse
+/// and Describe can answer without running the query.
+pub fn catalog_columns(sql: &str) -> Vec<SqlColumn> {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return Vec::new();
+    };
+    let Some(Statement::Query(query)) = statements.first() else {
+        return Vec::new();
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    catalog_columns_for(select)
+}
+
+pub fn catalog_rows(
+    database: &Database,
+    _session: &Session,
+    sql: &str,
+    parameters: &[Value],
+) -> Result<Command, SqlError> {
+    database
+        .synchronize_replication()
+        .map_err(|error| SqlError::new("57P03", error.to_string()))?;
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|error| SqlError::new("42601", format!("syntax error: {error}")))?;
+    let Some(Statement::Query(query)) = statements.first() else {
+        return Err(SqlError::new("42601", "catalog query is not a SELECT"));
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(SqlError::new(
+            "0A000",
+            "catalog set operations are not supported",
+        ));
+    };
+    let catalog = database.catalog();
+    let tables = select_tables(select);
+    let filter = parameter_collection(parameters, &catalog);
+    let outer_derived = select
+        .from
+        .first()
+        .is_some_and(|table| matches!(table.relation, TableFactor::Derived { .. }));
+    let wants_views = parameters.iter().any(|value| {
+        matches!(value, Value::Text(value) | Value::String(value) if value.as_ref() == "v")
+    }) && !parameters.iter().any(|value| {
+        matches!(value, Value::Text(value) | Value::String(value) if value.as_ref() == "r" || value.as_ref() == "p")
+    });
+    let (columns, rows) = if outer_derived
+        && tables
+            .iter()
+            .any(|table| table == "pg_constraint" || table == "pg_index")
+    {
+        primary_key_rows(&catalog, select, parameters)
+    } else if tables.iter().any(|table| table == "pg_attribute") {
+        attribute_rows(&catalog, select, filter.as_deref())
+    } else if tables.iter().any(|table| table == "pg_namespace")
+        && !tables.iter().any(|table| table == "pg_class")
+    {
+        namespace_rows(select)
+    } else if wants_views {
+        (catalog_columns_for(select), Vec::new())
+    } else if tables.iter().any(|table| table == "pg_class") {
+        class_rows(&catalog, select, filter.as_deref())
+    } else {
+        (catalog_columns_for(select), Vec::new())
+    };
+    Ok(Command::Rows {
+        columns,
+        rows,
+        tag: "SELECT".to_owned(),
+    })
+}
+
+fn select_tables(select: &Select) -> Vec<String> {
+    let mut tables = Vec::new();
+    for table in &select.from {
+        collect_table(&table.relation, &mut tables);
+        for join in &table.joins {
+            collect_table(&join.relation, &mut tables);
+        }
+    }
+    if let Some(selection) = &select.selection {
+        collect_subquery_tables(selection, &mut tables);
+    }
+    for table in &select.from {
+        if let TableFactor::Derived { subquery, .. } = &table.relation
+            && let SetExpr::Select(inner) = subquery.body.as_ref()
+        {
+            for table in &inner.from {
+                collect_table(&table.relation, &mut tables);
+                for join in &table.joins {
+                    collect_table(&join.relation, &mut tables);
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn collect_table(factor: &TableFactor, out: &mut Vec<String>) {
+    match factor {
+        TableFactor::Table { name, .. } => out.push(object_name(name)),
+        TableFactor::Derived { subquery, .. } => {
+            if let SetExpr::Select(select) = subquery.body.as_ref() {
+                for table in &select.from {
+                    collect_table(&table.relation, out);
+                    for join in &table.joins {
+                        collect_table(&join.relation, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_subquery_tables(expr: &Expr, out: &mut Vec<String>) {
+    walk_expr(expr, &mut |expr| {
+        if let Expr::Subquery(query) = expr
+            && let SetExpr::Select(select) = query.body.as_ref()
+        {
+            for table in &select.from {
+                collect_table(&table.relation, out);
+            }
+        }
+    });
+}
+
+fn parameter_collection(parameters: &[Value], catalog: &Catalog) -> Option<String> {
+    parameters.iter().find_map(|value| match value {
+        Value::Text(value) | Value::String(value) => {
+            let name = value.to_string();
+            catalog.collection_str(&name).map(|_| name)
+        }
+        _ => None,
+    })
+}
+
+fn catalog_columns_for(select: &Select) -> Vec<SqlColumn> {
+    let mut columns = Vec::new();
+    for item in &select.projection {
+        let Some(expr) = item_expr(item) else {
+            continue;
+        };
+        let name = projection_alias(item).unwrap_or_else(|| match expr {
+            Expr::Identifier(identifier) => identifier.value.clone(),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_else(|| "?column?".to_owned()),
+            Expr::Function(function) => object_name(&function.name),
+            _ => "?column?".to_owned(),
+        });
+        let data_type = match name.as_str() {
+            "not_null"
+            | "relhasindex"
+            | "attnotnull"
+            | "typbyval"
+            | "typispreferred"
+            | "typisdefined"
+            | "typnotnull"
+            | "indnullsnotdistinct" => SonicDataType::Bool,
+            "oid" | "array_oid" | "relnamespace" | "attrelid" | "attnum" | "atttypid"
+            | "typlen" | "typnamespace" | "typrelid" | "typelem" | "typarray" | "conrelid"
+            | "conindid" | "confrelid" | "indexrelid" | "indrelid" => SonicDataType::U32,
+            "indnkeyatts" => SonicDataType::I16,
+            "reltuples" => SonicDataType::F32,
+            _ => SonicDataType::Text,
+        };
+        columns.push(SqlColumn { name, data_type });
+    }
+    columns
+}
+
+fn primary_key_rows(
+    catalog: &Catalog,
+    select: &Select,
+    parameters: &[Value],
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    if columns.iter().any(|column| column.name == "elements") {
+        return (columns, Vec::new());
+    }
+    let wanted = parameters.iter().rev().find_map(|value| {
+        let id = match value {
+            Value::U8(value) => Some(u64::from(*value)),
+            Value::U16(value) => Some(u64::from(*value)),
+            Value::U32(value) => Some(u64::from(*value)),
+            Value::U64(value) => Some(*value),
+            Value::I8(value) => u64::try_from(*value).ok(),
+            Value::I16(value) => u64::try_from(*value).ok(),
+            Value::I32(value) => u64::try_from(*value).ok(),
+            Value::I64(value) => u64::try_from(*value).ok(),
+            Value::Text(value) | Value::String(value) => value.parse().ok(),
+            _ => None,
+        }?;
+        catalog
+            .collections()
+            .any(|collection| u64::from(collection.id) == id)
+            .then_some(id)
+    });
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        if let Some(wanted) = wanted
+            && u64::from(collection.id) != wanted
+        {
+            continue;
+        }
+        let mut keys = Vec::new();
+        for id in &collection.primary_key {
+            if let Some(field) = collection.field_by_id(*id) {
+                keys.push(field.name.clone());
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let mut values = HashMap::new();
+        values.insert("conrelid".to_owned(), Value::U32(collection.id));
+        values.insert(
+            "cols".to_owned(),
+            Value::Text(format!("{{{}}}", keys.join(",")).into()),
+        );
+        values.insert(
+            "conname".to_owned(),
+            Value::Text(format!("{}_pkey", collection.name).into()),
+        );
+        values.insert("description".to_owned(), Value::Null);
+        values.insert("indnkeyatts".to_owned(), Value::I16(keys.len() as i16));
+        values.insert("indnullsnotdistinct".to_owned(), Value::Bool(false));
+        rows.push(project_row(&columns, &values));
+    }
+    (columns, rows)
+}
+
+fn class_rows(
+    catalog: &Catalog,
+    select: &Select,
+    filter: Option<&str>,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        if let Some(filter) = filter
+            && collection.name != filter
+        {
+            continue;
+        }
+        let values = class_values(collection);
+        rows.push(project_row(&columns, &values));
+    }
+    (columns, rows)
+}
+
+fn class_values(collection: &crate::catalog::CollectionSchema) -> HashMap<String, Value> {
+    let mut values = HashMap::new();
+    values.insert(
+        "relname".to_owned(),
+        Value::Text(collection.name.clone().into()),
+    );
+    values.insert("oid".to_owned(), Value::U32(collection.id));
+    values.insert("relnamespace".to_owned(), Value::U32(2200));
+    values.insert("relkind".to_owned(), Value::Text("r".into()));
+    values.insert("relpersistence".to_owned(), Value::Text("p".into()));
+    values.insert("relowner".to_owned(), Value::U32(10));
+    values.insert(
+        "relhasindex".to_owned(),
+        Value::Bool(!collection.indexes.is_empty()),
+    );
+    values.insert("reltuples".to_owned(), Value::F32(-1.0));
+    values.insert(
+        "relnatts".to_owned(),
+        Value::I16(collection.live_fields().count() as i16),
+    );
+    values
+}
+
+fn attribute_rows(
+    catalog: &Catalog,
+    select: &Select,
+    filter: Option<&str>,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        if let Some(filter) = filter
+            && collection.name != filter
+        {
+            continue;
+        }
+        for (index, field) in collection.live_fields().enumerate() {
+            let mut values = HashMap::new();
+            values.insert("name".to_owned(), Value::Text(field.name.clone().into()));
+            values.insert("attname".to_owned(), Value::Text(field.name.clone().into()));
+            values.insert(
+                "table_name".to_owned(),
+                Value::Text(collection.name.clone().into()),
+            );
+            values.insert(
+                "relname".to_owned(),
+                Value::Text(collection.name.clone().into()),
+            );
+            values.insert(
+                "format_type".to_owned(),
+                Value::Text(pg_type_name(&field.data_type).into()),
+            );
+            values.insert("not_null".to_owned(), Value::Bool(!field.nullable));
+            values.insert("attnum".to_owned(), Value::I16((index + 1) as i16));
+            values.insert("attrelid".to_owned(), Value::U32(collection.id));
+            values.insert("attnotnull".to_owned(), Value::Bool(!field.nullable));
+            values.insert("atthasdef".to_owned(), Value::Bool(field.default.is_some()));
+            values.insert("attidentity".to_owned(), Value::Text("".into()));
+            values.insert("attgenerated".to_owned(), Value::Text("".into()));
+            values.insert("attisdropped".to_owned(), Value::Bool(false));
+            values.insert("attcollation".to_owned(), Value::U32(0));
+            rows.push(project_row(&columns, &values));
+        }
+    }
+    (columns, rows)
+}
+
+fn namespace_rows(select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let namespaces = [
+        ("public", 2200u32),
+        ("pg_catalog", 11u32),
+        ("information_schema", 12u32),
+    ];
+    let rows = namespaces
+        .iter()
+        .map(|(name, oid)| {
+            let mut values = HashMap::new();
+            values.insert("nspname".to_owned(), Value::Text((*name).into()));
+            values.insert("oid".to_owned(), Value::U32(*oid));
+            values.insert("nspowner".to_owned(), Value::U32(10));
+            project_row(&columns, &values)
+        })
+        .collect();
+    (columns, rows)
+}
+
+fn project_row(columns: &[SqlColumn], values: &HashMap<String, Value>) -> Vec<Value> {
+    columns
+        .iter()
+        .map(|column| values.get(&column.name).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
+fn pg_type_name(data_type: &SonicDataType) -> &'static str {
+    match data_type {
+        SonicDataType::Bool => "boolean",
+        SonicDataType::U8
+        | SonicDataType::U16
+        | SonicDataType::U32
+        | SonicDataType::U64
+        | SonicDataType::I8
+        | SonicDataType::I16
+        | SonicDataType::I32
+        | SonicDataType::I64 => "bigint",
+        SonicDataType::F32 => "real",
+        SonicDataType::F64 => "double precision",
+        SonicDataType::Decimal { .. } => "numeric",
+        SonicDataType::String { .. } | SonicDataType::Text => "text",
+        SonicDataType::Bytes => "bytea",
+        SonicDataType::Timestamp => "timestamp without time zone",
+        SonicDataType::Date => "date",
+        SonicDataType::Uuid => "uuid",
+        SonicDataType::Json => "jsonb",
+        SonicDataType::Inet => "inet",
+        SonicDataType::Cidr => "cidr",
+        SonicDataType::Macaddr => "macaddr",
+        SonicDataType::Bit { .. } => "bit",
+        SonicDataType::VarBit { .. } => "bit varying",
+        SonicDataType::Xml => "xml",
+        SonicDataType::Range { kind } => kind.name(),
+        _ => "text",
+    }
+}
+
+fn constant_select(
+    session: &Session,
+    catalog: &Catalog,
+    select: &Select,
+) -> Result<Command, SqlError> {
+    let mut columns = Vec::new();
+    let mut row = Vec::new();
+    for item in &select.projection {
+        let expr = item_expr(item).ok_or_else(|| SqlError::unsupported("SELECT * without FROM"))?;
+        let name = projection_alias(item).unwrap_or_else(|| match expr {
+            Expr::Identifier(identifier) => identifier.value.clone(),
+            Expr::Function(function) => object_name(&function.name),
+            _ => "?column?".to_owned(),
+        });
+        let value = constant_value(session, catalog, expr)?;
+        columns.push(SqlColumn {
+            name,
+            data_type: value_type(&value),
+        });
+        row.push(value);
+    }
+    Ok(Command::Rows {
+        columns,
+        rows: vec![row],
+        tag: "SELECT 1".to_owned(),
+    })
+}
+
+fn constant_value(session: &Session, catalog: &Catalog, expr: &Expr) -> Result<Value, SqlError> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            SqlValue::Null => Ok(Value::Null),
+            SqlValue::Boolean(value) => Ok(Value::Bool(*value)),
+            SqlValue::Number(value, _) => {
+                if let Ok(value) = value.parse::<i64>() {
+                    Ok(Value::I64(value))
+                } else if let Ok(value) = value.parse::<f64>() {
+                    Ok(Value::F64(value))
+                } else {
+                    Err(SqlError::new("22P02", "invalid numeric literal"))
+                }
+            }
+            SqlValue::SingleQuotedString(value)
+            | SqlValue::TripleSingleQuotedString(value)
+            | SqlValue::EscapedStringLiteral(value)
+            | SqlValue::NationalStringLiteral(value)
+            | SqlValue::DoubleQuotedString(value) => Ok(Value::Text(value.as_str().into())),
+            other => Err(SqlError::unsupported(format!("constant {other}"))),
+        },
+        Expr::Identifier(identifier) => match identifier.value.to_ascii_lowercase().as_str() {
+            "current_user" | "session_user" | "user" => Ok(Value::Text(session.user().into())),
+            "current_database" => Ok(Value::Text(session.database_name().into())),
+            "current_schema" => Ok(Value::Text(current_schema(session, catalog).into())),
+            _ => Err(SqlError::unsupported("this identifier without FROM")),
+        },
+        Expr::Function(function) => {
+            let name = object_name(&function.name)
+                .to_ascii_lowercase()
+                .trim_start_matches("pg_catalog.")
+                .to_owned();
+            let argument = function_args(&function.args)
+                .first()
+                .and_then(arg_expr)
+                .and_then(|expr| constant_value(session, catalog, expr).ok());
+            match name.as_str() {
+                "version" => Ok(Value::Text("PostgreSQL 16.0 (SonicDB 0.1.0)".into())),
+                "current_database" => Ok(Value::Text(session.database_name().into())),
+                "current_schema" => Ok(Value::Text(current_schema(session, catalog).into())),
+                "current_user" | "session_user" => Ok(Value::Text(session.user().into())),
+                "pg_backend_pid" => Ok(Value::I64(1)),
+                "pg_is_in_recovery" => Ok(Value::Bool(false)),
+                "current_setting" => {
+                    let key = argument
+                        .and_then(|value| match value {
+                            Value::Text(value) | Value::String(value) => Some(value.to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    Ok(Value::Text(
+                        match key.as_str() {
+                            "server_version" => "16.0".to_owned(),
+                            "server_encoding" | "client_encoding" => "UTF8".to_owned(),
+                            "TimeZone" => "UTC".to_owned(),
+                            "standard_conforming_strings" => "on".to_owned(),
+                            "transaction_isolation" => session.transaction_isolation().to_owned(),
+                            "default_transaction_isolation" => {
+                                session.default_transaction_isolation().to_owned()
+                            }
+                            "search_path" => format_search_path(session.search_path()),
+                            _ => String::new(),
+                        }
+                        .into(),
+                    ))
+                }
+                "pg_typeof" => Ok(Value::Text("unknown".into())),
+                other => Err(SqlError::unsupported(format!("function {other}()"))),
+            }
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let value = constant_value(session, catalog, expr)?;
+            cast_value(value, &sonic_type(data_type)?)
+        }
+        Expr::Nested(inner) => constant_value(session, catalog, inner),
+        _ => Err(SqlError::unsupported("this constant expression")),
+    }
+}
+
+fn cast_value(value: Value, target: &str) -> Result<Value, SqlError> {
+    if target == "uuid" {
+        let text = match value {
+            Value::Text(value) | Value::String(value) => value,
+            other => {
+                return Err(SqlError::new(
+                    "42846",
+                    format!("cannot cast {other:?} to uuid"),
+                ));
+            }
+        };
+        return sonic_core::types::uuid::parse(&text)
+            .map(Value::Uuid)
+            .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type uuid"));
+    }
+    if matches!(target, "inet" | "cidr" | "macaddr" | "xml") {
+        let (Value::Text(text) | Value::String(text)) = value else {
+            return Err(SqlError::new(
+                "42846",
+                format!("cannot cast a value to {target}"),
+            ));
+        };
+        return match target {
+            "inet" => sonic_core::types::network::Inet::parse(&text)
+                .map(Value::Inet)
+                .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type inet")),
+            "cidr" => sonic_core::types::network::Cidr::parse(&text)
+                .map(Value::Cidr)
+                .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type cidr")),
+            "macaddr" => sonic_core::types::network::Macaddr::parse(&text)
+                .map(Value::Macaddr)
+                .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type macaddr")),
+            _ => sonic_core::types::xml::Xml::parse(&text)
+                .map(Value::Xml)
+                .map_err(|error| SqlError::new("2200N", format!("invalid XML: {error}"))),
+        };
+    }
+    if let Some(length) = target
+        .strip_prefix("bit(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let (Value::Text(text) | Value::String(text)) = value else {
+            return Err(SqlError::new(
+                "42846",
+                format!("cannot cast a value to {target}"),
+            ));
+        };
+        let bits = sonic_core::types::bits::BitString::parse(&text)
+            .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type bit"))?;
+        let wanted: u32 = length
+            .parse()
+            .map_err(|_| SqlError::new("42704", "the length of a bit is a whole number"))?;
+        if bits.len() != wanted {
+            return Err(SqlError::new(
+                "22026",
+                format!(
+                    "bit string length {} does not match type {target}",
+                    bits.len()
+                ),
+            ));
+        }
+        return Ok(Value::Bit(bits));
+    }
+    if target == "varbit" || target.starts_with("varbit(") {
+        let (Value::Text(text) | Value::String(text)) = value else {
+            return Err(SqlError::new(
+                "42846",
+                format!("cannot cast a value to {target}"),
+            ));
+        };
+        let bits = sonic_core::types::bits::BitString::parse(&text)
+            .ok_or_else(|| SqlError::new("22P02", "invalid input syntax for type bit varying"))?;
+        if let Some(limit) = target
+            .strip_prefix("varbit(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|limit| limit.parse::<u32>().ok())
+            && bits.len() > limit
+        {
+            return Err(SqlError::new(
+                "22026",
+                format!("bit string length {} exceeds type {target}", bits.len()),
+            ));
+        }
+        return Ok(Value::Bit(bits));
+    }
+    if target.starts_with('i') || target.starts_with('u') {
+        return match value {
+            Value::Text(value) | Value::String(value) => value
+                .parse::<i64>()
+                .map(Value::I64)
+                .map_err(|_| SqlError::new("22P02", "invalid integer")),
+            other => Ok(other),
+        };
+    }
+    Ok(value)
+}
+
+fn value_type(value: &Value) -> SonicDataType {
+    match value {
+        Value::Null => SonicDataType::Text,
+        Value::Composite(_) => SonicDataType::Text,
+        Value::Bool(_) => SonicDataType::Bool,
+        Value::U8(_) => SonicDataType::U8,
+        Value::U16(_) => SonicDataType::U16,
+        Value::U32(_) => SonicDataType::U32,
+        Value::U64(_) => SonicDataType::U64,
+        Value::I8(_) => SonicDataType::I8,
+        Value::I16(_) => SonicDataType::I16,
+        Value::I32(_) => SonicDataType::I32,
+        Value::I64(_) => SonicDataType::I64,
+        Value::F32(_) => SonicDataType::F32,
+        Value::F64(_) => SonicDataType::F64,
+        Value::Decimal { .. } => SonicDataType::Decimal {
+            precision: 38,
+            scale: 0,
+        },
+        Value::String(_) | Value::Text(_) => SonicDataType::Text,
+        Value::Bytes(_) => SonicDataType::Bytes,
+        Value::Timestamp(_) => SonicDataType::Timestamp,
+        Value::Date(_) => SonicDataType::Date,
+        Value::Uuid(_) => SonicDataType::Uuid,
+        Value::Json(_) => SonicDataType::Json,
+        Value::Vector(_) => SonicDataType::Vector { dimensions: 0 },
+        Value::GeoPoint { .. } => SonicDataType::GeoPoint,
+        Value::Enum(_) => SonicDataType::I64,
+        Value::Inet(_) => SonicDataType::Inet,
+        Value::Cidr(_) => SonicDataType::Cidr,
+        Value::Macaddr(_) => SonicDataType::Macaddr,
+        Value::Bit(bits) => SonicDataType::Bit { length: bits.len() },
+        Value::Xml(_) => SonicDataType::Xml,
+        Value::Range(range) => SonicDataType::Range { kind: range.kind() },
+        // The element type of a value is the type of its first element that
+        // is not null; a value does not carry the type of its column.
+        Value::Array(items) => SonicDataType::Array {
+            element: Box::new(
+                items
+                    .iter()
+                    .find(|item| !item.is_null())
+                    .map_or(SonicDataType::Text, value_type),
+            ),
+        },
+    }
+}
+
+fn show_variable(session: &Session, name: &str) -> Command {
+    let value = match name.to_ascii_lowercase().as_str() {
+        "server_version" => "16.0".to_owned(),
+        "server_encoding" | "client_encoding" => "UTF8".to_owned(),
+        "timezone" | "time zone" => "UTC".to_owned(),
+        "standard_conforming_strings" => "on".to_owned(),
+        "transaction_isolation" => session.transaction_isolation().to_owned(),
+        "default_transaction_isolation" => session.default_transaction_isolation().to_owned(),
+        "search_path" => format_search_path(session.search_path()),
+        "is_superuser" => if session.is_system() { "on" } else { "off" }.to_owned(),
+        _ => String::new(),
+    };
+    Command::Rows {
+        columns: vec![SqlColumn {
+            name: name.to_owned(),
+            data_type: SonicDataType::Text,
+        }],
+        rows: vec![vec![Value::Text(value.into())]],
+        tag: "SHOW".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_declare(
+    session: &Session,
+    catalog: &Catalog,
+    declarations: &[Declare],
+) -> Result<Command, SqlError> {
+    let [declaration] = declarations else {
+        return Err(SqlError::unsupported("a DECLARE of several cursors"));
+    };
+    if declaration.declare_type != Some(DeclareType::Cursor) {
+        return Err(SqlError::unsupported("DECLARE without CURSOR"));
+    }
+    let [name] = declaration.names.as_slice() else {
+        return Err(SqlError::new("42601", "a cursor has one name"));
+    };
+    if declaration.data_type.is_some()
+        || declaration.assignment.is_some()
+        || declaration.binary == Some(true)
+        || declaration.sensitive == Some(true)
+        || declaration.scroll == Some(true)
+        || declaration.hold == Some(true)
+    {
+        return Err(SqlError::unsupported("DECLARE CURSOR options"));
+    }
+    let Some(query) = &declaration.for_query else {
+        return Err(SqlError::new(
+            "42601",
+            "DECLARE CURSOR needs a query after FOR",
+        ));
+    };
+    let command = translate_query(session, catalog, query)?;
+    let Command::Sonic(source) = command else {
+        return Err(SqlError::unsupported("a cursor over a catalog-only query"));
+    };
+    Ok(Command::DeclareCursor {
+        name: name.value.clone(),
+        source,
+    })
+}
+
+fn translate_fetch(
+    name: &Ident,
+    direction: FetchDirection,
+    into: Option<ObjectName>,
+) -> Result<Command, SqlError> {
+    if into.is_some() {
+        return Err(SqlError::unsupported("FETCH INTO"));
+    }
+    let count = match direction {
+        FetchDirection::Next => 1,
+        FetchDirection::Count { limit } => copy_fetch_count(&limit)?,
+        FetchDirection::All | FetchDirection::ForwardAll => usize::MAX,
+        FetchDirection::Forward { limit: None } => usize::MAX,
+        FetchDirection::Forward { limit: Some(limit) } => copy_fetch_count(&limit)?,
+        FetchDirection::Prior
+        | FetchDirection::First
+        | FetchDirection::Last
+        | FetchDirection::Absolute { .. }
+        | FetchDirection::Relative { .. }
+        | FetchDirection::Backward { .. }
+        | FetchDirection::BackwardAll => {
+            return Err(SqlError::unsupported("a non-forward FETCH"));
+        }
+    };
+    Ok(Command::FetchCursor {
+        name: name.value.clone(),
+        count,
+    })
+}
+
+fn copy_fetch_count(limit: &ValueWithSpan) -> Result<usize, SqlError> {
+    limit
+        .value
+        .to_string()
+        .parse::<usize>()
+        .map_err(|_| SqlError::new("22023", "FETCH needs a non-negative row count"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_copy(
+    session: &Session,
+    catalog: &Catalog,
+    source: CopySource,
+    to: bool,
+    target: CopyTarget,
+    options: Vec<CopyOption>,
+    legacy_options: Vec<CopyLegacyOption>,
+    values: Vec<Option<String>>,
+) -> Result<Command, SqlError> {
+    if !values.is_empty() {
+        return Err(SqlError::unsupported("COPY VALUES"));
+    }
+    let (format, header) = copy_options(options, legacy_options)?;
+    match source {
+        CopySource::Table {
+            table_name,
+            columns,
+        } => {
+            let path = match target {
+                CopyTarget::Stdout if !to => {
+                    return Err(SqlError::new(
+                        "42601",
+                        "COPY TO writes STDOUT, and COPY FROM reads STDIN",
+                    ));
+                }
+                CopyTarget::Stdin if to => {
+                    return Err(SqlError::new(
+                        "42601",
+                        "COPY TO writes STDOUT, and COPY FROM reads STDIN",
+                    ));
+                }
+                CopyTarget::File { filename } => Some(filename),
+                CopyTarget::Program { .. } => {
+                    return Err(SqlError::unsupported("COPY to or from a program"));
+                }
+                CopyTarget::Stdin | CopyTarget::Stdout => None,
+            };
+            let collection =
+                catalog_collection(catalog, session, &table_name).ok_or_else(|| {
+                    SqlError::new("42P01", format!("relation `{table_name}` does not exist"))
+                })?;
+            let table = resolve_relation(session, catalog, &table_name)?;
+            let fields = if columns.is_empty() {
+                collection.live_fields().collect::<Vec<_>>()
+            } else {
+                let mut selected = Vec::with_capacity(columns.len());
+                for column in &columns {
+                    let field = collection.field(&column.value).ok_or_else(|| {
+                        SqlError::new(
+                            "42703",
+                            format!(
+                                "column `{}` of relation `{table_name}` does not exist",
+                                column.value
+                            ),
+                        )
+                    })?;
+                    selected.push(field);
+                }
+                selected
+            };
+            let columns = fields
+                .into_iter()
+                .map(|field| CopyColumn {
+                    name: field.name.clone(),
+                    data_type: field.data_type.clone(),
+                })
+                .collect();
+            Ok(match (to, path) {
+                (true, Some(path)) => Command::CopyOutFile {
+                    table,
+                    columns,
+                    path,
+                    format,
+                    header,
+                },
+                (false, Some(path)) => Command::CopyInFile {
+                    table,
+                    columns,
+                    path,
+                    format,
+                    header,
+                },
+                (true, None) => Command::CopyOut {
+                    table,
+                    columns,
+                    format,
+                    header,
+                },
+                (false, None) => Command::CopyIn {
+                    table,
+                    columns,
+                    format,
+                    header,
+                },
+            })
+        }
+        CopySource::Query(query) => {
+            if !to {
+                return Err(SqlError::new("42601", "COPY of a query writes TO STDOUT"));
+            }
+            match target {
+                CopyTarget::Stdout => {}
+                CopyTarget::Stdin => {
+                    return Err(SqlError::new("42601", "COPY of a query writes TO STDOUT"));
+                }
+                CopyTarget::File { .. } => {
+                    return Err(SqlError::unsupported("COPY to or from a file"));
+                }
+                CopyTarget::Program { .. } => {
+                    return Err(SqlError::unsupported("COPY to or from a program"));
+                }
+            }
+            match translate_query(session, catalog, &query)? {
+                Command::Sonic(source) => Ok(Command::CopyOutQuery {
+                    source,
+                    format,
+                    header,
+                }),
+                _ => Err(SqlError::unsupported("COPY of a catalog query")),
+            }
+        }
+    }
+}
+
+fn copy_options(
+    options: Vec<CopyOption>,
+    legacy_options: Vec<CopyLegacyOption>,
+) -> Result<(CopyFormat, bool), SqlError> {
+    let mut format = CopyFormat::Csv;
+    let mut header = false;
+    for option in options {
+        match option {
+            CopyOption::Format(name) => {
+                format = match name.value.to_ascii_lowercase().as_str() {
+                    "csv" => CopyFormat::Csv,
+                    "json" => CopyFormat::Json,
+                    other => {
+                        return Err(SqlError::unsupported(format!(
+                            "COPY format `{other}`; use csv or json"
+                        )));
+                    }
+                };
+            }
+            CopyOption::Header(value) => header = value,
+            other => return Err(SqlError::unsupported(format!("COPY option {other}"))),
+        }
+    }
+    for option in legacy_options {
+        match option {
+            CopyLegacyOption::Csv(csv_options) => {
+                format = CopyFormat::Csv;
+                for option in csv_options {
+                    match option {
+                        CopyLegacyCsvOption::Header => header = true,
+                        other => {
+                            return Err(SqlError::unsupported(format!("COPY CSV option {other}")));
+                        }
+                    }
+                }
+            }
+            CopyLegacyOption::Header => header = true,
+            other => return Err(SqlError::unsupported(format!("COPY option {other}"))),
+        }
+    }
+    Ok((format, header))
+}
+
+fn translate_insert(
+    session: &Session,
+    catalog: &Catalog,
+    insert: &Insert,
+) -> Result<Command, SqlError> {
+    let TableObject::TableName(name) = &insert.table else {
+        return Err(SqlError::unsupported("INSERT into a non-table"));
+    };
+    let table = resolve_relation(session, catalog, name)?;
+    let Some(source) = &insert.source else {
+        return Err(SqlError::unsupported("INSERT without VALUES"));
+    };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Err(SqlError::unsupported("INSERT ... SELECT"));
+    };
+    if values.rows.is_empty() {
+        return Ok(Command::Empty("INSERT 0 0"));
+    }
+    let mut rows = Vec::new();
+    for row in &values.rows {
+        let mut fields = Vec::new();
+        if insert.columns.is_empty() {
+            let collection = catalog_collection(catalog, session, name).ok_or_else(|| {
+                SqlError::new("42P01", format!("relation `{table}` does not exist"))
+            })?;
+            for (value, field) in row.content.iter().zip(collection.live_fields()) {
+                fields.push(format!(
+                    "{}: {}",
+                    quote_ident(&field.name),
+                    insert_value(value)?
+                ));
+            }
+        } else {
+            for (column, value) in insert.columns.iter().zip(row.content.iter()) {
+                fields.push(format!(
+                    "{}: {}",
+                    quote_ident(&object_name(column)),
+                    insert_value(value)?
+                ));
+            }
+        }
+        rows.push(format!("{{ {} }}", fields.join(", ")));
+    }
+    let mut source = format!("{} | insert [{}]", table, rows.join(", "));
+    if let Some(returning) = &insert.returning {
+        source.push_str(" | returning ");
+        source.push_str(&returning_list(returning)?);
+    }
+    Ok(Command::Sonic(source))
+}
+
+fn insert_value(expr: &Expr) -> Result<String, SqlError> {
+    match expr {
+        Expr::Value(value) => literal(&value.value),
+        Expr::Cast {
+            expr, data_type, ..
+        } => Ok(format!(
+            "cast({} as {})",
+            insert_value(expr)?,
+            sonic_type(data_type)?
+        )),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => Ok(format!("-{}", insert_value(expr)?)),
+        other => Err(SqlError::unsupported(format!("insert value {other}"))),
+    }
+}
+
+fn returning_list(items: &[SelectItem]) -> Result<String, SqlError> {
+    let mut out = String::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let expr = item_expr(item).ok_or_else(|| SqlError::unsupported("RETURNING *"))?;
+        match expr {
+            Expr::Identifier(identifier) => out.push_str(&quote_ident(&identifier.value)),
+            Expr::CompoundIdentifier(parts) => {
+                if let Some(part) = parts.last() {
+                    out.push_str(&quote_ident(&part.value));
+                }
+            }
+            other => return Err(SqlError::unsupported(format!("RETURNING {other}"))),
+        }
+        if let Some(alias) = projection_alias(item) {
+            out.push_str(" as ");
+            out.push_str(&quote_ident(&alias));
+        }
+    }
+    Ok(out)
+}
+
+fn translate_update(
+    session: &Session,
+    catalog: &Catalog,
+    update: &Update,
+) -> Result<Command, SqlError> {
+    let TableFactor::Table { name, .. } = &update.table.relation else {
+        return Err(SqlError::unsupported("UPDATE of a non-table"));
+    };
+    if !update.table.joins.is_empty() || update.from.is_some() {
+        return Err(SqlError::unsupported("UPDATE ... FROM"));
+    }
+    let table = resolve_relation(session, catalog, name)?;
+    let mut source = table.clone();
+    if let Some(selection) = &update.selection {
+        source.push_str(" | where ");
+        source.push_str(&expression_for(&table, catalog, selection)?);
+    }
+    source.push_str(" | set { ");
+    for (index, assignment) in update.assignments.iter().enumerate() {
+        if index > 0 {
+            source.push_str(", ");
+        }
+        let AssignmentTarget::ColumnName(name) = &assignment.target else {
+            return Err(SqlError::unsupported("tuple assignment"));
+        };
+        source.push_str(&quote_ident(&object_name(name)));
+        source.push_str(": ");
+        source.push_str(&expression_for(&table, catalog, &assignment.value)?);
+    }
+    source.push_str(" }");
+    if let Some(returning) = &update.returning {
+        source.push_str(" | returning ");
+        source.push_str(&returning_list(returning)?);
+    }
+    Ok(Command::Sonic(source))
+}
+
+fn translate_delete(
+    session: &Session,
+    catalog: &Catalog,
+    delete: &Delete,
+) -> Result<Command, SqlError> {
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    if tables.len() != 1 {
+        return Err(SqlError::unsupported("DELETE from several tables"));
+    }
+    let TableFactor::Table { name, .. } = &tables[0].relation else {
+        return Err(SqlError::unsupported("DELETE from a non-table"));
+    };
+    if !tables[0].joins.is_empty() {
+        return Err(SqlError::unsupported("DELETE with a join"));
+    }
+    let table = resolve_relation(session, catalog, name)?;
+    let mut source = table.clone();
+    if let Some(selection) = &delete.selection {
+        source.push_str(" | where ");
+        source.push_str(&expression_for(&table, catalog, selection)?);
+    }
+    source.push_str(" | delete");
+    if let Some(returning) = &delete.returning {
+        source.push_str(" | returning ");
+        source.push_str(&returning_list(returning)?);
+    }
+    Ok(Command::Sonic(source))
+}
+
+fn expression_for(table: &str, _catalog: &Catalog, expr: &Expr) -> Result<String, SqlError> {
+    let mut context = Context::new();
+    context.aliases.insert(table.to_owned(), table.to_owned());
+    context.expr(expr)
+}
+
+fn translate_create_table(
+    session: &Session,
+    catalog: &Catalog,
+    create: &CreateTable,
+) -> Result<Command, SqlError> {
+    let name = creation_relation(session, catalog, &create.name)?;
+    let mut fields = Vec::new();
+    for column in &create.columns {
+        let mut field = format!(
+            "{}: {}",
+            quote_ident(&column.name.value),
+            sonic_type(&column.data_type)?
+        );
+        for option in &column.options {
+            match &option.option {
+                ColumnOption::NotNull => field.push_str(" not_null"),
+                ColumnOption::Null => {}
+                ColumnOption::Default(expr) => {
+                    field.push_str(" default ");
+                    field.push_str(&insert_value(expr)?);
+                }
+                ColumnOption::Unique(_) => field.push_str(" unique"),
+                ColumnOption::PrimaryKey(_) => field.push_str(" primary"),
+                ColumnOption::DialectSpecific(_) | ColumnOption::Identity(_) => {
+                    field.push_str(" auto_increment")
+                }
+                ColumnOption::Comment(_) => {}
+                other => {
+                    return Err(SqlError::unsupported(format!("column option {other}")));
+                }
+            }
+        }
+        fields.push(field);
+    }
+    Ok(Command::Sonic(format!(
+        "create collection {}{} {{ {} }}",
+        if create.if_not_exists {
+            "if not exists "
+        } else {
+            ""
+        },
+        name,
+        fields.join(", ")
+    )))
+}
+fn translate_create_index(
+    session: &Session,
+    catalog: &Catalog,
+    create: &CreateIndex,
+) -> Result<Command, SqlError> {
+    let table = resolve_relation(session, catalog, &create.table_name)?;
+    let name = create
+        .name
+        .as_ref()
+        .map(object_name)
+        .unwrap_or_else(|| format!("{}_index", object_name(&create.table_name)));
+    let mut columns = Vec::new();
+    for column in &create.columns {
+        let Expr::Identifier(identifier) = &column.column.expr else {
+            return Err(SqlError::unsupported("an expression index"));
+        };
+        columns.push(identifier.value.clone());
+    }
+    if create.unique {
+        return Err(SqlError::unsupported("CREATE UNIQUE INDEX"));
+    }
+    Ok(Command::Sonic(format!(
+        "create index {} on {} ({})",
+        quote_ident(&name),
+        table,
+        columns
+            .iter()
+            .map(|column| quote_ident(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+fn translate_alter_table(
+    session: &Session,
+    catalog: &Catalog,
+    alter: &AlterTable,
+) -> Result<Command, SqlError> {
+    let name = resolve_relation(session, catalog, &alter.name)?;
+    if alter.operations.len() != 1 {
+        return Err(SqlError::unsupported("several ALTER TABLE actions"));
+    }
+    match &alter.operations[0] {
+        AlterTableOperation::AddColumn { column_def, .. } => {
+            let field = format!(
+                "{}: {}",
+                quote_ident(&column_def.name.value),
+                sonic_type(&column_def.data_type)?
+            );
+            Ok(Command::Sonic(format!(
+                "alter collection {} {{ add {} }}",
+                name, field
+            )))
+        }
+        operation => Err(SqlError::unsupported(format!("ALTER TABLE {operation}"))),
+    }
+}
+
+fn sonic_type(data_type: &DataType) -> Result<String, SqlError> {
+    Ok(match data_type {
+        DataType::Bool | DataType::Boolean => "bool".to_owned(),
+        DataType::TinyInt(_) | DataType::TinyIntUnsigned(_) | DataType::UTinyInt => "i8".to_owned(),
+        DataType::SmallInt(_)
+        | DataType::SmallIntUnsigned(_)
+        | DataType::Int2(_)
+        | DataType::Int2Unsigned(_)
+        | DataType::USmallInt => "i16".to_owned(),
+        DataType::Int(_)
+        | DataType::Integer(_)
+        | DataType::Int4(_)
+        | DataType::Int4Unsigned(_)
+        | DataType::MediumInt(_) => "i32".to_owned(),
+        DataType::BigInt(_)
+        | DataType::BigIntUnsigned(_)
+        | DataType::Int8(_)
+        | DataType::UBigInt => "i64".to_owned(),
+        DataType::UInt8 => "u8".to_owned(),
+        DataType::UInt16 => "u16".to_owned(),
+        DataType::UInt32 => "u32".to_owned(),
+        DataType::UInt64 => "u64".to_owned(),
+        DataType::Int16 => "i16".to_owned(),
+        DataType::Int32 => "i32".to_owned(),
+        DataType::Int64 => "i64".to_owned(),
+        DataType::Real | DataType::Float(_) | DataType::Float4 => "f32".to_owned(),
+        DataType::Double(_) | DataType::Float8 | DataType::DoublePrecision => "f64".to_owned(),
+        DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) => {
+            "decimal(38, 9)".to_owned()
+        }
+        DataType::Text | DataType::String(_) | DataType::Clob(_) => "text".to_owned(),
+        DataType::Varchar(_) | DataType::Char(_) | DataType::Character(_) => "string".to_owned(),
+        DataType::Bytea | DataType::Binary(_) | DataType::Varbinary(_) => "bytes".to_owned(),
+        DataType::Date => "date".to_owned(),
+        DataType::Timestamp(_, _) | DataType::Datetime(_) => "timestamp".to_owned(),
+        DataType::JSON | DataType::JSONB => "json".to_owned(),
+        DataType::Uuid => "uuid".to_owned(),
+        DataType::Bit(size) => match size {
+            Some(length) => format!("bit({length})"),
+            None => "bit(1)".to_owned(),
+        },
+        DataType::BitVarying(size) => match size {
+            Some(length) => format!("varbit({length})"),
+            None => "varbit".to_owned(),
+        },
+        DataType::Custom(name, _) => {
+            let name = object_name(name).to_ascii_lowercase();
+            match name.as_str() {
+                "serial" | "bigserial" | "serial4" | "serial8" => "u64 auto_increment".to_owned(),
+                "jsonb" => "json".to_owned(),
+                "uuid" => "uuid".to_owned(),
+                "inet" => "inet".to_owned(),
+                "cidr" => "cidr".to_owned(),
+                "macaddr" | "macaddr8" => "macaddr".to_owned(),
+                "xml" => "xml".to_owned(),
+                other => return Err(SqlError::unsupported(format!("type `{other}`"))),
+            }
+        }
+        other => return Err(SqlError::unsupported(format!("type {other}"))),
+    })
+}

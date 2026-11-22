@@ -25,6 +25,16 @@ use sonic_core::{SonicError, SonicResult};
 const NULL: u8 = 0x00;
 const PRESENT: u8 = 0x01;
 
+/// The markers inside the key of an array: the one that ends it, the one that
+/// starts a value, and the one that stands for a null element.
+///
+/// Their order is the order of the array: an array ends before a longer array
+/// that starts with it continues, a value sorts before a null, and a null
+/// element sorts after every value of the element type.
+const ARRAY_END: u8 = 0x00;
+const ARRAY_ELEMENT: u8 = 0x01;
+const ARRAY_NULL: u8 = 0x02;
+
 /// A zero byte inside a string is written as `ESCAPE ESCAPED_ZERO`, and the
 /// string ends with `ESCAPE TERMINATOR`. The terminator sorts below every
 /// escaped byte, so a string sorts before every longer string that it starts.
@@ -33,7 +43,10 @@ const TERMINATOR: u8 = 0x01;
 const ESCAPED_ZERO: u8 = 0xFF;
 
 /// The order of a column of a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     #[default]
     Ascending,
@@ -60,6 +73,7 @@ fn mismatch(value: &Value, data_type: &DataType) -> SonicError {
 fn value_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
+        Value::Composite(_) => "composite",
         Value::Bool(_) => "bool",
         Value::U8(_) => "u8",
         Value::U16(_) => "u16",
@@ -77,10 +91,18 @@ fn value_type_name(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::Timestamp(_) => "timestamp",
         Value::Date(_) => "date",
+        Value::Uuid(_) => "uuid",
         Value::Json(_) => "json",
         Value::Vector(_) => "vector",
         Value::GeoPoint { .. } => "geo_point",
         Value::Enum(_) => "enum",
+        Value::Inet(_) => "inet",
+        Value::Cidr(_) => "cidr",
+        Value::Macaddr(_) => "macaddr",
+        Value::Bit(_) => "bit",
+        Value::Xml(_) => "xml",
+        Value::Range(_) => "range",
+        Value::Array(_) => "array",
     }
 }
 
@@ -105,12 +127,39 @@ pub fn encode_value(
     Ok(())
 }
 
+/// Whether values of `data_type` compare in an order that a range of keys
+/// follows, so that a field of the type can say how far a build has come.
+///
+/// A type whose values sort by their bytes and grow as the rows arrive is
+/// what a watermark needs: an integer, a decimal, a timestamp, or a date.
+pub fn is_orderable_key(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64
+            | DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::Decimal { .. }
+            | DataType::Timestamp
+            | DataType::Date
+    )
+}
+
 fn encode_ascending(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> SonicResult<()> {
     if let Value::Null = value {
         out.push(NULL);
         return Ok(());
     }
     out.push(PRESENT);
+    encode_present(out, value, data_type)
+}
+
+/// Append the bytes of a value that is not null, after its marker.
+fn encode_present(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> SonicResult<()> {
     match (data_type, value) {
         (DataType::Bool, Value::Bool(value)) => out.push(u8::from(*value)),
         (DataType::U8, Value::U8(value)) => out.push(*value),
@@ -148,6 +197,44 @@ fn encode_ascending(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> S
             encode_bytes(out, text.as_bytes());
         }
         (DataType::Bytes, Value::Bytes(bytes)) => encode_bytes(out, bytes),
+        // The bytes of a uuid are the value, and their order is the order of
+        // the type, so the key is the value itself.
+        (DataType::Uuid, Value::Uuid(bytes)) => out.extend_from_slice(bytes),
+        // An address is its family, its bytes, and its prefix, and that is the
+        // order of the type as well. The length is fixed for a family, so no
+        // terminator is needed to keep a key from being the prefix of another.
+        (DataType::Inet, Value::Inet(address)) => encode_network(out, &address.network()),
+        (DataType::Cidr, Value::Cidr(network)) => {
+            // A cidr is a network by construction; a value that is not one
+            // cannot be stored under a key.
+            if !network.network().is_network() {
+                return Err(QueryError::TypeError(
+                    "a cidr value has a bit set beyond its prefix".to_owned(),
+                )
+                .into());
+            }
+            encode_network(out, &network.network());
+        }
+        (DataType::Macaddr, Value::Macaddr(address)) => out.extend_from_slice(address.bytes()),
+        // Bits sort by their bits, and a prefix sorts before the longer string
+        // that starts with it. The packed bytes carry the first rule; the
+        // escaping keeps the packed bytes of one value from being a prefix of
+        // another, and the length that follows decides the second.
+        (DataType::Bit { .. } | DataType::VarBit { .. }, Value::Bit(bits)) => {
+            encode_bytes(out, bits.bytes());
+            out.extend_from_slice(&bits.len().to_be_bytes());
+        }
+        // A document is a text subtype, so it keys as its text.
+        (DataType::Xml, Value::Xml(document)) => encode_bytes(out, document.as_str().as_bytes()),
+        // A range keys as its canonical form, which is the order that
+        // [`crate::types::compare`] uses, so a scan of an index over a range
+        // column answers in the order of the values themselves.
+        (DataType::Range { kind }, Value::Range(range)) => {
+            if range.kind() != *kind {
+                return Err(mismatch(value, data_type));
+            }
+            range.write_canonical(out);
+        }
         (DataType::Enum { variants }, Value::Enum(index)) => {
             if usize::from(*index) >= variants.len() {
                 return Err(QueryError::TypeError(format!(
@@ -167,6 +254,22 @@ fn encode_ascending(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> S
             ))
             .into());
         }
+        // An array keys as a marker for each element, then its end. The
+        // markers are what make the key of an array prefix-free, so that a
+        // unique index of an array column tells two arrays apart, and they
+        // order the elements and the end of the array as the values do.
+        (DataType::Array { element }, Value::Array(items)) => {
+            for item in items.iter() {
+                match item {
+                    Value::Null => out.push(ARRAY_NULL),
+                    other => {
+                        out.push(ARRAY_ELEMENT);
+                        encode_present(out, other, element)?;
+                    }
+                }
+            }
+            out.push(ARRAY_END);
+        }
         _ => return Err(mismatch(value, data_type)),
     }
     Ok(())
@@ -175,6 +278,25 @@ fn encode_ascending(out: &mut Vec<u8>, value: &Value, data_type: &DataType) -> S
 fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     encode_bytes_prefix(out, bytes);
     out.extend_from_slice(&[ESCAPE, TERMINATOR]);
+}
+
+/// Append an address as its family, its bytes, and its prefix.
+fn encode_network(out: &mut Vec<u8>, network: &sonic_core::types::network::Network) {
+    out.push(network.family().tag());
+    out.extend_from_slice(network.address());
+    out.push(network.prefix());
+}
+
+/// Read an address, and the prefix that follows it.
+fn decode_network(reader: &mut Reader<'_, '_>) -> SonicResult<sonic_core::types::network::Network> {
+    use sonic_core::types::network::{Family, Network};
+    let tag = reader.byte()?;
+    let family = Family::from_tag(tag)
+        .ok_or_else(|| corrupt("an address names a family that does not exist"))?;
+    let address = reader.bytes(family.bytes())?;
+    let prefix = reader.byte()?;
+    Network::new(family, &address, prefix)
+        .ok_or_else(|| corrupt("an address has a prefix longer than its family allows"))
 }
 
 fn encode_bytes_prefix(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -290,6 +412,11 @@ pub fn decode_value(
     if reader.byte()? == NULL {
         return Ok(Value::Null);
     }
+    decode_present(&mut reader, data_type)
+}
+
+/// Read the bytes of a value that is not null, after its marker.
+fn decode_present(reader: &mut Reader<'_, '_>, data_type: &DataType) -> SonicResult<Value> {
     let value = match data_type {
         DataType::Bool => match reader.byte()? {
             0 => Value::Bool(false),
@@ -343,6 +470,40 @@ pub fn decode_value(
             ))
         }
         DataType::Bytes => Value::Bytes(Arc::from(reader.escaped()?)),
+        DataType::Uuid => Value::Uuid(reader.array()?),
+        DataType::Inet | DataType::Cidr => {
+            let network = decode_network(reader)?;
+            if matches!(data_type, DataType::Cidr) {
+                Value::Cidr(
+                    sonic_core::types::network::Cidr::from_network(network)
+                        .ok_or_else(|| corrupt("a cidr key has a bit set beyond its prefix"))?,
+                )
+            } else {
+                Value::Inet(sonic_core::types::network::Inet::from_network(network))
+            }
+        }
+        DataType::Macaddr => Value::Macaddr(sonic_core::types::network::Macaddr::from_bytes(
+            reader.array()?,
+        )),
+        DataType::Bit { .. } | DataType::VarBit { .. } => {
+            let packed = reader.escaped()?;
+            let len = u32::from_be_bytes(reader.array()?);
+            Value::Bit(
+                sonic_core::types::bits::BitString::from_packed(packed, len)
+                    .ok_or_else(|| corrupt("a bit string key holds a length that does not fit"))?,
+            )
+        }
+        DataType::Xml => {
+            let text = String::from_utf8(reader.escaped()?)
+                .map_err(|_| corrupt("a document is not UTF-8"))?;
+            Value::Xml(
+                sonic_core::types::xml::Xml::parse(&text)
+                    .map_err(|error| corrupt(&format!("a document is not well formed: {error}")))?,
+            )
+        }
+        DataType::Range { kind } => Value::Range(Arc::new(
+            sonic_core::types::range::RangeValue::read_canonical_from(*kind, reader)?,
+        )),
         DataType::Enum { variants } => {
             let index = u16::from_be_bytes(reader.array()?);
             if usize::from(index) >= variants.len() {
@@ -350,8 +511,27 @@ pub fn decode_value(
             }
             Value::Enum(index)
         }
-        DataType::Json | DataType::Vector { .. } | DataType::GeoPoint | DataType::GeoPolygon => {
+        DataType::Json
+        | DataType::Hstore
+        | DataType::Vector { .. }
+        | DataType::GeoPoint
+        | DataType::GeoPolygon => {
             return Err(corrupt("a key holds a column that has no order"));
+        }
+        DataType::Composite { .. } => {
+            return Err(corrupt("a key holds an unsupported composite value"));
+        }
+        DataType::Array { element } => {
+            let mut items = Vec::new();
+            loop {
+                match reader.byte()? {
+                    ARRAY_END => break,
+                    ARRAY_NULL => items.push(Value::Null),
+                    ARRAY_ELEMENT => items.push(decode_present(reader, element)?),
+                    _ => return Err(corrupt("an array key holds an unknown element marker")),
+                }
+            }
+            Value::Array(items.into())
         }
     };
     Ok(value)
@@ -389,6 +569,18 @@ impl Reader<'_, '_> {
         Ok(bytes)
     }
 
+    /// Read `length` bytes whose count is only known at run time, as the four
+    /// or sixteen bytes of an address are.
+    fn bytes(&mut self, length: usize) -> SonicResult<Vec<u8>> {
+        if self.input.len() < length {
+            return Err(corrupt("the key ends inside a value"));
+        }
+        let (head, rest) = self.input.split_at(length);
+        let bytes = head.iter().map(|byte| byte ^ self.mask).collect();
+        *self.input = rest;
+        Ok(bytes)
+    }
+
     fn escaped(&mut self) -> SonicResult<Vec<u8>> {
         let mut bytes = Vec::new();
         loop {
@@ -401,6 +593,14 @@ impl Reader<'_, '_> {
                 byte => bytes.push(byte),
             }
         }
+    }
+}
+
+/// A key holds the bytes of a range in the order of the column, so the range
+/// reads them through the reader of the key rather than from a slice.
+impl sonic_core::types::range::CanonicalReader for Reader<'_, '_> {
+    fn next_byte(&mut self) -> SonicResult<u8> {
+        self.byte()
     }
 }
 
@@ -502,7 +702,58 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
+            (DataType::Uuid, {
+                // Canonical text sorts as the bytes do, so the values are
+                // listed in the order of their canonical text.
+                let mut samples = Vec::new();
+                for text in [
+                    "00000000-0000-0000-0000-000000000000",
+                    "00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-0000000000ff",
+                    "550e8400-e29b-41d4-a716-446655440000",
+                    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                ] {
+                    samples.push(Value::Uuid(
+                        sonic_core::types::uuid::parse(text).expect("a uuid"),
+                    ));
+                }
+                samples
+            }),
+            // Arrays sort element by element, an array that is a prefix of
+            // another sorts first, and a null element sorts last.
+            (
+                DataType::Array {
+                    element: Box::new(DataType::I64),
+                },
+                vec![
+                    array(&[]),
+                    array(&[Value::I64(-1)]),
+                    array(&[Value::I64(-1), Value::I64(0)]),
+                    array(&[Value::I64(-1), Value::I64(2)]),
+                    array(&[Value::I64(-1), Value::Null]),
+                    array(&[Value::I64(0)]),
+                    array(&[Value::Null]),
+                    array(&[Value::Null, Value::Null]),
+                ],
+            ),
+            (
+                DataType::Array {
+                    element: Box::new(DataType::Text),
+                },
+                vec![
+                    array(&[]),
+                    array(&[Value::Text(Arc::from(""))]),
+                    array(&[Value::Text(Arc::from("\0"))]),
+                    array(&[Value::Text(Arc::from("a")), Value::Text(Arc::from("b"))]),
+                    array(&[Value::Text(Arc::from("aa"))]),
+                    array(&[Value::Null]),
+                ],
+            ),
         ]
+    }
+
+    fn array(items: &[Value]) -> Value {
+        Value::Array(items.to_vec().into())
     }
 
     #[test]
@@ -617,6 +868,64 @@ mod tests {
             single(Value::F64(-nan), &DataType::F64, Direction::Ascending),
             single(Value::F64(f64::NAN), &DataType::F64, Direction::Ascending),
         );
+    }
+
+    #[test]
+    fn an_array_key_of_one_value_is_never_the_prefix_of_another() {
+        let data_type = DataType::Array {
+            element: Box::new(DataType::Text),
+        };
+        let values = [
+            array(&[]),
+            array(&[Value::Text(Arc::from(""))]),
+            array(&[Value::Text(Arc::from("\0"))]),
+            array(&[Value::Text(Arc::from("a"))]),
+            array(&[Value::Text(Arc::from("a")), Value::Text(Arc::from(""))]),
+            array(&[Value::Text(Arc::from("a")), Value::Null]),
+            array(&[Value::Text(Arc::from("ab"))]),
+            array(&[Value::Null]),
+        ];
+        for (index, a) in values.iter().enumerate() {
+            let left = single(a.clone(), &data_type, Direction::Ascending);
+            for (other, b) in values.iter().enumerate() {
+                let right = single(b.clone(), &data_type, Direction::Ascending);
+                if index == other {
+                    assert_eq!(left, right);
+                } else {
+                    assert!(
+                        !right.starts_with(&left) && !left.starts_with(&right),
+                        "the keys of {a:?} and {b:?} are prefixes of each other"
+                    );
+                    assert_eq!(left.cmp(&right), index.cmp(&other), "{a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_array_of_arrays_has_a_key_of_its_own() {
+        let nested = DataType::Array {
+            element: Box::new(DataType::Array {
+                element: Box::new(DataType::I64),
+            }),
+        };
+        let value = array(&[array(&[Value::I64(1)])]);
+        let mut out = Vec::new();
+        encode_value(&mut out, &value, &nested, Direction::Ascending).unwrap();
+        let decoded = decode_value(&mut out.as_slice(), &nested, Direction::Ascending).unwrap();
+        assert_eq!(decoded, value);
+
+        let lower = single(
+            array(&[array(&[Value::I64(1)])]),
+            &nested,
+            Direction::Ascending,
+        );
+        let upper = single(
+            array(&[array(&[Value::I64(2)])]),
+            &nested,
+            Direction::Ascending,
+        );
+        assert!(lower < upper);
     }
 
     #[test]

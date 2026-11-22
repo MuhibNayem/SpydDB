@@ -17,6 +17,15 @@
 //! catalog histories. A failed statement poisons the transaction, so a partial
 //! DDL sequence can never commit. Full SSI serialisation-graph tracking is
 //! still the next layer.
+//!
+//! Savepoints snapshot the overlay's writes, the private catalog, pending
+//! reclaims, and the serialization graph's write set. Rolling back to a
+//! savepoint restores them; reads collected after the savepoint stay recorded,
+//! which can only add a conservative serialization dependency. A rollback to a
+//! savepoint also recovers a transaction that a failed statement poisoned.
+//! A procedure call runs inside an internal savepoint: its failure restores
+//! the call's writes, while every other failed statement still poisons the
+//! transaction.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -27,8 +36,9 @@ use sonic_core::error::QueryError;
 use sonic_core::types::datum::Value;
 use sonic_storage::{BatchOperation, ScanBatch};
 
+use crate::CancellationToken;
 use crate::catalog::{CollectionSchema, DATA_NAMESPACE};
-use crate::database::{Database, Execution};
+use crate::database::{Database, Execution, QueryStreamSink};
 use crate::security::Session;
 use crate::store::Store;
 use crate::versioned::{CommitClock, VersionedStore};
@@ -48,6 +58,13 @@ pub(crate) struct Overlay<'a> {
     max_bytes: usize,
     serialization: &'a crate::serialization::SerializationGraph,
     id: u64,
+}
+
+/// The write state of an overlay at a savepoint.
+#[derive(Clone)]
+struct OverlaySnapshot {
+    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    bytes: usize,
 }
 
 impl<'a> Overlay<'a> {
@@ -72,6 +89,23 @@ impl<'a> Overlay<'a> {
             serialization,
             id,
         }
+    }
+
+    fn snapshot(&self) -> OverlaySnapshot {
+        let state = self.state.lock();
+        OverlaySnapshot {
+            writes: state.writes.clone(),
+            bytes: state.bytes,
+        }
+    }
+
+    /// Restore the writes of a savepoint. Reads stay recorded: keeping a read
+    /// that a rolled-back statement made can only add a conservative
+    /// serialization dependency.
+    fn restore(&self, snapshot: &OverlaySnapshot) {
+        let mut state = self.state.lock();
+        state.writes = snapshot.writes.clone();
+        state.bytes = snapshot.bytes;
     }
 
     /// Commit the overlay and, when the catalog changed, write the catalog
@@ -214,10 +248,23 @@ pub struct Transaction<'a> {
     /// The catalog that this transaction sees, including its own DDL.
     catalog: crate::catalog::Catalog,
     base_generation: u64,
+    replica_epoch: u64,
+    replica_begin_error: Option<sonic_core::SonicError>,
     pending: Vec<PendingReclaim>,
     catalog_changed: bool,
     failed: bool,
+    savepoints: Vec<Savepoint>,
+    internal_savepoints: u64,
     graph: GraphGuard<'a>,
+}
+
+struct Savepoint {
+    name: String,
+    overlay: OverlaySnapshot,
+    catalog: crate::catalog::Catalog,
+    pending_len: usize,
+    catalog_changed: bool,
+    graph_writes: HashSet<Vec<u8>>,
 }
 
 /// Removes an unfinished transaction from the graph when it is dropped.
@@ -258,15 +305,62 @@ impl<'a> Transaction<'a> {
             overlay,
             catalog,
             base_generation,
+            replica_epoch: database.replica_epoch(),
+            replica_begin_error: None,
             pending: Vec::new(),
             catalog_changed: false,
             failed: false,
+            savepoints: Vec::new(),
+            internal_savepoints: 0,
             graph: GraphGuard {
                 database,
                 id,
                 done: false,
             },
         }
+    }
+
+    pub(crate) fn with_replica_begin_error(
+        mut self,
+        error: Option<sonic_core::SonicError>,
+    ) -> Self {
+        self.replica_begin_error = error;
+        self
+    }
+
+    fn check_replica_epoch(&mut self) -> SonicResult<()> {
+        if let Some(error) = self.replica_begin_error.take() {
+            self.failed = true;
+            return Err(error);
+        }
+        if self.replica_epoch != self.database.replica_epoch() {
+            self.failed = true;
+            return Err(QueryError::SerializationConflict(
+                "the transaction belongs to an earlier replication epoch; roll it back and begin again".to_owned()).into());
+        }
+        Ok(())
+    }
+
+    fn execute_fenced(
+        &mut self,
+        session: &Session,
+        source: &str,
+        parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
+    ) -> SonicResult<crate::QueryResult> {
+        self.check_replica_epoch()?;
+        let database = self.database;
+        let replica = database
+            .enter_replica()
+            .inspect_err(|_| self.failed = true)?;
+        self.check_replica_epoch()?;
+        let result = self.execute_checked(session, source, parameters, cancellation);
+        let succeeded = result.is_ok();
+        let result = database.finish_replica(&replica, result);
+        if succeeded && result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 
     fn statement(&self, source: &str) -> SonicResult<crate::ast::Statement> {
@@ -279,11 +373,15 @@ impl<'a> Transaction<'a> {
         statement: &crate::ast::Statement,
         source: &str,
         parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
     ) -> SonicResult<crate::QueryResult> {
         let named = HashMap::new();
         if matches!(
             statement.kind,
-            crate::ast::StatementKind::Query(_) | crate::ast::StatementKind::Explain { .. }
+            crate::ast::StatementKind::Query(_)
+                | crate::ast::StatementKind::Explain { .. }
+                | crate::ast::StatementKind::Merge(_)
+                | crate::ast::StatementKind::CallProcedure { .. }
         ) {
             return self.database.run_on_store(Execution {
                 session,
@@ -292,9 +390,10 @@ impl<'a> Transaction<'a> {
                 source,
                 positional: parameters,
                 named: &named,
-                cancellation: None,
+                cancellation,
                 catalog: Some(&self.catalog),
                 collection_locked: false,
+                cache_context: None,
             });
         }
         self.database.transaction_ddl(
@@ -308,11 +407,13 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    /// Run one statement in the transaction.
-    ///
-    /// A failed statement poisons the transaction. It cannot commit a partial
-    /// catalog or a partial write; the caller must roll back and start again.
-    pub fn execute(&mut self, session: &Session, source: &str) -> SonicResult<crate::QueryResult> {
+    fn execute_checked(
+        &mut self,
+        session: &Session,
+        source: &str,
+        parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
+    ) -> SonicResult<crate::QueryResult> {
         if self.failed {
             return Err(QueryError::SerializationConflict(
                 "the transaction is aborted; roll it back and start again".to_owned(),
@@ -320,11 +421,69 @@ impl<'a> Transaction<'a> {
             .into());
         }
         let statement = self.statement(source)?;
-        let result = self.execute_statement(session, &statement, source, &[]);
+        if matches!(
+            statement.kind,
+            crate::ast::StatementKind::CallProcedure { .. }
+        ) {
+            return self.execute_procedure_call(
+                session,
+                &statement,
+                source,
+                parameters,
+                cancellation,
+            );
+        }
+        let result = self.execute_statement(session, &statement, source, parameters, cancellation);
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+
+    /// Run a procedure call as an atomic scope inside the transaction. A
+    /// failed call restores the internal savepoint and leaves the transaction
+    /// usable; a successful call keeps its writes in the transaction.
+    fn execute_procedure_call(
+        &mut self,
+        session: &Session,
+        statement: &crate::ast::Statement,
+        source: &str,
+        parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
+    ) -> SonicResult<crate::QueryResult> {
+        self.internal_savepoints += 1;
+        let name = format!("\0procedure{}", self.internal_savepoints);
+        self.savepoint(&name)?;
+        match self.execute_statement(session, statement, source, parameters, cancellation) {
+            Ok(result) => {
+                if let Err(error) = self.release_savepoint(&name) {
+                    self.failed = true;
+                    return Err(error);
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                if let Err(rollback) = self.rollback_to(&name) {
+                    self.failed = true;
+                    return Err(rollback);
+                }
+                if let Err(release) = self.release_savepoint(&name) {
+                    self.failed = true;
+                    return Err(release);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Run one statement in the transaction.
+    ///
+    /// A failed statement poisons the transaction. It cannot commit a partial
+    /// catalog or a partial write; the caller must roll back and start again.
+    /// A failed procedure call is the exception: it rolls back to an internal
+    /// savepoint and leaves the transaction usable.
+    pub fn execute(&mut self, session: &Session, source: &str) -> SonicResult<crate::QueryResult> {
+        self.execute_fenced(session, source, &[], None)
     }
 
     /// Run one statement with numbered parameters.
@@ -334,18 +493,147 @@ impl<'a> Transaction<'a> {
         source: &str,
         parameters: &[Value],
     ) -> SonicResult<crate::QueryResult> {
+        self.execute_fenced(session, source, parameters, None)
+    }
+
+    /// Run one statement with numbered parameters and a cancellation token.
+    pub fn execute_with_cancellation(
+        &mut self,
+        session: &Session,
+        source: &str,
+        parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
+    ) -> SonicResult<crate::QueryResult> {
+        self.execute_fenced(session, source, parameters, cancellation)
+    }
+
+    /// Run a read-only statement and hand its rows to `sink` as they are
+    /// produced. Non-query statements return `None` so the caller can use the
+    /// materialized path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_stream(
+        &mut self,
+        session: &Session,
+        source: &str,
+        parameters: &[Value],
+        cancellation: Option<&CancellationToken>,
+        sink: &mut dyn QueryStreamSink,
+    ) -> SonicResult<Option<crate::QueryResult>> {
         if self.failed {
             return Err(QueryError::SerializationConflict(
                 "the transaction is aborted; roll it back and start again".to_owned(),
             )
             .into());
         }
+        self.check_replica_epoch()?;
+        let database = self.database;
+        let replica = database
+            .enter_replica()
+            .inspect_err(|_| self.failed = true)?;
+        self.check_replica_epoch()?;
         let statement = self.statement(source)?;
-        let result = self.execute_statement(session, &statement, source, parameters);
+        if !matches!(statement.kind, crate::ast::StatementKind::Query(_)) {
+            return Ok(None);
+        }
+        let named = HashMap::new();
+        let result = self.database.run_on_store_stream(
+            Execution {
+                session,
+                store: &self.overlay,
+                statement: &statement,
+                source,
+                positional: parameters,
+                named: &named,
+                cancellation,
+                catalog: Some(&self.catalog),
+                collection_locked: false,
+                cache_context: None,
+            },
+            sink,
+        );
+        let result = database.finish_replica(&replica, result);
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+
+    /// Establish a savepoint at the current transaction state.
+    pub fn savepoint(&mut self, name: &str) -> SonicResult<()> {
+        if self.failed {
+            return Err(QueryError::SerializationConflict(
+                "the transaction is aborted; roll it back and start again".to_owned(),
+            )
+            .into());
+        }
+        if name.is_empty() {
+            return Err(sonic_core::SonicError::InvalidArgument(
+                "a savepoint needs a name".to_owned(),
+            ));
+        }
+        if self
+            .savepoints
+            .iter()
+            .any(|savepoint| savepoint.name == name)
+        {
+            return Err(
+                QueryError::TypeError(format!("the savepoint `{name}` exists already")).into(),
+            );
+        }
+        self.savepoints.push(Savepoint {
+            name: name.to_owned(),
+            overlay: self.overlay.snapshot(),
+            catalog: self.catalog.clone(),
+            pending_len: self.pending.len(),
+            catalog_changed: self.catalog_changed,
+            graph_writes: self.database.serialization.writes(self.graph.id),
+        });
+        Ok(())
+    }
+
+    /// Roll the transaction back to a savepoint, keeping that savepoint.
+    pub fn rollback_to(&mut self, name: &str) -> SonicResult<()> {
+        let Some(index) = self
+            .savepoints
+            .iter()
+            .position(|savepoint| savepoint.name == name)
+        else {
+            return Err(QueryError::TypeError(format!("there is no savepoint `{name}`")).into());
+        };
+        let overlay = self.savepoints[index].overlay.clone();
+        let catalog = self.savepoints[index].catalog.clone();
+        let pending_len = self.savepoints[index].pending_len;
+        let catalog_changed = self.savepoints[index].catalog_changed;
+        let graph_writes = self.savepoints[index].graph_writes.clone();
+        self.overlay.restore(&overlay);
+        self.catalog = catalog;
+        self.pending.truncate(pending_len);
+        self.catalog_changed = catalog_changed;
+        self.database
+            .serialization
+            .restore_writes(self.graph.id, graph_writes);
+        self.savepoints.truncate(index + 1);
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Release a savepoint and every savepoint established after it.
+    pub fn release_savepoint(&mut self, name: &str) -> SonicResult<()> {
+        if self.failed {
+            return Err(QueryError::SerializationConflict(
+                "the transaction is aborted; roll it back and start again".to_owned(),
+            )
+            .into());
+        }
+        let Some(index) = self
+            .savepoints
+            .iter()
+            .position(|savepoint| savepoint.name == name)
+        else {
+            return Err(QueryError::TypeError(format!("there is no savepoint `{name}`")).into());
+        };
+        self.savepoints.truncate(index);
+        Ok(())
     }
 
     /// Apply the transaction as one atomic batch.
@@ -356,6 +644,16 @@ impl<'a> Transaction<'a> {
             )
             .into());
         }
+        self.check_replica_epoch()?;
+        let database = self.database;
+        let replica = database.enter_replica()?;
+        self.check_replica_epoch()?;
+        let point = if self.catalog_changed {
+            "before-ddl-commit"
+        } else {
+            "before-data-commit"
+        };
+        crate::failpoints::hit(point);
         let result = self.database.commit_transaction(
             self.overlay,
             self.graph.id,
@@ -366,9 +664,15 @@ impl<'a> Transaction<'a> {
             false,
         );
         if result.is_ok() {
+            let point = if self.catalog_changed {
+                "after-ddl-commit"
+            } else {
+                "after-data-commit"
+            };
+            crate::failpoints::hit(point);
             self.graph.done = true;
         }
-        result
+        database.finish_replica(&replica, result)
     }
 
     /// Discard the transaction.

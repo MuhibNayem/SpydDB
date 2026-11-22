@@ -7,6 +7,8 @@
 
 use crate::token::{Parameter, Span};
 
+use std::collections::BTreeMap;
+
 /// A sequence of statements.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Script {
@@ -14,10 +16,49 @@ pub struct Script {
 }
 
 /// A name, such as a collection or a field.
+///
+/// A name that is written `schema.name` carries the schema that it names.
+/// An unqualified name is resolved in the default schema of the database, so
+/// `orders` and `public.orders` name the same collection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name {
     pub value: String,
     pub span: Span,
+    /// The schema part of a name that is written `schema.name`.
+    pub schema: Option<Box<Name>>,
+}
+
+impl Name {
+    /// An unqualified name.
+    pub fn new(value: impl Into<String>, span: Span) -> Name {
+        Name {
+            value: value.into(),
+            span,
+            schema: None,
+        }
+    }
+
+    /// A name that is written `schema.name`.
+    pub fn qualified(schema: Name, value: impl Into<String>, span: Span) -> Name {
+        Name {
+            value: value.into(),
+            span,
+            schema: Some(Box::new(schema)),
+        }
+    }
+
+    /// The schema that the name is written with, if it has one.
+    pub fn schema_name(&self) -> Option<&str> {
+        self.schema.as_deref().map(|schema| schema.value.as_str())
+    }
+
+    /// The name as it is written, `schema.name` or `name`.
+    pub fn display(&self) -> String {
+        match &self.schema {
+            Some(schema) => format!("{}.{}", schema.value, self.value),
+            None => self.value.clone(),
+        }
+    }
 }
 
 /// A statement and its span.
@@ -34,6 +75,14 @@ pub enum StatementKind {
     Query(Query),
     /// `explain [analyze] <query>`.
     Explain { analyze: bool, query: Query },
+    /// `create schema [if not exists] name`.
+    CreateSchema { name: Name, if_not_exists: bool },
+    /// `drop schema [if exists] name [cascade | restrict]`.
+    DropSchema {
+        name: Name,
+        if_exists: bool,
+        cascade: bool,
+    },
     /// `create collection name { ... }`.
     CreateCollection(CollectionDefinition),
     /// `alter collection name { add ..., drop ..., rename ... }`.
@@ -42,6 +91,8 @@ pub enum StatementKind {
     DropCollection { name: Name, if_exists: bool },
     /// `truncate collection name`.
     TruncateCollection { name: Name },
+    /// `maintain`: run the version collector and compaction pass now.
+    Maintain,
     /// `create index name on collection (fields) [using kind]`.
     CreateIndex {
         collection: Name,
@@ -53,6 +104,101 @@ pub enum StatementKind {
         collection: Name,
         if_exists: bool,
     },
+    /// `reindex index name on collection`.
+    ReindexIndex { name: Name, collection: Name },
+    /// `reindex collection name`.
+    ReindexCollection { name: Name },
+    /// `create view name as <query>`.
+    CreateView { name: Name, source: String },
+    /// `create materialized view name as <query>`.
+    ///
+    /// A materialized view keeps the rows that its pipeline produces, stores
+    /// them, and answers a read of its name with those rows until a
+    /// `refresh materialized view` builds them again. The source is the
+    /// canonical text of the pipeline, so the definition reads back exactly as
+    /// it was analyzed when it is rebuilt.
+    CreateMaterializedView {
+        name: Name,
+        source: String,
+        /// `incremental on <field>`: append the rows above this field instead
+        /// of rebuilding the view.
+        incremental: Option<Name>,
+    },
+    /// `refresh materialized view name [full]`: build the rows again and swap
+    /// them in, or append the rows that an incremental view has not taken.
+    RefreshMaterializedView { name: Name, full: bool },
+    /// `drop materialized view [if exists] name`.
+    DropMaterializedView { name: Name, if_exists: bool },
+    /// `create function name as <expression>`.
+    CreateFunction { name: Name, source: String },
+    /// `create procedure name(name: type, ...) [security definer|invoker] as
+    /// [let variable = expression; ...]
+    /// (<query> | repeat <count> { <query> } |
+    ///  for <name> in (<source>) { <query> } |
+    ///  while <condition> { set <name> = <expression>; ... <query> } |
+    ///  transaction { <query>; ... })
+    ///
+    /// A procedure is a persistent pipeline. Its body may declare scalar
+    /// variables, which are evaluated in declaration order and are named by
+    /// `$name` like the parameters. A repeat runs its pipeline once per
+    /// iteration and concatenates the rows; `$iteration` is the 1-based
+    /// counter. A for loop runs its pipeline once per row of a one-column
+    /// source, in source order, and names the row with its loop variable. A
+    /// while body may change its variables with `set` before the query. A
+    /// transaction block runs its statements in order, atomically; the last
+    /// statement is a read whose rows are the result. Parameters are `$1`,
+    /// `$2`, ... or `$name`; `call` binds the arguments by position and runs
+    /// the body under the declared security context.
+    CreateProcedure {
+        name: Name,
+        parameters: Vec<ProcedureParameterDefinition>,
+        security: ProcedureSecurity,
+        source: String,
+    },
+    /// `call name(argument, ...)`.
+    CallProcedure {
+        name: Name,
+        arguments: Vec<Expression>,
+    },
+    /// `drop procedure [if exists] name`.
+    DropProcedure { name: Name, if_exists: bool },
+    /// `create type name as { field: type, ... }`.
+    CreateType {
+        name: Name,
+        fields: Vec<TypeFieldDefinition>,
+    },
+    /// `drop type [if exists] name`.
+    DropType { name: Name, if_exists: bool },
+    /// `create trigger name [before|after] insert|update|delete on collection
+    /// [for each row] as <body>`.
+    ///
+    /// The body is a write pipeline, or, for a row-level before insert or
+    /// before update trigger, `new | set { ... }` to change the pending row.
+    /// It runs under the calling session's tenant and security context.
+    CreateTrigger {
+        name: Name,
+        collection: Name,
+        action: TriggerAction,
+        timing: TriggerTiming,
+        /// Whether the trigger fires once per changed row rather than once
+        /// per statement.
+        for_each_row: bool,
+        source: String,
+    },
+    /// `drop trigger [if exists] name`.
+    DropTrigger { name: Name, if_exists: bool },
+    /// `create sequence name`.
+    CreateSequence { name: Name },
+    /// `drop sequence [if exists] name`.
+    DropSequence { name: Name, if_exists: bool },
+    /// `nextval name`.
+    NextVal { name: Name },
+    /// `drop view [if exists] name`.
+    DropView { name: Name, if_exists: bool },
+    /// `drop function [if exists] name`.
+    DropFunction { name: Name, if_exists: bool },
+    /// `merge into target using source on <condition> when ... then ...`.
+    Merge(Box<Merge>),
     /// `create continuous agg name from source { | ... }`.
     CreateContinuousAggregate(ContinuousAggregate),
     /// `create role name { grant ... deny ... }`.
@@ -74,8 +220,45 @@ pub enum StatementKind {
 /// A pipeline: a source and the operations that its rows flow through.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    /// The common table expressions that the pipeline may name, in the order
+    /// in which they are written. They are visible to the pipeline and to
+    /// every pipeline inside it, and each one sees the ones before it.
+    pub ctes: Vec<Cte>,
     pub source: Source,
     pub operations: Vec<Operation>,
+    pub span: Span,
+}
+
+impl Query {
+    /// A pipeline without common table expressions.
+    pub fn pipeline(source: Source, operations: Vec<Operation>, span: Span) -> Query {
+        Query {
+            ctes: Vec::new(),
+            source,
+            operations,
+            span,
+        }
+    }
+}
+
+/// A common table expression: `with name as (<query>)`.
+///
+/// A CTE names a pipeline that the statement may read more than once. It is
+/// resolved where it is named, so it reads the collections, the row policies,
+/// and the parameters of the statement that names it.
+///
+/// A definition of a `with recursive` block may read its own name on the
+/// right of its last `union` or `union all`, as in
+/// `with recursive t as (<base> | union all (t | ...))`. The base term is the
+/// rows the recursion starts from, and the recursive term is evaluated again
+/// for every round of rows until it adds none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: Name,
+    /// Whether the block was written `with recursive`, which lets this
+    /// definition read its own name in its recursive term.
+    pub recursive: bool,
+    pub query: Box<Query>,
     pub span: Span,
 }
 
@@ -102,6 +285,56 @@ pub struct Operation {
 pub struct Projection {
     pub expression: Expression,
     pub alias: Option<Name>,
+}
+
+/// One item of a grouping: a key that every grouping set holds, or a modifier
+/// that expands into several grouping sets.
+///
+/// The items of one `group by` are written once each and combine into the
+/// grouping sets that the grouping produces: every set holds the keys of
+/// every item, with one of the alternatives that the item offers. An item
+/// that names a single key therefore adds it to every set.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum GroupingItem {
+    /// `a`: every grouping set holds the key.
+    Key(Projection),
+    /// `rollup (a, b)`: the prefixes `(a, b)`, `(a)`, and `()`.
+    Rollup(Vec<Projection>),
+    /// `cube (a, b)`: the four combinations `(a, b)`, `(a)`, `(b)`, and `()`.
+    Cube(Vec<Projection>),
+    /// `grouping sets ((a, b), (a), ())`: exactly these sets.
+    Sets(Vec<Vec<Projection>>),
+}
+
+impl GroupingItem {
+    /// Every key that the item names, in the order in which it is written.
+    /// A key that several items or sets name appears once per naming.
+    pub fn keys(&self) -> Vec<&Projection> {
+        match self {
+            GroupingItem::Key(key) => vec![key],
+            GroupingItem::Rollup(keys) | GroupingItem::Cube(keys) => keys.iter().collect(),
+            GroupingItem::Sets(sets) => sets.iter().flatten().collect(),
+        }
+    }
+
+    /// Where the item is written, for an error that names it.
+    pub fn span(&self) -> Span {
+        match self {
+            GroupingItem::Key(key) => key.expression.span,
+            GroupingItem::Rollup(keys) | GroupingItem::Cube(keys) => {
+                match (keys.first(), keys.last()) {
+                    (Some(first), Some(last)) => first.expression.span.to(last.expression.span),
+                    _ => Span::default(),
+                }
+            }
+            GroupingItem::Sets(sets) => sets
+                .iter()
+                .flatten()
+                .next()
+                .map_or_else(Span::default, |first| first.expression.span),
+        }
+    }
 }
 
 /// A key of a sort.
@@ -140,7 +373,9 @@ pub enum SetOperator {
     Union,
     UnionAll,
     Intersect,
+    IntersectAll,
     Except,
+    ExceptAll,
 }
 
 /// The consistency level of a statement.
@@ -183,12 +418,13 @@ pub enum OperationKind {
     Distinct(Vec<Expression>),
     /// `get field=value, ...`: a lookup by key.
     Get(Vec<(Name, Expression)>),
-    /// `group by <expr> [as name], ...`.
-    Group(Vec<Projection>),
-    /// `agg <aggregate> [as name], ... [by <expr> [as name], ...]`.
+    /// `group by <item>, ...`: the keys that the rows are grouped by, or the
+    /// modifiers that expand into several groupings.
+    Group(Vec<GroupingItem>),
+    /// `agg <aggregate> [as name], ... [by <item>, ...]`.
     Aggregate {
         aggregates: Vec<Projection>,
-        by: Vec<Projection>,
+        by: Vec<GroupingItem>,
     },
     /// `count`: the number of rows.
     Count,
@@ -206,8 +442,31 @@ pub enum OperationKind {
     },
     /// `window <expr> over (...) as name, ...`.
     Window(Vec<Projection>),
-    /// `insert { ... }` or `insert [ { ... }, ... ]`.
-    Insert(Vec<Expression>),
+    /// `unnest <array> as name`: one row per element.
+    Unnest { expression: Expression, alias: Name },
+    /// `walk <from> to <hops> [over <field>, <field>] [weight <field>]`: the
+    /// nodes reachable from the first column's value, one row per node.
+    ///
+    /// This is the traversal of the graph a collection of edges describes. The
+    /// node is a plan node rather than a function so that a statement can walk
+    /// a relation: the walk reads the edges of the nodes it visits through the
+    /// graph index, and every row it produces follows the pipeline.
+    Walk {
+        /// The number of hops to follow, which bounds the walk.
+        hops: Expression,
+        /// The field naming where an edge starts, in the input row.
+        from: Name,
+        /// The field naming where an edge ends.
+        to: Name,
+        /// The field holding an edge's weight, when the walk is weighted.
+        weight: Option<Name>,
+    },
+    /// `insert { ... }` or `insert [ { ... }, ... ]`, optionally with
+    /// `if not exists` to skip rows whose keys are already present.
+    Insert {
+        rows: Vec<Expression>,
+        if_not_exists: bool,
+    },
     /// `upsert on field, ... { ... }`.
     Upsert {
         on: Vec<Name>,
@@ -312,7 +571,33 @@ pub enum FrameBound {
 pub struct TypeName {
     pub name: Name,
     pub arguments: Vec<Expression>,
+    /// How many `[]` brackets follow the base type.
+    pub array_depth: u8,
+    pub fields: Vec<TypeFieldDefinition>,
     pub span: Span,
+}
+
+/// One field of an inline composite type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeFieldDefinition {
+    pub name: Name,
+    pub data_type: TypeName,
+    pub span: Span,
+}
+
+/// The event that creates, changes, or removes a row for a trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerAction {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// When a trigger fires relative to its statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
 }
 
 /// What an expression is.
@@ -381,6 +666,11 @@ pub enum ExpressionKind {
         operand: Box<Expression>,
         target: TypeName,
     },
+    /// `<expr> collate binary|nocase`.
+    Collate {
+        operand: Box<Expression>,
+        collation: crate::collation::Collation,
+    },
     /// `case [<operand>] when ... then ... [else ...] end`.
     Case {
         operand: Option<Box<Expression>>,
@@ -421,10 +711,31 @@ pub enum CollectionItem {
         fields: Vec<Name>,
         span: Span,
     },
+    /// `foreign key (fields) references collection (fields)`.
+    ForeignKey(ForeignKeyDefinition),
+    /// `exclude (field with =, ...)`.
+    Exclusion(ExclusionDefinition),
+    /// `partition by (field)`.
+    Partition(Vec<Name>),
+    /// `partition by range (field) (boundary, ...)`.
+    PartitionRange {
+        field: Name,
+        boundaries: Vec<Expression>,
+    },
+    /// `partition by list (field) (value, ...)`.
+    PartitionList {
+        field: Name,
+        values: Vec<Expression>,
+    },
     /// `retention <duration>`.
     Retention(Expression),
     /// `downsample { after <age> : <function> per <interval>, ... }`.
     Downsample(Vec<DownsampleRule>),
+    /// `timeseries (ts, bucket 1h)`.
+    TimeSeries {
+        field: Name,
+        bucket: Expression,
+    },
 }
 
 /// Where a group of fields is stored.
@@ -452,6 +763,98 @@ pub struct FieldDefinition {
     pub span: Span,
 }
 
+/// The definition of a parameter of a procedure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureParameterDefinition {
+    pub name: Name,
+    pub data_type: TypeName,
+    pub span: Span,
+}
+
+/// The body of a procedure: zero or more scalar variables, then a read-only
+/// pipeline or a counted loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureBody {
+    pub variables: Vec<ProcedureVariableDefinition>,
+    pub kind: ProcedureBodyKind,
+    pub span: Span,
+}
+
+/// The result-producing part of a procedure body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcedureBodyKind {
+    /// A read-only pipeline.
+    Query(Query),
+    /// `repeat <count> { <query> }`: run the pipeline once per iteration and
+    /// concatenate the rows. `$iteration` is the 1-based counter.
+    Repeat {
+        count: Expression,
+        query: Query,
+        span: Span,
+    },
+    /// `for <name> in (<source>) { <query> }`: run the body once for every row
+    /// of a one-column source, in source order, and concatenate its rows. The
+    /// row value is named `$<name>`.
+    For {
+        variable: Name,
+        source: Query,
+        body: Query,
+        span: Span,
+    },
+    /// `while <condition> { set <name> = <value>; ... <query> }`: run the
+    /// assignments and body query while the condition holds, concatenating the
+    /// rows the body returns.
+    While {
+        condition: Expression,
+        assignments: Vec<ProcedureAssignmentDefinition>,
+        query: Query,
+        span: Span,
+    },
+    /// `transaction { <query>; ... }`: run the statements in order, atomically.
+    /// The last statement is a read whose rows are the procedure's result.
+    /// A block commits its writes to the caller's transaction, or as one
+    /// autocommit batch outside a transaction; any failure discards them.
+    Transaction { statements: Vec<Query>, span: Span },
+}
+
+impl ProcedureBodyKind {
+    pub fn span(&self) -> Span {
+        match self {
+            ProcedureBodyKind::Query(query) => query.span,
+            ProcedureBodyKind::Repeat { span, .. }
+            | ProcedureBodyKind::For { span, .. }
+            | ProcedureBodyKind::While { span, .. }
+            | ProcedureBodyKind::Transaction { span, .. } => *span,
+        }
+    }
+}
+
+/// A `set` inside a procedure's `while` body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureAssignmentDefinition {
+    pub variable: Name,
+    pub expression: Expression,
+    pub span: Span,
+}
+
+/// A scalar variable declared in a procedure body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureVariableDefinition {
+    pub name: Name,
+    pub expression: Expression,
+    pub span: Span,
+}
+
+/// Whose security context a procedure body runs under.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcedureSecurity {
+    /// The caller's security context.
+    #[default]
+    Invoker,
+    /// The context of the session that defined the procedure.
+    Definer,
+}
+
 /// A constraint of a field.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldConstraint {
@@ -462,6 +865,14 @@ pub enum FieldConstraint {
     Unique(Span),
     Encrypted(Span),
     Default(Expression),
+    Check(Expression),
+    /// `collation binary` or `collation nocase`: how the text values of the
+    /// field compare. The parser refuses a name that is not a collation, so
+    /// the constraint always carries one.
+    Collation {
+        collation: crate::collation::Collation,
+        span: Span,
+    },
 }
 
 /// The definition of an index.
@@ -469,6 +880,10 @@ pub enum FieldConstraint {
 pub struct IndexDefinition {
     pub name: Name,
     pub fields: Vec<Name>,
+    /// The direction of every field inside the index key, in the order of
+    /// `fields`. A descending field is stored in reverse, so a forward scan
+    /// of the index delivers `order by field desc` without a sort.
+    pub directions: Vec<crate::keys::Direction>,
     pub using: Option<Name>,
     pub unique: bool,
     pub span: Span,
@@ -489,6 +904,93 @@ pub enum CollectionChange {
     RenameField { from: Name, to: Name },
     AddIndex(IndexDefinition),
     DropIndex(Name),
+    AddForeignKey(ForeignKeyDefinition),
+    DropForeignKey(Name),
+    AddExclusion(ExclusionDefinition),
+    DropExclusion(Name),
+}
+
+/// A foreign key: the local fields of a collection hold the values of a key
+/// of another collection.
+///
+/// The constraint is enforced with `restrict`: a child row may only hold the
+/// values of a parent row that exists, and a parent row that a child row
+/// names cannot be deleted or changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignKeyDefinition {
+    /// The name of the constraint, when the definition gives one. A
+    /// collection that does not name its constraints receives a name from
+    /// the fields that the constraint spans.
+    pub name: Option<Name>,
+    /// The fields of the collection whose definition holds the constraint, in
+    /// the same order as `parent_fields`.
+    pub fields: Vec<Name>,
+    /// The collection that the local fields reference.
+    pub parent: Name,
+    /// The fields of the parent that the local fields hold the values of, in
+    /// the order of the key that they name. An empty list names the primary
+    /// key of the parent.
+    pub parent_fields: Vec<Name>,
+    pub span: Span,
+}
+
+/// An exclusion constraint: no two rows of a collection agree on the fields
+/// that it spans.
+///
+/// Only equality is implemented, so the constraint is written
+/// `exclude (field with =, ...)` and promises that no two rows hold the same
+/// values in those fields. A row that holds a null in one of them promises
+/// nothing, which is the standard behavior of an exclusion constraint over a
+/// nullable column and the same rule that a unique index follows. Range and
+/// overlap operators (`<`, `<=`, `>`, `>=`, `&&`) are refused where the
+/// definition is parsed, rather than accepted and enforced as something that
+/// they are not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExclusionDefinition {
+    /// The name of the constraint, when the definition gives one. A
+    /// collection that does not name its constraints receives a name from
+    /// the fields that the constraint spans.
+    pub name: Option<Name>,
+    /// The fields that the constraint spans, in the order written.
+    pub fields: Vec<Name>,
+    pub span: Span,
+}
+
+/// `merge into target using source on <condition> when ... then ...`.
+///
+/// A merge reads the rows of a source and the rows of a target that the
+/// condition matches, and changes both kinds in one statement: a target row
+/// that one source row matches is updated, and a source row that no target
+/// row matches is inserted. The statement is refused when more than one
+/// source row matches one target row, because the row to update with would
+/// then depend on the order in which the source is read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    /// The common table expressions that the source reads, in order. Each one
+    /// sees the definitions written before it, as everywhere else.
+    pub ctes: Vec<Cte>,
+    /// The collection whose rows the statement changes.
+    pub target: Name,
+    /// A name by which the condition and the assignments may address the
+    /// fields of the target, other than the name of the collection.
+    pub target_alias: Option<Name>,
+    /// The rows that the statement matches the target against.
+    pub source: Source,
+    /// A name by which the condition and the assignments may address the
+    /// fields of the source.
+    pub source_alias: Option<Name>,
+    /// The condition under which a row of the source matches a row of the
+    /// target.
+    pub condition: Expression,
+    /// The assignments of `when matched then update set { ... }`, or `None`
+    /// when the statement does not update the rows that it matches.
+    pub matched: Option<Vec<Assignment>>,
+    /// The fields of `when not matched then insert { ... }`, or `None` when
+    /// the statement does not insert the rows that match nothing.
+    pub not_matched: Option<Vec<(Name, Expression)>>,
+    /// The fields that `| returning` asks for. An empty list returns nothing.
+    pub returning: Vec<Projection>,
+    pub span: Span,
 }
 
 /// `create continuous agg name from source { | ... }`.
@@ -497,6 +999,8 @@ pub struct ContinuousAggregate {
     pub name: Name,
     pub source: Name,
     pub operations: Vec<Operation>,
+    /// The source pipeline as written, without the `refresh every` operation.
+    pub query: String,
 }
 
 /// `create role name { ... }`.
@@ -511,6 +1015,9 @@ pub struct RoleDefinition {
 pub struct PrivilegeRule {
     pub grant: bool,
     pub privileges: Vec<Name>,
+    /// The fields that a privilege applies to, by privilege name. A
+    /// privilege without an entry applies to the whole collection.
+    pub fields: BTreeMap<String, Vec<Name>>,
     pub object_kind: Name,
     pub objects: Vec<Name>,
     pub span: Span,
@@ -593,7 +1100,8 @@ impl Expression {
             | ExpressionKind::Subquery(_) => {}
             ExpressionKind::Unary { operand, .. }
             | ExpressionKind::IsNull { operand, .. }
-            | ExpressionKind::Cast { operand, .. } => children.push(operand),
+            | ExpressionKind::Cast { operand, .. }
+            | ExpressionKind::Collate { operand, .. } => children.push(operand),
             ExpressionKind::And(operands)
             | ExpressionKind::Or(operands)
             | ExpressionKind::Array(operands) => children.extend(operands.iter_mut()),

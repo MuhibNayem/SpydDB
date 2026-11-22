@@ -14,26 +14,114 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::{DataType, Value};
+use sonic_core::types::range::{RangeBound, RangeKind, RangeValue};
 use sonic_core::{SonicError, SonicResult};
 
+use crate::collation::Collation;
 use crate::keys::rescale;
 use crate::plan::Plan;
 use crate::types::{
-    Number, coerce, compare, display, equals, format_decimal, group_key, to_json, value_type,
+    Number, coerce, compare_with, display, equals_with, format_decimal, group_key_with, to_json,
+    value_type,
 };
 
 /// What an expression needs besides the row: the values bound to the
-/// parameters, and the time at which the statement started, which every
-/// `now()` of the statement returns.
-#[derive(Debug, Clone, Copy)]
+/// parameters, the time at which the statement started, which every
+/// `now()` of the statement returns, and the rows of the queries that enclose
+/// the row being computed.
+#[derive(Clone, Copy)]
 pub struct Context<'a> {
     pub parameters: &'a [Value],
     pub now: i64,
+    /// A key derived for deterministic tokenization masks. It is absent in
+    /// paths that evaluate expressions outside a database statement.
+    pub token_key: Option<[u8; 32]>,
+    /// The tenant namespace included in tokenization input.
+    pub tenant: Option<u64>,
+    /// The rows of the queries that enclose the one being evaluated,
+    /// outermost first. A correlated subquery reads them from the end: level
+    /// one is the row of the query that names the subquery. The rows are
+    /// pushed by [`Subqueries`] when it runs a correlated plan, so an operator
+    /// that evaluates an expression never has to know that it is inside one.
+    pub outer: &'a [&'a [Value]],
+    /// How to run a subquery that reads a row of an enclosing query. It is
+    /// absent while a statement holds no such subquery, and in the paths that
+    /// evaluate an expression outside a statement, such as the default of a
+    /// field.
+    pub subqueries: Option<&'a dyn Subqueries>,
+}
+
+impl<'a> Context<'a> {
+    /// A context for an expression that runs no subquery of its own.
+    pub const fn new(parameters: &'a [Value], now: i64) -> Context<'a> {
+        Context {
+            parameters,
+            now,
+            token_key: None,
+            tenant: None,
+            outer: &[],
+            subqueries: None,
+        }
+    }
+
+    /// A copy of this context that carries no enclosing row and no subquery
+    /// engine, for an expression that is known to be resolved.
+    ///
+    /// A thread that evaluates a scan filter needs this: the subquery engine
+    /// is not `Sync`, and a scan filter cannot reach it, because every
+    /// correlated subquery in a plan has already been rewritten into a join.
+    /// The row of the enclosing query `level` queries out, one being the
+    /// query that names the subquery being computed.
+    pub fn outer_row(&self, level: usize) -> Option<&'a [Value]> {
+        let index = self.outer.len().checked_sub(level)?;
+        self.outer.get(index).copied()
+    }
+}
+
+impl fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("parameters", &self.parameters.len())
+            .field("now", &self.now)
+            .field("outer", &self.outer.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs the plan of a subquery that reads a row of an enclosing query.
+///
+/// Such a subquery cannot be resolved before the outer plan runs, because its
+/// value changes with the row that it reads. The analyzer therefore keeps the
+/// plan inside the expression, and every evaluation goes through this trait,
+/// which bounds the work and remembers what it computed for a row.
+pub trait Subqueries {
+    /// Whether `plan` has a row, for the row `row` of the enclosing query.
+    fn exists(&self, id: u32, plan: &Plan, outer: &[&[Value]], row: &[Value]) -> SonicResult<bool>;
+
+    /// The only value that `plan` returns, or null when it returns no row.
+    fn value(&self, id: u32, plan: &Plan, outer: &[&[Value]], row: &[Value]) -> SonicResult<Value>;
+
+    /// Whether `operand` is one of the values of `plan`, with the null
+    /// semantics of `in`: a null on either side makes the answer unknown. The
+    /// comparison uses `collation`, so that a nocase operand finds every
+    /// value that differs from it only in case.
+    #[allow(clippy::too_many_arguments)]
+    fn membership(
+        &self,
+        id: u32,
+        plan: &Plan,
+        outer: &[&[Value]],
+        row: &[Value],
+        operand: &Value,
+        negated: bool,
+        collation: Collation,
+    ) -> SonicResult<Value>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +135,7 @@ pub enum CompareOp {
 }
 
 impl CompareOp {
-    fn holds(self, order: Ordering) -> bool {
+    pub(crate) fn holds(self, order: Ordering) -> bool {
         match self {
             CompareOp::Equal => order == Ordering::Equal,
             CompareOp::NotEqual => order != Ordering::Equal,
@@ -138,6 +226,8 @@ pub enum Function {
     EndsWith,
     Contains,
     Domain,
+    /// Deterministic keyed pseudonymization for masking.
+    Tokenize,
     Abs,
     Round,
     Floor,
@@ -150,8 +240,89 @@ pub enum Function {
     NullIf,
     /// The start of the unit of time that holds the instant.
     Truncate(TimeUnit),
+    /// The start of the interval-width bucket that holds the instant.
+    TimeBucket,
     /// A field of an instant, such as its hour of the day.
     Extract(TimeField),
+    /// A JSON value at a dot-separated path.
+    JsonGet,
+    /// A JSON value rendered as text.
+    JsonText,
+    /// Euclidean distance between two vectors.
+    VectorDistance,
+    /// Cosine similarity between two vectors.
+    VectorSimilarity,
+    /// Great-circle distance between two geo points, in metres.
+    GeoDistance,
+    /// Whether a geo point is inside a latitude and longitude box.
+    GeoWithin,
+    /// Whether a polygon contains a latitude and longitude point.
+    GeoContains,
+    /// Whether a geo point is within a distance, in metres, of a centre.
+    GeoRadius,
+    /// Whether a row is among the `k` rows of a collection nearest to a point.
+    /// The scan that reads a geo index, or the whole collection, decides it; a
+    /// call that no scan turned into its access path is an error rather than a
+    /// condition that a row could evaluate alone.
+    GeoNear,
+    /// Number of elements in an array.
+    ArrayLength,
+    /// Whether an array holds a value.
+    ArrayContains,
+    /// The range with the given bounds, of the given kind: `int8range(1, 10)`.
+    RangeMake(RangeKind),
+    /// Whether a range holds a value: `range_contains(range, value)`.
+    RangeContains,
+    /// Whether two ranges of one kind share a value: `range_overlaps(a, b)`.
+    RangeOverlaps,
+    /// The lower bound of a range, or null when it has none.
+    RangeLower,
+    /// The upper bound of a range, or null when it has none.
+    RangeUpper,
+    /// Whether a range holds no value.
+    RangeEmpty,
+    /// The value of an hstore key.
+    HstoreGet,
+    /// Whether an hstore holds a key.
+    HstoreHasKey,
+    /// The keys of an hstore.
+    HstoreKeys,
+    /// The values of an hstore.
+    HstoreValues,
+    /// Whether a text contains a token.
+    ContainsToken,
+    /// Whether every term of a query appears in a text.
+    Match,
+    /// The BM25 score of a row for a full-text query. It is computed by the
+    /// scan that reads the index, and it can only order that scan.
+    Score,
+    /// Whether a row is among the nearest rows of a collection to a vector.
+    /// The scan that reads a vector index, or the whole collection, decides
+    /// it; a call that no scan turned into its access path is an error
+    /// rather than a condition that a row could evaluate alone.
+    Nearest,
+    /// `highlight(text, query)` marks the terms of `query` in `text` with
+    /// `<em>`, for a search result that shows why it matched.
+    Highlight,
+    /// `highlight(text, query, before, after)` marks them with the given
+    /// markup.
+    HighlightWith,
+    /// `snippet(text, query, characters)` returns the part of `text` around
+    /// the first match, cut to `characters`.
+    Snippet,
+    /// `vector_dot(a, b)`: the dot product of two vectors.
+    VectorDot,
+    /// `vector_norm(a)`: the L2 norm of a vector.
+    VectorNorm,
+    /// `vector_normalize(a)`: the vector scaled to unit length.
+    VectorNormalize,
+    /// `vector_centroid(a, b, ...)`: the element-wise mean of the vectors.
+    VectorCentroid,
+    /// `ml_score(json, field, ...)`: the score of a model in its JSON form
+    /// over the named fields of the row.
+    MlScore,
+    /// `ml_class(json, field, ...)`: the class a logistic model assigns.
+    MlClass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,8 +353,22 @@ pub enum TimeField {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Literal(Value),
-    /// The value at a position of the input row.
-    Column(usize),
+    /// The value at a position of the input row, and the collation of the
+    /// column that it reads. The position alone does not say how a text
+    /// compares, and every comparison, sort, and group key of the row needs
+    /// it, so the expression carries it from the catalog to the executor.
+    Column {
+        position: usize,
+        collation: Collation,
+    },
+    /// The value at a position of a row of an enclosing query: `level` rows
+    /// out, one being the row of the query that names the subquery that reads
+    /// it. A statement that holds no correlated subquery never produces one.
+    OuterColumn {
+        level: usize,
+        position: usize,
+        collation: Collation,
+    },
     /// The value bound to a parameter, by its position among the parameters.
     Parameter(usize),
     Not(Box<Expr>),
@@ -194,6 +379,9 @@ pub enum Expr {
         op: CompareOp,
         left: Box<Expr>,
         right: Box<Expr>,
+        /// How two texts compare: the collation of the columns that the
+        /// comparison reads, and `binary` when it reads none.
+        collation: Collation,
     },
     Arithmetic {
         op: ArithmeticOp,
@@ -222,12 +410,14 @@ pub enum Expr {
         operand: Box<Expr>,
         list: Vec<Expr>,
         negated: bool,
+        collation: Collation,
     },
     Between {
         operand: Box<Expr>,
         low: Box<Expr>,
         high: Box<Expr>,
         negated: bool,
+        collation: Collation,
     },
     Like {
         operand: Box<Expr>,
@@ -244,10 +434,18 @@ pub enum Expr {
         operand: Box<Expr>,
         target: DataType,
     },
+    /// `<expr> collate binary|nocase`: the value of the operand, with the
+    /// collation that comparisons, sorts, and group keys use.
+    Collate {
+        operand: Box<Expr>,
+        collation: Collation,
+    },
     Case {
         operand: Option<Box<Expr>>,
         branches: Vec<(Expr, Expr)>,
         otherwise: Option<Box<Expr>>,
+        /// How the subject of a simple `case` compares with each branch.
+        collation: Collation,
     },
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
@@ -261,6 +459,14 @@ pub enum Expr {
         operand: Box<Expr>,
         set: Box<Plan>,
         negated: bool,
+        /// Which subquery this is, so that the values computed for a row of
+        /// the enclosing query can be remembered.
+        id: u32,
+        /// Whether the subquery reads a row of an enclosing query. Such a
+        /// subquery is run for every outer row; the others are resolved once,
+        /// before the statement runs.
+        correlated: bool,
+        collation: Collation,
     },
     /// The values of a resolved `in` subquery, as keys that compare like the
     /// values that `group_key` stores.
@@ -269,11 +475,29 @@ pub enum Expr {
         values: Arc<HashSet<Vec<u8>>>,
         has_null: bool,
         negated: bool,
+        collation: Collation,
+    },
+    /// The values of a resolved `in` subquery that did not fit in the query
+    /// memory budget and live in a bucketed spill file.
+    InSpilled {
+        operand: Box<Expr>,
+        keys: Arc<crate::subquery::SpilledSet>,
+        has_null: bool,
+        negated: bool,
+        collation: Collation,
     },
     /// `exists (<subquery>)`, before the subquery is resolved.
-    Exists(Box<Plan>),
+    Exists {
+        plan: Box<Plan>,
+        id: u32,
+        correlated: bool,
+    },
     /// `(<subquery>)` as a value, before the subquery is resolved.
-    Scalar(Box<Plan>),
+    Scalar {
+        plan: Box<Plan>,
+        id: u32,
+        correlated: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +515,21 @@ fn overflow(op: &str) -> SonicError {
 }
 
 impl Expr {
+    /// The collation of the values that the expression returns.
+    ///
+    /// A column has the collation of the field that it reads, and every other
+    /// expression is `binary`: a computed value, such as `lower(name)`, is a
+    /// new text rather than a value of the field, and comparing it does not
+    /// fold a case that the function did not fold itself.
+    pub fn collation(&self) -> Collation {
+        match self {
+            Expr::Column { collation, .. }
+            | Expr::OuterColumn { collation, .. }
+            | Expr::Collate { collation, .. } => *collation,
+            _ => Collation::Binary,
+        }
+    }
+
     /// Whether the expression reads neither the row nor a parameter, so
     /// that it can be computed once.
     pub fn is_constant(&self) -> bool {
@@ -298,11 +537,12 @@ impl Expr {
         self.visit(&mut |expr| {
             if matches!(
                 expr,
-                Expr::Column(_)
+                Expr::Column { .. }
+                    | Expr::OuterColumn { .. }
                     | Expr::Parameter(_)
                     | Expr::InSubquery { .. }
-                    | Expr::Exists(_)
-                    | Expr::Scalar(_)
+                    | Expr::Exists { .. }
+                    | Expr::Scalar { .. }
             ) {
                 constant = false;
             }
@@ -314,7 +554,7 @@ impl Expr {
     pub fn reads_row(&self) -> bool {
         let mut reads = false;
         self.visit(&mut |expr| {
-            if matches!(expr, Expr::Column(_)) {
+            if matches!(expr, Expr::Column { .. } | Expr::OuterColumn { .. }) {
                 reads = true;
             }
         });
@@ -324,7 +564,7 @@ impl Expr {
     /// The positions of the row that the expression reads.
     pub fn columns(&self, out: &mut Vec<usize>) {
         self.visit(&mut |expr| {
-            if let Expr::Column(position) = expr
+            if let Expr::Column { position, .. } = expr
                 && !out.contains(position)
             {
                 out.push(*position);
@@ -336,7 +576,10 @@ impl Expr {
     pub fn visit(&self, visit: &mut impl FnMut(&Expr)) {
         visit(self);
         match self {
-            Expr::Literal(_) | Expr::Column(_) | Expr::Parameter(_) => {}
+            Expr::Literal(_)
+            | Expr::Column { .. }
+            | Expr::OuterColumn { .. }
+            | Expr::Parameter(_) => {}
             Expr::Not(operand) | Expr::Negate(operand, _) => operand.visit(visit),
             Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
                 operands.iter().for_each(|operand| operand.visit(visit));
@@ -357,10 +600,11 @@ impl Expr {
                 interval.visit(visit);
             }
             Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit(visit),
-            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
-                operand.visit(visit)
-            }
-            Expr::Exists(_) | Expr::Scalar(_) => {}
+            Expr::Collate { operand, .. } => operand.visit(visit),
+            Expr::InSubquery { operand, .. }
+            | Expr::InValues { operand, .. }
+            | Expr::InSpilled { operand, .. } => operand.visit(visit),
+            Expr::Exists { .. } | Expr::Scalar { .. } => {}
             Expr::InList { operand, list, .. } => {
                 operand.visit(visit);
                 list.iter().for_each(|item| item.visit(visit));
@@ -382,6 +626,7 @@ impl Expr {
                 operand,
                 branches,
                 otherwise,
+                ..
             } => {
                 if let Some(operand) = operand {
                     operand.visit(visit);
@@ -405,15 +650,18 @@ impl Expr {
     }
 
     /// Replace every column position with the one that `map` gives for it.
+    ///
+    /// The collation of a column is a property of the field that it reads, so
+    /// it does not change when the position does.
     pub fn remap_columns(&mut self, map: &impl Fn(usize) -> usize) {
         self.visit_mut(&mut |expr| {
-            if let Expr::Column(position) = expr {
+            if let Expr::Column { position, .. } = expr {
                 *position = map(*position);
             }
         });
     }
 
-    fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
+    pub(crate) fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         visit(self);
         self.visit_children_mut(visit);
     }
@@ -423,10 +671,11 @@ impl Expr {
         let mut children: Vec<&mut Expr> = Vec::new();
         match self {
             Expr::Literal(_)
-            | Expr::Column(_)
+            | Expr::Column { .. }
+            | Expr::OuterColumn { .. }
             | Expr::Parameter(_)
-            | Expr::Exists(_)
-            | Expr::Scalar(_) => {}
+            | Expr::Exists { .. }
+            | Expr::Scalar { .. } => {}
             Expr::Not(operand) | Expr::Negate(operand, _) => children.push(operand),
             Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
                 children.extend(operands.iter_mut())
@@ -445,9 +694,10 @@ impl Expr {
                 children.push(interval);
             }
             Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => children.push(operand),
-            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
-                children.push(operand)
-            }
+            Expr::Collate { operand, .. } => children.push(operand),
+            Expr::InSubquery { operand, .. }
+            | Expr::InValues { operand, .. }
+            | Expr::InSpilled { operand, .. } => children.push(operand),
             Expr::InList { operand, list, .. } => {
                 children.push(operand);
                 children.extend(list.iter_mut());
@@ -469,6 +719,7 @@ impl Expr {
                 operand,
                 branches,
                 otherwise,
+                ..
             } => {
                 if let Some(operand) = operand {
                     children.push(operand);
@@ -496,7 +747,10 @@ impl Expr {
     /// visiting this expression itself.
     pub(crate) fn visit_children_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         match self {
-            Expr::Literal(_) | Expr::Column(_) | Expr::Parameter(_) => {}
+            Expr::Literal(_)
+            | Expr::Column { .. }
+            | Expr::OuterColumn { .. }
+            | Expr::Parameter(_) => {}
             Expr::Not(operand) | Expr::Negate(operand, _) => operand.visit_mut(visit),
             Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
                 operands
@@ -521,10 +775,11 @@ impl Expr {
                 interval.visit_mut(visit);
             }
             Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => operand.visit_mut(visit),
-            Expr::InSubquery { operand, .. } | Expr::InValues { operand, .. } => {
-                operand.visit_mut(visit)
-            }
-            Expr::Exists(_) | Expr::Scalar(_) => {}
+            Expr::Collate { operand, .. } => operand.visit_mut(visit),
+            Expr::InSubquery { operand, .. }
+            | Expr::InValues { operand, .. }
+            | Expr::InSpilled { operand, .. } => operand.visit_mut(visit),
+            Expr::Exists { .. } | Expr::Scalar { .. } => {}
             Expr::InList { operand, list, .. } => {
                 operand.visit_mut(visit);
                 list.iter_mut().for_each(|item| item.visit_mut(visit));
@@ -546,6 +801,7 @@ impl Expr {
                 operand,
                 branches,
                 otherwise,
+                ..
             } => {
                 if let Some(operand) = operand {
                     operand.visit_mut(visit);
@@ -591,10 +847,22 @@ impl Expr {
     pub fn eval(&self, row: &[Value], context: &Context<'_>) -> SonicResult<Value> {
         Ok(match self {
             Expr::Literal(value) => value.clone(),
-            Expr::Column(position) => row
+            Expr::Column { position, .. } => row
                 .get(*position)
                 .cloned()
                 .ok_or_else(|| SonicError::Internal(format!("the row has no column {position}")))?,
+            Expr::OuterColumn {
+                level, position, ..
+            } => context
+                .outer_row(*level)
+                .and_then(|row| row.get(*position))
+                .cloned()
+                .ok_or_else(|| {
+                    SonicError::Internal(format!(
+                        "a correlated subquery read column {position} of a row {level} queries \
+                         out, which is not there"
+                    ))
+                })?,
             Expr::Parameter(index) => {
                 context.parameters.get(*index).cloned().ok_or_else(|| {
                     SonicError::Internal(format!("parameter {index} is not bound"))
@@ -610,7 +878,7 @@ impl Expr {
                     )));
                 }
             },
-            Expr::Negate(operand, kind) => negate(&operand.eval(row, context)?, *kind)?,
+            Expr::Negate(operand, kind) => negate_value(&operand.eval(row, context)?, *kind)?,
             Expr::And(operands) => {
                 let mut unknown = false;
                 for operand in operands {
@@ -653,9 +921,14 @@ impl Expr {
                     Value::Bool(false)
                 }
             }
-            Expr::Compare { op, left, right } => {
+            Expr::Compare {
+                op,
+                left,
+                right,
+                collation,
+            } => {
                 let (left, right) = (left.eval(row, context)?, right.eval(row, context)?);
-                match compare(&left, &right) {
+                match compare_with(*collation, &left, &right) {
                     Some(order) => Value::Bool(op.holds(order)),
                     None => Value::Null,
                 }
@@ -699,6 +972,7 @@ impl Expr {
                 operand,
                 list,
                 negated,
+                collation,
             } => {
                 let value = operand.eval(row, context)?;
                 if let Value::Null = value {
@@ -707,7 +981,7 @@ impl Expr {
                 let mut unknown = false;
                 let mut found = false;
                 for item in list {
-                    match equals(&value, &item.eval(row, context)?) {
+                    match equals_with(*collation, &value, &item.eval(row, context)?) {
                         Some(true) => {
                             found = true;
                             break;
@@ -729,11 +1003,12 @@ impl Expr {
                 low,
                 high,
                 negated,
+                collation,
             } => {
                 let value = operand.eval(row, context)?;
-                let low =
-                    compare(&value, &low.eval(row, context)?).map(|order| order != Ordering::Less);
-                let high = compare(&value, &high.eval(row, context)?)
+                let low = compare_with(*collation, &value, &low.eval(row, context)?)
+                    .map(|order| order != Ordering::Less);
+                let high = compare_with(*collation, &value, &high.eval(row, context)?)
                     .map(|order| order != Ordering::Greater);
                 let inside = match (low, high) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
@@ -784,16 +1059,20 @@ impl Expr {
                 arguments,
             } => {
                 let mut values = Vec::with_capacity(arguments.len());
+                let mut collation = Collation::Binary;
                 for argument in arguments {
+                    collation = collation.combine(argument.collation());
                     values.push(argument.eval(row, context)?);
                 }
-                call(*function, &values, context)?
+                call(*function, arguments, &values, collation, context)?
             }
             Expr::Cast { operand, target } => cast(&operand.eval(row, context)?, target)?,
+            Expr::Collate { operand, .. } => operand.eval(row, context)?,
             Expr::Case {
                 operand,
                 branches,
                 otherwise,
+                collation,
             } => {
                 let subject = match operand {
                     Some(operand) => Some(operand.eval(row, context)?),
@@ -802,7 +1081,8 @@ impl Expr {
                 for (condition, result) in branches {
                     let chosen = match &subject {
                         Some(subject) => {
-                            equals(subject, &condition.eval(row, context)?) == Some(true)
+                            equals_with(*collation, subject, &condition.eval(row, context)?)
+                                == Some(true)
                         }
                         None => condition.holds(row, context)?,
                     };
@@ -830,7 +1110,18 @@ impl Expr {
                 Value::Json(serde_json::Value::Object(object))
             }
             Expr::Member { operand, member } => {
-                let document = match operand.eval(row, context)? {
+                let operand = operand.eval(row, context)?;
+                if let (Value::Array(items), Member::Index(index)) = (&operand, member) {
+                    let index = index.eval(row, context)?;
+                    let index = match Number::of(&index) {
+                        Some(Number::Integer(index)) if index >= 1 => usize::try_from(index).ok(),
+                        _ => None,
+                    };
+                    return Ok(index
+                        .and_then(|index| items.get(index - 1).cloned())
+                        .unwrap_or(Value::Null));
+                }
+                let document = match operand {
                     Value::Json(document) => document,
                     _ => return Ok(Value::Null),
                 };
@@ -862,13 +1153,14 @@ impl Expr {
                 values,
                 has_null,
                 negated,
+                collation,
             } => {
                 let value = operand.eval(row, context)?;
                 if value.is_null() {
                     return Ok(Value::Null);
                 }
                 let mut key = Vec::new();
-                group_key(&mut key, &value);
+                group_key_with(&mut key, &value, *collation);
                 if values.contains(&key) {
                     Value::Bool(!*negated)
                 } else if *has_null {
@@ -877,10 +1169,58 @@ impl Expr {
                     Value::Bool(*negated)
                 }
             }
-            Expr::InSubquery { .. } | Expr::Exists(_) | Expr::Scalar(_) => {
-                return Err(SonicError::Internal(
-                    "a subquery reached evaluation without being resolved".to_owned(),
-                ));
+            Expr::InSpilled {
+                operand,
+                keys,
+                has_null,
+                negated,
+                collation,
+            } => {
+                let value = operand.eval(row, context)?;
+                if value.is_null() {
+                    return Ok(Value::Null);
+                }
+                let mut key = Vec::new();
+                group_key_with(&mut key, &value, *collation);
+                if keys.contains(&key)? {
+                    Value::Bool(!*negated)
+                } else if *has_null {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                }
+            }
+            Expr::InSubquery {
+                operand,
+                set,
+                negated,
+                id,
+                collation,
+                ..
+            } => {
+                let value = operand.eval(row, context)?;
+                let subqueries = context.subqueries.ok_or_else(|| {
+                    SonicError::Internal(
+                        "a subquery reached evaluation without a statement to run it in".to_owned(),
+                    )
+                })?;
+                subqueries.membership(*id, set, context.outer, row, &value, *negated, *collation)?
+            }
+            Expr::Exists { plan, id, .. } => {
+                let subqueries = context.subqueries.ok_or_else(|| {
+                    SonicError::Internal(
+                        "a subquery reached evaluation without a statement to run it in".to_owned(),
+                    )
+                })?;
+                Value::Bool(subqueries.exists(*id, plan, context.outer, row)?)
+            }
+            Expr::Scalar { plan, id, .. } => {
+                let subqueries = context.subqueries.ok_or_else(|| {
+                    SonicError::Internal(
+                        "a subquery reached evaluation without a statement to run it in".to_owned(),
+                    )
+                })?;
+                subqueries.value(*id, plan, context.outer, row)?
             }
         })
     }
@@ -888,7 +1228,7 @@ impl Expr {
 
 // ------------------------------------------------------------- arithmetic
 
-fn negate(value: &Value, kind: Arithmetic) -> SonicResult<Value> {
+pub(crate) fn negate_value(value: &Value, kind: Arithmetic) -> SonicResult<Value> {
     if let Value::Null = value {
         return Ok(Value::Null);
     }
@@ -903,7 +1243,7 @@ fn integer_of(number: Number) -> Option<i128> {
 }
 
 /// Apply `op` with the arithmetic `kind` that the analyzer chose.
-pub fn arithmetic(
+pub(crate) fn arithmetic(
     op: ArithmeticOp,
     kind: Arithmetic,
     left: &Value,
@@ -1122,6 +1462,17 @@ fn text_of(value: &Value) -> Option<&str> {
     }
 }
 
+/// The vector that a value holds.
+fn vector(value: &Value) -> SonicResult<&[f32]> {
+    match value {
+        Value::Vector(values) => Ok(values),
+        other => Err(error(format!(
+            "a vector function needs a `vector` value, and this is {}",
+            display(other)
+        ))),
+    }
+}
+
 fn text(value: String) -> Value {
     Value::Text(Arc::from(value))
 }
@@ -1135,7 +1486,41 @@ fn count_of(value: &Value) -> Option<usize> {
     }
 }
 
-fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicResult<Value> {
+/// The number that a geo argument holds, as the distance and the coordinates
+/// of the geo functions take it.
+fn number(value: &Value) -> SonicResult<f64> {
+    Number::of(value)
+        .map(Number::to_f64)
+        .ok_or_else(|| error("a geo function needs numbers"))
+}
+
+/// The value of a bound of a range of `kind` that `value` names, or `None`
+/// when the bound is null, which is unbounded.
+fn range_bound(kind: RangeKind, value: &Value) -> SonicResult<Option<i128>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) | Value::Text(text) => kind.parse_bound(text).map(Some),
+        value => {
+            let coerced = crate::types::coerce(value, &kind.bound_type())?;
+            kind.value_of(&coerced).map(Some).ok_or_else(|| {
+                error("the value is not a value of the type of the bounds of the range")
+            })
+        }
+    }
+}
+
+/// The value of the bound type of `kind` that `value` stands for.
+fn range_bound_value(kind: RangeKind, value: &Value) -> SonicResult<i128> {
+    range_bound(kind, value)?.ok_or_else(|| error("a range cannot hold a null value"))
+}
+
+fn call(
+    function: Function,
+    arguments: &[Expr],
+    values: &[Value],
+    collation: Collation,
+    context: &Context<'_>,
+) -> SonicResult<Value> {
     // Functions of several values that look past nulls.
     match function {
         Function::Now => return Ok(Value::Timestamp(context.now)),
@@ -1147,7 +1532,7 @@ fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicRes
                 .unwrap_or(Value::Null));
         }
         Function::NullIf => {
-            return Ok(match equals(&values[0], &values[1]) {
+            return Ok(match equals_with(collation, &values[0], &values[1]) {
                 Some(true) => Value::Null,
                 _ => values[0].clone(),
             });
@@ -1161,6 +1546,32 @@ fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicRes
             }
             return Ok(text(joined));
         }
+        Function::MlScore | Function::MlClass => {
+            if arguments.is_empty() {
+                return Err(error("`ml_score` needs a model"));
+            }
+            let model_text = crate::fulltext::text_of(&values[0]).ok_or_else(|| {
+                error("the first argument of `ml_score` must be the text of a model")
+            })?;
+            let model = crate::ml::Model::parse(model_text)?;
+            let mut features = Vec::with_capacity(values.len().saturating_sub(1));
+            for value in &values[1..] {
+                if matches!(value, Value::Null) {
+                    return Err(error(
+                        "a model cannot score a row with a null feature; replace it with \
+                         `coalesce`",
+                    ));
+                }
+                features.push(Number::of(value).map(|number| number.to_f64()).ok_or_else(
+                    || error("`ml_score` reads numbers, and one of its fields is not a number"),
+                )?);
+            }
+            return Ok(if function == Function::MlClass {
+                Value::Bool(model.classify(&features)?)
+            } else {
+                Value::F64(model.score(&features)?)
+            });
+        }
         _ => {}
     }
     if values.iter().any(|value| matches!(value, Value::Null)) {
@@ -1171,7 +1582,107 @@ fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicRes
     Ok(match function {
         Function::Lower => text(string()?.to_lowercase()),
         Function::Upper => text(string()?.to_uppercase()),
+        Function::Tokenize => {
+            let key = context.token_key.as_ref().ok_or_else(|| {
+                error("tokenize requires a configured keyring; enable column encryption first")
+            })?;
+            text(crate::encryption::tokenize_with_key(
+                key,
+                string()?.as_bytes(),
+                context.tenant,
+            ))
+        }
         Function::Length => Value::I64(string()?.chars().count() as i64),
+        Function::ArrayLength => match first {
+            Value::Array(items) => Value::I64(items.len() as i64),
+            _ => return Err(error("the function needs an array")),
+        },
+        Function::HstoreGet | Function::HstoreHasKey => {
+            let Value::Json(serde_json::Value::Object(object)) = first else {
+                return Err(error("the function needs an hstore"));
+            };
+            let key = text_of(&values[1]).ok_or_else(|| error("the key must be text"))?;
+            if function == Function::HstoreHasKey {
+                Value::Bool(object.contains_key(key))
+            } else {
+                match object.get(key) {
+                    Some(serde_json::Value::String(value)) => {
+                        Value::Text(Arc::from(value.as_str()))
+                    }
+                    Some(serde_json::Value::Null) | None => Value::Null,
+                    _ => Value::Null,
+                }
+            }
+        }
+        Function::HstoreKeys | Function::HstoreValues => {
+            let Value::Json(serde_json::Value::Object(object)) = first else {
+                return Err(error("the function needs an hstore"));
+            };
+            let items = if function == Function::HstoreKeys {
+                object
+                    .keys()
+                    .map(|key| Value::Text(Arc::from(key.as_str())))
+                    .collect::<Vec<_>>()
+            } else {
+                object
+                    .values()
+                    .map(|value| match value {
+                        serde_json::Value::String(text) => Value::Text(Arc::from(text.as_str())),
+                        _ => Value::Null,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            Value::Array(items.into())
+        }
+        Function::ArrayContains => match first {
+            Value::Array(items) => Value::Bool(items.iter().any(|item| item == &values[1])),
+            _ => return Err(error("the function needs an array")),
+        },
+        // A range is built from its two bounds and the bounds that say
+        // whether each of them belongs to it. A null bound is unbounded.
+        Function::RangeMake(kind) => {
+            let (lower_inclusive, upper_inclusive) = match values.get(2) {
+                None => (true, false),
+                Some(value) => {
+                    let text = text_of(value)
+                        .ok_or_else(|| error("the bounds of a range are written as \"[)\""))?;
+                    crate::types::parse_range_bounds(text)?
+                }
+            };
+            let lower = range_bound(kind, &values[0])?.map(|value| RangeBound {
+                value,
+                inclusive: lower_inclusive,
+            });
+            let upper = range_bound(kind, &values[1])?.map(|value| RangeBound {
+                value,
+                inclusive: upper_inclusive,
+            });
+            let range = RangeValue::new(kind, lower, upper)?;
+            Value::Range(Arc::new(range))
+        }
+        Function::RangeContains => match (first, values.get(1)) {
+            (Value::Range(range), Some(value)) => {
+                let value = range_bound_value(range.kind(), value)?;
+                Value::Bool(range.contains(value))
+            }
+            _ => return Err(error("`range_contains` needs a range and a value")),
+        },
+        Function::RangeOverlaps => match (first, values.get(1)) {
+            (Value::Range(left), Some(Value::Range(right))) => Value::Bool(left.overlaps(right)),
+            _ => return Err(error("`range_overlaps` needs two ranges")),
+        },
+        Function::RangeLower => match first {
+            Value::Range(range) => range.lower_value().unwrap_or(Value::Null),
+            _ => return Err(error("`lower` of a range needs a range")),
+        },
+        Function::RangeUpper => match first {
+            Value::Range(range) => range.upper_value().unwrap_or(Value::Null),
+            _ => return Err(error("`upper` of a range needs a range")),
+        },
+        Function::RangeEmpty => match first {
+            Value::Range(range) => Value::Bool(range.is_empty()),
+            _ => return Err(error("`is_empty` needs a range")),
+        },
         Function::Trim => text(string()?.trim().to_owned()),
         Function::TrimStart => text(string()?.trim_start().to_owned()),
         Function::TrimEnd => text(string()?.trim_end().to_owned()),
@@ -1266,8 +1777,8 @@ fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicRes
         Function::Greatest | Function::Least => {
             let mut best = first.clone();
             for value in &values[1..] {
-                let order =
-                    compare(value, &best).ok_or_else(|| error("the values cannot be compared"))?;
+                let order = compare_with(collation, value, &best)
+                    .ok_or_else(|| error("the values cannot be compared"))?;
                 if (function == Function::Greatest && order == Ordering::Greater)
                     || (function == Function::Least && order == Ordering::Less)
                 {
@@ -1281,15 +1792,248 @@ fn call(function: Function, values: &[Value], context: &Context<'_>) -> SonicRes
                 instant_of(first).ok_or_else(|| error("the function needs a timestamp"))?;
             Value::Timestamp(truncate(micros, unit)?)
         }
+        Function::TimeBucket => {
+            let micros =
+                instant_of(first).ok_or_else(|| error("the function needs a timestamp"))?;
+            let width = match values[1] {
+                Value::I64(width) if width > 0 => width,
+                _ => return Err(error("`time_bucket` needs a positive interval")),
+            };
+            Value::Timestamp(micros.div_euclid(width) * width)
+        }
         Function::Extract(field) => {
             let micros =
                 instant_of(first).ok_or_else(|| error("the function needs a timestamp"))?;
             extract(micros, field)?
         }
+        Function::JsonGet | Function::JsonText => {
+            let Value::Json(document) = first else {
+                return Err(error("`json_get` needs a JSON value"));
+            };
+            let path = text_of(&values[1]).ok_or_else(|| error("`json_get` needs a path"))?;
+            let Some(value) = json_path(document, path) else {
+                return Ok(Value::Null);
+            };
+            if function == Function::JsonGet {
+                Value::Json(value.clone())
+            } else {
+                match value {
+                    serde_json::Value::String(value_text) => text(value_text.clone()),
+                    serde_json::Value::Null => Value::Null,
+                    other => text(other.to_string()),
+                }
+            }
+        }
+        Function::VectorDistance | Function::VectorSimilarity => {
+            let (Value::Vector(left), Value::Vector(right)) = (first, &values[1]) else {
+                return Err(error("the vector function needs two vectors"));
+            };
+            if left.len() != right.len() {
+                return Err(error("the vectors have different dimensions"));
+            }
+            if function == Function::VectorDistance {
+                let sum: f64 = left
+                    .iter()
+                    .zip(right.iter())
+                    .map(|(a, b)| {
+                        let delta = f64::from(*a) - f64::from(*b);
+                        delta * delta
+                    })
+                    .sum();
+                Value::F64(sum.sqrt())
+            } else {
+                let dot: f64 = left
+                    .iter()
+                    .zip(right.iter())
+                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                    .sum();
+                let left_norm: f64 = left.iter().map(|value| f64::from(*value).powi(2)).sum();
+                let right_norm: f64 = right.iter().map(|value| f64::from(*value).powi(2)).sum();
+                let denominator = left_norm.sqrt() * right_norm.sqrt();
+                if denominator == 0.0 {
+                    return Err(error("a zero vector has no cosine similarity"));
+                }
+                Value::F64(dot / denominator)
+            }
+        }
+        Function::GeoDistance => {
+            let (Value::GeoPoint { lat: a, lng: b }, Value::GeoPoint { lat: c, lng: d }) =
+                (first, &values[1])
+            else {
+                return Err(error("`geo_distance` needs two geo points"));
+            };
+            // The same implementation as the geo index, so a scan and an index
+            // scan order and filter rows identically.
+            let (Some(from), Some(to)) = (
+                crate::geo::Point::new(*a, *b),
+                crate::geo::Point::new(*c, *d),
+            ) else {
+                return Err(error(
+                    "`geo_distance` needs two points of the globe, with a latitude from -90 to 90 \
+                     and a longitude from -180 to 180",
+                ));
+            };
+            Value::F64(crate::geo::distance(from, to))
+        }
+        Function::GeoWithin => {
+            let Some(point) = crate::geo::Point::of(first) else {
+                return Err(error("`geo_within` needs a geo point"));
+            };
+            let bounds = crate::geo::Bounds::new(
+                number(&values[1])?,
+                number(&values[2])?,
+                number(&values[3])?,
+                number(&values[4])?,
+            )
+            .ok_or_else(|| {
+                error(
+                    "`geo_within` needs a box of the globe, as in geo_within(field, lat_min, \
+                     lng_min, lat_max, lng_max), with latitudes from -90 to 90 in order and \
+                     longitudes from -180 to 180",
+                )
+            })?;
+            Value::Bool(bounds.contains(point))
+        }
+        Function::GeoContains => {
+            let Some(polygon) = crate::geo::Polygon::of(first) else {
+                return Err(error("`geo_contains` needs a geo_polygon"));
+            };
+            let Some(point) = crate::geo::Point::new(number(&values[1])?, number(&values[2])?)
+            else {
+                return Err(error("`geo_contains` needs a point on the globe"));
+            };
+            Value::Bool(polygon.contains(point))
+        }
+        Function::GeoRadius => {
+            let Some(point) = crate::geo::Point::of(first) else {
+                return Err(error("`geo_radius` needs a geo point"));
+            };
+            let centre = crate::geo::Point::new(number(&values[1])?, number(&values[2])?)
+                .ok_or_else(|| error("`geo_radius` needs a centre on the globe"))?;
+            let metres = number(&values[3])?;
+            if !metres.is_finite() || metres < 0.0 {
+                return Err(error(
+                    "`geo_radius` needs a distance in metres, which cannot be negative",
+                ));
+            }
+            Value::Bool(crate::geo::distance(centre, point) <= metres)
+        }
+        Function::GeoNear => {
+            return Err(error(
+                "`geo_near` chooses the rows of the whole collection, so it is one condition of \
+                 `where`: write `where geo_near(field, $1, $2, 10)` with a constant point and a \
+                 whole-number k, and combine other conditions with `and`",
+            ));
+        }
+        Function::ContainsToken => {
+            let haystack = string()?.to_lowercase();
+            let needle = text_of(&values[1])
+                .ok_or_else(|| error("`contains_token` needs two strings"))?
+                .to_lowercase();
+            let mut token = String::new();
+            let mut found = false;
+            for character in haystack.chars().chain(std::iter::once(' ')) {
+                if character.is_alphanumeric() {
+                    token.push(character);
+                } else if !token.is_empty() {
+                    if token == needle {
+                        found = true;
+                        break;
+                    }
+                    token.clear();
+                }
+            }
+            Value::Bool(found)
+        }
+        Function::Match => {
+            let haystack = string()?;
+            let query = text_of(&values[1]).ok_or_else(|| error("`match` needs two strings"))?;
+            Value::Bool(crate::fulltext::matches(haystack, query))
+        }
+        Function::Score => {
+            return Err(error(
+                "the score of a full-text match is computed by the scan that reads a full-text \
+                 index, so it can only order that scan: write `where match(field, \"query\")` and \
+                 `sort score(field, \"query\")`, with the same field and query",
+            ));
+        }
+        Function::VectorDot => {
+            let left = vector(&values[0])?;
+            let right = vector(&values[1])?;
+            Value::F64(crate::ml::dot(left, right)?)
+        }
+        Function::VectorNorm => Value::F64(crate::ml::norm(vector(&values[0])?)),
+        Function::VectorNormalize => {
+            Value::Vector(Arc::from(crate::ml::normalize(vector(&values[0])?)))
+        }
+        Function::VectorCentroid => {
+            let mut vectors = Vec::with_capacity(values.len());
+            for value in values.iter() {
+                vectors.push(vector(value)?.to_vec());
+            }
+            Value::Vector(Arc::from(crate::ml::centroid(&vectors)?))
+        }
+        Function::Highlight => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`highlight` needs two strings"))?;
+            text(crate::search::highlight(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::default(),
+            )?)
+        }
+        Function::HighlightWith => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`highlight` needs two strings"))?;
+            let before =
+                text_of(&values[2]).ok_or_else(|| error("`highlight` needs markup strings"))?;
+            let after =
+                text_of(&values[3]).ok_or_else(|| error("`highlight` needs markup strings"))?;
+            text(crate::search::highlight(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::tags(before, after),
+            )?)
+        }
+        Function::Snippet => {
+            let haystack = string()?;
+            let query = text_of(&values[1]).ok_or_else(|| error("`snippet` needs two strings"))?;
+            let characters = match Number::of(&values[2]) {
+                Some(Number::Integer(characters)) if characters >= 0 => {
+                    usize::try_from(characters).unwrap_or(usize::MAX)
+                }
+                _ => return Err(error("`snippet` needs a whole number of characters")),
+            };
+            text(crate::search::snippet(haystack, query, characters)?)
+        }
+        Function::MlScore | Function::MlClass => {
+            unreachable!("`ml_score` is evaluated before the null rule")
+        }
+        Function::Nearest => {
+            return Err(error(
+                "`nearest` chooses the rows of the whole collection, so it is the whole condition \
+                 of `where`: write `where nearest(field, $1, 10)`, with a constant query vector \
+                 and a whole-number k, and combine other conditions with `and` rather than `or`",
+            ));
+        }
         Function::Now | Function::Coalesce | Function::NullIf | Function::Concat => {
             unreachable!("handled above")
         }
     })
+}
+
+fn json_path<'a>(document: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut current = document;
+    for part in path.split('.').filter(|part| !part.is_empty()) {
+        current = match current {
+            serde_json::Value::Object(object) => object.get(part)?,
+            serde_json::Value::Array(array) => array.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
 }
 
 /// An integer as the type of `like`, signed or unsigned.
@@ -1557,10 +2301,7 @@ pub fn micros_of_duration(nanoseconds: u64) -> SonicResult<i64> {
 mod tests {
     use super::*;
 
-    const CONTEXT: Context<'static> = Context {
-        parameters: &[],
-        now: 1_793_059_200_000_000,
-    };
+    const CONTEXT: Context<'static> = Context::new(&[], 1_793_059_200_000_000);
 
     fn literal(value: Value) -> Box<Expr> {
         Box::new(Expr::Literal(value))
@@ -1584,6 +2325,7 @@ mod tests {
             operand: literal(Value::I64(3)),
             list: vec![Expr::Literal(Value::I64(1)), Expr::Literal(Value::Null)],
             negated: true,
+            collation: Collation::Binary,
         };
         assert_eq!(eval(list).unwrap(), Value::Null);
     }
@@ -1776,7 +2518,9 @@ mod tests {
     #[test]
     fn string_functions_count_characters() {
         let s = |text: &str| Value::Text(Arc::from(text));
-        let call = |function, values: &[Value]| call(function, values, &CONTEXT).unwrap();
+        let call = |function, values: &[Value]| {
+            call(function, &[], values, Collation::Binary, &CONTEXT).unwrap()
+        };
         assert_eq!(call(Function::Length, &[s("héllo")]), Value::I64(5));
         assert_eq!(
             call(Function::Right, &[s("123-45-6789"), Value::I64(4)]),
@@ -1813,7 +2557,9 @@ mod tests {
 
     #[test]
     fn rounding_and_casts() {
-        let call = |function, values: &[Value]| call(function, values, &CONTEXT).unwrap();
+        let call = |function, values: &[Value]| {
+            call(function, &[], values, Collation::Binary, &CONTEXT).unwrap()
+        };
         assert_eq!(
             call(
                 Function::Round,
@@ -1848,7 +2594,16 @@ mod tests {
             Value::I64(1_200)
         );
         assert_eq!(call(Function::Abs, &[Value::I64(-3)]), Value::I64(3));
-        assert!(super::call(Function::Abs, &[Value::I64(i64::MIN)], &CONTEXT).is_err());
+        assert!(
+            super::call(
+                Function::Abs,
+                &[],
+                &[Value::I64(i64::MIN)],
+                Collation::Binary,
+                &CONTEXT
+            )
+            .is_err()
+        );
         assert_eq!(
             cast(&Value::Text(Arc::from(" 42 ")), &DataType::I32).unwrap(),
             Value::I32(42)

@@ -12,28 +12,37 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sonic_core::SonicResult;
 use sonic_core::types::datum::{DataType, Value};
+use sonic_core::types::range::RangeKind;
+use sonic_core::{SonicError, SonicResult};
 
 use crate::ast::{
     self, BinaryOperator, CollectionDefinition, ConsistencyLevel, Expression, ExpressionKind,
-    IndexDefinition, Literal, Name, Operation, OperationKind, Query, Source, Statement,
-    StatementKind, UnaryOperator,
+    IndexDefinition, Literal, Name, Operation, OperationKind,
+    ProcedureSecurity as AstProcedureSecurity, Query, SetOperator, Source, Statement,
+    StatementKind, TriggerAction, TriggerTiming as AstTriggerTiming, TypeFieldDefinition,
+    UnaryOperator,
 };
-use crate::catalog::{Catalog, CollectionSchema, resolve_type};
+use crate::catalog::{
+    Catalog, CollectionSchema, ProcedureParameter, ProcedureSecurity, RuleAction, StoredColumn,
+    TriggerEvent, TriggerLevel, TriggerTiming, ViewSchema, resolve_type,
+};
+use crate::collation::Collation;
 use crate::diagnostic::{not_available, semantic_error};
 use crate::expr::{
     Arithmetic, ArithmeticOp, CompareOp, DIVISION_SCALE, Expr, Function, LikePattern, Member,
     TimeField, TimeUnit, micros_of_duration, parse_decimal,
 };
 use crate::plan::{
-    Access, Column, Frame, FrameEdge, Plan, Scan, SortKey, WindowFunction, WindowKind,
+    Access, AuditRule, Column, Frame, FrameEdge, GroupingSets, MAX_GROUPING_SETS, MaterializedScan,
+    Plan, PolicyDecision, Scan, SortKey, WindowFunction, WindowKind,
 };
 use crate::security::Session;
 use crate::token::{Parameter, Span};
 use crate::types::{
-    Type, coerce, common_numeric_type, comparable, is_integer_type, is_numeric_type,
+    Number, Type, coerce, common_numeric_type, comparable, is_integer_type, is_numeric_type,
 };
+use crate::vector_index::{MAX_K, VectorMetric};
 
 /// The parameters of a statement, in the order of their positions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +67,7 @@ impl Parameters {
 
 /// A statement, analyzed.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Bound {
     Query(Plan),
     Explain {
@@ -67,6 +77,16 @@ pub enum Bound {
     Insert(Insert),
     Update(Update),
     Delete(Delete),
+    Merge(Merge),
+    CreateSchema {
+        name: Name,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: Name,
+        if_exists: bool,
+        cascade: bool,
+    },
     CreateCollection(CollectionDefinition),
     DropCollection {
         name: Name,
@@ -75,6 +95,7 @@ pub enum Bound {
     TruncateCollection {
         name: Name,
     },
+    Maintain,
     CreateIndex {
         collection: Name,
         index: IndexDefinition,
@@ -87,8 +108,148 @@ pub enum Bound {
         collection: Name,
         if_exists: bool,
     },
+    ReindexIndex {
+        name: Name,
+        collection: Name,
+    },
+    ReindexCollection {
+        name: Name,
+    },
     CreateRole(crate::ast::RoleDefinition),
     CreatePolicy(crate::ast::CollectionPolicy),
+    CreateRulePolicy(crate::ast::RulePolicy),
+    CreateView {
+        name: Name,
+        source: String,
+    },
+    DropView {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create materialized view name [incremental on field] as <source>`:
+    /// the view keeps the rows that `plan` produces, in the columns that are
+    /// frozen with it.
+    CreateMaterializedView {
+        name: Name,
+        /// The source pipeline, as it is written in the statement. A refresh
+        /// analyzes it again.
+        source: String,
+        /// The source pipeline, analyzed once under the catalog of the
+        /// statement. Its rows are what the build stores.
+        plan: Plan,
+        /// The columns of the stored rows: the names, types, and collations
+        /// of the source, frozen when the view is created.
+        columns: Vec<crate::catalog::StoredColumn>,
+        /// The source that a refresh appends from, when the statement said
+        /// `incremental on <field>` and its source is one that a row can be
+        /// added to.
+        incremental: Option<crate::catalog::IncrementalSource>,
+        /// The interval of a continuous aggregate, in microseconds.
+        refresh_every: Option<i64>,
+    },
+    /// `refresh materialized view name [full]`: build the rows of the source
+    /// again and swap them in, or append the rows that the source added.
+    RefreshMaterializedView {
+        name: Name,
+        /// The source pipeline of the view, analyzed under the catalog of the
+        /// statement. The analyzer has already checked that its columns are
+        /// the ones that the view froze.
+        plan: Plan,
+        /// Whether the statement asked for every row to be built again.
+        full: bool,
+    },
+    DropMaterializedView {
+        name: Name,
+        if_exists: bool,
+    },
+    CreateFunction {
+        name: Name,
+        source: String,
+    },
+    DropFunction {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create procedure name(...) [security definer|invoker] as
+    /// [let variable = expression; ...]
+    /// (<query> | repeat <count> { <query> } |
+    ///  for <name> in (<source>) { <query> } |
+    ///  while <condition> { set <name> = <expression>; ... <query> })`.
+    CreateProcedure {
+        name: Name,
+        parameters: Vec<crate::catalog::ProcedureParameter>,
+        source: String,
+        security: ProcedureSecurity,
+        /// The columns that the body produced when the procedure was defined.
+        columns: Vec<StoredColumn>,
+        /// The analyzed body, for the authorization of the definition.
+        plan: Plan,
+        /// The analyzed for-loop source, for the authorization of the
+        /// definition.
+        for_source: Option<Plan>,
+        /// The analyzed transaction block, for the authorization of the
+        /// definition.
+        transaction: Option<ProcedureTransaction>,
+    },
+    /// `call name(...)`: the body, analyzed under the procedure's security
+    /// context, and the expressions that bind its parameters by position.
+    CallProcedure {
+        procedure: crate::catalog::ProcedureSchema,
+        arguments: Vec<Expr>,
+        plan: Plan,
+        /// The parameters that the body references, in its own order.
+        parameters: Parameters,
+        /// The scalar variables of the body, in declaration order.
+        variables: Vec<(String, Expr)>,
+        /// The count of a `repeat` body, evaluated once per call.
+        repeat: Option<Expr>,
+        /// The source of a `for` body, evaluated once per call.
+        for_loop: Option<ProcedureForLoop>,
+        /// The condition and assignments of a `while` body.
+        while_loop: Option<ProcedureWhileLoop>,
+        /// An atomic multi-statement transaction body.
+        transaction: Option<ProcedureTransaction>,
+    },
+    DropProcedure {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create type name as { field: type, ... }`.
+    CreateType {
+        name: Name,
+        fields: Vec<TypeFieldDefinition>,
+    },
+    /// `drop type [if exists] name`.
+    DropType {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create trigger name [before|after] insert|update|delete on collection
+    /// [for each row] as <body>`.
+    CreateTrigger {
+        name: Name,
+        collection: Name,
+        source: String,
+        event: TriggerEvent,
+        timing: TriggerTiming,
+        level: TriggerLevel,
+        /// The analyzed body, for the authorization of the definition.
+        body: Box<TriggerBody>,
+    },
+    DropTrigger {
+        name: Name,
+        if_exists: bool,
+    },
+    CreateSequence {
+        name: Name,
+    },
+    DropSequence {
+        name: Name,
+        if_exists: bool,
+    },
+    NextVal {
+        name: Name,
+    },
 }
 
 /// What `system | ...` reports on.
@@ -97,8 +258,15 @@ pub enum SystemReport {
     BufferPool,
     Wal,
     Storage,
-    Collection(String),
+    Collection { schema: String, name: String },
     Collections,
+    Collations,
+    Partitions,
+    Catalog,
+    Security,
+    Indexes,
+    Access,
+    All,
     Queries,
 }
 
@@ -107,6 +275,9 @@ pub enum SystemReport {
 pub struct Returning {
     pub expressions: Vec<Expr>,
     pub columns: Vec<Column>,
+    /// Field masks that apply to the written row before the returning
+    /// expressions observe it, by column position.
+    pub masks: Vec<(usize, Expr)>,
 }
 
 /// An insert, or with `upsert` set, an insert that updates the row that
@@ -117,6 +288,8 @@ pub struct Insert {
     pub rows: Vec<RowSource>,
     /// For an upsert, the positions of the fields that identify the row.
     pub upsert: Option<Vec<usize>>,
+    /// Skip rows whose primary key or unique values already exist.
+    pub if_not_exists: bool,
     pub returning: Option<Returning>,
 }
 
@@ -150,13 +323,40 @@ pub struct Delete {
     pub returning: Option<Returning>,
 }
 
+/// A merge: the rows of a source, the rows of a collection that they match,
+/// and the change of both kinds of row, as one statement.
+#[derive(Debug, Clone)]
+pub struct Merge {
+    pub collection: Arc<CollectionSchema>,
+    /// The rows of the collection, read through the row policies of the
+    /// session, whose rows the statement matches and updates.
+    pub target: Plan,
+    /// The rows that the target is matched against.
+    pub source: Plan,
+    /// The condition over a target row followed by a source row.
+    pub condition: Expr,
+    /// The equalities of the condition that pair a value of the target with
+    /// one of the source, by which a target row finds its source rows, with
+    /// the collation that each equality compares under.
+    pub equal: Vec<(Expr, Expr, Collation)>,
+    /// The new values of the matched rows, by position, computed from the
+    /// target row followed by the row of the source that it matches.
+    pub assignments: Vec<(usize, Expr)>,
+    /// The values of the rows that match nothing, by position, computed from
+    /// the row of the source: `None` where the row leaves the field to its
+    /// default.
+    pub insert: Option<Vec<Option<Expr>>>,
+    pub returning: Option<Returning>,
+    pub span: Span,
+}
+
 /// Analyze `statement`, written in `source`, against `catalog`.
 pub fn analyze(
     statement: &Statement,
     catalog: &Catalog,
     source: &str,
 ) -> SonicResult<(Bound, Parameters)> {
-    analyze_with(statement, catalog, source, None)
+    analyze_with(statement, catalog, source, None, None)
 }
 
 /// Analyze a statement for a session, applying its row policies to every
@@ -166,8 +366,9 @@ pub fn analyze_as(
     catalog: &Catalog,
     source: &str,
     session: &Session,
+    tenant: Option<u64>,
 ) -> SonicResult<(Bound, Parameters)> {
-    analyze_with(statement, catalog, source, Some(session))
+    analyze_with(statement, catalog, source, Some(session), tenant)
 }
 
 fn analyze_with(
@@ -175,18 +376,671 @@ fn analyze_with(
     catalog: &Catalog,
     source: &str,
     session: Option<&Session>,
+    tenant: Option<u64>,
 ) -> SonicResult<(Bound, Parameters)> {
-    let mut analyzer = Analyzer {
+    let mut analyzer = Analyzer::new(
         catalog,
         source,
         session,
-        policy_session: None,
-        parameters: Parameters::default(),
-        prefer_left: None,
-        output_serial: Cell::new(0),
-    };
+        None,
+        tenant,
+        None,
+        TriggerScope::None,
+    );
     let bound = analyzer.statement(statement)?;
     Ok((bound, analyzer.parameters))
+}
+
+/// A `for` loop over a one-column pipeline.
+#[derive(Debug, Clone)]
+pub struct ProcedureForLoop {
+    pub variable: String,
+    pub source: Plan,
+}
+
+/// A `set` inside a procedure's `while` body.
+#[derive(Debug, Clone)]
+pub struct ProcedureAssignment {
+    pub variable: String,
+    /// The variable's position in the body's positional parameter list.
+    pub position: usize,
+    pub data_type: DataType,
+    pub expression: Expr,
+}
+
+/// A `while` loop with mutable procedure variables.
+#[derive(Debug, Clone)]
+pub struct ProcedureWhileLoop {
+    pub condition: Expr,
+    pub assignments: Vec<ProcedureAssignment>,
+}
+
+/// One statement of a procedure transaction block.
+#[derive(Debug, Clone)]
+pub enum ProcedureTransactionStatement {
+    /// A read whose rows are discarded unless it is the last statement.
+    Query(Plan),
+    /// A data write; its affected count and returning rows are discarded
+    /// unless it is the last statement.
+    Write(Box<Bound>),
+}
+
+/// An atomic block of procedure statements.
+#[derive(Debug, Clone)]
+pub struct ProcedureTransaction {
+    pub statements: Vec<ProcedureTransactionStatement>,
+}
+
+impl ProcedureTransaction {
+    /// Whether the block changes any rows.
+    pub fn has_writes(&self) -> bool {
+        self.statements
+            .iter()
+            .any(|statement| matches!(statement, ProcedureTransactionStatement::Write(_)))
+    }
+}
+
+/// The analyzed body of a procedure.
+pub(crate) struct ProcedureBodyAnalysis {
+    pub plan: Plan,
+    pub parameters: Parameters,
+    pub variables: Vec<(String, Expr)>,
+    /// The count of a `repeat` body, evaluated once per call.
+    pub repeat: Option<Expr>,
+    /// The source of a `for` body, evaluated once per call.
+    pub for_loop: Option<ProcedureForLoop>,
+    /// The condition and assignments of a `while` body.
+    pub while_loop: Option<ProcedureWhileLoop>,
+    /// An atomic multi-statement transaction body.
+    pub transaction: Option<ProcedureTransaction>,
+}
+
+/// Analyze the body of a procedure under `session`, with its parameters in
+/// scope.
+///
+/// The body is zero or more `let name = expression;` variables followed by a
+/// read-only pipeline, `repeat count { pipeline }`,
+/// `for name in (source) { pipeline }`,
+/// `while condition { set name = expression; ... pipeline }`, or
+/// `transaction { statement; ... final read }`. Variables are evaluated in
+/// declaration order at call time and are named with `$name`, like the
+/// declared parameters. A variable expression may use the declared parameters
+/// and the variables before it; it cannot use subqueries. A repeat body may
+/// also name the 1-based `$iteration`; a for body names the one-column source
+/// row with its loop variable; a while body may assign its variables with
+/// `set`. A transaction block may read and write rows and must end with a
+/// read so its result columns are fixed.
+pub(crate) fn analyze_procedure_body(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    parameters: &[ProcedureParameter],
+) -> SonicResult<ProcedureBodyAnalysis> {
+    let body = crate::parser::parse_procedure_body(source_text)?;
+    let mut combined = parameters.to_vec();
+    let mut variable_positions: HashMap<String, (usize, DataType)> = HashMap::new();
+    for variable in &body.variables {
+        if combined
+            .iter()
+            .any(|known| known.name == variable.name.value)
+        {
+            return Err(semantic_error(
+                source_text,
+                variable.name.span,
+                format!(
+                    "the procedure variable `{}` is already a parameter or a variable",
+                    variable.name.value
+                ),
+            ));
+        }
+        let data_type =
+            procedure_variable_type(catalog, source_text, session, tenant, &combined, variable)?;
+        let position = combined.len();
+        variable_positions.insert(variable.name.value.clone(), (position, data_type.clone()));
+        combined.push(ProcedureParameter {
+            name: variable.name.value.clone(),
+            data_type,
+        });
+    }
+    match &body.kind {
+        crate::ast::ProcedureBodyKind::Query(_) => {}
+        crate::ast::ProcedureBodyKind::Repeat { count, .. } => {
+            procedure_count_type(catalog, source_text, session, tenant, &combined, count)?;
+            if combined.iter().any(|known| known.name == "iteration") {
+                return Err(semantic_error(
+                    source_text,
+                    body.kind.span(),
+                    "the loop variable `$iteration` is already a parameter or a variable",
+                ));
+            }
+            combined.push(ProcedureParameter {
+                name: "iteration".to_owned(),
+                data_type: DataType::U64,
+            });
+        }
+        crate::ast::ProcedureBodyKind::For {
+            variable, source, ..
+        } => {
+            let data_type = procedure_for_source_type(
+                catalog,
+                source_text,
+                session,
+                tenant,
+                &combined,
+                source,
+            )?;
+            if combined.iter().any(|known| known.name == variable.value) {
+                return Err(semantic_error(
+                    source_text,
+                    variable.span,
+                    format!(
+                        "the loop variable `${}` is already a parameter or a variable",
+                        variable.value
+                    ),
+                ));
+            }
+            combined.push(ProcedureParameter {
+                name: variable.value.clone(),
+                data_type,
+            });
+        }
+        crate::ast::ProcedureBodyKind::While { .. } => {}
+        crate::ast::ProcedureBodyKind::Transaction { .. } => {}
+    }
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        Some(&combined),
+        TriggerScope::None,
+    );
+    let mut variables = Vec::with_capacity(body.variables.len());
+    for variable in &body.variables {
+        let typed = analyzer.expression(&variable.expression, &[])?;
+        variables.push((variable.name.value.clone(), typed.expr));
+    }
+    let (plan, repeat, for_loop, while_loop, transaction) = match &body.kind {
+        crate::ast::ProcedureBodyKind::Query(query) => (
+            procedure_query_plan(&mut analyzer, query, source_text, "body of a procedure")?,
+            None,
+            None,
+            None,
+            None,
+        ),
+        crate::ast::ProcedureBodyKind::Repeat { count, query, .. } => {
+            let count = analyzer.expression(count, &[])?.expr;
+            let plan =
+                procedure_query_plan(&mut analyzer, query, source_text, "body of a procedure")?;
+            (plan, Some(count), None, None, None)
+        }
+        crate::ast::ProcedureBodyKind::For {
+            variable,
+            source,
+            body: loop_body,
+            ..
+        } => {
+            let source_plan =
+                procedure_query_plan(&mut analyzer, source, source_text, "source of a for loop")?;
+            let plan =
+                procedure_query_plan(&mut analyzer, loop_body, source_text, "body of a procedure")?;
+            (
+                plan,
+                None,
+                Some(ProcedureForLoop {
+                    variable: variable.value.clone(),
+                    source: source_plan,
+                }),
+                None,
+                None,
+            )
+        }
+        crate::ast::ProcedureBodyKind::While {
+            condition,
+            assignments,
+            query,
+            ..
+        } => {
+            let typed = analyzer.expression(condition, &[])?;
+            if contains_subquery(&typed.expr) {
+                return Err(semantic_error(
+                    source_text,
+                    condition.span,
+                    "the condition of a while cannot use a subquery",
+                ));
+            }
+            analyzer.expect_bool(&typed, condition.span)?;
+            let condition = typed.expr;
+            let mut analyzed = Vec::with_capacity(assignments.len());
+            for assignment in assignments {
+                let name = &assignment.variable.value;
+                let Some((position, data_type)) = variable_positions.get(name) else {
+                    if combined.iter().any(|parameter| parameter.name == *name) {
+                        return Err(semantic_error(
+                            source_text,
+                            assignment.variable.span,
+                            format!(
+                                "`{name}` is a parameter; a `set` target must be a procedure \
+                                 variable"
+                            ),
+                        ));
+                    }
+                    return Err(semantic_error(
+                        source_text,
+                        assignment.variable.span,
+                        format!("the procedure has no variable `{name}`"),
+                    ));
+                };
+                let position = *position;
+                let data_type = data_type.clone();
+                let typed = analyzer.expression(&assignment.expression, &[])?;
+                if contains_subquery(&typed.expr) {
+                    return Err(semantic_error(
+                        source_text,
+                        assignment.expression.span,
+                        "an assignment in a while cannot use a subquery",
+                    ));
+                }
+                let expression =
+                    analyzer.assignable(typed, &data_type, assignment.expression.span)?;
+                analyzed.push(ProcedureAssignment {
+                    variable: name.clone(),
+                    position,
+                    data_type,
+                    expression,
+                });
+            }
+            let plan =
+                procedure_query_plan(&mut analyzer, query, source_text, "body of a procedure")?;
+            (
+                plan,
+                None,
+                None,
+                Some(ProcedureWhileLoop {
+                    condition,
+                    assignments: analyzed,
+                }),
+                None,
+            )
+        }
+        crate::ast::ProcedureBodyKind::Transaction { statements, .. } => {
+            let mut analyzed = Vec::with_capacity(statements.len());
+            let mut final_plan = None;
+            for (index, query) in statements.iter().enumerate() {
+                let last = index + 1 == statements.len();
+                let bound = analyzer.query_statement(query)?;
+                match bound {
+                    Bound::Query(plan) => {
+                        if last {
+                            final_plan = Some(plan.clone());
+                        }
+                        analyzed.push(ProcedureTransactionStatement::Query(plan));
+                    }
+                    Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
+                        if last {
+                            return Err(semantic_error(
+                                source_text,
+                                query.span,
+                                "the last statement of a procedure transaction must be a pipeline \
+                                 that only reads",
+                            ));
+                        }
+                        analyzed.push(ProcedureTransactionStatement::Write(Box::new(bound)));
+                    }
+                    _ => {
+                        return Err(semantic_error(
+                            source_text,
+                            query.span,
+                            "a statement of a procedure transaction must read or write rows",
+                        ));
+                    }
+                }
+            }
+            (
+                final_plan.expect("a procedure transaction has a final read"),
+                None,
+                None,
+                None,
+                Some(ProcedureTransaction {
+                    statements: analyzed,
+                }),
+            )
+        }
+    };
+    Ok(ProcedureBodyAnalysis {
+        plan,
+        parameters: analyzer.parameters,
+        variables,
+        repeat,
+        for_loop,
+        while_loop,
+        transaction,
+    })
+}
+
+/// Analyze a read-only pipeline of a procedure body.
+fn procedure_query_plan(
+    analyzer: &mut Analyzer<'_>,
+    query: &Query,
+    source_text: &str,
+    what: &str,
+) -> SonicResult<Plan> {
+    let bound = analyzer.query_statement(query)?;
+    let Bound::Query(plan) = bound else {
+        return Err(semantic_error(
+            source_text,
+            query.span,
+            format!("the {what} is a pipeline that only reads"),
+        ));
+    };
+    Ok(plan)
+}
+
+/// Check that a for source produces one data column and return its type.
+fn procedure_for_source_type(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    parameters: &[ProcedureParameter],
+    source: &Query,
+) -> SonicResult<DataType> {
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        Some(parameters),
+        TriggerScope::None,
+    );
+    let plan = procedure_query_plan(&mut analyzer, source, source_text, "source of a for loop")?;
+    let columns = plan.columns();
+    if columns.len() != 1 {
+        return Err(semantic_error(
+            source_text,
+            source.span,
+            format!(
+                "the source of a for loop produces one column, and this one produces {}",
+                columns.len()
+            ),
+        ));
+    }
+    match &columns[0].ty {
+        Type::Data(data_type) => Ok(data_type.clone()),
+        _ => Err(semantic_error(
+            source_text,
+            source.span,
+            "the source of a for loop must produce a data type",
+        )),
+    }
+}
+
+/// Infer the data type of one procedure variable from its expression.
+fn procedure_variable_type(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    parameters: &[ProcedureParameter],
+    variable: &crate::ast::ProcedureVariableDefinition,
+) -> SonicResult<DataType> {
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        Some(parameters),
+        TriggerScope::None,
+    );
+    let typed = analyzer.expression(&variable.expression, &[])?;
+    if contains_subquery(&typed.expr) {
+        return Err(semantic_error(
+            source_text,
+            variable.expression.span,
+            "a procedure variable cannot use a subquery",
+        ));
+    }
+    match typed.ty {
+        Type::Data(data_type) => Ok(data_type),
+        Type::Null => Err(semantic_error(
+            source_text,
+            variable.expression.span,
+            format!(
+                "the procedure variable `{}` has no type; give it a value of a data type",
+                variable.name.value
+            ),
+        )),
+        Type::Interval => Err(semantic_error(
+            source_text,
+            variable.expression.span,
+            format!(
+                "the procedure variable `{}` cannot hold an interval",
+                variable.name.value
+            ),
+        )),
+    }
+}
+
+/// Check that an expression can be the count of a `repeat`.
+fn procedure_count_type(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    parameters: &[ProcedureParameter],
+    expression: &Expression,
+) -> SonicResult<()> {
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        Some(parameters),
+        TriggerScope::None,
+    );
+    let typed = analyzer.expression(expression, &[])?;
+    if contains_subquery(&typed.expr) {
+        return Err(semantic_error(
+            source_text,
+            expression.span,
+            "the count of a repeat cannot use a subquery",
+        ));
+    }
+    match typed.ty {
+        Type::Data(data_type) if is_integer_type(&data_type) => Ok(()),
+        _ => Err(semantic_error(
+            source_text,
+            expression.span,
+            "the count of a repeat must be a whole number",
+        )),
+    }
+}
+
+/// A trigger body: either a write pipeline or a change to the pending row.
+#[derive(Debug, Clone)]
+pub enum TriggerBody {
+    /// A pipeline that writes rows.
+    Write(Box<Bound>),
+    /// `new | set { field: expression, ... }`: the pending row of a
+    /// row-level `before insert` or `before update` trigger.
+    Set { assignments: Vec<(usize, Expr)> },
+}
+
+/// Analyze the body of a trigger under `session`.
+///
+/// A trigger body is a statement of its own. It is either a write pipeline,
+/// or, for a row-level `before insert` or `before update` trigger, a change
+/// to the pending row written as `new | set { ... }`. It may not use
+/// statement parameters. A row-level body may name the pending row as
+/// `new.<field>`; a statement-level body may not name `new`.
+pub(crate) fn analyze_trigger_body(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    trigger_scope: TriggerScope<'_>,
+) -> SonicResult<TriggerBody> {
+    let statement = crate::parser::parse_statement(source_text)?;
+    let StatementKind::Query(query) = statement.kind else {
+        return Err(semantic_error(
+            source_text,
+            statement.span,
+            "the body of a trigger is a pipeline",
+        ));
+    };
+    if let Source::Collection(name) = &query.source
+        && name.schema_name().is_none()
+        && name.value == "new"
+    {
+        return analyze_trigger_new_body(
+            catalog,
+            source_text,
+            session,
+            tenant,
+            trigger_scope,
+            &query,
+        );
+    }
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        None,
+        trigger_scope,
+    );
+    let bound = analyzer.query_statement(&query)?;
+    if analyzer.parameters.count() > 0 {
+        return Err(semantic_error(
+            source_text,
+            query.span,
+            "the body of a trigger cannot use parameters",
+        ));
+    }
+    match &bound {
+        Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
+            Ok(TriggerBody::Write(Box::new(bound)))
+        }
+        _ => Err(semantic_error(
+            source_text,
+            query.span,
+            "the body of a trigger must write rows or change `new`",
+        )),
+    }
+}
+
+/// Analyze `new | set { ... }`, the pending row of a BEFORE row trigger.
+fn analyze_trigger_new_body(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    trigger_scope: TriggerScope<'_>,
+    query: &Query,
+) -> SonicResult<TriggerBody> {
+    let collection = match trigger_scope {
+        TriggerScope::Row {
+            event: TriggerEvent::Insert | TriggerEvent::Update,
+            collection,
+        } => collection,
+        TriggerScope::Row {
+            event: TriggerEvent::Delete,
+            ..
+        } => {
+            return Err(semantic_error(
+                source_text,
+                query.span,
+                "a delete trigger has no `new` row to change",
+            ));
+        }
+        TriggerScope::Statement => {
+            return Err(semantic_error(
+                source_text,
+                query.span,
+                "`new` is available only in a row-level trigger",
+            ));
+        }
+        TriggerScope::None => {
+            return Err(semantic_error(
+                source_text,
+                query.span,
+                "`new` is available only in a trigger body",
+            ));
+        }
+    };
+    if !query.ctes.is_empty() {
+        return Err(semantic_error(
+            source_text,
+            query.span,
+            "a trigger body that changes `new` cannot use a `with` block",
+        ));
+    }
+    let [operation] = query.operations.as_slice() else {
+        return Err(semantic_error(
+            source_text,
+            query.span,
+            "a trigger body that changes `new` is `new | set { ... }`",
+        ));
+    };
+    let OperationKind::Set(given) = &operation.kind else {
+        return Err(semantic_error(
+            source_text,
+            operation.span,
+            "a trigger body that changes `new` is `new | set { ... }`",
+        ));
+    };
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        None,
+        trigger_scope,
+    );
+    let columns = scan_of(Arc::new((*collection).clone())).columns().to_vec();
+    let mut assignments = Vec::with_capacity(given.len());
+    for assignment in given {
+        let position =
+            analyzer.resolve_column(std::slice::from_ref(&assignment.field), &columns)?;
+        if assignments
+            .iter()
+            .any(|(existing, _): &(usize, Expr)| *existing == position)
+        {
+            return Err(semantic_error(
+                source_text,
+                assignment.field.span,
+                format!("`{}` is set twice", assignment.field.value),
+            ));
+        }
+        let field = collection
+            .field(&columns[position].name)
+            .expect("a field of the collection");
+        let value = analyzer.expression(&assignment.value, &columns)?;
+        if contains_subquery(&value.expr) {
+            return Err(semantic_error(
+                source_text,
+                assignment.value.span,
+                "a trigger body that changes `new` cannot use a subquery",
+            ));
+        }
+        let value = analyzer.assignable(value, &field.data_type, assignment.value.span)?;
+        assignments.push((position, value));
+    }
+    if analyzer.parameters.count() > 0 {
+        return Err(semantic_error(
+            source_text,
+            query.span,
+            "the body of a trigger cannot use parameters",
+        ));
+    }
+    Ok(TriggerBody::Set { assignments })
 }
 
 /// Analyze a policy expression against a collection for `session`.
@@ -202,7 +1056,8 @@ pub fn analyze_policy_expression(
     text: &str,
     session: &Session,
 ) -> SonicResult<Expr> {
-    compile_policy_expression(catalog, collection, policy, text, session, true)
+    let columns = policy_columns(collection);
+    compile_policy_expression(catalog, &columns, policy, text, session, true)
 }
 
 /// Compile a masking expression. Unlike a policy predicate, a mask has the
@@ -214,37 +1069,81 @@ pub fn analyze_mask_expression(
     text: &str,
     session: &Session,
 ) -> SonicResult<Expr> {
-    compile_policy_expression(catalog, collection, policy, text, session, false)
+    let columns = policy_columns(collection);
+    compile_policy_expression(catalog, &columns, policy, text, session, false)
 }
 
-fn compile_policy_expression(
+/// Compile the `log:` condition of a rule policy.
+///
+/// The log decides once, for the statement, whether the policy records its
+/// decisions, so it is evaluated before any row has been read: it may read
+/// the `session` attributes only. Compiling it with no column at all is what
+/// enforces that, and the error says why a name is not in scope.
+pub fn analyze_policy_log_expression(
     catalog: &Catalog,
-    collection: &CollectionSchema,
     policy: &str,
     text: &str,
     session: &Session,
-    condition: bool,
 ) -> SonicResult<Expr> {
-    let columns: Vec<Column> = collection
+    compile_policy_expression(catalog, &[], policy, text, session, true).map_err(|error| {
+        if rule_context_is_missing(&error) {
+            semantic_error(
+                text,
+                Span::new(0, 0),
+                format!(
+                    "the `log:` of the policy `{policy}` is evaluated once for a statement, \
+                     where no row has been read; it may read `session` attributes only"
+                ),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// The columns of a collection, as a policy expression reads them.
+fn policy_columns(collection: &CollectionSchema) -> Vec<Column> {
+    collection
         .live_fields()
         .map(|field| Column {
             name: field.name.clone(),
             qualifier: Some(collection.name.clone()),
             ty: Type::Data(field.data_type.clone()),
             encrypted: field.encrypted,
+            collation: field.collation,
         })
-        .collect();
+        .collect()
+}
+
+fn compile_policy_expression(
+    catalog: &Catalog,
+    columns: &[Column],
+    policy: &str,
+    text: &str,
+    session: &Session,
+    condition: bool,
+) -> SonicResult<Expr> {
     let expression = crate::parse_expression(text)?;
-    let mut analyzer = Analyzer {
+    let mut analyzer = Analyzer::new(
         catalog,
-        source: text,
-        session: None,
-        policy_session: Some(session),
-        parameters: Parameters::default(),
-        prefer_left: None,
-        output_serial: Cell::new(0),
-    };
-    let typed = analyzer.expression(&expression, &columns)?;
+        text,
+        None,
+        Some(session),
+        None,
+        None,
+        TriggerScope::None,
+    );
+    let typed = analyzer.expression(&expression, columns)?;
+    if contains_subquery(&typed.expr) {
+        return Err(semantic_error(
+            text,
+            expression.span,
+            format!(
+                "the policy `{policy}` may not use a subquery: a policy is checked while a row is \
+                 read, where there is no statement to run one in"
+            ),
+        ));
+    }
     if analyzer.parameters.count() > 0 {
         return Err(semantic_error(
             text,
@@ -265,10 +1164,33 @@ fn compile_policy_expression(
     Ok(typed.expr)
 }
 
+/// Which kind of trigger body is being analyzed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TriggerScope<'a> {
+    /// An ordinary statement.
+    None,
+    /// A statement-level trigger: `new` and `old` are not in scope.
+    Statement,
+    /// A row-level trigger: `new` names the new row and `old` the old row of
+    /// `collection`, as the event allows.
+    Row {
+        event: TriggerEvent,
+        collection: &'a CollectionSchema,
+    },
+}
+
 struct Analyzer<'a> {
     catalog: &'a Catalog,
     source: &'a str,
     session: Option<&'a Session>,
+    /// The tenant namespace whose rows the statement reads and writes, if the
+    /// database is multi-tenant.
+    tenant: Option<u64>,
+    /// The parameters of the procedure body being analyzed. `None` for an
+    /// ordinary statement; `Some(&[])` for a procedure that takes none.
+    procedure_parameters: Option<&'a [ProcedureParameter]>,
+    /// The inserted row that `new.<field>` names in a row-level trigger body.
+    trigger_scope: TriggerScope<'a>,
     /// The session whose values `session.*` resolves to while a policy is
     /// compiled. It is separate from `session` so that ordinary statements
     /// cannot read session fields.
@@ -281,6 +1203,115 @@ struct Analyzer<'a> {
     /// that naming a projection does not need a mutable borrow of the whole
     /// analyzer while the plan is being built.
     output_serial: Cell<usize>,
+    /// Views currently being expanded, to refuse a recursive definition.
+    view_stack: Vec<String>,
+    function_stack: Vec<String>,
+    /// The columns of the queries that enclose the one being analyzed,
+    /// outermost first. A subquery that names one of them is correlated with
+    /// the query that holds the row.
+    outer_scopes: Vec<Vec<Column>>,
+    /// The subqueries that are being analyzed, innermost last, so that a
+    /// reference to an enclosing row is attributed to the subquery that it
+    /// escapes.
+    subquery_frames: Vec<SubqueryFrame>,
+    /// The last number handed to a subquery of the statement.
+    subquery_serial: Cell<u32>,
+    /// The common table expressions that are visible, innermost block last.
+    ctes: Vec<CteScope>,
+    /// The depth of the `with` blocks that are being resolved.
+    cte_depth: usize,
+    /// The recursive definitions whose term is being analyzed, innermost
+    /// last. A name that one of them defines reads the rows of the previous
+    /// round instead of a collection.
+    recursive: Vec<RecursiveFrame>,
+    /// The number that the next recursive definition is given.
+    recursive_serial: Cell<u32>,
+    /// The definitions whose body is being analyzed, innermost last. A
+    /// definition that reads its own name is reported as recursive, or as a
+    /// missing `with recursive`, rather than as an unknown collection.
+    defining: Vec<Defining>,
+    /// Whether the statement changes rows. A correlated subquery is refused
+    /// there, because the rows that it reads could change while it runs.
+    writing: bool,
+}
+
+/// The work table of a recursive definition whose term is being analyzed.
+struct RecursiveFrame {
+    name: String,
+    id: u32,
+    /// The columns of the rows that the previous round produced.
+    columns: Vec<Column>,
+}
+
+/// A common table expression whose body is being analyzed.
+struct Defining {
+    name: String,
+    /// Whether the block was written `with recursive`.
+    recursive: bool,
+}
+
+/// A subquery whose expressions are being analyzed.
+struct SubqueryFrame {
+    /// The number of enclosing scopes when the subquery was entered.
+    base: usize,
+    /// Whether a reference reads a row outside the subquery, which makes it
+    /// correlated with the query that holds that row.
+    escaped: bool,
+}
+
+/// The common table expressions of one `with` block.
+struct CteScope {
+    entries: Vec<CteEntry>,
+    /// How many of the entries the analysis may read: a definition sees the
+    /// ones written before it, and the pipeline sees them all.
+    visible: usize,
+}
+
+struct CteEntry {
+    name: String,
+    /// The plan of the definition, computed once and used by every pipeline
+    /// that reads the name.
+    plan: Plan,
+}
+
+/// The deepest nesting of common table expressions that the analyzer
+/// resolves. Each level is a `with` block inside the body of another one.
+pub const MAX_CTE_DEPTH: usize = 32;
+
+impl<'a> Analyzer<'a> {
+    fn new(
+        catalog: &'a Catalog,
+        source: &'a str,
+        session: Option<&'a Session>,
+        policy_session: Option<&'a Session>,
+        tenant: Option<u64>,
+        procedure_parameters: Option<&'a [ProcedureParameter]>,
+        trigger_scope: TriggerScope<'a>,
+    ) -> Analyzer<'a> {
+        Analyzer {
+            catalog,
+            source,
+            session,
+            tenant,
+            procedure_parameters,
+            trigger_scope,
+            policy_session,
+            parameters: Parameters::default(),
+            prefer_left: None,
+            output_serial: Cell::new(0),
+            view_stack: Vec::new(),
+            function_stack: Vec::new(),
+            outer_scopes: Vec::new(),
+            subquery_frames: Vec::new(),
+            subquery_serial: Cell::new(0),
+            ctes: Vec::new(),
+            cte_depth: 0,
+            recursive: Vec::new(),
+            recursive_serial: Cell::new(0),
+            defining: Vec::new(),
+            writing: false,
+        }
+    }
 }
 
 /// An expression with its type.
@@ -302,10 +1333,40 @@ impl<'a> Analyzer<'a> {
 
     fn statement(&mut self, statement: &Statement) -> SonicResult<Bound> {
         match &statement.kind {
+            StatementKind::CreateMaterializedView {
+                name,
+                source,
+                incremental,
+            } => self.create_materialized_view(name, source, incremental.as_ref()),
+            StatementKind::RefreshMaterializedView { name, full } => {
+                self.refresh_materialized_view(name, *full)
+            }
+            StatementKind::DropMaterializedView { name, if_exists } => {
+                Ok(Bound::DropMaterializedView {
+                    name: name.clone(),
+                    if_exists: *if_exists,
+                })
+            }
             StatementKind::Query(query) => self.query_statement(query),
             StatementKind::Explain { analyze, query } => Ok(Bound::Explain {
                 analyze: *analyze,
                 statement: Box::new(self.query_statement(query)?),
+            }),
+            StatementKind::CreateSchema {
+                name,
+                if_not_exists,
+            } => Ok(Bound::CreateSchema {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+            }),
+            StatementKind::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => Ok(Bound::DropSchema {
+                name: name.clone(),
+                if_exists: *if_exists,
+                cascade: *cascade,
             }),
             StatementKind::CreateCollection(definition) => {
                 Ok(Bound::CreateCollection(definition.clone()))
@@ -317,6 +1378,7 @@ impl<'a> Analyzer<'a> {
             StatementKind::TruncateCollection { name } => {
                 Ok(Bound::TruncateCollection { name: name.clone() })
             }
+            StatementKind::Maintain => Ok(Bound::Maintain),
             StatementKind::CreateIndex { collection, index } => Ok(Bound::CreateIndex {
                 collection: collection.clone(),
                 index: index.clone(),
@@ -331,19 +1393,76 @@ impl<'a> Analyzer<'a> {
                 collection: collection.clone(),
                 if_exists: *if_exists,
             }),
-            StatementKind::CreateContinuousAggregate(aggregate) => Err(not_available(
-                self.source,
-                aggregate.name.span,
-                "a continuous aggregate",
-                7,
-            )),
+            StatementKind::ReindexIndex { name, collection } => Ok(Bound::ReindexIndex {
+                name: name.clone(),
+                collection: collection.clone(),
+            }),
+            StatementKind::ReindexCollection { name } => {
+                Ok(Bound::ReindexCollection { name: name.clone() })
+            }
+            StatementKind::CreateContinuousAggregate(aggregate) => {
+                self.create_continuous_aggregate(aggregate)
+            }
+            StatementKind::CreateView { name, source } => Ok(Bound::CreateView {
+                name: name.clone(),
+                source: source.clone(),
+            }),
+            StatementKind::DropView { name, if_exists } => Ok(Bound::DropView {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateSequence { name } => {
+                Ok(Bound::CreateSequence { name: name.clone() })
+            }
+            StatementKind::DropSequence { name, if_exists } => Ok(Bound::DropSequence {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::NextVal { name } => Ok(Bound::NextVal { name: name.clone() }),
+            StatementKind::CreateFunction { name, source } => Ok(Bound::CreateFunction {
+                name: name.clone(),
+                source: source.clone(),
+            }),
+            StatementKind::DropFunction { name, if_exists } => Ok(Bound::DropFunction {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateProcedure {
+                name,
+                parameters,
+                security,
+                source,
+            } => self.create_procedure(name, parameters, *security, source),
+            StatementKind::CallProcedure { name, arguments } => {
+                self.call_procedure(name, arguments)
+            }
+            StatementKind::DropProcedure { name, if_exists } => Ok(Bound::DropProcedure {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateType { name, fields } => Ok(Bound::CreateType {
+                name: name.clone(),
+                fields: fields.clone(),
+            }),
+            StatementKind::DropType { name, if_exists } => Ok(Bound::DropType {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateTrigger {
+                name,
+                collection,
+                action,
+                timing,
+                for_each_row,
+                source,
+            } => self.create_trigger(name, collection, *action, *timing, *for_each_row, source),
+            StatementKind::DropTrigger { name, if_exists } => Ok(Bound::DropTrigger {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::Merge(merge) => self.merge_statement(merge),
             StatementKind::CreateRole(role) => Ok(Bound::CreateRole(role.clone())),
-            StatementKind::CreateRulePolicy(policy) => Err(not_available(
-                self.source,
-                policy.name.span,
-                "a rule policy",
-                4,
-            )),
+            StatementKind::CreateRulePolicy(policy) => Ok(Bound::CreateRulePolicy(policy.clone())),
             StatementKind::Policy(policy) => Ok(Bound::CreatePolicy(policy.clone())),
             StatementKind::Audit(audit) => Err(not_available(
                 self.source,
@@ -359,6 +1478,572 @@ impl<'a> Analyzer<'a> {
 
     // ------------------------------------------------------------ queries
 
+    /// Analyze `create materialized view name [incremental on field] as
+    /// <source>`.
+    ///
+    /// The source is a statement of its own, so it is parsed and analyzed
+    /// with no scope of the statement that defines the view. The columns of
+    /// its result are frozen with the view: a later read, or a refresh,
+    /// stores and returns exactly these names, types, and collations.
+    ///
+    /// A view that names a watermark field appends the rows that its source
+    /// adds instead of building every row again. The field has to be the key
+    /// that the source's rows are found by, and the source has to be one
+    /// collection that a row reaches on its own, so that the rows above the
+    /// watermark are the rows that arrived: everything else is refused here
+    /// rather than appended to by mistake.
+    fn create_materialized_view(
+        &mut self,
+        name: &Name,
+        source: &str,
+        incremental: Option<&Name>,
+    ) -> SonicResult<Bound> {
+        let plan = self.materialized_source_plan(name, source)?;
+        let columns: Vec<StoredColumn> = plan
+            .columns()
+            .iter()
+            .map(|column| StoredColumn {
+                name: column.name.clone(),
+                data_type: column.ty.data_type(),
+                collation: column.collation,
+            })
+            .collect();
+        let incremental = match incremental {
+            Some(field) => Some(self.incremental_source(name, &plan, field)?),
+            None => None,
+        };
+        Ok(Bound::CreateMaterializedView {
+            name: name.clone(),
+            source: source.to_owned(),
+            plan,
+            columns,
+            incremental,
+            refresh_every: None,
+        })
+    }
+
+    /// Analyze `create continuous agg name from source { | ... | refresh
+    /// every <interval> }`.
+    fn create_continuous_aggregate(
+        &mut self,
+        aggregate: &crate::ast::ContinuousAggregate,
+    ) -> SonicResult<Bound> {
+        let plan = self.materialized_source_plan(&aggregate.name, &aggregate.query)?;
+        if !plan_has_aggregate(&plan) {
+            return Err(self.error(
+                aggregate.name.span,
+                "a continuous aggregate needs a grouping or aggregate operation",
+            ));
+        }
+        let columns: Vec<StoredColumn> = plan
+            .columns()
+            .iter()
+            .map(|column| StoredColumn {
+                name: column.name.clone(),
+                data_type: column.ty.data_type(),
+                collation: column.collation,
+            })
+            .collect();
+        let mut refresh_every = None;
+        for operation in &aggregate.operations {
+            if let OperationKind::Refresh(expression) = &operation.kind {
+                if refresh_every.is_some() {
+                    return Err(self.error(
+                        operation.span,
+                        "a continuous aggregate may have one `refresh every` operation",
+                    ));
+                }
+                let typed = self.expression(expression, &[])?;
+                let micros = match typed.expr {
+                    Expr::Literal(Value::I64(micros))
+                        if matches!(typed.ty, Type::Interval) && micros > 0 =>
+                    {
+                        micros
+                    }
+                    _ => {
+                        return Err(self.error(
+                            expression.span,
+                            "`refresh every` needs a positive duration such as `1m` or `24h`",
+                        ));
+                    }
+                };
+                refresh_every = Some(micros);
+            }
+        }
+        let Some(refresh_every) = refresh_every else {
+            return Err(self.error(
+                aggregate.name.span,
+                "a continuous aggregate needs a `refresh every <duration>` operation",
+            ));
+        };
+        Ok(Bound::CreateMaterializedView {
+            name: aggregate.name.clone(),
+            source: aggregate.query.clone(),
+            plan,
+            columns,
+            incremental: None,
+            refresh_every: Some(refresh_every),
+        })
+    }
+
+    /// Check that a view can append the rows that its source adds, and name
+    /// the source and the field that says which rows are new.
+    ///
+    /// The source is refused unless every row of it can be read on its own:
+    /// one collection, a filter, and a projection. The field is refused
+    /// unless it leads the primary key, so that the rows above a watermark
+    /// are found by a range of the key rather than by reading the collection,
+    /// and unless its values have an order that such a range follows.
+    fn incremental_source(
+        &self,
+        name: &Name,
+        plan: &Plan,
+        field: &Name,
+    ) -> SonicResult<crate::catalog::IncrementalSource> {
+        let Some(scan) = crate::materialized::append_shape(plan) else {
+            return Err(self.error(
+                name.span,
+                "the source of this view is more than a filter and a projection of one \
+                 collection, so a refresh cannot take only the rows that it adds; leave out \
+                 `incremental` and the view is built whole on every refresh",
+            ));
+        };
+        if scan.materialized.is_some() {
+            return Err(self.error(
+                name.span,
+                "the source of this view reads the stored rows of a materialized view, whose \
+                 rows change only when it is refreshed, so a refresh cannot take only the rows \
+                 that this view adds",
+            ));
+        }
+        if scan.reads_every_row() {
+            return Err(self.error(
+                name.span,
+                "a policy hides or masks the rows of the source of this view, so the rows that \
+                 a refresh would append depend on the session that refreshes it; leave out \
+                 `incremental` and the view is built whole on every refresh",
+            ));
+        }
+        let collection = &scan.collection;
+        let field_schema = collection.field(&field.value).ok_or_else(|| {
+            self.error(
+                field.span,
+                format!(
+                    "the collection `{}` has no field `{}`",
+                    collection.qualified_name(),
+                    field.value
+                ),
+            )
+        })?;
+        if collection.primary_key.first() != Some(&field_schema.id) {
+            return Err(self.error(
+                field.span,
+                format!(
+                    "`{}` is not the first field of the primary key of `{}`, so the rows above \
+                     a watermark of it are found by reading the collection rather than by \
+                     reading a range of its key",
+                    field.value,
+                    collection.qualified_name()
+                ),
+            ));
+        }
+        let Some(position) = scan.field_ids.iter().position(|id| *id == field_schema.id) else {
+            return Err(self.error(
+                field.span,
+                format!("the source of this view does not read `{}`", field.value),
+            ));
+        };
+        if scan.columns[position].encrypted {
+            return Err(self.error(
+                field.span,
+                "the values of an encrypted field cannot be compared as a range, so they cannot \
+                 say which rows a refresh has taken",
+            ));
+        }
+        if !crate::keys::is_orderable_key(&field_schema.data_type) {
+            return Err(self.error(
+                field.span,
+                format!(
+                    "the values of `{}` are {}, which have no order that a range of keys \
+                     follows; an integer, a decimal, a timestamp, or a date can be a watermark",
+                    field.value, field_schema.data_type
+                ),
+            ));
+        }
+        if let Plan::Project { expressions, .. } = plan {
+            for expression in expressions {
+                let mut changes = false;
+                expression.visit(&mut |inner| {
+                    if matches!(
+                        inner,
+                        Expr::Call {
+                            function: Function::Now,
+                            ..
+                        }
+                    ) {
+                        changes = true;
+                    }
+                });
+                if changes {
+                    return Err(self.error(
+                        name.span,
+                        "the source of this view computes a value from the time of the \
+                         refresh, so the rows that it appended would differ from the rows that \
+                         a whole build would produce; leave out `incremental` and the view is \
+                         built whole on every refresh",
+                    ));
+                }
+            }
+        }
+        Ok(crate::catalog::IncrementalSource {
+            collection: collection.id,
+            collection_name: collection.qualified_name(),
+            field: field.value.clone(),
+            field_id: field_schema.id,
+            data_type: field_schema.data_type.clone(),
+        })
+    }
+
+    /// Analyze `refresh materialized view name [full]`.
+    ///
+    /// The definition is stored as the text of its pipeline, so a refresh
+    /// analyzes it again against the current catalog. The result must still
+    /// have the columns that the view froze: a renamed, retyped, or
+    /// recollated column would make the stored rows and the view disagree.
+    fn refresh_materialized_view(&mut self, name: &Name, full: bool) -> SonicResult<Bound> {
+        let Some(view) = self.catalog.view(name).cloned() else {
+            return Err(self.error(
+                name.span,
+                format!("there is no materialized view `{}`", name.display()),
+            ));
+        };
+        if !view.materialized {
+            return Err(self.error(
+                name.span,
+                format!(
+                    "the view `{}` keeps no rows; only a materialized view is refreshed",
+                    name.display()
+                ),
+            ));
+        }
+        let plan = self.materialized_source_plan(name, &view.source)?;
+        self.check_frozen_columns(name, "materialized view", view.columns(), &plan)?;
+        Ok(Bound::RefreshMaterializedView {
+            name: name.clone(),
+            plan,
+            full,
+        })
+    }
+
+    /// Parse and analyze the pipeline that a materialized view stores.
+    fn materialized_source_plan(&mut self, name: &Name, source: &str) -> SonicResult<Plan> {
+        let statement = crate::parser::parse_statement(source)?;
+        let StatementKind::Query(query) = statement.kind else {
+            return Err(self.error(
+                name.span,
+                "the source of a materialized view is a pipeline that only reads",
+            ));
+        };
+        let bound = self.query_statement(&query)?;
+        let Bound::Query(plan) = bound else {
+            return Err(self.error(
+                name.span,
+                "the source of a materialized view is a pipeline that only reads",
+            ));
+        };
+        Ok(plan)
+    }
+
+    /// Check that a re-analyzed source produces the columns that an object
+    /// froze.
+    fn check_frozen_columns(
+        &self,
+        name: &Name,
+        what: &str,
+        frozen: &[StoredColumn],
+        plan: &Plan,
+    ) -> SonicResult<()> {
+        let produced = plan.columns();
+        if produced.len() != frozen.len() {
+            return Err(self.error(
+                name.span,
+                format!(
+                    "the source of the {what} `{}` produces {} columns, but it froze {}",
+                    name.display(),
+                    produced.len(),
+                    frozen.len()
+                ),
+            ));
+        }
+        for (position, (produced, frozen)) in produced.iter().zip(frozen).enumerate() {
+            let data_type = produced.ty.data_type();
+            if produced.name == frozen.name
+                && data_type == frozen.data_type
+                && produced.collation == frozen.collation
+            {
+                continue;
+            }
+            return Err(self.error(
+                name.span,
+                format!(
+                    "the source of the {what} `{}` produces `{}: {} collate {}` in column {}, \
+                     but it froze `{}: {} collate {}`",
+                    name.display(),
+                    produced.name,
+                    data_type,
+                    produced.collation.as_str(),
+                    position + 1,
+                    frozen.name,
+                    frozen.data_type,
+                    frozen.collation.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Analyze `create procedure name(...) [security definer|invoker] as <source>`.
+    fn create_procedure(
+        &mut self,
+        name: &Name,
+        parameters: &[crate::ast::ProcedureParameterDefinition],
+        security: AstProcedureSecurity,
+        source: &str,
+    ) -> SonicResult<Bound> {
+        let security = match security {
+            AstProcedureSecurity::Invoker => ProcedureSecurity::Invoker,
+            AstProcedureSecurity::Definer => ProcedureSecurity::Definer,
+        };
+        let mut resolved: Vec<ProcedureParameter> = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            if resolved
+                .iter()
+                .any(|known| known.name == parameter.name.value)
+            {
+                return Err(self.error(
+                    parameter.name.span,
+                    format!("the parameter `{}` appears twice", parameter.name.value),
+                ));
+            }
+            let data_type = resolve_type(self.catalog, &parameter.data_type, self.source)?;
+            resolved.push(ProcedureParameter {
+                name: parameter.name.value.clone(),
+                data_type,
+            });
+        }
+        let analyzed =
+            analyze_procedure_body(self.catalog, source, self.session, self.tenant, &resolved)?;
+        let for_source = analyzed.for_loop.map(|for_loop| for_loop.source);
+        let transaction = analyzed.transaction;
+        let plan = analyzed.plan;
+        let columns: Vec<StoredColumn> = plan
+            .columns()
+            .iter()
+            .map(|column| StoredColumn {
+                name: column.name.clone(),
+                data_type: column.ty.data_type(),
+                collation: column.collation,
+            })
+            .collect();
+        Ok(Bound::CreateProcedure {
+            name: name.clone(),
+            parameters: resolved,
+            source: source.to_owned(),
+            security,
+            columns,
+            plan,
+            for_source,
+            transaction,
+        })
+    }
+
+    /// Analyze `call name(argument, ...)`.
+    ///
+    /// The arguments are evaluated in the caller's context and bound to the
+    /// declared parameters by position. An invoker body is analyzed under the
+    /// caller's security context. A definer body is analyzed under the
+    /// context captured when it was defined, with the caller's tenant.
+    fn call_procedure(&mut self, name: &Name, arguments: &[Expression]) -> SonicResult<Bound> {
+        let Some(procedure) = self.catalog.procedure(name).cloned() else {
+            let schema = name.schema_name().unwrap_or(crate::catalog::DEFAULT_SCHEMA);
+            let mut known: Vec<String> = self
+                .catalog
+                .security()
+                .procedures
+                .values()
+                .filter(|procedure| procedure.schema == schema)
+                .map(|procedure| procedure.name.clone())
+                .collect();
+            known.sort();
+            return Err(self.error(
+                name.span,
+                format!(
+                    "there is no procedure `{}`{}{}",
+                    name.display(),
+                    suggestion(&name.value, known.iter().map(String::as_str)),
+                    self.schema_hint(schema)
+                ),
+            ));
+        };
+        if arguments.len() != procedure.parameters.len() {
+            return Err(self.error(
+                name.span,
+                format!(
+                    "the procedure `{}` takes {} argument(s), and this call gives {}",
+                    name.display(),
+                    procedure.parameters.len(),
+                    arguments.len()
+                ),
+            ));
+        }
+        let mut bound = Vec::with_capacity(arguments.len());
+        for (position, (argument, parameter)) in
+            arguments.iter().zip(&procedure.parameters).enumerate()
+        {
+            let typed = self.expression(argument, &[])?;
+            if contains_subquery(&typed.expr) {
+                return Err(self.error(
+                    argument.span,
+                    "an argument of a procedure call cannot use a subquery",
+                ));
+            }
+            if !procedure_argument_fits(&typed.ty, &parameter.data_type) {
+                return Err(self.error(
+                    argument.span,
+                    format!(
+                        "argument {} of the procedure `{}` is {}, and the parameter `{}` is {}",
+                        position + 1,
+                        name.display(),
+                        typed.ty.name(),
+                        parameter.name,
+                        parameter.data_type
+                    ),
+                ));
+            }
+            bound.push(typed.expr);
+        }
+        let definer = if procedure.security == ProcedureSecurity::Definer {
+            Some(crate::security::definer_session(&procedure, self.tenant)?)
+        } else {
+            None
+        };
+        let body_session = definer.as_ref().or(self.session);
+        let ProcedureBodyAnalysis {
+            plan,
+            parameters,
+            variables,
+            repeat,
+            for_loop,
+            while_loop,
+            transaction,
+        } = analyze_procedure_body(
+            self.catalog,
+            &procedure.source,
+            body_session,
+            self.tenant,
+            &procedure.parameters,
+        )?;
+        self.check_frozen_columns(name, "procedure", &procedure.columns, &plan)?;
+        Ok(Bound::CallProcedure {
+            procedure,
+            arguments: bound,
+            plan,
+            parameters,
+            variables,
+            repeat,
+            for_loop,
+            while_loop,
+            transaction,
+        })
+    }
+
+    /// Analyze `create trigger name after insert on collection as <source>`.
+    ///
+    /// A trigger that writes to the collection that fires it would fire
+    /// itself, so that definition is refused here. Mutual recursion between
+    /// triggers is bounded when the trigger runs.
+    fn create_trigger(
+        &mut self,
+        name: &Name,
+        collection: &Name,
+        action: TriggerAction,
+        timing: AstTriggerTiming,
+        for_each_row: bool,
+        source: &str,
+    ) -> SonicResult<Bound> {
+        let target = self.collection(collection)?;
+        let event = match action {
+            TriggerAction::Insert => TriggerEvent::Insert,
+            TriggerAction::Update => TriggerEvent::Update,
+            TriggerAction::Delete => TriggerEvent::Delete,
+        };
+        let timing = match timing {
+            AstTriggerTiming::Before => TriggerTiming::Before,
+            AstTriggerTiming::After => TriggerTiming::After,
+        };
+        let level = if for_each_row {
+            TriggerLevel::Row
+        } else {
+            TriggerLevel::Statement
+        };
+        let trigger_scope = if for_each_row {
+            TriggerScope::Row {
+                event,
+                collection: target.as_ref(),
+            }
+        } else {
+            TriggerScope::Statement
+        };
+        let body = analyze_trigger_body(
+            self.catalog,
+            source,
+            self.session,
+            self.tenant,
+            trigger_scope,
+        )?;
+        let body_collection = match &body {
+            TriggerBody::Write(write) => match write.as_ref() {
+                Bound::Insert(insert) => Some(&insert.collection),
+                Bound::Update(update) => Some(&update.collection),
+                Bound::Delete(delete) => Some(&delete.collection),
+                Bound::Merge(merge) => Some(&merge.collection),
+                _ => unreachable!("the trigger body was checked to write rows"),
+            },
+            TriggerBody::Set { .. } => None,
+        };
+        if let Some(body_collection) = body_collection
+            && body_collection.id == target.id
+        {
+            return Err(self.error(
+                collection.span,
+                format!(
+                    "the trigger `{}` cannot write to the collection that fires it",
+                    name.display()
+                ),
+            ));
+        }
+        if matches!(&body, TriggerBody::Set { .. })
+            && (timing != TriggerTiming::Before
+                || level != TriggerLevel::Row
+                || !matches!(event, TriggerEvent::Insert | TriggerEvent::Update))
+        {
+            return Err(self.error(
+                collection.span,
+                "a trigger body that changes `new` must be a `before insert` or \
+                 `before update` row trigger",
+            ));
+        }
+        Ok(Bound::CreateTrigger {
+            name: name.clone(),
+            collection: collection.clone(),
+            source: source.to_owned(),
+            event,
+            timing,
+            level,
+            body: Box::new(body),
+        })
+    }
+
     fn query_statement(&mut self, query: &Query) -> SonicResult<Bound> {
         if let Source::System(span) = &query.source {
             return self.system(query, *span);
@@ -368,7 +2053,7 @@ impl<'a> Analyzer<'a> {
         let write = query.operations.iter().position(|operation| {
             matches!(
                 operation.kind,
-                OperationKind::Insert(_)
+                OperationKind::Insert { .. }
                     | OperationKind::Upsert { .. }
                     | OperationKind::Set(_)
                     | OperationKind::Delete
@@ -378,7 +2063,9 @@ impl<'a> Analyzer<'a> {
             let plan = self.pipeline(query)?;
             return Ok(Bound::Query(plan));
         };
-        self.write_statement(query, write)
+        self.within_ctes(&query.ctes, |analyzer| {
+            analyzer.write_statement(query, write)
+        })
     }
 
     fn system(&self, query: &Query, span: Span) -> SonicResult<Bound> {
@@ -397,19 +2084,31 @@ impl<'a> Analyzer<'a> {
                 [target] if target.value == "wal" => SystemReport::Wal,
                 [target] if target.value == "storage" => SystemReport::Storage,
                 [target] if target.value == "collections" => SystemReport::Collections,
+                [target] if target.value == "collations" => SystemReport::Collations,
+                [target] if target.value == "partitions" => SystemReport::Partitions,
+                [target] if target.value == "catalog" => SystemReport::Catalog,
+                [target] if target.value == "security" => SystemReport::Security,
+                [target] if target.value == "indexes" => SystemReport::Indexes,
+                [target] if target.value == "access" => SystemReport::Access,
+                [target] if target.value == "all" => SystemReport::All,
                 [kind, name] if kind.value == "collection" => {
-                    if self.catalog.collection(&name.value).is_none() {
+                    let Some(collection) = self.catalog.collection(name) else {
                         return Err(self.error(
                             name.span,
-                            format!("there is no collection `{}`", name.value),
+                            format!("there is no collection `{}`", name.display()),
                         ));
+                    };
+                    SystemReport::Collection {
+                        schema: collection.schema.clone(),
+                        name: collection.name.clone(),
                     }
-                    SystemReport::Collection(name.value.clone())
                 }
                 _ => {
                     return Err(self.error(
                         operation.span,
-                        "the reports are buffer_pool, wal, storage, collections, and collection <name>",
+                        "the reports are buffer_pool, wal, storage, collections, collations, \
+                         partitions, catalog, security, indexes, access, all, and collection \
+                         <name>",
                     ));
                 }
             },
@@ -432,8 +2131,32 @@ impl<'a> Analyzer<'a> {
 
     /// The plan of a pipeline that only reads.
     fn pipeline(&mut self, query: &Query) -> SonicResult<Plan> {
-        let mut plan = self.source_plan(&query.source)?;
-        let mut operations = query.operations.iter().peekable();
+        self.within_ctes(&query.ctes, |analyzer| analyzer.pipeline_body(query))
+    }
+
+    /// Analyze `body` with the common table expressions of a `with` block in
+    /// scope.
+    fn within_ctes<T>(
+        &mut self,
+        ctes: &[ast::Cte],
+        body: impl FnOnce(&mut Self) -> SonicResult<T>,
+    ) -> SonicResult<T> {
+        self.declare_ctes(ctes)?;
+        let result = body(self);
+        if !ctes.is_empty() {
+            self.ctes.pop();
+        }
+        result
+    }
+
+    fn pipeline_body(&mut self, query: &Query) -> SonicResult<Plan> {
+        let plan = self.source_plan(&query.source)?;
+        self.operations(plan, &query.operations)
+    }
+
+    /// Apply the operations of a pipeline to the plan of its source.
+    fn operations(&mut self, mut plan: Plan, operations: &[Operation]) -> SonicResult<Plan> {
+        let mut operations = operations.iter().peekable();
         while let Some(operation) = operations.next() {
             // `group by` names the keys of the `agg` that follows it.
             if let OperationKind::Group(keys) = &operation.kind
@@ -442,7 +2165,7 @@ impl<'a> Analyzer<'a> {
             {
                 if let Some(extra) = by.first() {
                     return Err(self.error(
-                        extra.expression.span,
+                        extra.span(),
                         "the keys are named once: by `group by`, or by `agg ... by`",
                     ));
                 }
@@ -454,6 +2177,331 @@ impl<'a> Analyzer<'a> {
             plan = self.operation(plan, operation)?;
         }
         Ok(plan)
+    }
+
+    /// Make the common table expressions of a `with` block available to the
+    /// pipeline that reads them.
+    ///
+    /// Each definition is analyzed before the block is complete, with only
+    /// the definitions written before it in scope. A name that a definition
+    /// does not see is therefore refused, whether it names the definition
+    /// itself or one that is written later. Every definition is analyzed
+    /// once, and its plan is used wherever the name is read.
+    fn declare_ctes(&mut self, ctes: &[ast::Cte]) -> SonicResult<()> {
+        if ctes.is_empty() {
+            return Ok(());
+        }
+        for (index, cte) in ctes.iter().enumerate() {
+            if ctes[..index]
+                .iter()
+                .any(|earlier| earlier.name.value == cte.name.value)
+            {
+                return Err(self.error(
+                    cte.name.span,
+                    format!(
+                        "the common table expression `{}` is named twice; give each one its own \
+                         name",
+                        cte.name.value
+                    ),
+                ));
+            }
+        }
+        if self.cte_depth >= MAX_CTE_DEPTH {
+            return Err(self.error(
+                ctes[0].name.span,
+                format!(
+                    "the common table expressions nest deeper than the {MAX_CTE_DEPTH} levels that \
+                     they may"
+                ),
+            ));
+        }
+        self.cte_depth += 1;
+        let result = self.define_ctes(ctes);
+        self.cte_depth -= 1;
+        result
+    }
+
+    fn define_ctes(&mut self, ctes: &[ast::Cte]) -> SonicResult<()> {
+        // The scope holds every definition from the start, but a definition
+        // only reads the ones before it, and the pipeline reads them all.
+        self.ctes.push(CteScope {
+            entries: Vec::with_capacity(ctes.len()),
+            visible: 0,
+        });
+        let mut failure = None;
+        for (index, cte) in ctes.iter().enumerate() {
+            let depth = self.cte_depth;
+            let outer = std::mem::take(&mut self.outer_scopes);
+            let frame = std::mem::take(&mut self.subquery_frames);
+            self.defining.push(Defining {
+                name: cte.name.value.clone(),
+                recursive: cte.recursive,
+            });
+            // A definition of a `with recursive` block is recursive only when
+            // it reads its own name; the other definitions of the block, and
+            // the ones that name a union of their own, are ordinary.
+            let recursive = cte.recursive && reads_name(&cte.query, &cte.name.value);
+            let plan = if recursive {
+                self.recursive_cte(cte)
+            } else {
+                self.pipeline(&cte.query)
+            };
+            self.defining.pop();
+            self.outer_scopes = outer;
+            self.subquery_frames = frame;
+            self.cte_depth = depth;
+            match plan {
+                Ok(plan) => {
+                    let scope = self.ctes.last_mut().expect("the scope was pushed");
+                    scope.entries.push(CteEntry {
+                        name: cte.name.value.clone(),
+                        plan,
+                    });
+                    scope.visible = index + 1;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        match failure {
+            Some(error) => {
+                self.ctes.pop();
+                Err(error)
+            }
+            None => {
+                if let Some(scope) = self.ctes.last_mut() {
+                    scope.visible = ctes.len();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The plan of the common table expression that `name` reads, when one
+    /// of the visible blocks defines it.
+    fn cte_plan(&self, name: &Name) -> SonicResult<Option<Plan>> {
+        for scope in self.ctes.iter().rev() {
+            if let Some(entry) = scope.entries[..scope.visible]
+                .iter()
+                .find(|entry| entry.name == name.value)
+            {
+                return Ok(Some(entry.plan.clone()));
+            }
+        }
+        for scope in self.ctes.iter().rev() {
+            if scope.entries.iter().any(|entry| entry.name == name.value) {
+                return Err(self.error(
+                    name.span,
+                    format!(
+                        "the common table expression `{}` is not visible here: a definition reads \
+                         only the ones written before it, and not itself",
+                        name.value
+                    ),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The plan of a definition of a `with recursive` block.
+    ///
+    /// The shape that is supported is `base | union [all] (<name> | ...)`:
+    /// the base term is the pipeline before the union, and the recursive term
+    /// starts from the rows that the definition produced in the round before
+    /// and may continue with any operation. The term reads those rows once,
+    /// so the definition is a single fixed point rather than a join of one
+    /// round with itself. `union` drops a row that an earlier round produced,
+    /// which lets a definition that returns to a row it already has end, and
+    /// `union all` keeps every row and relies on the term to stop.
+    fn recursive_cte(&mut self, cte: &ast::Cte) -> SonicResult<Plan> {
+        let query = cte.query.as_ref();
+        let name = &cte.name.value;
+        let Some(last) = query.operations.len().checked_sub(1) else {
+            return Err(self.error(
+                cte.span,
+                format!(
+                    "the recursive common table expression `{name}` has no `union`; it is written \
+                     `with recursive {name} as (<base> | union all ({name} | ...))`"
+                ),
+            ));
+        };
+        let OperationKind::SetOperation { operator, source } = &query.operations[last].kind else {
+            let continued = query.operations.iter().find(|operation| {
+                matches!(
+                    operation.kind,
+                    OperationKind::SetOperation {
+                        operator: SetOperator::Union | SetOperator::UnionAll,
+                        ..
+                    }
+                )
+            });
+            if let Some(operation) = continued {
+                return Err(self.error(
+                    operation.span,
+                    format!(
+                        "the `union` that continues the recursion of `{name}` must be the last \
+                         operation of its definition; apply further operations where `{name}` is \
+                         read"
+                    ),
+                ));
+            }
+            return Err(self.error(
+                cte.span,
+                format!(
+                    "the recursive common table expression `{name}` has no `union`; it is written \
+                     `with recursive {name} as (<base> | union all ({name} | ...))`"
+                ),
+            ));
+        };
+        let distinct = match operator {
+            SetOperator::UnionAll => false,
+            SetOperator::Union => true,
+            other => {
+                return Err(self.error(
+                    query.operations[last].span,
+                    format!(
+                        "a recursive common table expression adds its rows with `union` or `union \
+                         all`, not `{}`",
+                        set_operator_name(*other)
+                    ),
+                ));
+            }
+        };
+        let base_query = Query {
+            ctes: query.ctes.clone(),
+            source: query.source.clone(),
+            operations: query.operations[..last].to_vec(),
+            span: query.span,
+        };
+        self.within_ctes(&query.ctes, |analyzer| {
+            let base = analyzer.pipeline_body(&base_query)?;
+            let columns = base.columns().to_vec();
+            let id = analyzer.recursive_serial.get();
+            analyzer.recursive_serial.set(id.saturating_add(1));
+            let frame = RecursiveFrame {
+                name: name.clone(),
+                id,
+                columns: columns.clone(),
+            };
+            let step = analyzer
+                .with_recursive_frame(frame, |analyzer| analyzer.recursive_term(source, name))?;
+            // The term reads the rows of the previous round once. A plan
+            // that reads them twice would be a join of the round with
+            // itself, which is not a fixed point.
+            match step.work_tables(id) {
+                0 => {
+                    return Err(analyzer.error(
+                        source_span(source),
+                        format!(
+                            "the term on the right of the `union` of `{name}` does not read \
+                             `{name}`; that term continues the recursion, as in \
+                             `union all ({name} | ...)`"
+                        ),
+                    ));
+                }
+                1 => {}
+                references => {
+                    return Err(analyzer.error(
+                        source_span(source),
+                        format!(
+                            "the term on the right of the `union` of `{name}` reads `{name}` \
+                             {references} times; the recursive term may read it once"
+                        ),
+                    ));
+                }
+            }
+            if columns.len() != step.columns().len() {
+                return Err(analyzer.error(
+                    cte.span,
+                    format!(
+                        "the base term of `{name}` has {} fields and its recursive term has {}; \
+                         pick the same fields on both",
+                        columns.len(),
+                        step.columns().len()
+                    ),
+                ));
+            }
+            for (left, right) in columns.iter().zip(step.columns()) {
+                if !comparable(&left.ty, &right.ty) {
+                    return Err(analyzer.error(
+                        cte.span,
+                        format!(
+                            "`{}` is {} in the base term of `{name}` and {} in its recursive term",
+                            left.name,
+                            left.ty.name(),
+                            right.ty.name()
+                        ),
+                    ));
+                }
+                // A round converts its rows to the types of the base term, so
+                // the two have to be types that a cast can convert.
+                if left.ty != right.ty && !matches!(left.ty, Type::Data(_)) {
+                    return Err(analyzer.error(
+                        cte.span,
+                        format!(
+                            "`{}` is {} in the base term of `{name}` and {} in its recursive \
+                             term; cast one of them so that the two agree",
+                            left.name,
+                            left.ty.name(),
+                            right.ty.name()
+                        ),
+                    ));
+                }
+            }
+            // A round produces the types of the base term: those rows are
+            // what the round after it reads.
+            let targets: Vec<Type> = columns.iter().map(|column| column.ty.clone()).collect();
+            let step = coerce_plan(step, &targets);
+            Ok(Plan::Recursive {
+                name: name.clone(),
+                working: id,
+                base: Box::new(base),
+                step: Box::new(step),
+                distinct,
+                columns,
+            })
+        })
+    }
+
+    /// Analyze the recursive term of a definition: `name`, or `(name | ...)`.
+    fn recursive_term(&mut self, source: &Source, name: &str) -> SonicResult<Plan> {
+        match source {
+            Source::Collection(collection) if collection.value == name => {
+                let frame = self
+                    .recursive
+                    .last()
+                    .expect("a recursive term is analyzed inside its frame");
+                Ok(Plan::WorkingTable {
+                    recursive: frame.id,
+                    columns: frame.columns.clone(),
+                })
+            }
+            Source::Subquery(query) => self.within_ctes(&query.ctes, |analyzer| {
+                let input = analyzer.recursive_term(&query.source, name)?;
+                analyzer.operations(input, &query.operations)
+            }),
+            other => Err(self.error(
+                source_span(other),
+                format!(
+                    "the term on the right of the `union` of `{name}` must read `{name}` as its \
+                     source, as in `union all ({name} | ...)`"
+                ),
+            )),
+        }
+    }
+
+    /// Analyze `body` with the work table of `frame` in scope.
+    fn with_recursive_frame<T>(
+        &mut self,
+        frame: RecursiveFrame,
+        body: impl FnOnce(&mut Self) -> SonicResult<T>,
+    ) -> SonicResult<T> {
+        self.recursive.push(frame);
+        let result = body(self);
+        self.recursive.pop();
+        result
     }
 
     fn join(
@@ -494,7 +2542,9 @@ impl<'a> Analyzer<'a> {
         let right = match right {
             // The alias renames the qualifier of the right side's fields.
             plan if alias.is_some() => Plan::Project {
-                expressions: (0..right_columns.len()).map(Expr::Column).collect(),
+                expressions: (0..right_columns.len())
+                    .map(|position| column_ref(&right_columns, position))
+                    .collect(),
                 input: Box::new(plan),
                 columns: right_columns,
             },
@@ -512,41 +2562,7 @@ impl<'a> Analyzer<'a> {
         };
         let mut equal = Vec::new();
         if let Some(condition) = &condition {
-            let conjuncts: Vec<&Expr> = match condition {
-                Expr::And(operands) => operands.iter().collect(),
-                other => vec![other],
-            };
-            for conjunct in conjuncts {
-                let Expr::Compare {
-                    op: CompareOp::Equal,
-                    left: a,
-                    right: b,
-                } = conjunct
-                else {
-                    continue;
-                };
-                let side = |expr: &Expr| {
-                    let mut read = Vec::new();
-                    expr.columns(&mut read);
-                    if read.is_empty() {
-                        None
-                    } else if read.iter().all(|&position| position < width) {
-                        Some(true)
-                    } else if read.iter().all(|&position| position >= width) {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                };
-                let (on_left, on_right) = match (side(a), side(b)) {
-                    (Some(true), Some(false)) => (a.as_ref().clone(), b.as_ref().clone()),
-                    (Some(false), Some(true)) => (b.as_ref().clone(), a.as_ref().clone()),
-                    _ => continue,
-                };
-                let mut on_right = on_right;
-                on_right.remap_columns(&|position| position - width);
-                equal.push((on_left, on_right));
-            }
+            equal = equalities(condition, width);
         }
         let columns = match kind {
             JoinKind::Semi | JoinKind::Anti => left.columns().to_vec(),
@@ -563,30 +2579,51 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Group the rows by `keys` and compute `aggregates` for every group.
+    ///
+    /// Every item of the grouping either names a key that every grouping set
+    /// holds, or offers a choice of keys: `rollup`, `cube`, and `grouping
+    /// sets`. The sets that the items combine into decide the rows that the
+    /// grouping produces: one row per group of each set, with null in the
+    /// keys that the set leaves out.
     fn aggregate(
         &mut self,
         plan: Plan,
-        keys: &[ast::Projection],
+        keys: &[ast::GroupingItem],
         aggregates: &[ast::Projection],
         span: Span,
     ) -> SonicResult<Plan> {
         let input = plan.columns().to_vec();
-        let mut group = Vec::with_capacity(keys.len());
-        let mut scope = Vec::with_capacity(keys.len());
-        for key in keys {
-            let typed = self.expression(&key.expression, &input)?;
-            let qualifier = match (&typed.expr, &key.alias) {
-                (Expr::Column(position), None) => input[*position].qualifier.clone(),
-                _ => None,
+        let mut group: Vec<Expr> = Vec::new();
+        let mut scope: Vec<Column> = Vec::new();
+        let mut known: HashMap<String, usize> = HashMap::new();
+        // The keys that every grouping set starts with: nothing, and then the
+        // keys that the items of the grouping add, one item at a time.
+        let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
+        for item in keys {
+            let alternatives =
+                self.grouping_alternatives(item, &input, &mut group, &mut scope, &mut known)?;
+            let combined = match combine_grouping_sets(&sets, &alternatives) {
+                Ok(combined) => combined,
+                Err(count) => {
+                    return Err(self.error(
+                        item.span(),
+                        format!(
+                            "the grouping produces {count} grouping sets, more than the \
+                             {MAX_GROUPING_SETS} that one grouping may have; group by fewer keys, \
+                             and use `rollup` rather than `cube` where the prefixes are enough"
+                        ),
+                    ));
+                }
             };
-            scope.push(Column {
-                name: self.output_name(key, &input),
-                qualifier,
-                encrypted: uses_encrypted(&typed.expr, &input),
-                ty: typed.ty,
-            });
-            group.push(typed.expr);
+            sets = combined;
         }
+        // One set that holds every key is the ordinary grouping, which runs
+        // through the fast path of a single pass over the rows.
+        let sets = if sets.len() == 1 && sets[0].len() == group.len() {
+            GroupingSets::All
+        } else {
+            GroupingSets::Sets(sets)
+        };
         self.unique_names(&scope, span)?;
 
         // Every aggregate call becomes a hidden column of the grouping, and
@@ -604,11 +2641,14 @@ impl<'a> Analyzer<'a> {
         let grouped = Plan::Aggregate {
             input: Box::new(plan),
             group,
+            sets,
             aggregates: lifted,
             columns: columns.clone(),
         };
 
-        let mut expressions: Vec<Expr> = (0..scope.len()).map(Expr::Column).collect();
+        let mut expressions: Vec<Expr> = (0..scope.len())
+            .map(|position| column_ref(&scope, position))
+            .collect();
         let mut out = scope;
         for (projection, expression) in rewritten {
             let typed = self.expression(&expression, &columns).map_err(|error| {
@@ -628,6 +2668,7 @@ impl<'a> Analyzer<'a> {
                 name: self.output_name(projection, &input),
                 qualifier: None,
                 encrypted: uses_encrypted(&typed.expr, &input),
+                collation: typed.expr.collation(),
                 ty: typed.ty,
             });
             expressions.push(typed.expr);
@@ -638,6 +2679,133 @@ impl<'a> Analyzer<'a> {
             expressions,
             columns: out,
         })
+    }
+
+    /// The grouping sets that one item of a grouping offers, as positions in
+    /// the keys that the grouping holds at this point. An item that names one
+    /// key offers one set holding it; the others offer a choice.
+    fn grouping_alternatives(
+        &mut self,
+        item: &ast::GroupingItem,
+        input: &[Column],
+        group: &mut Vec<Expr>,
+        scope: &mut Vec<Column>,
+        known: &mut HashMap<String, usize>,
+    ) -> SonicResult<Vec<Vec<usize>>> {
+        match item {
+            ast::GroupingItem::Key(key) => {
+                let position = self.group_key_position(key, input, group, scope, known)?;
+                Ok(vec![vec![position]])
+            }
+            ast::GroupingItem::Rollup(keys) => {
+                let mut positions = Vec::with_capacity(keys.len());
+                for key in keys {
+                    positions.push(self.group_key_position(key, input, group, scope, known)?);
+                }
+                // `rollup` of n keys always fits: n + 1 sets, and every key of
+                // the list is checked against the bound when it is read.
+                let mut sets = Vec::with_capacity(positions.len() + 1);
+                for length in (0..=positions.len()).rev() {
+                    sets.push(positions[..length].to_vec());
+                }
+                Ok(sets)
+            }
+            ast::GroupingItem::Cube(keys) => {
+                let count = 1u128 << keys.len().min(127);
+                if keys.len() > 127 || count > MAX_GROUPING_SETS as u128 {
+                    return Err(self.error(
+                        item.span(),
+                        format!(
+                            "`cube` of {} keys produces {} grouping sets, more than the \
+                             {MAX_GROUPING_SETS} that one grouping may have; group by fewer keys, \
+                             or use `rollup` when the prefixes are enough",
+                            keys.len(),
+                            if keys.len() > 127 {
+                                format!("2^{}", keys.len())
+                            } else {
+                                count.to_string()
+                            }
+                        ),
+                    ));
+                }
+                let mut positions = Vec::with_capacity(keys.len());
+                for key in keys {
+                    positions.push(self.group_key_position(key, input, group, scope, known)?);
+                }
+                // The combinations are written from the one that holds every
+                // key to the empty one, so that the last key varies fastest:
+                // `cube (a, b)` produces `(a, b)`, `(a)`, `(b)`, and `()`.
+                let mut sets = Vec::with_capacity(1 << positions.len());
+                for mask in (0..1usize << positions.len()).rev() {
+                    sets.push(
+                        positions
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| mask & (1 << index) != 0)
+                            .map(|(_, position)| *position)
+                            .collect(),
+                    );
+                }
+                Ok(sets)
+            }
+            ast::GroupingItem::Sets(named) => {
+                if named.len() > MAX_GROUPING_SETS {
+                    return Err(self.error(
+                        item.span(),
+                        format!(
+                            "`grouping sets` names {} sets, more than the {MAX_GROUPING_SETS} that \
+                             one grouping may have; group the rows with fewer sets",
+                            named.len()
+                        ),
+                    ));
+                }
+                let mut alternatives = Vec::with_capacity(named.len());
+                for set in named {
+                    let mut positions = Vec::with_capacity(set.len());
+                    for key in set {
+                        positions.push(self.group_key_position(key, input, group, scope, known)?);
+                    }
+                    alternatives.push(positions);
+                }
+                Ok(alternatives)
+            }
+        }
+    }
+
+    /// The position that `key` groups by, in the keys that the grouping holds.
+    ///
+    /// A key that is written again, because another grouping set of the same
+    /// grouping names it, keeps the position that it already holds: it is one
+    /// key, with one value in every row and one output column.
+    fn group_key_position(
+        &mut self,
+        key: &ast::Projection,
+        input: &[Column],
+        group: &mut Vec<Expr>,
+        scope: &mut Vec<Column>,
+        known: &mut HashMap<String, usize>,
+    ) -> SonicResult<usize> {
+        let typed = self.expression(&key.expression, input)?;
+        let identity = key_identity(&typed.expr);
+        if let Some(position) = known.get(&identity) {
+            return Ok(*position);
+        }
+        let qualifier = match (&typed.expr, &key.alias) {
+            (Expr::Column { position, .. }, None) => input[*position].qualifier.clone(),
+            _ => None,
+        };
+        let collation = typed.expr.collation();
+        scope.push(Column {
+            name: self.output_name(key, input),
+            qualifier,
+            encrypted: uses_encrypted(&typed.expr, input),
+            collation,
+            ty: typed.ty,
+        });
+        group.push(typed.expr);
+        let position = group.len() - 1;
+        known.insert(identity, position);
+        Ok(position)
     }
 
     /// Replace every aggregate call in `expression` with a reference to a
@@ -659,15 +2827,32 @@ impl<'a> Analyzer<'a> {
         } = &expression.kind
         {
             let word = name.value.to_ascii_lowercase();
-            let function = match word.as_str() {
-                "count" => Some(crate::plan::AggregateFunction::Count),
-                "sum" => Some(crate::plan::AggregateFunction::Sum),
-                "avg" => Some(crate::plan::AggregateFunction::Avg),
-                "min" => Some(crate::plan::AggregateFunction::Min),
-                "max" => Some(crate::plan::AggregateFunction::Max),
+            let kind = match word.as_str() {
+                "count" => Some(crate::plan::AggregateKind::Exact(
+                    crate::plan::AggregateFunction::Count,
+                )),
+                "sum" => Some(crate::plan::AggregateKind::Exact(
+                    crate::plan::AggregateFunction::Sum,
+                )),
+                "avg" => Some(crate::plan::AggregateKind::Exact(
+                    crate::plan::AggregateFunction::Avg,
+                )),
+                "min" => Some(crate::plan::AggregateKind::Exact(
+                    crate::plan::AggregateFunction::Min,
+                )),
+                "max" => Some(crate::plan::AggregateKind::Exact(
+                    crate::plan::AggregateFunction::Max,
+                )),
+                "ml_train" => Some(crate::plan::AggregateKind::MlTrain {
+                    neighbours: self.neighbours_count(arguments, expression.span)?,
+                }),
+                "approx_count_distinct" => Some(crate::plan::AggregateKind::ApproxCountDistinct),
+                "approx_percentile" => Some(crate::plan::AggregateKind::ApproxPercentile {
+                    fraction: self.percentile_fraction(arguments, expression.span)?,
+                }),
                 _ => None,
             };
-            if let Some(function) = function {
+            if let Some(kind) = kind {
                 if inside {
                     return Err(self.error(
                         expression.span,
@@ -675,7 +2860,7 @@ impl<'a> Analyzer<'a> {
                     ));
                 }
                 let (aggregate, ty) = self.aggregate_call(
-                    function,
+                    kind,
                     &word,
                     arguments,
                     *distinct,
@@ -689,12 +2874,10 @@ impl<'a> Analyzer<'a> {
                     name: column.clone(),
                     qualifier: None,
                     encrypted: false,
+                    collation: Collation::Binary,
                     ty,
                 });
-                expression.kind = ExpressionKind::Field(vec![Name {
-                    value: column,
-                    span: expression.span,
-                }]);
+                expression.kind = ExpressionKind::Field(vec![Name::new(column, expression.span)]);
                 return Ok(());
             }
         }
@@ -707,7 +2890,7 @@ impl<'a> Analyzer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn aggregate_call(
         &mut self,
-        function: crate::plan::AggregateFunction,
+        kind: crate::plan::AggregateKind,
         word: &str,
         arguments: &[Expression],
         distinct: bool,
@@ -716,14 +2899,24 @@ impl<'a> Analyzer<'a> {
         span: Span,
     ) -> SonicResult<(crate::plan::Aggregate, Type)> {
         use crate::plan::AggregateFunction as F;
-        if star && function != F::Count {
+        use crate::plan::AggregateKind as K;
+        if star && kind != K::Exact(F::Count) {
             return Err(self.error(
                 span,
                 format!("`{word}(*)` means nothing; count(*) counts rows"),
             ));
         }
-        let argument = match (function, arguments) {
-            (F::Count, []) => None,
+        // An approximate percentile names its fraction beside its value, which
+        // [`Analyzer::percentile_fraction`] has already read and checked, and a
+        // fit names its `k` beside its field, which
+        // [`Analyzer::neighbours_count`] has. Every other aggregate reads one
+        // value, and `count()` reads none.
+        let values = match kind {
+            K::ApproxPercentile { .. } | K::MlTrain { .. } => arguments.get(..1).unwrap_or(&[]),
+            _ => arguments,
+        };
+        let argument = match (kind, values) {
+            (K::Exact(F::Count), []) => None,
             (_, [argument]) => {
                 // An aggregate inside an aggregate's argument is refused.
                 let mut argument = argument.clone();
@@ -733,10 +2926,18 @@ impl<'a> Analyzer<'a> {
             }
             _ => return Err(self.error(span, format!("`{word}` takes one value"))),
         };
-        if matches!(function, F::Min | F::Max | F::Sum | F::Avg)
-            && argument
-                .as_ref()
-                .is_some_and(|argument| uses_encrypted(&argument.expr, input))
+        if distinct && !matches!(kind, K::Exact(_)) {
+            return Err(self.error(
+                span,
+                format!("`{word}` keeps one value of each already; drop `distinct`"),
+            ));
+        }
+        if matches!(
+            kind,
+            K::Exact(F::Min | F::Max | F::Sum | F::Avg) | K::ApproxPercentile { .. }
+        ) && argument
+            .as_ref()
+            .is_some_and(|argument| uses_encrypted(&argument.expr, input))
         {
             return Err(self.error(
                 span,
@@ -746,9 +2947,24 @@ impl<'a> Analyzer<'a> {
         if distinct && argument.is_none() {
             return Err(self.error(span, "count(distinct ...) counts the values of something"));
         }
-        let (output, ty) = match function {
-            F::Count => (DataType::U64, Type::Data(DataType::U64)),
-            F::Min | F::Max => {
+        let (output, ty) = match kind {
+            K::Exact(F::Count) => (DataType::U64, Type::Data(DataType::U64)),
+            // A model is fitted over a vector field — the target and then the
+            // features — and answers its JSON form, as text.
+            K::MlTrain { .. } => {
+                let ty = argument.as_ref().expect("one field").ty.clone();
+                if !matches!(ty, Type::Data(DataType::Vector { .. })) {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "`ml_train` fits a model to a vector field, and this is {}",
+                            ty.name()
+                        ),
+                    ));
+                }
+                (DataType::Text, Type::Data(DataType::Text))
+            }
+            K::Exact(F::Min | F::Max) => {
                 let ty = argument.as_ref().expect("one argument").ty.clone();
                 if matches!(
                     ty,
@@ -765,7 +2981,7 @@ impl<'a> Analyzer<'a> {
                 }
                 (ty.data_type(), ty)
             }
-            F::Sum | F::Avg => {
+            K::Exact(function @ (F::Sum | F::Avg)) => {
                 let ty = argument.as_ref().expect("one argument").ty.clone();
                 let output = match (&ty, function) {
                     (Type::Null, _) => DataType::I64,
@@ -799,16 +3015,98 @@ impl<'a> Analyzer<'a> {
                 };
                 (output, result)
             }
+            // The sketch counts values, so its answer is a count whatever the
+            // values are: no ordered or numeric input is needed, and an
+            // encrypted field is fine, exactly as `count(distinct ...)` is.
+            K::ApproxCountDistinct => (DataType::U64, Type::Data(DataType::U64)),
+            K::ApproxPercentile { .. } => {
+                let ty = argument.as_ref().expect("one argument").ty.clone();
+                if !ty.is_numeric() && ty != Type::Null {
+                    return Err(self.error(
+                        span,
+                        format!("`{word}` reads numbers, and this is {}", ty.name()),
+                    ));
+                }
+                (DataType::F64, Type::Data(DataType::F64))
+            }
         };
         Ok((
             crate::plan::Aggregate {
-                function,
+                kind,
                 argument: argument.map(|typed| typed.expr),
                 distinct,
                 output,
             },
             ty,
         ))
+    }
+
+    /// The fraction of an approximate percentile, which is a number between 0
+    /// and 1 written in the statement.
+    ///
+    /// The fraction decides where in the order the answer lies, so it is read
+    /// once, when the statement is analyzed, rather than for every row: a
+    /// parameter or a field would change it from group to group, and the
+    /// digest of a group is built for one fraction.
+    /// The `k` of `ml_train`, when the statement names one.
+    ///
+    /// `ml_train(field)` fits a regression, or a classification when the
+    /// aggregate's output is boolean. `ml_train(field, k)` fits a
+    /// nearest-neighbours model that reads `k` rows instead.
+    fn neighbours_count(&self, arguments: &[Expression], span: Span) -> SonicResult<Option<usize>> {
+        let [_, k] = arguments else {
+            if arguments.len() > 1 {
+                return Err(self.error(
+                    span,
+                    "`ml_train` takes a vector field and, optionally, how many rows a \
+                     nearest-neighbours model reads",
+                ));
+            }
+            return Ok(None);
+        };
+        let count = match &k.kind {
+            ExpressionKind::Literal(Literal::Integer(value)) => *value,
+            _ => {
+                return Err(self.error(
+                    k.span,
+                    "the number of rows a nearest-neighbours model reads is a whole number \
+                     written in place, so `ml_train(field, 3)` reads the three nearest rows",
+                ));
+            }
+        };
+        if count < 1 {
+            return Err(self.error(k.span, "a nearest-neighbours model reads at least one row"));
+        }
+        Ok(Some(count as usize))
+    }
+
+    fn percentile_fraction(&self, arguments: &[Expression], span: Span) -> SonicResult<f64> {
+        let [_, fraction] = arguments else {
+            return Err(self.error(span, "`approx_percentile` takes a value and a fraction"));
+        };
+        let number = match &fraction.kind {
+            ExpressionKind::Literal(Literal::Integer(value)) => *value as f64,
+            ExpressionKind::Literal(Literal::Number(text)) => {
+                text.parse::<f64>().map_err(|_| {
+                    self.error(fraction.span, "the fraction is a number between 0 and 1")
+                })?
+            }
+            _ => {
+                return Err(self.error(
+                    fraction.span,
+                    "the fraction is a number between 0 and 1, written in place: 0 is the smallest \
+                     value, 0.5 the median, and 1 the largest",
+                ));
+            }
+        };
+        if !(0.0..=1.0).contains(&number) {
+            return Err(self.error(
+                fraction.span,
+                "the fraction is a number between 0 and 1: 0 is the smallest value, 0.5 the median, \
+                 and 1 the largest",
+            ));
+        }
+        Ok(number)
     }
 
     /// Turn `window` projections into a window plan.
@@ -884,6 +3182,7 @@ impl<'a> Analyzer<'a> {
                 };
                 order_types.push(typed.ty.clone());
                 order.push(SortKey {
+                    collation: typed.expr.collation(),
                     expr: typed.expr,
                     descending: key.descending,
                     nulls_first,
@@ -909,6 +3208,7 @@ impl<'a> Analyzer<'a> {
                 name: alias.value.clone(),
                 qualifier: None,
                 encrypted: false,
+                collation: Collation::Binary,
                 ty: Type::Data(output.clone()),
             });
             functions.push(WindowFunction {
@@ -1033,7 +3333,13 @@ impl<'a> Analyzer<'a> {
                     _ => crate::plan::AggregateFunction::Max,
                 };
                 let (aggregate, _) = self.aggregate_call(
-                    function, word, arguments, false, star, input, span,
+                    crate::plan::AggregateKind::Exact(function),
+                    word,
+                    arguments,
+                    false,
+                    star,
+                    input,
+                    span,
                 )?;
                 let arguments = aggregate.argument.into_iter().collect();
                 Ok((
@@ -1146,6 +3452,43 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    /// Compile the field masks that apply to `collection` for this session.
+    fn policy_masks(&self, collection: &CollectionSchema) -> SonicResult<Vec<(usize, Expr)>> {
+        let Some(session) = self.session else {
+            return Ok(Vec::new());
+        };
+        if session.is_system() {
+            return Ok(Vec::new());
+        }
+        let policies: Vec<_> = self.catalog.policies_for(collection).cloned().collect();
+        let mut masks = Vec::new();
+        for policy in policies {
+            for mask in &policy.masks {
+                if !mask.roles.is_empty()
+                    && !mask.roles.iter().any(|role| session.roles().contains(role))
+                {
+                    continue;
+                }
+                let Some(field) = collection.field(&mask.field) else {
+                    return Err(SonicError::Corruption(format!(
+                        "the policy `{}` masks a field that `{}` does not have",
+                        policy.name, collection.name
+                    )));
+                };
+                let position = field_position(collection, field.id);
+                let expression = analyze_mask_expression(
+                    self.catalog,
+                    collection,
+                    &policy.name,
+                    &mask.expression,
+                    session,
+                )?;
+                masks.push((position, expression));
+            }
+        }
+        Ok(masks)
+    }
+
     /// Attach the row policies that apply to `session` to a scan.
     fn secure_scan(&mut self, plan: Plan) -> SonicResult<Plan> {
         let Some(session) = self.session else {
@@ -1160,38 +3503,18 @@ impl<'a> Analyzer<'a> {
         };
         let policies: Vec<_> = self
             .catalog
-            .policies_for(&scan.collection.name)
+            .policies_for(&scan.collection)
             .cloned()
             .collect();
-        if policies.is_empty() {
+        let rules: Vec<_> = self.catalog.rule_policies().cloned().collect();
+        if policies.is_empty() && rules.is_empty() {
             return Ok(Plan::Scan(scan));
         }
 
         let mut include = None;
         let mut exclude = None;
-        let mut masks = Vec::new();
+        let mut audit_rules = Vec::new();
         for policy in policies {
-            for mask in &policy.masks {
-                if !mask.roles.is_empty()
-                    && !mask.roles.iter().any(|role| session.roles().contains(role))
-                {
-                    continue;
-                }
-                let field = scan
-                    .collection
-                    .field(&mask.field)
-                    .expect("a persisted policy names a field that exists");
-                let position = field_position(&scan.collection, field.id);
-                let expression = analyze_mask_expression(
-                    self.catalog,
-                    &scan.collection,
-                    &policy.name,
-                    &mask.expression,
-                    self.session
-                        .expect("a policy is compiled only for a session"),
-                )?;
-                masks.push((position, expression));
-            }
             if let Some(text) = &policy.filter {
                 let expression = self.policy_expression(&scan, &policy.name, text)?;
                 include = Some(match include {
@@ -1207,6 +3530,66 @@ impl<'a> Analyzer<'a> {
                 });
             }
         }
+        let collection = scan.collection.qualified_name();
+        for policy in &rules {
+            // The `log:` decides once, for the statement, whether the policy
+            // records what it decided. It is compiled with no column at all,
+            // so a name that only a row has is refused here rather than
+            // silently reading nothing.
+            let log = match &policy.log {
+                Some(text) => Some(analyze_policy_log_expression(
+                    self.catalog,
+                    &policy.name,
+                    text,
+                    session,
+                )?),
+                None => None,
+            };
+            for rule in &policy.rules {
+                let Some(action) = RuleAction::parse(&rule.action) else {
+                    return Err(SonicError::Corruption(format!(
+                        "the policy `{}` has the rule action `{}`, which this build does not \
+                         know",
+                        policy.name, rule.action
+                    )));
+                };
+                let expression = match self.policy_expression(&scan, &policy.name, &rule.condition)
+                {
+                    Ok(expression) => expression,
+                    // A rule names the fields that it reads. A collection
+                    // without one of them is not a collection that the rule
+                    // can decide, so it is left alone rather than making the
+                    // collection unreadable.
+                    Err(error) if rule_context_is_missing(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                if action == RuleAction::Deny {
+                    // A policy that logs its decisions counts the rows that
+                    // its `deny` rules matched as well, so the record says
+                    // what the policy hid and not only that it ran. Without
+                    // `log:` a denying policy writes nothing, as before.
+                    if log.is_some() {
+                        audit_rules.push(AuditRule {
+                            decision: PolicyDecision::new(&policy.name, &collection, action),
+                            condition: expression.clone(),
+                            log: log.clone(),
+                        });
+                    }
+                    exclude = Some(match exclude {
+                        Some(previous) => Expr::Or(vec![previous, expression]),
+                        None => expression,
+                    });
+                } else {
+                    // An `audit` rule observes the row and keeps it, so it
+                    // joins the decisions of the scan and never the filter.
+                    audit_rules.push(AuditRule {
+                        decision: PolicyDecision::new(&policy.name, &collection, action),
+                        condition: expression,
+                        log: log.clone(),
+                    });
+                }
+            }
+        }
         let mut filter = include;
         if let Some(exclude) = exclude {
             let exclude = Expr::Not(Box::new(exclude));
@@ -1216,7 +3599,8 @@ impl<'a> Analyzer<'a> {
             });
         }
         scan.security_filter = filter;
-        scan.masks = masks;
+        scan.audit_rules = audit_rules;
+        scan.masks = self.policy_masks(&scan.collection)?;
         // The user predicate must not choose an access path whose probes
         // reveal whether a row exists outside the policy.
         scan.access = Access::Full;
@@ -1246,15 +3630,16 @@ impl<'a> Analyzer<'a> {
                 op: crate::expr::CompareOp::Equal,
                 left,
                 right,
+                ..
             } => {
                 let left_encrypted = uses_encrypted(left, columns);
                 let right_encrypted = uses_encrypted(right, columns);
                 if left_encrypted || right_encrypted {
                     let plain_column = |expression: &Expr| {
-                        matches!(expression, Expr::Column(_))
+                        matches!(expression, Expr::Column { .. })
                             && !uses_encrypted(expression, columns)
                     };
-                    let direct = |expression: &Expr| matches!(expression, Expr::Column(_));
+                    let direct = |expression: &Expr| matches!(expression, Expr::Column { .. });
                     if !((direct(left) && (plain_column(right) || !right_encrypted))
                         || (direct(right) && (plain_column(left) || !left_encrypted)))
                     {
@@ -1288,6 +3673,99 @@ impl<'a> Analyzer<'a> {
     fn source_plan(&mut self, source: &Source) -> SonicResult<Plan> {
         match source {
             Source::Collection(name) => {
+                // The term of a recursive definition reads the rows of the
+                // previous round instead of a collection.
+                if let Some(frame) = self
+                    .recursive
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.name == name.value)
+                {
+                    if !self.subquery_frames.is_empty() {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "the recursive term of `{}` cannot read it inside a subquery; \
+                                 read it directly, as in `union all ({} | ...)`",
+                                name.value, name.value
+                            ),
+                        ));
+                    }
+                    return Ok(Plan::WorkingTable {
+                        recursive: frame.id,
+                        columns: frame.columns.clone(),
+                    });
+                }
+                if let Some(plan) = self.cte_plan(name)? {
+                    return Ok(plan);
+                }
+                if let Some(defining) = self
+                    .defining
+                    .iter()
+                    .rev()
+                    .find(|defining| defining.name == name.value)
+                {
+                    let message = if defining.recursive {
+                        format!(
+                            "the common table expression `{}` reads itself outside the term on the \
+                             right of its last `union`; a recursive definition reads itself only \
+                             there, as in `union all ({} | ...)`",
+                            name.value, name.value
+                        )
+                    } else {
+                        format!(
+                            "the common table expression `{}` reads itself; a recursive definition \
+                             is written `with recursive`, as in `with recursive {} as (<base> | \
+                             union all ({} | ...))`",
+                            name.value, name.value, name.value
+                        )
+                    };
+                    return Err(self.error(name.span, message));
+                }
+                if let Some(view) = self.catalog.view(name).cloned() {
+                    if view.materialized {
+                        return self.materialized_scan(&view, name.span);
+                    }
+                    if self
+                        .view_stack
+                        .iter()
+                        .any(|expanding| expanding == &view.display())
+                    {
+                        return Err(self.error(
+                            name.span,
+                            format!("the view `{}` refers to itself", name.value),
+                        ));
+                    }
+                    let statement = crate::parser::parse_statement(&view.source)?;
+                    let StatementKind::Query(query) = statement.kind else {
+                        return Err(self.error(
+                            name.span,
+                            format!("the view `{}` does not hold a query", name.value),
+                        ));
+                    };
+                    // A view is a statement of its own: it reads neither the
+                    // names of the statement that expands it, nor the row of
+                    // a query that encloses it.
+                    let outer = std::mem::take(&mut self.outer_scopes);
+                    let frames = std::mem::take(&mut self.subquery_frames);
+                    let ctes = std::mem::take(&mut self.ctes);
+                    let recursive = std::mem::take(&mut self.recursive);
+                    let defining = std::mem::take(&mut self.defining);
+                    let procedure_parameters = self.procedure_parameters.take();
+                    let trigger_scope = self.trigger_scope;
+                    self.trigger_scope = TriggerScope::None;
+                    self.view_stack.push(name.value.clone());
+                    let plan = self.pipeline(&query);
+                    self.view_stack.pop();
+                    self.outer_scopes = outer;
+                    self.subquery_frames = frames;
+                    self.ctes = ctes;
+                    self.recursive = recursive;
+                    self.defining = defining;
+                    self.procedure_parameters = procedure_parameters;
+                    self.trigger_scope = trigger_scope;
+                    return plan;
+                }
                 let collection = self.collection(name)?;
                 self.secure_scan(scan_of(collection))
             }
@@ -1299,21 +3777,64 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Read the stored rows of a materialized view.
+    ///
+    /// The rows are laid out as the rows of a collection: the frozen columns
+    /// and then `#row`. The scan reads them as a collection, and a projection
+    /// drops `#row` so the view answers with exactly the columns that were
+    /// frozen when it was created.
+    fn materialized_scan(&self, view: &ViewSchema, span: Span) -> SonicResult<Plan> {
+        let Some(build) = view.build(self.tenant) else {
+            let message = match self.tenant {
+                Some(tenant) => format!(
+                    "the materialized view `{}` has no build for tenant {tenant}",
+                    view.display()
+                ),
+                None => format!(
+                    "the materialized view `{}` has no build for this database",
+                    view.display()
+                ),
+            };
+            return Err(self.error(span, message));
+        };
+        let schema = Arc::new(view.row_schema(build));
+        let mut scan = match scan_of(schema) {
+            Plan::Scan(scan) => scan,
+            _ => unreachable!("scan_of produces a scan"),
+        };
+        scan.materialized = Some(MaterializedScan {
+            view: view.display(),
+            storage: build.storage,
+            generation: build.generation,
+        });
+        let columns: Vec<Column> = scan.columns[..view.columns().len()].to_vec();
+        let expressions = (0..columns.len())
+            .map(|position| column_ref(&columns, position))
+            .collect();
+        Ok(Plan::Project {
+            input: Box::new(Plan::Scan(scan)),
+            expressions,
+            columns,
+        })
+    }
+
     fn collection(&self, name: &Name) -> SonicResult<Arc<CollectionSchema>> {
-        if let Some(collection) = self.catalog.collection(&name.value) {
+        if let Some(collection) = self.catalog.collection(name) {
             return Ok(Arc::clone(collection));
         }
+        let schema = name.schema_name().unwrap_or(crate::catalog::DEFAULT_SCHEMA);
         let names: Vec<&str> = self
             .catalog
-            .collections()
+            .collections_in(schema)
             .map(|collection| collection.name.as_str())
             .collect();
         Err(self.error(
             name.span,
             format!(
-                "there is no collection `{}`{}",
-                name.value,
-                suggestion(&name.value, names.iter().copied())
+                "there is no collection `{}`{}{}",
+                name.display(),
+                suggestion(&name.value, names.iter().copied()),
+                self.schema_hint(schema)
             ),
         ))
     }
@@ -1321,6 +3842,102 @@ impl<'a> Analyzer<'a> {
     fn operation(&mut self, plan: Plan, operation: &Operation) -> SonicResult<Plan> {
         let span = operation.span;
         Ok(match &operation.kind {
+            OperationKind::Walk {
+                hops,
+                from,
+                to,
+                weight,
+            } => {
+                // The walk reads the edges of the relation it is given, so the
+                // input has to be a scan of one collection with the three
+                // fields the walk names.
+                let find = |name: &crate::ast::Name| -> SonicResult<usize> {
+                    plan.columns()
+                        .iter()
+                        .position(|column| column.name == name.value)
+                        .ok_or_else(|| {
+                            self.error(
+                                name.span,
+                                format!("`walk` names a field, and there is no `{}`", name.value),
+                            )
+                        })
+                };
+                let (from, to) = (find(from)?, find(to)?);
+                let weight = weight.as_ref().map(find).transpose()?;
+                for position in std::iter::once(from)
+                    .chain(std::iter::once(to))
+                    .chain(weight)
+                {
+                    if !matches!(plan.columns()[position].ty, Type::Data(_)) {
+                        return Err(self.error(
+                            span,
+                            "a graph node is an integer or a text, and this is not".to_owned(),
+                        ));
+                    }
+                }
+                let hops = self.expression(hops, &[])?;
+                if !matches!(
+                    hops.ty,
+                    Type::Data(DataType::U64) | Type::Data(DataType::I64)
+                ) {
+                    return Err(self.error(span, "`walk` takes a number of hops".to_owned()));
+                }
+                let column = Column {
+                    name: "node".to_owned(),
+                    qualifier: None,
+                    ty: plan.columns()[from].ty.clone(),
+                    encrypted: false,
+                    collation: plan.columns()[from].collation,
+                };
+                let hop_column = Column {
+                    name: "hops".to_owned(),
+                    qualifier: None,
+                    ty: Type::Data(DataType::U64),
+                    encrypted: false,
+                    collation: Collation::Binary,
+                };
+                // The graph a walk follows is the edge relation without the
+                // statement's filter: the filter selects which nodes the walk
+                // answers for, not which edges it may follow.
+                let edges = crate::plan::unfiltered(&plan);
+                Plan::Walk {
+                    input: Box::new(plan),
+                    edges: Box::new(edges),
+                    from,
+                    to,
+                    weight,
+                    hops: hops.expr,
+                    columns: vec![column, hop_column],
+                }
+            }
+            OperationKind::Unnest { expression, alias } => {
+                let typed = self.expression(expression, plan.columns())?;
+                let element = match &typed.ty {
+                    Type::Data(DataType::Array { element }) => (**element).clone(),
+                    other => {
+                        return Err(self.error(
+                            expression.span,
+                            format!("`unnest` needs an array, and this is {}", other.name()),
+                        ));
+                    }
+                };
+                let collation = Collation::Binary;
+                let column = Column {
+                    name: alias.value.clone(),
+                    qualifier: None,
+                    ty: Type::Data(element),
+                    encrypted: false,
+                    collation,
+                };
+                let mut columns = plan.columns().to_vec();
+                columns.push(column.clone());
+                Plan::Unnest {
+                    input: Box::new(plan),
+                    expression: typed.expr,
+                    column,
+                    columns,
+                }
+            }
             OperationKind::Where(condition) => {
                 let condition = self.condition(condition, plan.columns())?;
                 self.check_encrypted_predicate(&condition, plan.columns(), operation.span)?;
@@ -1338,7 +3955,7 @@ impl<'a> Analyzer<'a> {
                     let typed = self.expression(&projection.expression, &columns)?;
                     let name = self.output_name(projection, &columns);
                     let qualifier = match &typed.expr {
-                        Expr::Column(position) if projection.alias.is_none() => {
+                        Expr::Column { position, .. } if projection.alias.is_none() => {
                             columns[*position].qualifier.clone()
                         }
                         _ => None,
@@ -1347,6 +3964,7 @@ impl<'a> Analyzer<'a> {
                         name,
                         qualifier,
                         encrypted: uses_encrypted(&typed.expr, &columns),
+                        collation: typed.expr.collation(),
                         ty: typed.ty,
                     });
                     expressions.push(typed.expr);
@@ -1360,7 +3978,9 @@ impl<'a> Analyzer<'a> {
             }
             OperationKind::Extend(projections) => {
                 let columns = plan.columns().to_vec();
-                let mut expressions: Vec<Expr> = (0..columns.len()).map(Expr::Column).collect();
+                let mut expressions: Vec<Expr> = (0..columns.len())
+                    .map(|position| column_ref(&columns, position))
+                    .collect();
                 let mut out = columns.clone();
                 for projection in projections {
                     let typed = self.expression(&projection.expression, &columns)?;
@@ -1376,6 +3996,7 @@ impl<'a> Analyzer<'a> {
                                 name,
                                 qualifier: None,
                                 encrypted: uses_encrypted(&typed.expr, &columns),
+                                collation: typed.expr.collation(),
                                 ty: typed.ty,
                             };
                             expressions[existing] = typed.expr;
@@ -1385,6 +4006,7 @@ impl<'a> Analyzer<'a> {
                                 name,
                                 qualifier: None,
                                 encrypted: uses_encrypted(&typed.expr, &columns),
+                                collation: typed.expr.collation(),
                                 ty: typed.ty,
                             });
                             expressions.push(typed.expr);
@@ -1413,7 +4035,7 @@ impl<'a> Analyzer<'a> {
                     input: Box::new(plan),
                     expressions: kept
                         .iter()
-                        .map(|&position| Expr::Column(position))
+                        .map(|&position| column_ref(&columns, position))
                         .collect(),
                     columns: kept
                         .iter()
@@ -1430,7 +4052,9 @@ impl<'a> Analyzer<'a> {
                 }
                 self.unique_names(&columns, span)?;
                 Plan::Project {
-                    expressions: (0..columns.len()).map(Expr::Column).collect(),
+                    expressions: (0..columns.len())
+                        .map(|position| column_ref(&columns, position))
+                        .collect(),
                     input: Box::new(plan),
                     columns,
                 }
@@ -1465,6 +4089,7 @@ impl<'a> Analyzer<'a> {
                         None => !key.descending,
                     };
                     sort_keys.push(SortKey {
+                        collation: typed.expr.collation(),
                         expr: typed.expr,
                         descending: key.descending,
                         nulls_first,
@@ -1503,6 +4128,7 @@ impl<'a> Analyzer<'a> {
                             name: self.output_name(&projection, &columns),
                             qualifier: None,
                             encrypted: uses_encrypted(&typed.expr, &columns),
+                            collation: typed.expr.collation(),
                             ty: typed.ty,
                         });
                         projected.push(typed.expr);
@@ -1524,11 +4150,13 @@ impl<'a> Analyzer<'a> {
                     name: "count".to_owned(),
                     qualifier: None,
                     encrypted: false,
+                    collation: Collation::Binary,
                     ty: Type::Data(DataType::U64),
                 },
             },
             OperationKind::Hint(hints) => {
-                self.check_hints(&plan, hints)?;
+                let mut plan = plan;
+                self.check_hints(&mut plan, hints)?;
                 plan
             }
             OperationKind::Consistency(level) => {
@@ -1602,7 +4230,7 @@ impl<'a> Analyzer<'a> {
             OperationKind::Returning(_) => {
                 return Err(self.error(span, "`returning` follows a write"));
             }
-            OperationKind::Insert(_)
+            OperationKind::Insert { .. }
             | OperationKind::Upsert { .. }
             | OperationKind::Set(_)
             | OperationKind::Delete => unreachable!("writes are analyzed apart"),
@@ -1632,7 +4260,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn check_hints(&self, plan: &Plan, hints: &[Expression]) -> SonicResult<()> {
+    fn check_hints(&self, plan: &mut Plan, hints: &[Expression]) -> SonicResult<()> {
         for hint in hints {
             let ExpressionKind::Call {
                 name, arguments, ..
@@ -1641,7 +4269,7 @@ impl<'a> Analyzer<'a> {
                 continue;
             };
             if name.value.eq_ignore_ascii_case("index") {
-                let Some(collection) = scanned_collection(plan) else {
+                let Some(collection) = scanned_collection(plan).cloned() else {
                     return Err(self.error(hint.span, "an index hint needs a collection to read"));
                 };
                 for argument in arguments {
@@ -1658,7 +4286,24 @@ impl<'a> Analyzer<'a> {
                             ),
                         ));
                     }
+                    let mut target = &mut *plan;
+                    while let Plan::Filter { input, .. } = target {
+                        target = input;
+                    }
+                    if let Plan::Scan(scan) = target {
+                        scan.hint_index = Some(index.value.clone());
+                    } else {
+                        return Err(self.error(
+                            hint.span,
+                            "an index hint needs a scan that can use the index",
+                        ));
+                    }
                 }
+            } else {
+                return Err(self.error(
+                    hint.span,
+                    format!("the hint `{}` is not supported", name.value),
+                ));
             }
         }
         Ok(())
@@ -1675,7 +4320,7 @@ impl<'a> Analyzer<'a> {
         for (field, value) in keys {
             let position = self.resolve_column(std::slice::from_ref(field), &columns)?;
             named.push(position);
-            let column = Typed::new(Expr::Column(position), columns[position].ty.clone());
+            let column = Typed::new(column_ref(&columns, position), columns[position].ty.clone());
             let value = self.expression(value, &columns)?;
             conditions.push(self.comparison(CompareOp::Equal, column, value, span)?.expr);
         }
@@ -1764,6 +4409,17 @@ impl<'a> Analyzer<'a> {
     // ------------------------------------------------------------- writes
 
     fn write_statement(&mut self, query: &Query, write: usize) -> SonicResult<Bound> {
+        // The statement changes rows, so a subquery that reads a row of it is
+        // refused: the rows that the subquery reads could change while the
+        // statement runs, and the answer would depend on the order of writes.
+        let writing = self.writing;
+        self.writing = true;
+        let bound = self.write_statement_inner(query, write);
+        self.writing = writing;
+        bound
+    }
+
+    fn write_statement_inner(&mut self, query: &Query, write: usize) -> SonicResult<Bound> {
         let Source::Collection(name) = &query.source else {
             return Err(self.error(
                 query.span,
@@ -1795,7 +4451,7 @@ impl<'a> Analyzer<'a> {
         }
 
         match &operation.kind {
-            OperationKind::Insert(rows) | OperationKind::Upsert { rows, .. } => {
+            OperationKind::Insert { rows, .. } | OperationKind::Upsert { rows, .. } => {
                 if let Some(first) = before.first() {
                     return Err(self.error(
                         first.span,
@@ -1808,11 +4464,19 @@ impl<'a> Analyzer<'a> {
                     }
                     _ => None,
                 };
+                let if_not_exists = matches!(
+                    &operation.kind,
+                    OperationKind::Insert {
+                        if_not_exists: true,
+                        ..
+                    }
+                );
                 let rows = self.rows(&collection, rows)?;
                 Ok(Bound::Insert(Insert {
                     collection,
                     rows,
                     upsert,
+                    if_not_exists,
                     returning,
                 }))
             }
@@ -1975,6 +4639,156 @@ impl<'a> Analyzer<'a> {
         Ok(bound)
     }
 
+    // -------------------------------------------------------------- merge
+
+    /// Analyze `merge into target using source on <condition> when ...`.
+    ///
+    /// The statement is a write, so it is analyzed like one: a correlated
+    /// subquery is refused, because the rows that it reads can change while
+    /// the statement changes them.
+    fn merge_statement(&mut self, merge: &ast::Merge) -> SonicResult<Bound> {
+        let writing = self.writing;
+        self.writing = true;
+        let bound = self
+            .within_ctes(&merge.ctes, |analyzer| analyzer.merge_body(merge))
+            .map(Bound::Merge);
+        self.writing = writing;
+        bound
+    }
+
+    fn merge_body(&mut self, merge: &ast::Merge) -> SonicResult<Merge> {
+        if self.catalog.view(&merge.target).is_some() {
+            return Err(self.error(
+                merge.target.span,
+                format!(
+                    "`{}` is a view, and a view is read-only; merge into the collection that it \
+                     reads",
+                    merge.target.display()
+                ),
+            ));
+        }
+        let collection = self.collection(&merge.target)?;
+
+        // The names of the two sides. A side that is written `as name` answers
+        // to that name instead of the one it was read from.
+        let mut target_columns = scan_of(Arc::clone(&collection)).columns().to_vec();
+        if let Some(alias) = &merge.target_alias {
+            for column in &mut target_columns {
+                column.qualifier = Some(alias.value.clone());
+            }
+        }
+        let source = self.source_plan(&merge.source)?;
+        let mut source_columns = source.columns().to_vec();
+        // The rows of the source answer to the name that the statement gives
+        // them: an alias when it has one, and otherwise the name that the
+        // source was written by. A collection already answers to its name; a
+        // view or a common table expression answers to the name of the
+        // definition instead of the collections that it reads.
+        match &merge.source_alias {
+            Some(alias) => {
+                for column in &mut source_columns {
+                    column.qualifier = Some(alias.value.clone());
+                }
+            }
+            None => {
+                if let Source::Collection(name) = &merge.source {
+                    for column in &mut source_columns {
+                        column.qualifier = Some(name.value.clone());
+                    }
+                }
+            }
+        }
+        let width = target_columns.len();
+        let mut combined = target_columns.clone();
+        combined.extend(source_columns.iter().cloned());
+
+        // A name that both sides have means the row of the target, as it does
+        // in the condition of a join; a value of the source is named with the
+        // qualifier of the source.
+        self.prefer_left = Some(width);
+        let condition = self.condition(&merge.condition, &combined);
+        self.prefer_left = None;
+        let condition = condition?;
+        let equal = equalities(&condition, width);
+
+        let mut assignments: Vec<(usize, Expr)> = Vec::new();
+        if let Some(changes) = &merge.matched {
+            for assignment in changes {
+                let position =
+                    self.resolve_column(std::slice::from_ref(&assignment.field), &target_columns)?;
+                if assignments
+                    .iter()
+                    .any(|(existing, _)| *existing == position)
+                {
+                    return Err(self.error(
+                        assignment.field.span,
+                        format!("`{}` is set twice", assignment.field.value),
+                    ));
+                }
+                let field = collection
+                    .field(&target_columns[position].name)
+                    .expect("a field of the collection");
+                self.prefer_left = Some(width);
+                let value = self.expression(&assignment.value, &combined);
+                self.prefer_left = None;
+                let value = self.assignable(value?, &field.data_type, assignment.value.span)?;
+                assignments.push((position, value));
+            }
+        }
+
+        // A row that is inserted is a row of the source, so its values are
+        // computed from the columns of the source alone: a field of the target
+        // that is not named starts from its default, as in an insert.
+        let insert = match &merge.not_matched {
+            Some(entries) => {
+                let fields: Vec<_> = collection.live_fields().collect();
+                let mut values: Vec<Option<Expr>> = vec![None; target_columns.len()];
+                for (name, value) in entries {
+                    let position = fields
+                        .iter()
+                        .position(|field| field.name == name.value)
+                        .ok_or_else(|| {
+                            self.error(
+                                name.span,
+                                format!(
+                                    "`{}` has no field `{}`{}",
+                                    collection.name,
+                                    name.value,
+                                    suggestion(
+                                        &name.value,
+                                        fields.iter().map(|field| field.name.as_str())
+                                    )
+                                ),
+                            )
+                        })?;
+                    let typed = self.expression(value, &source_columns)?;
+                    values[position] =
+                        Some(self.assignable(typed, &fields[position].data_type, value.span)?);
+                }
+                Some(values)
+            }
+            None => None,
+        };
+
+        let returning = if merge.returning.is_empty() {
+            None
+        } else {
+            Some(self.returning(&collection, &merge.returning, merge.span)?)
+        };
+
+        Ok(Merge {
+            target: self.secure_scan(scan_of(Arc::clone(&collection)))?,
+            collection,
+            source,
+            condition,
+            equal,
+            assignments,
+            insert,
+            returning,
+            span: merge.span,
+        })
+    }
+
     /// Check that a value can be written to a field of `target`, converting a
     /// constant now so that a mistake is reported where it was written.
     fn assignable(&self, typed: Typed, target: &DataType, span: Span) -> SonicResult<Expr> {
@@ -1985,7 +4799,16 @@ impl<'a> Analyzer<'a> {
         let fits = match &typed.ty {
             Type::Null => true,
             Type::Interval => is_integer_type(target),
-            Type::Data(source) => assignable_type(source, target),
+            Type::Data(source) => {
+                assignable_type(source, target)
+                    || (matches!(target, DataType::Array { .. })
+                        && matches!(source, DataType::Json)
+                        && matches!(
+                            typed.expr,
+                            Expr::Array(_)
+                                | Expr::Literal(Value::Json(serde_json::Value::Array(_)))
+                        ))
+            }
         };
         if !fits {
             return Err(self.error(
@@ -2014,6 +4837,7 @@ impl<'a> Analyzer<'a> {
                 name: self.output_name(projection, &columns),
                 qualifier: None,
                 encrypted: uses_encrypted(&typed.expr, &columns),
+                collation: typed.expr.collation(),
                 ty: typed.ty,
             });
             expressions.push(typed.expr);
@@ -2022,6 +4846,7 @@ impl<'a> Analyzer<'a> {
         Ok(Returning {
             expressions,
             columns: out,
+            masks: self.policy_masks(collection)?,
         })
     }
 
@@ -2168,7 +4993,83 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A field: a column, or a member of a document column.
-    fn field(&self, path: &[Name], columns: &[Column], span: Span) -> SonicResult<Typed> {
+    fn field(&mut self, path: &[Name], columns: &[Column], span: Span) -> SonicResult<Typed> {
+        if let [first, rest @ ..] = path
+            && matches!(first.value.as_str(), "new" | "old")
+        {
+            let binding = first.value.as_str();
+            match self.trigger_scope {
+                TriggerScope::None => {}
+                TriggerScope::Statement => {
+                    return Err(self.error(
+                        span,
+                        format!("`{binding}` is available only in a row-level trigger"),
+                    ));
+                }
+                TriggerScope::Row { event, collection } => {
+                    let width = collection.live_fields().count();
+                    let (offset, allowed) = match (event, binding) {
+                        (TriggerEvent::Insert, "new") => (0, true),
+                        (TriggerEvent::Update, "old") => (0, true),
+                        (TriggerEvent::Update, "new") => (width, true),
+                        (TriggerEvent::Delete, "old") => (0, true),
+                        (TriggerEvent::Insert, "old") | (TriggerEvent::Delete, "new") => (0, false),
+                        _ => unreachable!("the trigger binding matches its event"),
+                    };
+                    if !allowed {
+                        let message = match binding {
+                            "old" => "`old` is not available in an insert trigger",
+                            _ => "`new` is not available in a delete trigger",
+                        };
+                        return Err(self.error(span, message));
+                    }
+                    let shadows_column = self.resolve_column(&path[..1], columns).is_ok()
+                        || (path.len() >= 2 && self.resolve_column(&path[..2], columns).is_ok());
+                    if shadows_column {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "`{binding}` is ambiguous in this trigger body: it names a \
+                                 trigger row and a field or collection in the pipeline"
+                            ),
+                        ));
+                    }
+                    let Some(name) = rest.first() else {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "`{binding}` is a row; name one of its fields, as in \
+                                 `{binding}.id`"
+                            ),
+                        ));
+                    };
+                    let Some(field) = collection.field(&name.value) else {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "the collection `{}` has no field `{}`{}",
+                                collection.qualified_name(),
+                                name.value,
+                                suggestion(
+                                    &name.value,
+                                    collection.live_fields().map(|field| field.name.as_str())
+                                )
+                            ),
+                        ));
+                    };
+                    let position = offset
+                        + collection
+                            .live_fields()
+                            .position(|candidate| candidate.id == field.id)
+                            .expect("the field is live");
+                    let typed = Typed::new(
+                        Expr::Parameter(position),
+                        Type::Data(field.data_type.clone()),
+                    );
+                    return self.member_of(typed, &rest[1..], &name.value);
+                }
+            }
+        }
         if let Some(session) = self.policy_session
             && let Some(first) = path.first()
         {
@@ -2178,7 +5079,7 @@ impl<'a> Analyzer<'a> {
             if first.value == "row" && path.len() >= 2 {
                 let position = self.resolve_column(&path[1..2], columns)?;
                 return Ok(Typed::new(
-                    Expr::Column(position),
+                    column_ref(columns, position),
                     columns[position].ty.clone(),
                 ));
             }
@@ -2187,28 +5088,17 @@ impl<'a> Analyzer<'a> {
         // walks into a document.
         for length in (1..=path.len().min(2)).rev() {
             if let Ok(position) = self.resolve_column(&path[..length], columns) {
-                let mut typed = Typed::new(Expr::Column(position), columns[position].ty.clone());
-                for member in &path[length..] {
-                    if !matches!(typed.ty, Type::Data(DataType::Json)) {
-                        return Err(self.error(
-                            member.span,
-                            format!(
-                                "`{}` is not a document and has no member `{}`",
-                                path[length - 1].value,
-                                member.value
-                            ),
-                        ));
-                    }
-                    typed = Typed::new(
-                        Expr::Member {
-                            operand: Box::new(typed.expr),
-                            member: Member::Key(member.value.clone()),
-                        },
-                        Type::Data(DataType::Json),
-                    );
-                }
-                return Ok(typed);
+                return self.member_of(
+                    Typed::new(column_ref(columns, position), columns[position].ty.clone()),
+                    &path[length..],
+                    &path[length - 1].value,
+                );
             }
+        }
+        // A name that this row does not have may belong to a row of an
+        // enclosing query, which makes the subquery that reads it correlated.
+        if let Some(typed) = self.outer_field(path)? {
+            return Ok(typed);
         }
         if let [first, ..] = path
             && matches!(first.value.as_str(), "session" | "row")
@@ -2223,9 +5113,135 @@ impl<'a> Analyzer<'a> {
         // Report the error of the plain name.
         let position = self.resolve_column(&path[..1], columns)?;
         Ok(Typed::new(
-            Expr::Column(position),
+            column_ref(columns, position),
             columns[position].ty.clone(),
         ))
+    }
+
+    /// Walk into the document members of `path` after a column named `base`.
+    fn member_of(&self, mut typed: Typed, path: &[Name], base: &str) -> SonicResult<Typed> {
+        for member in path {
+            let (ty, field_type) = match &typed.ty {
+                Type::Data(DataType::Json) => (Type::Data(DataType::Json), None),
+                Type::Data(DataType::Composite { fields, .. }) => {
+                    let field = fields
+                        .iter()
+                        .find(|field| field.name.as_ref() == member.value)
+                        .ok_or_else(|| {
+                            self.error(
+                                member.span,
+                                format!("the composite has no field `{}`", member.value),
+                            )
+                        })?;
+                    (
+                        Type::Data(field.data_type.clone()),
+                        Some(field.data_type.clone()),
+                    )
+                }
+                _ => {
+                    return Err(self.error(
+                        member.span,
+                        format!(
+                            "`{base}` is not a document and has no member `{}`",
+                            member.value
+                        ),
+                    ));
+                }
+            };
+            let expr = Expr::Member {
+                operand: Box::new(typed.expr),
+                member: Member::Key(member.value.clone()),
+            };
+            // A composite is stored as JSON, where an integer has no width.
+            // A scalar member is coerced back to the field's declared type;
+            // a nested composite, array, document, or point stays a JSON
+            // container.
+            let expr = match field_type {
+                Some(target) if Self::composite_member_is_scalar(&target) => Expr::Cast {
+                    operand: Box::new(expr),
+                    target,
+                },
+                _ => expr,
+            };
+            typed = Typed::new(expr, ty);
+        }
+        Ok(typed)
+    }
+
+    /// Whether a composite member is stored as JSON data that must be
+    /// coerced back to the field's declared type when it is read.
+    fn composite_member_is_scalar(data_type: &DataType) -> bool {
+        !matches!(
+            data_type,
+            DataType::Composite { .. }
+                | DataType::Json
+                | DataType::Hstore
+                | DataType::GeoPoint
+                | DataType::GeoPolygon
+                | DataType::Range { .. }
+        )
+    }
+
+    /// A field of a row of an enclosing query, when one of them has it.
+    fn outer_field(&mut self, path: &[Name]) -> SonicResult<Option<Typed>> {
+        let depth = self.outer_scopes.len();
+        for index in (0..depth).rev() {
+            for length in (1..=path.len().min(2)).rev() {
+                let scope = &self.outer_scopes[index];
+                let Ok(position) = self.resolve_column(&path[..length], scope) else {
+                    continue;
+                };
+                let level = depth - index;
+                let typed = Typed::new(
+                    Expr::OuterColumn {
+                        level,
+                        position,
+                        collation: scope[position].collation,
+                    },
+                    scope[position].ty.clone(),
+                );
+                let typed = self.member_of(typed, &path[length..], &path[length - 1].value)?;
+                // Every subquery that the reference leaves becomes correlated.
+                let current = self.outer_scopes.len();
+                for frame in &mut self.subquery_frames {
+                    if level >= current - frame.base {
+                        frame.escaped = true;
+                    }
+                }
+                return Ok(Some(typed));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Analyze a subquery that the row of `columns` encloses, and say whether
+    /// it reads a row outside itself.
+    fn subquery(&mut self, query: &ast::Query, columns: &[Column]) -> SonicResult<(Plan, bool)> {
+        let base = self.outer_scopes.len();
+        self.outer_scopes.push(columns.to_vec());
+        self.subquery_frames.push(SubqueryFrame {
+            base,
+            escaped: false,
+        });
+        let plan = self.pipeline(query);
+        let frame = self.subquery_frames.pop().expect("the frame was pushed");
+        self.outer_scopes.pop();
+        let plan = plan?;
+        if frame.escaped && self.writing {
+            return Err(self.error(
+                query.span,
+                "a correlated subquery cannot be used in a statement that changes rows: it reads \
+                 the row it is computed for, and that row can change while the statement runs",
+            ));
+        }
+        Ok((plan, frame.escaped))
+    }
+
+    /// The number that names the next subquery of the statement.
+    fn next_subquery(&self) -> u32 {
+        let serial = self.subquery_serial.get();
+        self.subquery_serial.set(serial.wrapping_add(1));
+        serial
     }
 
     fn expression(&mut self, expression: &Expression, columns: &[Column]) -> SonicResult<Typed> {
@@ -2234,7 +5250,8 @@ impl<'a> Analyzer<'a> {
             ExpressionKind::Literal(literal) => self.literal(literal, span)?,
             ExpressionKind::Parameter(parameter) => {
                 let index = self.parameter(parameter, span)?;
-                Typed::new(Expr::Parameter(index), Type::Null)
+                let ty = self.procedure_parameter_type(parameter, span)?;
+                Typed::new(Expr::Parameter(index), ty)
             }
             ExpressionKind::Field(path) => self.field(path, columns, span)?,
             ExpressionKind::Unary { operator, operand } => {
@@ -2342,9 +5359,11 @@ impl<'a> Analyzer<'a> {
             } => {
                 let subject = self.expression(operand, columns)?;
                 let mut items = Vec::with_capacity(list.len());
+                let mut collation = subject.expr.collation();
                 for item in list {
                     let typed = self.expression(item, columns)?;
                     let (_, item) = self.meet(&subject, typed, item.span)?;
+                    collation = collation.combine(item.expr.collation());
                     items.push(item.expr);
                 }
                 Typed::new(
@@ -2352,6 +5371,7 @@ impl<'a> Analyzer<'a> {
                         operand: Box::new(subject.expr),
                         list: items,
                         negated: *negated,
+                        collation,
                     },
                     Type::bool(),
                 )
@@ -2365,7 +5385,7 @@ impl<'a> Analyzer<'a> {
                 let ExpressionKind::Subquery(query) = &set.kind else {
                     return Err(self.error(set.span, "`in` takes a list of values or a subquery"));
                 };
-                let plan = self.pipeline(query)?;
+                let (plan, correlated) = self.subquery(query, columns)?;
                 let set_columns = plan.columns();
                 let [set_column] = set_columns else {
                     return Err(self.error(
@@ -2388,11 +5408,15 @@ impl<'a> Analyzer<'a> {
                 }
                 let set_typed = Typed::new(Expr::Literal(Value::Null), set_column.ty.clone());
                 let (_, subject) = self.meet(&set_typed, subject, set.span)?;
+                let id = self.next_subquery();
                 Typed::new(
                     Expr::InSubquery {
+                        collation: subject.expr.collation().combine(set_column.collation),
                         operand: Box::new(subject.expr),
                         set: Box::new(plan),
                         negated: *negated,
+                        id,
+                        correlated,
                     },
                     Type::bool(),
                 )
@@ -2408,12 +5432,18 @@ impl<'a> Analyzer<'a> {
                 let high_typed = self.expression(high, columns)?;
                 let (_, low_typed) = self.meet(&subject, low_typed, low.span)?;
                 let (_, high_typed) = self.meet(&subject, high_typed, high.span)?;
+                let collation = subject
+                    .expr
+                    .collation()
+                    .combine(low_typed.expr.collation())
+                    .combine(high_typed.expr.collation());
                 Typed::new(
                     Expr::Between {
                         operand: Box::new(subject.expr),
                         low: Box::new(low_typed.expr),
                         high: Box::new(high_typed.expr),
                         negated: *negated,
+                        collation,
                     },
                     Type::bool(),
                 )
@@ -2463,12 +5493,32 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Cast { operand, target } => {
                 let typed = self.expression(operand, columns)?;
-                let target = resolve_type(target, self.source)?;
+                let target = resolve_type(self.catalog, target, self.source)?;
                 let expr = Expr::Cast {
                     operand: Box::new(typed.expr),
                     target: target.clone(),
                 };
                 self.fold(expr, Type::Data(target), span)?
+            }
+            ExpressionKind::Collate { operand, collation } => {
+                let typed = self.expression(operand, columns)?;
+                if !matches!(
+                    &typed.ty,
+                    Type::Data(DataType::Text | DataType::String { .. })
+                ) {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "collate applies to text, and this expression is {}",
+                            typed.ty.name()
+                        ),
+                    ));
+                }
+                let expr = Expr::Collate {
+                    operand: Box::new(typed.expr),
+                    collation: *collation,
+                };
+                Typed::new(expr, typed.ty)
             }
             ExpressionKind::Case {
                 operand,
@@ -2516,11 +5566,15 @@ impl<'a> Analyzer<'a> {
                 let otherwise = otherwise
                     .map(|typed| Box::new(coerce_result(typed.expr, &typed.ty, &result_type)));
 
+                let collation = subject
+                    .as_ref()
+                    .map_or(Collation::Binary, |subject| subject.expr.collation());
                 Typed::new(
                     Expr::Case {
                         operand: subject.map(|subject| Box::new(subject.expr)),
                         branches,
                         otherwise,
+                        collation,
                     },
                     result_type,
                 )
@@ -2541,42 +5595,82 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Index { operand, index } => {
                 let typed = self.expression(operand, columns)?;
-                if !matches!(typed.ty, Type::Data(DataType::Json) | Type::Null) {
-                    return Err(self.error(
-                        operand.span,
-                        format!(
-                            "only a document can be indexed, and this is {}",
-                            typed.ty.name()
-                        ),
-                    ));
-                }
+                let result = match &typed.ty {
+                    Type::Data(DataType::Json) => Type::Data(DataType::Json),
+                    Type::Data(DataType::Array { element }) => Type::Data((**element).clone()),
+                    Type::Data(DataType::Composite { fields, .. }) => {
+                        let crate::ast::ExpressionKind::Literal(crate::ast::Literal::String(key)) =
+                            &index.kind
+                        else {
+                            return Err(
+                                self.error(index.span, "a composite is indexed by a field name")
+                            );
+                        };
+                        let field = fields
+                            .iter()
+                            .find(|field| field.name.as_ref() == key.as_str())
+                            .ok_or_else(|| {
+                                self.error(
+                                    index.span,
+                                    format!("the composite has no field `{key}`"),
+                                )
+                            })?;
+                        Type::Data(field.data_type.clone())
+                    }
+                    Type::Null => Type::Null,
+                    other => {
+                        return Err(self.error(
+                            operand.span,
+                            format!(
+                                "only a document or an array can be indexed, and this is {}",
+                                other.name()
+                            ),
+                        ));
+                    }
+                };
                 let index = self.expression(index, columns)?;
                 Typed::new(
                     Expr::Member {
                         operand: Box::new(typed.expr),
                         member: Member::Index(Box::new(index.expr)),
                     },
-                    Type::Data(DataType::Json),
+                    result,
                 )
             }
             ExpressionKind::Exists(query) => {
-                let plan = self.pipeline(query)?;
-                Typed::new(Expr::Exists(Box::new(plan)), Type::bool())
+                let (plan, correlated) = self.subquery(query, columns)?;
+                let id = self.next_subquery();
+                Typed::new(
+                    Expr::Exists {
+                        plan: Box::new(plan),
+                        id,
+                        correlated,
+                    },
+                    Type::bool(),
+                )
             }
             ExpressionKind::Subquery(query) => {
-                let plan = self.pipeline(query)?;
-                let columns = plan.columns();
-                if columns.len() != 1 {
+                let (plan, correlated) = self.subquery(query, columns)?;
+                let produced = plan.columns();
+                if produced.len() != 1 {
                     return Err(self.error(
                         query.span,
                         format!(
                             "the subquery has {} fields; a value subquery has to have one",
-                            columns.len()
+                            produced.len()
                         ),
                     ));
                 }
-                let ty = columns[0].ty.clone();
-                Typed::new(Expr::Scalar(Box::new(plan)), ty)
+                let ty = produced[0].ty.clone();
+                let id = self.next_subquery();
+                Typed::new(
+                    Expr::Scalar {
+                        plan: Box::new(plan),
+                        id,
+                        correlated,
+                    },
+                    ty,
+                )
             }
         })
     }
@@ -2632,6 +5726,9 @@ impl<'a> Analyzer<'a> {
                     ));
                 }
                 let position = *position as usize;
+                if position == 0 {
+                    return Err(self.error(span, "a parameter is numbered from one"));
+                }
                 self.parameters.positional = self.parameters.positional.max(position);
                 Ok(position - 1)
             }
@@ -2656,6 +5753,40 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// The declared type of a procedure parameter that an expression names,
+    /// or `null` outside a procedure body.
+    fn procedure_parameter_type(&self, parameter: &Parameter, span: Span) -> SonicResult<Type> {
+        let Some(parameters) = self.procedure_parameters else {
+            return Ok(Type::Null);
+        };
+        match parameter {
+            Parameter::Positional(position) => {
+                let position = *position as usize;
+                let Some(parameter) = position
+                    .checked_sub(1)
+                    .and_then(|position| parameters.get(position))
+                else {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "the procedure body has {} parameter(s), and `${position}` names none",
+                            parameters.len()
+                        ),
+                    ));
+                };
+                Ok(Type::Data(parameter.data_type.clone()))
+            }
+            Parameter::Named(name) => {
+                let Some(parameter) = parameters.iter().find(|known| known.name == *name) else {
+                    return Err(
+                        self.error(span, format!("the procedure has no parameter `${name}`"))
+                    );
+                };
+                Ok(Type::Data(parameter.data_type.clone()))
+            }
+        }
+    }
+
     fn expect_bool(&self, typed: &Typed, span: Span) -> SonicResult<()> {
         if matches!(typed.ty, Type::Null | Type::Data(DataType::Bool)) {
             Ok(())
@@ -2670,10 +5801,7 @@ impl<'a> Analyzer<'a> {
     /// Compute a constant expression now, reporting its error here.
     fn fold(&self, expr: Expr, ty: Type, span: Span) -> SonicResult<Typed> {
         if expr.is_constant() && !contains_now(&expr) {
-            let context = crate::expr::Context {
-                parameters: &[],
-                now: 0,
-            };
+            let context = crate::expr::Context::new(&[], 0);
             let value = expr
                 .eval(&[], &context)
                 .map_err(|error| self.error(span, plain(&error)))?;
@@ -2723,7 +5851,16 @@ impl<'a> Analyzer<'a> {
             };
             if !matches!(
                 data_type,
-                DataType::Enum { .. } | DataType::Timestamp | DataType::Date
+                DataType::Enum { .. }
+                    | DataType::Timestamp
+                    | DataType::Date
+                    | DataType::Uuid
+                    | DataType::Inet
+                    | DataType::Cidr
+                    | DataType::Macaddr
+                    | DataType::Bit { .. }
+                    | DataType::VarBit { .. }
+                    | DataType::Xml
             ) {
                 return Ok(None);
             }
@@ -2779,6 +5916,7 @@ impl<'a> Analyzer<'a> {
         }
         let expr = Expr::Compare {
             op,
+            collation: left.expr.collation().combine(right.expr.collation()),
             left: Box::new(left.expr),
             right: Box::new(right.expr),
         };
@@ -2938,6 +6076,84 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    /// Call the function that `name` defines, expanding its body where the
+    /// call is written.
+    ///
+    /// A function of a schema is only callable by its qualified name, and a
+    /// name that no schema holds is refused with the schemas that exist.
+    fn user_function(
+        &mut self,
+        name: &Name,
+        arguments: &[Expression],
+        distinct: bool,
+        star: bool,
+        columns: &[Column],
+        span: Span,
+    ) -> SonicResult<Typed> {
+        if distinct || star {
+            return Err(self.error(
+                span,
+                format!("`{}` takes neither `distinct` nor `*`", name.display()),
+            ));
+        }
+        if !arguments.is_empty() {
+            return Err(self.error(span, format!("`{}` takes no argument", name.display())));
+        }
+        let Some(function) = self.catalog.function(name) else {
+            let schema = name.schema_name().unwrap_or(crate::catalog::DEFAULT_SCHEMA);
+            let mut known: Vec<String> = self
+                .catalog
+                .security()
+                .functions
+                .values()
+                .filter(|function| function.schema == schema)
+                .map(|function| function.name.clone())
+                .collect();
+            known.sort();
+            return Err(self.error(
+                span,
+                format!(
+                    "there is no function `{}`{}{}",
+                    name.display(),
+                    suggestion(&name.value, known.iter().map(String::as_str)),
+                    self.schema_hint(schema)
+                ),
+            ));
+        };
+        let called = function.display();
+        let body = function.source.clone();
+        if self.function_stack.iter().any(|name| name == &called) {
+            return Err(self.error(span, format!("the function `{called}` refers to itself")));
+        }
+        let expression = crate::parser::parse_expression(&body)?;
+        let procedure_parameters = self.procedure_parameters.take();
+        let trigger_scope = self.trigger_scope;
+        self.trigger_scope = TriggerScope::None;
+        self.function_stack.push(called);
+        let typed = self.expression(&expression, columns);
+        self.function_stack.pop();
+        self.procedure_parameters = procedure_parameters;
+        self.trigger_scope = trigger_scope;
+        typed
+    }
+
+    /// A note about a schema that the database does not hold, for an error
+    /// that names an object of it.
+    fn schema_hint(&self, schema: &str) -> String {
+        if self.catalog.schema_exists(schema) {
+            return String::new();
+        }
+        let known: Vec<&str> = self.catalog.schemas().collect();
+        format!(
+            "; there is no schema `{schema}`, and the database holds {}",
+            known
+                .iter()
+                .map(|schema| format!("`{schema}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
     fn call(
         &mut self,
         name: &Name,
@@ -2948,7 +6164,16 @@ impl<'a> Analyzer<'a> {
         span: Span,
     ) -> SonicResult<Typed> {
         let word = name.value.to_ascii_lowercase();
-        if matches!(word.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+        // A qualified call names a function of a schema, and nothing else: the
+        // built-in functions live in no schema, and a schema that does not
+        // hold the function is refused here rather than read as a built-in.
+        if name.schema.is_some() {
+            return self.user_function(name, arguments, distinct, star, columns, span);
+        }
+        if matches!(
+            word.as_str(),
+            "count" | "sum" | "avg" | "min" | "max" | "approx_count_distinct" | "approx_percentile"
+        ) {
             return Err(self.error(
                 span,
                 format!("`{word}` adds up many rows; it belongs in `agg`, as in | agg {word}(...)"),
@@ -2957,8 +6182,44 @@ impl<'a> Analyzer<'a> {
         if matches!(word.as_str(), "rank" | "dense_rank" | "row_number") {
             return Err(self.error(span, format!("`{word}` belongs in `window`")));
         }
+        // `GROUPING(key)` tells the row of a grouping set that leaves `key`
+        // out from the row of a key that is null. The engine does not compute
+        // it, and a made-up value would be a wrong answer rather than a
+        // missing feature, so the call is refused before the grouping runs.
+        // A user-defined function of the same name is still callable.
+        if matches!(word.as_str(), "grouping" | "grouping_id")
+            && self.catalog.function(name).is_none()
+        {
+            return Err(self.error(
+                span,
+                format!(
+                    "`GROUPING(...)` is not supported: there is no function `{word}`, and a key \
+                     that a grouping set leaves out reads null; tell the rows of the sets apart \
+                     by their aggregates"
+                ),
+            ));
+        }
         if distinct || star {
             return Err(self.error(span, format!("`{word}` takes neither `distinct` nor `*`")));
+        }
+
+        if word == "time_bucket" {
+            let [operand, width] = arguments else {
+                return Err(self.error(span, "`time_bucket` takes a timestamp and an interval"));
+            };
+            let operand_typed = self.expression(operand, columns)?;
+            self.expect_instant(&operand_typed, operand.span)?;
+            let width_typed = self.expression(width, columns)?;
+            if !matches!(width_typed.ty, Type::Interval) {
+                return Err(self.error(width.span, "the bucket width is an interval such as `1h`"));
+            }
+            return Ok(Typed::new(
+                Expr::Call {
+                    function: Function::TimeBucket,
+                    arguments: vec![operand_typed.expr, width_typed.expr],
+                },
+                Type::Data(DataType::Timestamp),
+            ));
         }
 
         // extract("hour", ts) and date_trunc("hour", ts) name their unit.
@@ -3033,18 +6294,99 @@ impl<'a> Analyzer<'a> {
                 arity(0, 0)?;
                 (Function::Now, Type::Data(DataType::Timestamp))
             }
-            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "domain" => {
+            "tokenize" => {
                 arity(1, 1)?;
                 self.expect_text(&typed[0], arguments[0].span)?;
-                let function = match word.as_str() {
-                    "lower" => Function::Lower,
-                    "upper" => Function::Upper,
-                    "trim" => Function::Trim,
-                    "ltrim" => Function::TrimStart,
-                    "rtrim" => Function::TrimEnd,
-                    _ => Function::Domain,
+                (Function::Tokenize, text)
+            }
+            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "domain" => {
+                arity(1, 1)?;
+                // `lower` and `upper` name the bound of a range as well as the
+                // case of a text; the type of the argument decides which one
+                // the call is.
+                if matches!(word.as_str(), "lower" | "upper")
+                    && let Type::Data(DataType::Range { kind }) = &typed[0].ty
+                {
+                    let kind = *kind;
+                    let function = if word == "lower" {
+                        Function::RangeLower
+                    } else {
+                        Function::RangeUpper
+                    };
+                    (function, Type::Data(kind.bound_type()))
+                } else {
+                    self.expect_text(&typed[0], arguments[0].span)?;
+                    let function = match word.as_str() {
+                        "lower" => Function::Lower,
+                        "upper" => Function::Upper,
+                        "trim" => Function::Trim,
+                        "ltrim" => Function::TrimStart,
+                        "rtrim" => Function::TrimEnd,
+                        _ => Function::Domain,
+                    };
+                    (function, text)
+                }
+            }
+            "int4range" | "int8range" | "daterange" | "tsrange" => {
+                arity(2, 3)?;
+                let kind = RangeKind::from_name(&word).expect("a range type");
+                for (argument, expression) in typed.iter().zip(arguments).take(2) {
+                    self.expect_range_bound(kind, argument, expression.span)?;
+                }
+                if let Some(bounds) = typed.get(2) {
+                    self.expect_text(bounds, arguments[2].span)?;
+                    if let Expr::Literal(Value::String(bounds) | Value::Text(bounds)) = &bounds.expr
+                    {
+                        crate::types::parse_range_bounds(bounds)?;
+                    }
+                }
+                (
+                    Function::RangeMake(kind),
+                    Type::Data(DataType::Range { kind }),
+                )
+            }
+            "range_contains" => {
+                arity(2, 2)?;
+                let Type::Data(DataType::Range { kind }) = &typed[0].ty else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`range_contains` needs a range as its first argument",
+                    ));
                 };
-                (function, text)
+                let kind = *kind;
+                self.expect_range_bound(kind, &typed[1], arguments[1].span)?;
+                (Function::RangeContains, Type::bool())
+            }
+            "range_overlaps" => {
+                arity(2, 2)?;
+                let Type::Data(DataType::Range { kind }) = &typed[0].ty else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`range_overlaps` needs two ranges of the same kind",
+                    ));
+                };
+                let kind = *kind;
+                match &typed[1].ty {
+                    Type::Data(DataType::Range { kind: other }) if other == &kind => {}
+                    other => {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!(
+                                "`range_overlaps` compares a {} with a range, and this is {}",
+                                kind.name(),
+                                other.name()
+                            ),
+                        ));
+                    }
+                }
+                (Function::RangeOverlaps, Type::bool())
+            }
+            "is_empty" => {
+                arity(1, 1)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::Range { .. })) {
+                    return Err(self.error(arguments[0].span, "`is_empty` needs a range"));
+                }
+                (Function::RangeEmpty, Type::bool())
             }
             "length" | "len" => {
                 arity(1, 1)?;
@@ -3082,6 +6424,69 @@ impl<'a> Analyzer<'a> {
                     self.expect_text(argument, expression.span)?;
                 }
                 (Function::Replace, text)
+            }
+            "hstore_get" | "hstore_has_key" => {
+                arity(2, 2)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::Hstore)) {
+                    return Err(self.error(arguments[0].span, "`hstore_get` needs an hstore"));
+                }
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (
+                    if word == "hstore_get" {
+                        Function::HstoreGet
+                    } else {
+                        Function::HstoreHasKey
+                    },
+                    if word == "hstore_get" {
+                        Type::Data(DataType::Text)
+                    } else {
+                        Type::bool()
+                    },
+                )
+            }
+            "hstore_keys" | "hstore_values" => {
+                arity(1, 1)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::Hstore)) {
+                    return Err(self.error(arguments[0].span, "`hstore_keys` needs an hstore"));
+                }
+                (
+                    if word == "hstore_keys" {
+                        Function::HstoreKeys
+                    } else {
+                        Function::HstoreValues
+                    },
+                    Type::Data(DataType::Array {
+                        element: Box::new(DataType::Text),
+                    }),
+                )
+            }
+            "array_length" => {
+                arity(1, 1)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::Array { .. })) {
+                    return Err(self.error(arguments[0].span, "`array_length` needs an array"));
+                }
+                (Function::ArrayLength, Type::Data(DataType::I64))
+            }
+            "array_contains" => {
+                arity(2, 2)?;
+                let Type::Data(DataType::Array { element }) = &typed[0].ty else {
+                    return Err(self.error(arguments[0].span, "`array_contains` needs an array"));
+                };
+                if !matches!(typed[1].ty, Type::Null) {
+                    let Type::Data(source) = &typed[1].ty else {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!("the value is not a value of the element type {element}"),
+                        ));
+                    };
+                    if !assignable_type(source, element) {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!("the value is not a value of the element type {element}"),
+                        ));
+                    }
+                }
+                (Function::ArrayContains, Type::bool())
             }
             "starts_with" | "ends_with" | "contains" => {
                 arity(2, 2)?;
@@ -3157,6 +6562,335 @@ impl<'a> Analyzer<'a> {
                 };
                 (function, ty)
             }
+            "vector_distance" | "vector_similarity" => {
+                arity(2, 2)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    if !matches!(argument.ty, Type::Data(DataType::Vector { .. })) {
+                        return Err(self.error(expression.span, "the argument must be a vector"));
+                    }
+                }
+                (
+                    if word == "vector_distance" {
+                        Function::VectorDistance
+                    } else {
+                        Function::VectorSimilarity
+                    },
+                    Type::Data(DataType::F64),
+                )
+            }
+            "geo_distance" => {
+                arity(2, 2)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    if !matches!(argument.ty, Type::Data(DataType::GeoPoint)) {
+                        return Err(self.error(expression.span, "the argument must be a geo point"));
+                    }
+                }
+                (Function::GeoDistance, Type::Data(DataType::F64))
+            }
+            "geo_within" => {
+                arity(5, 5)?;
+                self.expect_geo(&typed[0], arguments[0].span)?;
+                for (argument, expression) in typed[1..].iter().zip(&arguments[1..]) {
+                    self.expect_number(argument, expression.span)?;
+                }
+                (Function::GeoWithin, Type::bool())
+            }
+            "geo_contains" => {
+                arity(3, 3)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::GeoPolygon)) {
+                    return Err(self.error(arguments[0].span, "`geo_contains` needs a geo_polygon"));
+                }
+                self.expect_number(&typed[1], arguments[1].span)?;
+                self.expect_number(&typed[2], arguments[2].span)?;
+                (Function::GeoContains, Type::bool())
+            }
+            "geo_radius" => {
+                arity(4, 4)?;
+                self.expect_geo(&typed[0], arguments[0].span)?;
+                for (argument, expression) in typed[1..].iter().zip(&arguments[1..]) {
+                    self.expect_number(argument, expression.span)?;
+                }
+                (Function::GeoRadius, Type::bool())
+            }
+            "geo_near" => {
+                arity(4, 4)?;
+                let Expr::Column { position, .. } = &typed[0].expr else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`geo_near` reads one geo_point field, as in geo_near(location, $1, $2, 10)",
+                    ));
+                };
+                let column = columns.get(*position).ok_or_else(|| {
+                    self.error(
+                        arguments[0].span,
+                        "the first argument of `geo_near` names a field of the collection",
+                    )
+                })?;
+                let Type::Data(DataType::GeoPoint) = &column.ty else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        format!(
+                            "`geo_near` reads a geo_point field, and `{}` is {}",
+                            column.name,
+                            column.ty.name()
+                        ),
+                    ));
+                };
+                if column.encrypted {
+                    return Err(self.error(
+                        arguments[0].span,
+                        format!(
+                            "`{}` is encrypted, and a nearest-neighbor search would rank its \
+                             coordinates in the clear; search a plaintext geo_point field",
+                            column.name
+                        ),
+                    ));
+                }
+                self.expect_number(&typed[1], arguments[1].span)?;
+                self.expect_number(&typed[2], arguments[2].span)?;
+                self.expect_integer(&typed[3], arguments[3].span)?;
+                if let Expr::Literal(value) = &typed[3].expr
+                    && let Some(Number::Integer(k)) = Number::of(value)
+                    && (k < 1 || k > crate::geo::MAX_K as i128)
+                {
+                    return Err(self.error(
+                        arguments[3].span,
+                        format!(
+                            "`geo_near` takes between 1 and {} rows, and this is {k}",
+                            crate::geo::MAX_K
+                        ),
+                    ));
+                }
+                (Function::GeoNear, Type::bool())
+            }
+            "contains_token" => {
+                arity(2, 2)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_text(argument, expression.span)?;
+                }
+                (Function::ContainsToken, Type::bool())
+            }
+            "match" | "search" => {
+                arity(2, 2)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (Function::Match, Type::bool())
+            }
+            "score" => {
+                arity(2, 2)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (Function::Score, Type::Data(DataType::F64))
+            }
+            "highlight" => {
+                arity(2, 4)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_text(argument, expression.span)?;
+                }
+                let function = if typed.len() == 2 {
+                    Function::Highlight
+                } else if typed.len() == 4 {
+                    Function::HighlightWith
+                } else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`highlight` takes a text and a query, or a text, a query, and the two \
+                         pieces of markup that open and close a match",
+                    ));
+                };
+                (function, Type::Data(DataType::Text))
+            }
+            "vector_dot" => {
+                arity(2, 2)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_vector(argument, expression.span)?;
+                }
+                (Function::VectorDot, Type::Data(DataType::F64))
+            }
+            "vector_norm" => {
+                arity(1, 1)?;
+                self.expect_vector(&typed[0], arguments[0].span)?;
+                (Function::VectorNorm, Type::Data(DataType::F64))
+            }
+            "vector_normalize" => {
+                arity(1, 1)?;
+                self.expect_vector(&typed[0], arguments[0].span)?;
+                let dimensions = match &typed[0].ty {
+                    Type::Data(DataType::Vector { dimensions }) => *dimensions,
+                    _ => unreachable!("expect_vector checked the type"),
+                };
+                (
+                    Function::VectorNormalize,
+                    Type::Data(DataType::Vector { dimensions }),
+                )
+            }
+            "vector_centroid" => {
+                arity(1, 64)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_vector(argument, expression.span)?;
+                }
+                let dimensions = match &typed[0].ty {
+                    Type::Data(DataType::Vector { dimensions }) => *dimensions,
+                    _ => unreachable!("expect_vector checked the type"),
+                };
+                (
+                    Function::VectorCentroid,
+                    Type::Data(DataType::Vector { dimensions }),
+                )
+            }
+            "ml_score" | "ml_class" => {
+                if typed.len() < 2 {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`ml_score` takes a model and at least one field, as in \
+                         `ml_score(\"{...}\", age, income)`",
+                    ));
+                }
+                // The model is the first argument and may be a literal or a
+                // field that holds the model JSON. The features follow, and
+                // every one of them is a number.
+                self.expect_text(&typed[0], arguments[0].span)?;
+                for (argument, expression) in typed.iter().zip(arguments).skip(1) {
+                    self.expect_number(argument, expression.span)?;
+                }
+                if word == "ml_class" {
+                    (Function::MlClass, Type::bool())
+                } else {
+                    (Function::MlScore, Type::Data(DataType::F64))
+                }
+            }
+            "snippet" => {
+                arity(3, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                self.expect_integer(&typed[2], arguments[2].span)?;
+                (Function::Snippet, Type::Data(DataType::Text))
+            }
+            "nearest" => {
+                arity(3, 4)?;
+                let Expr::Column { position, .. } = &typed[0].expr else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`nearest` reads one vector field, as in nearest(embedding, $1, 10)",
+                    ));
+                };
+                let column = columns.get(*position).ok_or_else(|| {
+                    self.error(
+                        arguments[0].span,
+                        "the first argument of `nearest` names a field of the collection",
+                    )
+                })?;
+                let Type::Data(DataType::Vector { dimensions }) = &column.ty else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        format!(
+                            "`nearest` reads a vector field, and `{}` is {}",
+                            column.name,
+                            column.ty.name()
+                        ),
+                    ));
+                };
+                let dimensions = *dimensions;
+                if column.encrypted {
+                    return Err(self.error(
+                        arguments[0].span,
+                        format!(
+                            "`{}` is encrypted, and a nearest-neighbor search would rank its \
+                             values in the clear; search a plaintext vector field",
+                            column.name
+                        ),
+                    ));
+                }
+                match &typed[1].ty {
+                    Type::Data(DataType::Vector { dimensions: given }) if *given != dimensions => {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!(
+                                "the query vector has {given} dimensions, but `{}` holds \
+                                 vector({dimensions})",
+                                column.name
+                            ),
+                        ));
+                    }
+                    Type::Data(DataType::Vector { .. } | DataType::Json) | Type::Null => {}
+                    other => {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!(
+                                "the second argument of `nearest` is a vector, and this is {}",
+                                other.name()
+                            ),
+                        ));
+                    }
+                }
+                if let Expr::Literal(Value::Json(serde_json::Value::Array(items))) = &typed[1].expr
+                {
+                    if items.len() != dimensions as usize {
+                        return Err(self.error(
+                            arguments[1].span,
+                            format!(
+                                "the query vector has {} dimensions, but `{}` holds \
+                                 vector({dimensions})",
+                                items.len(),
+                                column.name
+                            ),
+                        ));
+                    }
+                    if !items.iter().all(|item| item.as_f64().is_some()) {
+                        return Err(self.error(
+                            arguments[1].span,
+                            "every value of the query vector is a number",
+                        ));
+                    }
+                }
+                self.expect_integer(&typed[2], arguments[2].span)?;
+                if let Expr::Literal(value) = &typed[2].expr
+                    && let Some(Number::Integer(k)) = Number::of(value)
+                    && (k < 1 || k > MAX_K as i128)
+                {
+                    return Err(self.error(
+                        arguments[2].span,
+                        format!("`nearest` takes between 1 and {MAX_K} rows, and this is {k}"),
+                    ));
+                }
+                if let Some(metric) = typed.get(3) {
+                    let word = match &metric.expr {
+                        Expr::Literal(Value::String(text) | Value::Text(text)) => text.to_string(),
+                        _ => {
+                            return Err(self.error(
+                                arguments[3].span,
+                                "the metric of `nearest` is the word \"l2\" or \"cosine\"",
+                            ));
+                        }
+                    };
+                    if VectorMetric::parse(&word).is_none() {
+                        return Err(self.error(
+                            arguments[3].span,
+                            "the metric of `nearest` is \"l2\" or \"cosine\"",
+                        ));
+                    }
+                }
+                (Function::Nearest, Type::bool())
+            }
+            "json_get" | "json_text" => {
+                arity(2, 2)?;
+                if !matches!(typed[0].ty, Type::Data(DataType::Json)) {
+                    return Err(self.error(arguments[0].span, "the first argument must be json"));
+                }
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (
+                    if word == "json_get" {
+                        Function::JsonGet
+                    } else {
+                        Function::JsonText
+                    },
+                    if word == "json_get" {
+                        Type::Data(DataType::Json)
+                    } else {
+                        text.clone()
+                    },
+                )
+            }
             "nullif" => {
                 arity(2, 2)?;
                 if !comparable(&typed[0].ty, &typed[1].ty) {
@@ -3177,6 +6911,9 @@ impl<'a> Analyzer<'a> {
                 let unit = time_unit(&word).expect("a unit");
                 (Function::Truncate(unit), Type::Data(DataType::Timestamp))
             }
+            _ if self.catalog.function(name).is_some() => {
+                return self.user_function(name, arguments, distinct, star, columns, span);
+            }
             _ => {
                 let known = [
                     "now",
@@ -3194,6 +6931,19 @@ impl<'a> Analyzer<'a> {
                     "replace",
                     "starts_with",
                     "ends_with",
+                    "json_get",
+                    "json_text",
+                    "vector_distance",
+                    "vector_similarity",
+                    "geo_distance",
+                    "geo_within",
+                    "geo_radius",
+                    "geo_near",
+                    "contains_token",
+                    "match",
+                    "search",
+                    "score",
+                    "nearest",
                     "contains",
                     "abs",
                     "round",
@@ -3214,6 +6964,13 @@ impl<'a> Analyzer<'a> {
                     "year",
                     "extract",
                     "date_trunc",
+                    "int4range",
+                    "int8range",
+                    "daterange",
+                    "tsrange",
+                    "range_contains",
+                    "range_overlaps",
+                    "is_empty",
                     "cast",
                 ];
                 return Err(self.error(
@@ -3262,6 +7019,17 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn expect_vector(&self, typed: &Typed, span: Span) -> SonicResult<()> {
+        match &typed.ty {
+            Type::Null => Ok(()),
+            Type::Data(DataType::Vector { .. }) => Ok(()),
+            other => Err(self.error(
+                span,
+                format!("expected a vector, and this is {}", other.name()),
+            )),
+        }
+    }
+
     fn expect_integer(&self, typed: &Typed, span: Span) -> SonicResult<()> {
         match &typed.ty {
             Type::Null => Ok(()),
@@ -3293,6 +7061,59 @@ impl<'a> Analyzer<'a> {
             )),
         }
     }
+
+    /// Check that a value may be a bound of a range of `kind`.
+    ///
+    /// The bounds of an integer range are whole numbers, the bounds of a date
+    /// or a timestamp range are instants, and any bound may be written as the
+    /// text of one, which is how `daterange("2026-01-01", ...)` reads.
+    fn expect_range_bound(
+        &self,
+        kind: sonic_core::types::range::RangeKind,
+        typed: &Typed,
+        span: Span,
+    ) -> SonicResult<()> {
+        let fits = match &typed.ty {
+            Type::Null => true,
+            Type::Data(DataType::String { .. } | DataType::Text) => true,
+            Type::Data(data_type) if kind == RangeKind::Int4 || kind == RangeKind::Int8 => {
+                is_integer_type(data_type)
+            }
+            Type::Data(DataType::Timestamp | DataType::Date)
+                if kind == RangeKind::Date || kind == RangeKind::Timestamp =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if fits {
+            Ok(())
+        } else {
+            Err(self.error(
+                span,
+                format!(
+                    "the bounds of {} are values of {}, and this is {}",
+                    kind.name(),
+                    kind.bound_type(),
+                    typed.ty.name()
+                ),
+            ))
+        }
+    }
+
+    fn expect_geo(&self, typed: &Typed, span: Span) -> SonicResult<()> {
+        match &typed.ty {
+            Type::Null | Type::Data(DataType::GeoPoint) => Ok(()),
+            Type::Data(DataType::GeoPolygon) => Err(self.error(
+                span,
+                "`geo_polygon` is not supported yet; the argument must be a geo_point",
+            )),
+            other => Err(self.error(
+                span,
+                format!("expected a geo point, and this is {}", other.name()),
+            )),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -3312,8 +7133,262 @@ fn coerce_result(expr: Expr, from: &Type, target: &Type) -> Expr {
     }
 }
 
-/// Add casts to a plan so that every column has the type that both sides of a
-/// set operation agreed on.
+/// The equalities of the condition of a join or a merge: pairs of a value
+/// that reads only the left side and one that reads only the right side, with
+/// the positions of the right side counted from the start of its own row.
+///
+/// They are what lets the two sides meet through a hash table instead of
+/// comparing every row with every row. A condition without one is still
+/// correct; it is compared row by row.
+fn equalities(condition: &Expr, width: usize) -> Vec<(Expr, Expr, Collation)> {
+    let conjuncts: Vec<&Expr> = match condition {
+        Expr::And(operands) => operands.iter().collect(),
+        other => vec![other],
+    };
+    let mut equal = Vec::new();
+    for conjunct in conjuncts {
+        let Expr::Compare {
+            op: CompareOp::Equal,
+            left: a,
+            right: b,
+            collation,
+        } = conjunct
+        else {
+            continue;
+        };
+        let side = |expr: &Expr| {
+            let mut read = Vec::new();
+            expr.columns(&mut read);
+            if read.is_empty() {
+                None
+            } else if read.iter().all(|&position| position < width) {
+                Some(true)
+            } else if read.iter().all(|&position| position >= width) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let (on_left, on_right) = match (side(a), side(b)) {
+            (Some(true), Some(false)) => (a.as_ref().clone(), b.as_ref().clone()),
+            (Some(false), Some(true)) => (b.as_ref().clone(), a.as_ref().clone()),
+            _ => continue,
+        };
+        let mut on_right = on_right;
+        on_right.remap_columns(&|position| position - width);
+        equal.push((on_left, on_right, *collation));
+    }
+    equal
+}
+
+/// The expression that reads column `position` of `columns`, with the
+/// collation that the column has.
+///
+/// Every reference to a column is built here, so that the collation of the
+/// field reaches the expression that compares, sorts, groups, or joins it.
+fn column_ref(columns: &[Column], position: usize) -> Expr {
+    Expr::Column {
+        position,
+        collation: columns
+            .get(position)
+            .map_or(Collation::Binary, |column| column.collation),
+    }
+}
+
+/// The span of the text that a source came from, for an error.
+fn source_span(source: &Source) -> Span {
+    match source {
+        Source::Collection(name) => name.span,
+        Source::Subquery(query) => query.span,
+        Source::System(span) => *span,
+    }
+}
+
+/// Whether a query reads a collection or a common table expression called
+/// `name`, at any depth.
+///
+/// A definition of a `with recursive` block is recursive only when it reads
+/// its own name, so the analyzer looks for the name before it decides how to
+/// resolve the definition.
+fn reads_name(query: &Query, name: &str) -> bool {
+    source_reads_name(&query.source, name)
+        || query
+            .operations
+            .iter()
+            .any(|operation| operation_reads_name(operation, name))
+}
+
+fn source_reads_name(source: &Source, name: &str) -> bool {
+    match source {
+        Source::Collection(collection) => collection.value == name,
+        Source::Subquery(query) => reads_name(query, name),
+        Source::System(_) => false,
+    }
+}
+
+fn operation_reads_name(operation: &Operation, name: &str) -> bool {
+    let projections = |projections: &[ast::Projection]| {
+        projections
+            .iter()
+            .any(|projection| expression_reads_name(&projection.expression, name))
+    };
+    let groupings = |items: &[ast::GroupingItem]| {
+        items.iter().any(|item| {
+            item.keys()
+                .iter()
+                .any(|key| expression_reads_name(&key.expression, name))
+        })
+    };
+    let expressions = |expressions: &[Expression]| {
+        expressions
+            .iter()
+            .any(|expression| expression_reads_name(expression, name))
+    };
+    match &operation.kind {
+        OperationKind::Where(expression)
+        | OperationKind::Take(expression)
+        | OperationKind::Skip(expression)
+        | OperationKind::Refresh(expression)
+        | OperationKind::Unnest { expression, .. }
+        | OperationKind::Walk {
+            hops: expression, ..
+        } => expression_reads_name(expression, name),
+        OperationKind::Pick(items)
+        | OperationKind::Extend(items)
+        | OperationKind::Window(items)
+        | OperationKind::Returning(items) => projections(items),
+        OperationKind::Group(items) => groupings(items),
+        OperationKind::Aggregate { aggregates, by } => projections(aggregates) || groupings(by),
+        OperationKind::Sort(keys) => keys
+            .iter()
+            .any(|key| expression_reads_name(&key.expression, name)),
+        OperationKind::Distinct(items) | OperationKind::Hint(items) => expressions(items),
+        OperationKind::Get(pairs) => pairs
+            .iter()
+            .any(|(_, expression)| expression_reads_name(expression, name)),
+        OperationKind::Join {
+            source, condition, ..
+        } => {
+            source_reads_name(source, name)
+                || condition
+                    .as_ref()
+                    .is_some_and(|condition| expression_reads_name(condition, name))
+        }
+        OperationKind::SetOperation { source, .. } => source_reads_name(source, name),
+        OperationKind::Insert { rows, .. } | OperationKind::Upsert { rows, .. } => {
+            expressions(rows)
+        }
+        OperationKind::Set(assignments) => assignments
+            .iter()
+            .any(|assignment| expression_reads_name(&assignment.value, name)),
+        OperationKind::Omit(_)
+        | OperationKind::Rename(_)
+        | OperationKind::Count
+        | OperationKind::Delete
+        | OperationKind::Consistency(_)
+        | OperationKind::Stats(_)
+        | OperationKind::Queries(_) => false,
+    }
+}
+
+fn expression_reads_name(expression: &Expression, name: &str) -> bool {
+    match &expression.kind {
+        ExpressionKind::Exists(query) | ExpressionKind::Subquery(query) => reads_name(query, name),
+        ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) | ExpressionKind::Field(_) => {
+            false
+        }
+        ExpressionKind::Unary { operand, .. }
+        | ExpressionKind::IsNull { operand, .. }
+        | ExpressionKind::Cast { operand, .. }
+        | ExpressionKind::Collate { operand, .. } => expression_reads_name(operand, name),
+        ExpressionKind::And(operands)
+        | ExpressionKind::Or(operands)
+        | ExpressionKind::Array(operands) => operands
+            .iter()
+            .any(|operand| expression_reads_name(operand, name)),
+        ExpressionKind::Binary { left, right, .. } => {
+            expression_reads_name(left, name) || expression_reads_name(right, name)
+        }
+        ExpressionKind::InList { operand, list, .. } => {
+            expression_reads_name(operand, name)
+                || list.iter().any(|item| expression_reads_name(item, name))
+        }
+        ExpressionKind::InExpression { operand, set, .. } => {
+            expression_reads_name(operand, name) || expression_reads_name(set, name)
+        }
+        ExpressionKind::Between {
+            operand, low, high, ..
+        } => {
+            expression_reads_name(operand, name)
+                || expression_reads_name(low, name)
+                || expression_reads_name(high, name)
+        }
+        ExpressionKind::Like {
+            operand, pattern, ..
+        } => expression_reads_name(operand, name) || expression_reads_name(pattern, name),
+        ExpressionKind::Call {
+            arguments, over, ..
+        } => {
+            arguments
+                .iter()
+                .any(|argument| expression_reads_name(argument, name))
+                || over.as_ref().is_some_and(|over| {
+                    over.partition_by
+                        .iter()
+                        .chain(over.sort_by.iter().map(|key| &key.expression))
+                        .any(|expression| expression_reads_name(expression, name))
+                        || over.frame.as_ref().is_some_and(|frame| {
+                            [&frame.start, &frame.end]
+                                .into_iter()
+                                .any(|bound| match bound {
+                                    ast::FrameBound::Preceding(offset)
+                                    | ast::FrameBound::Following(offset) => {
+                                        expression_reads_name(offset, name)
+                                    }
+                                    _ => false,
+                                })
+                        })
+                })
+        }
+        ExpressionKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|operand| expression_reads_name(operand, name))
+                || branches.iter().any(|(condition, result)| {
+                    expression_reads_name(condition, name) || expression_reads_name(result, name)
+                })
+                || otherwise
+                    .as_ref()
+                    .is_some_and(|otherwise| expression_reads_name(otherwise, name))
+        }
+        ExpressionKind::Object(entries) => entries
+            .iter()
+            .any(|(_, value)| expression_reads_name(value, name)),
+        ExpressionKind::Index { operand, index } => {
+            expression_reads_name(operand, name) || expression_reads_name(index, name)
+        }
+    }
+}
+
+/// The word that writes a set operation.
+fn set_operator_name(operator: SetOperator) -> &'static str {
+    match operator {
+        SetOperator::Union => "union",
+        SetOperator::UnionAll => "union all",
+        SetOperator::Intersect => "intersect",
+        SetOperator::IntersectAll => "intersect all",
+        SetOperator::Except => "except",
+        SetOperator::ExceptAll => "except all",
+    }
+}
+
+/// Add casts to a plan so that every column has the type of the target that
+/// the two sides of a set operation agreed on, or the type of the base term of
+/// a recursive definition.
 fn coerce_plan(plan: Plan, targets: &[Type]) -> Plan {
     let columns = plan.columns();
     if columns.len() != targets.len() {
@@ -3327,17 +7402,20 @@ fn coerce_plan(plan: Plan, targets: &[Type]) -> Plan {
         let expression = if &column.ty != target && matches!(target, Type::Data(_)) {
             changed = true;
             Expr::Cast {
-                operand: Box::new(Expr::Column(position)),
+                operand: Box::new(column_ref(columns, position)),
                 target: target.data_type(),
             }
         } else {
-            Expr::Column(position)
+            column_ref(columns, position)
         };
         expressions.push(expression);
         out.push(Column {
             name: column.name.clone(),
             qualifier: column.qualifier.clone(),
             encrypted: column.encrypted,
+            // A cast of a text to another text keeps its values, and with
+            // them the collation of the column that it reads.
+            collation: column.collation,
             ty: target.clone(),
         });
     }
@@ -3363,9 +7441,14 @@ pub fn scan_of(collection: Arc<CollectionSchema>) -> Plan {
             qualifier: Some(collection.name.clone()),
             ty: Type::Data(field.data_type.clone()),
             encrypted: field.encrypted,
+            collation: field.collation,
         })
         .collect::<Vec<_>>();
     let needed = vec![true; columns.len()];
+    // The flag says whether this scan has a rollup to apply, not whether the
+    // engine has the feature: a collection without rules reads its rows as they
+    // were stored, and a plan over it may be cached.
+    let downsample = !collection.downsample.is_empty();
     Plan::Scan(Box::new(Scan {
         field_ids: fields.iter().map(|field| field.id).collect(),
         columns,
@@ -3374,7 +7457,11 @@ pub fn scan_of(collection: Arc<CollectionSchema>) -> Plan {
         filter: None,
         security_filter: None,
         masks: Vec::new(),
+        audit_rules: Vec::new(),
         needed,
+        hint_index: None,
+        materialized: None,
+        downsample,
     }))
 }
 
@@ -3388,6 +7475,51 @@ fn uses_encrypted(expression: &Expr, columns: &[Column]) -> bool {
     expression.columns(&mut used);
     used.into_iter()
         .any(|position| columns.get(position).is_some_and(|column| column.encrypted))
+}
+
+/// The identity of an analyzed key of a grouping, so that a key that several
+/// grouping sets name is grouped once and has one output column.
+///
+/// The analyzed tree is what decides the value of a key, and its debug form
+/// records that tree exactly: `a` and `users.a` both analyze to the same
+/// column, and so do two spellings of `a + 1`. Two forms that differ are
+/// treated as different keys, which at worst names a second column of the
+/// same value rather than merging two keys that differ.
+fn key_identity(expression: &Expr) -> String {
+    format!("{expression:?}")
+}
+
+/// Combine the sets that a grouping holds so far with the sets that one item
+/// of it offers: every set so far crosses with every alternative of the item.
+///
+/// `Err(count)` is the number of sets that the combination would produce,
+/// which is more than [`MAX_GROUPING_SETS`]: the caller refuses the grouping
+/// before it runs, and names that count in the error. A product too large for
+/// a `usize` is reported as `usize::MAX`.
+fn combine_grouping_sets(
+    current: &[Vec<usize>],
+    alternatives: &[Vec<usize>],
+) -> Result<Vec<Vec<usize>>, usize> {
+    let count = current.len().saturating_mul(alternatives.len());
+    if count > MAX_GROUPING_SETS {
+        return Err(count);
+    }
+    let mut combined = Vec::with_capacity(count);
+    for set in current {
+        for alternative in alternatives {
+            let mut union = set.clone();
+            union.extend_from_slice(alternative);
+            // A set that names a key twice groups by it once, and the keys of
+            // a set are held in one order, so that two sets that hold the same
+            // keys encode a group the same way. Repeated sets themselves are
+            // kept: `grouping sets ((), ())` groups twice, and the rows of the
+            // second grouping are produced again.
+            union.sort_unstable();
+            union.dedup();
+            combined.push(union);
+        }
+    }
+    Ok(combined)
 }
 
 /// The position of field `id` among the live fields of `collection`.
@@ -3408,6 +7540,32 @@ fn scanned_collection(plan: &Plan) -> Option<&Arc<CollectionSchema>> {
     }
 }
 
+/// Whether a rule policy failed because the collection it reached does not
+/// have the row field that the rule reads. Such a rule applies only to the
+/// collections that can evaluate it.
+fn rule_context_is_missing(error: &SonicError) -> bool {
+    matches!(
+        error,
+        SonicError::Query(sonic_core::error::QueryError::TypeError(message))
+            if message.contains("no field")
+    )
+}
+
+fn plan_has_aggregate(plan: &Plan) -> bool {
+    match plan {
+        Plan::Aggregate { .. } => true,
+        Plan::Project { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Count { input, .. }
+        | Plan::Unnest { input, .. }
+        | Plan::Window { input, .. } => plan_has_aggregate(input),
+        _ => false,
+    }
+}
+
 fn contains_now(expr: &Expr) -> bool {
     let mut found = false;
     expr.visit(&mut |inner| {
@@ -3417,6 +7575,40 @@ fn contains_now(expr: &Expr) -> bool {
                 function: Function::Now,
                 ..
             }
+        ) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether an argument of a procedure call may bind a parameter of the
+/// declared type.
+///
+/// Numeric values may bind a narrower or wider numeric parameter, and text
+/// may bind any string type; the exact value is checked when the call runs,
+/// so an out-of-range number or an over-long string is refused there. A value
+/// of another family, such as a string for a number, is refused here.
+fn procedure_argument_fits(actual: &Type, declared: &DataType) -> bool {
+    match actual {
+        Type::Null => true,
+        Type::Interval => matches!(declared, DataType::I64),
+        Type::Data(actual) => {
+            actual == declared
+                || (is_numeric_type(actual) && is_numeric_type(declared))
+                || (matches!(actual, DataType::String { .. } | DataType::Text)
+                    && matches!(declared, DataType::String { .. } | DataType::Text))
+        }
+    }
+}
+
+/// Whether the expression holds a subquery, at any depth inside it.
+fn contains_subquery(expr: &Expr) -> bool {
+    let mut found = false;
+    expr.visit(&mut |inner| {
+        if matches!(
+            inner,
+            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::Scalar { .. }
         ) {
             found = true;
         }
@@ -3526,13 +7718,31 @@ fn assignable_type(source: &DataType, target: &DataType) -> bool {
                     | DataType::Timestamp
                     | DataType::Date
                     | DataType::Bytes
+                    | DataType::Uuid
+                    | DataType::Inet
+                    | DataType::Cidr
+                    | DataType::Macaddr
+                    | DataType::Bit { .. }
+                    | DataType::VarBit { .. }
+                    | DataType::Xml
             ) | (DataType::Bool, DataType::Bool)
                 | (DataType::Bytes, DataType::Bytes)
+                | (DataType::Uuid, DataType::Uuid)
+                | (DataType::Inet, DataType::Inet)
+                | (DataType::Cidr, DataType::Cidr)
+                | (DataType::Macaddr, DataType::Macaddr)
+                | (DataType::Xml, DataType::Xml)
+                | (
+                    DataType::Bit { .. } | DataType::VarBit { .. },
+                    DataType::Bit { .. } | DataType::VarBit { .. }
+                )
                 | (
                     DataType::Timestamp | DataType::Date,
                     DataType::Timestamp | DataType::Date
                 )
                 | (_, DataType::Json)
+                | (DataType::Json | DataType::Hstore, DataType::Hstore)
+                | (DataType::Json, DataType::Composite { .. })
                 | (DataType::Json, DataType::Vector { .. })
                 | (DataType::Vector { .. }, DataType::Vector { .. })
                 | (DataType::GeoPoint, DataType::GeoPoint)
@@ -3590,16 +7800,16 @@ pub fn default_expression(
     catalog: &Catalog,
 ) -> SonicResult<Expr> {
     let expression = crate::parser::parse_expression(text)?;
-    let mut analyzer = Analyzer {
-        catalog,
-        source: text,
-        session: None,
-        policy_session: None,
-        parameters: Parameters::default(),
-        prefer_left: None,
-        output_serial: Cell::new(0),
-    };
+    let mut analyzer = Analyzer::new(catalog, text, None, None, None, None, TriggerScope::None);
     let typed = analyzer.expression(&expression, &[])?;
+    if contains_subquery(&typed.expr) {
+        return Err(semantic_error(
+            text,
+            expression.span,
+            "a default is computed while a row is written, where there is no statement to run a \
+             subquery in",
+        ));
+    }
     if analyzer.parameters.count() > 0 {
         return Err(semantic_error(
             text,

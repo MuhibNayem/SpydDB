@@ -92,13 +92,27 @@ impl Keyring {
         })
     }
 
-    /// Load a keyring from its private JSON file.
+    /// Load a keyring from its private JSON file, or from the environment
+    /// variable named by `env:VARIABLE`.
     pub fn load(path: &Path) -> SonicResult<Keyring> {
+        if let Some(variable) = path.to_str().and_then(|path| path.strip_prefix("env:")) {
+            let value = std::env::var(variable).map_err(|error| {
+                SonicError::InvalidArgument(format!(
+                    "the keyring environment variable `{variable}` cannot be read: {error}"
+                ))
+            })?;
+            return Keyring::from_json(value.as_bytes());
+        }
         sonic_storage::security::ensure_private_file(path)?;
         let bytes = std::fs::read(path).map_err(|error| {
             SonicError::InvalidArgument(format!("the keyring cannot be read: {error}"))
         })?;
-        let file: KeyFile = serde_json::from_slice(&bytes).map_err(|error| {
+        Keyring::from_json(&bytes)
+    }
+
+    /// Parse a keyring from its JSON representation.
+    pub fn from_json(bytes: &[u8]) -> SonicResult<Keyring> {
+        let file: KeyFile = serde_json::from_slice(bytes).map_err(|error| {
             SonicError::InvalidArgument(format!("the keyring is not valid JSON: {error}"))
         })?;
         if file.format != 1 {
@@ -202,6 +216,11 @@ impl Keyring {
         mac.update(&[0]);
         mac.update(value);
         mac.finalize().into_bytes().into()
+    }
+
+    /// A process-local key for deterministic tokenization masks.
+    pub fn tokenization_key(&self) -> [u8; 32] {
+        self.blind(b"mask-tokenization-key", b"sonicdb-tokenization-v1")
     }
 
     /// The identifier of the key used for new ciphertext.
@@ -340,6 +359,18 @@ fn derive_blind_key(key: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
     mac.update(b"sonicdb-blind-index-v1");
     mac.finalize().into_bytes().into()
+}
+
+/// Render a deterministic tokenization mask value.
+pub(crate) fn tokenize_with_key(key: &[u8; 32], value: &[u8], tenant: Option<u64>) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+    mac.update(b"sonicdb-tokenization-v1");
+    if let Some(tenant) = tenant {
+        mac.update(b"tenant");
+        mac.update(&tenant.to_le_bytes());
+    }
+    mac.update(value);
+    BASE64.encode(mac.finalize().into_bytes())
 }
 
 fn associated_data(key_id: u32, caller: &[u8]) -> Vec<u8> {

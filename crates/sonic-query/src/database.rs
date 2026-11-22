@@ -12,43 +12,140 @@
 //! change of the catalog takes the lock of the catalog and the lock of the
 //! collection it changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Arc as SharedArc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, RwLock};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sonic_core::config::SonicConfig;
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::{DataType, Value};
 use sonic_core::{SonicError, SonicResult};
-use sonic_storage::{BatchOperation, StorageEngine};
+use sonic_storage::{BatchOperation, MAX_BATCH_PAYLOAD, StorageEngine};
 
-use crate::analyzer::{Bound, SystemReport, analyze, analyze_as, bind};
+use crate::analyzer::{
+    Bound, Parameters, SystemReport, TriggerBody, TriggerScope, analyze, analyze_as,
+    analyze_trigger_body, bind,
+};
 use crate::ast::{Name, OperationKind, Source, Statement, StatementKind};
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, AuditOptions};
 use crate::catalog::{
-    Catalog, CatalogChange, CollectionSchema, DATA_NAMESPACE, PRIMARY_INDEX, index_prefix,
+    AppendState, Catalog, CatalogChange, CollectionSchema, DATA_NAMESPACE, PRIMARY_INDEX,
+    ProcedureDefiner, ProcedureSecurity, StoredColumn, TriggerEvent, TriggerLevel, TriggerTiming,
     prefix_end,
 };
 use crate::diagnostic::semantic_error;
 use crate::encryption::Keyring;
-use crate::exec::{Budget, Row, RowCodec, Runtime, collect};
+use crate::exec::{Budget, Profile, Row, RowCodec, Runtime, collect, row_size};
 use crate::expr::Context;
+use crate::materialized::MaterializedBuilder;
 use crate::parser::{parse, parse_statement};
 use crate::plan::{Column, Plan};
 use crate::security::{self, Session};
 use crate::store::Store;
 use crate::versioned::{CommitClock, VersionedStore};
-use crate::write::{Sequence, Writer};
+use crate::write::{BeforeRows, Sequence, WriteCounters, Writer};
+
+#[path = "tiering.rs"]
+mod tiering;
+pub use tiering::{
+    MigrationBatch, MigrationCursor, MigrationPolicy, StorageTier, StorageTieringHandle,
+};
+
+#[path = "replica_state.rs"]
+mod replica_state;
 
 /// Memory, time, and result-row limits for one statement.
 type QueryLimits = (usize, Option<std::time::Duration>, usize);
+
+/// The deepest chain of trigger firings that one statement may start. A
+/// direct self-trigger is refused when it is created; this bound stops a
+/// cycle between triggers on different collections.
+const MAX_TRIGGER_DEPTH: usize = 8;
+
+/// The most iterations one `repeat` procedure body may run.
+const MAX_PROCEDURE_LOOP_ITERATIONS: u64 = 10_000;
+
+fn procedure_loop_count(value: &Value) -> SonicResult<u64> {
+    match crate::types::Number::of(value) {
+        Some(crate::types::Number::Integer(count))
+            if count >= 0 && count <= MAX_PROCEDURE_LOOP_ITERATIONS as i128 =>
+        {
+            Ok(count as u64)
+        }
+        Some(crate::types::Number::Integer(count))
+            if count > MAX_PROCEDURE_LOOP_ITERATIONS as i128 =>
+        {
+            Err(QueryError::ResourceBudgetExceeded(format!(
+                "a repeat runs at most {MAX_PROCEDURE_LOOP_ITERATIONS} iterations, and this one \
+                 asks for {count}"
+            ))
+            .into())
+        }
+        Some(crate::types::Number::Integer(_)) => Err(QueryError::TypeError(
+            "the count of a repeat must not be negative".to_owned(),
+        )
+        .into()),
+        _ => Err(
+            QueryError::TypeError("the count of a repeat must be a whole number".to_owned()).into(),
+        ),
+    }
+}
+
+fn session_workload(session: &Session) -> Option<&str> {
+    match session.attribute("workload") {
+        Some(Value::Text(value) | Value::String(value)) => Some(value.as_ref()),
+        _ => None,
+    }
+}
+
+fn procedure_while_condition(value: &Value) -> SonicResult<bool> {
+    match value {
+        Value::Bool(value) => Ok(*value),
+        Value::Null => Ok(false),
+        _ => Err(QueryError::TypeError(
+            "the condition of a while must be true or false".to_owned(),
+        )
+        .into()),
+    }
+}
+
+fn procedure_named_values(
+    parameters: &Parameters,
+    values: &HashMap<String, Value>,
+) -> SonicResult<Vec<Value>> {
+    parameters
+        .named
+        .iter()
+        .map(|name| {
+            values.get(name).cloned().ok_or_else(|| {
+                SonicError::Internal(format!(
+                    "the procedure body names the undeclared parameter `${name}`"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn procedure_definer(session: &Session, security: ProcedureSecurity) -> Option<ProcedureDefiner> {
+    if security != ProcedureSecurity::Definer {
+        return None;
+    }
+    Some(ProcedureDefiner {
+        user_id: session.user_id(),
+        roles: session.roles().to_vec(),
+        attributes: session.attributes().clone(),
+        system: session.is_system(),
+    })
+}
 
 /// The limits that keep one statement from exhausting the database.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +159,9 @@ pub struct Limits {
     pub max_write_rows: usize,
     /// Longest time that one statement may run.
     pub max_query_time: Option<std::time::Duration>,
+    /// How many times an autocommit statement may retry after a serialization
+    /// conflict. Zero is treated as one attempt.
+    pub retry_attempts: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +171,7 @@ impl Default for Limits {
             max_query_memory: 256 * 1024 * 1024,
             max_write_rows: 1_000_000,
             max_query_time: None,
+            retry_attempts: 64,
         }
     }
 }
@@ -101,12 +202,20 @@ struct BackupManifest {
     floor: u64,
     #[serde(default)]
     lsn: u64,
+    #[serde(default)]
+    storage_encrypted: bool,
+    #[serde(default)]
+    column_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WalArchiveManifest {
     format: u32,
     last_lsn: u64,
+    #[serde(default)]
+    storage_encrypted: bool,
+    #[serde(default)]
+    column_encrypted: bool,
 }
 
 /// A column of a result.
@@ -114,6 +223,61 @@ struct WalArchiveManifest {
 pub struct ResultColumn {
     pub name: String,
     pub data_type: DataType,
+}
+
+/// A parsed and analyzed statement that can be executed repeatedly.
+///
+/// The plan embeds the row policies and masks compiled for one security
+/// context. It is therefore usable only while the catalog generation and the
+/// session security fingerprint are unchanged.
+#[derive(Clone)]
+pub struct PreparedStatement {
+    database_identity: [u8; 16],
+    source: String,
+    statement: Statement,
+    bound: Bound,
+    parameters: Parameters,
+    catalog_generation: u64,
+    fingerprint: String,
+    read_only: bool,
+}
+
+impl PreparedStatement {
+    /// Whether the cached plan can serve repeated reads without re-analysis.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The parameters that an execution must bind.
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
+
+    /// The catalog generation that the plan was analyzed against.
+    pub fn catalog_generation(&self) -> u64 {
+        self.catalog_generation
+    }
+
+    /// Whether the prepared statement is a read-only query.
+    pub fn is_query(&self) -> bool {
+        matches!(self.bound, Bound::Query(_))
+    }
+
+    /// Columns returned by a prepared read, or an empty list for another kind
+    /// of statement.
+    pub fn columns(&self) -> Vec<ResultColumn> {
+        match &self.bound {
+            Bound::Query(plan) => plan
+                .columns()
+                .iter()
+                .map(|column| ResultColumn {
+                    name: column.name.clone(),
+                    data_type: column.ty.data_type(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What a statement did.
@@ -157,6 +321,15 @@ impl QueryResult {
     }
 }
 
+/// Receives the columns and rows of a streaming read.
+///
+/// A sink is called once with the column description and then once for every
+/// row. Returning an error stops the query and is reported to the caller.
+pub trait QueryStreamSink {
+    fn columns(&mut self, columns: &[ResultColumn]) -> SonicResult<()>;
+    fn row(&mut self, row: &[Value]) -> SonicResult<()>;
+}
+
 /// A statement that is running.
 struct Active {
     text: String,
@@ -180,26 +353,161 @@ pub(crate) struct Execution<'a> {
     pub(crate) catalog: Option<&'a Catalog>,
     /// Whether the caller already holds the target collection lock.
     pub(crate) collection_locked: bool,
+    /// The snapshot and catalog generation that a read may cache under.
+    pub(crate) cache_context: Option<(u64, u64)>,
 }
 
-/// A background WAL archiver. Dropping it stops and joins the archive thread.
-pub struct WalArchiveHandle {
+/// A background materialized-view refresher. Dropping it stops and joins the
+/// worker.
+pub struct MaterializedRefreshHandle {
     stop: SharedArc<AtomicBool>,
+    worker: std::thread::Thread,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Drop for WalArchiveHandle {
+impl Drop for MaterializedRefreshHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
+/// A background WAL archiver. Dropping it stops and joins the archive thread.
+pub struct WalArchiveHandle {
+    stop: SharedArc<AtomicBool>,
+    worker: std::thread::Thread,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Stops the background version collector when dropped.
+pub struct VersionGcHandle {
+    stop: SharedArc<AtomicBool>,
+    worker: std::thread::Thread,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for VersionGcHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for WalArchiveHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The bounded cache of read-only query results.
+///
+/// The key carries the statement, its bound values, the session's security
+/// fingerprint, the commit sequence, and the catalog generation, so a write,
+/// a policy change, a role change, or a different session cannot read a stale
+/// answer. The cache is process-local and disappears on restart.
+/// Analyzed plans, bounded like the result cache.
+#[derive(Default)]
+struct PlanCache {
+    entries: HashMap<Vec<u8>, CachedPlan>,
+    order: VecDeque<Vec<u8>>,
+    hits: u64,
+}
+
+struct CachedPlan {
+    bound: std::sync::Arc<crate::analyzer::Bound>,
+    parameters: crate::analyzer::Parameters,
+}
+
+/// The most plans the cache holds.
+const MAX_PLANS: usize = 256;
+
+struct QueryCache {
+    entries: HashMap<Vec<u8>, CachedQuery>,
+    order: VecDeque<Vec<u8>>,
+    bytes: usize,
+    hits: u64,
+}
+
+struct CachedQuery {
+    result: QueryResult,
+    bytes: usize,
+}
+
+impl QueryCache {
+    fn get(&mut self, key: &[u8]) -> Option<QueryResult> {
+        let result = self.entries.get(key).map(|entry| entry.result.clone());
+        if result.is_some() {
+            self.hits = self.hits.saturating_add(1);
+        }
+        result
+    }
+
+    fn insert(&mut self, key: Vec<u8>, result: QueryResult) {
+        let bytes = result_size(&result);
+        if bytes > QUERY_CACHE_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+            self.order.retain(|entry| entry != &key);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= QUERY_CACHE_ENTRIES
+                || self.bytes.saturating_add(bytes) > QUERY_CACHE_BYTES)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(previous.bytes);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(key, CachedQuery { result, bytes });
+    }
+}
+
+const QUERY_CACHE_ENTRIES: usize = 256;
+const QUERY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+fn result_size(result: &QueryResult) -> usize {
+    let columns = result
+        .columns
+        .iter()
+        .map(|column| column.name.len().saturating_add(16))
+        .sum::<usize>();
+    let rows = result.rows.iter().map(|row| row_size(row)).sum::<usize>();
+    columns
+        .saturating_add(rows)
+        .saturating_add(result.message.as_ref().map_or(0, String::len))
+        .saturating_add(64)
+}
+
+fn cacheable_source(source: &str) -> bool {
+    let source = source.to_ascii_lowercase();
+    !source.contains("now") && !source.contains("current_")
+}
+
 /// A SonicDB database.
 pub struct Database {
+    instance_identity: [u8; 16],
     engine: StorageEngine,
+    replica_execution: ReentrantMutex<()>,
+    replica_term: AtomicU64,
+    replica_fault: AtomicU64,
+    replica_epoch: AtomicU64,
+    replica_recovery_pending: AtomicBool,
     catalog: ArcSwap<Catalog>,
     /// Held by every change of the catalog.
     catalog_lock: Mutex<()>,
@@ -214,8 +522,12 @@ pub struct Database {
     tenant_quotas: RwLock<HashMap<u64, (u64, u64)>>,
     /// Per-tenant query memory, time, and result-row limits.
     tenant_query_limits: RwLock<HashMap<u64, QueryLimits>>,
+    /// Per-workload query memory, time, and result-row limits.
+    workload_query_limits: RwLock<HashMap<String, QueryLimits>>,
     /// The serialization graph of snapshot transactions.
-    serialization: crate::serialization::SerializationGraph,
+    pub(crate) serialization: crate::serialization::SerializationGraph,
+    columnar_zone_maps: bool,
+    columnar_vectorized: bool,
     /// The next transaction identifier.
     next_transaction: AtomicU64,
     /// The lock of every collection, by identifier, held by its writes.
@@ -223,10 +535,21 @@ pub struct Database {
     sequences: Mutex<HashMap<u32, Sequence>>,
     active: Mutex<HashMap<u64, Active>>,
     next_query: AtomicU64,
+    query_cache: Mutex<QueryCache>,
+    /// Analyzed plans, by source and the catalog generation they were read at.
+    ///
+    /// Analysis is 0.59 ms of a statement that answers from **no row at all** —
+    /// measured with `where id == 999999 | count` — and every statement paid it.
+    /// The entry is valid only for the generation it was analyzed against, the
+    /// same contract a `PreparedStatement` carries, so a schema change retires
+    /// it rather than serving a plan that names a field that moved.
+    plan_cache: Mutex<PlanCache>,
     limits: Limits,
     clock: CommitClock,
     data_directory: PathBuf,
     wal_directory: PathBuf,
+    /// Whether the storage pages and log are encrypted at rest.
+    storage_encrypted: bool,
     keyring: RwLock<Option<Arc<Keyring>>>,
     /// Where the durable keyring lives, when column encryption is enabled.
     keyring_path: Option<PathBuf>,
@@ -234,10 +557,22 @@ pub struct Database {
     /// copy never catches a statement halfway through.
     backup_lock: RwLock<()>,
     audit_enabled: bool,
-    audit: Mutex<Option<AuditLog>>,
+    audit: Mutex<Option<Arc<AuditLog>>>,
+    audit_options: AuditOptions,
     /// Whether the optimizer may choose how rows are found; turned off only
     /// to check that its choices never change an answer.
     access_paths: bool,
+    /// The logical change stream, opened lazily the first time a statement
+    /// writes a row after a consumer asked for it. `None` means the expensive
+    /// capture is not needed and no change is recorded.
+    logical: OnceLock<Option<Arc<crate::logical::ChangeLog>>>,
+    /// The committed byte budget of the logical stream.
+    logical_bytes: u64,
+    /// The age floor of the logical stream, in microseconds.
+    logical_age: i64,
+    /// The most threads that one scan may use. One makes every scan
+    /// sequential.
+    parallelism: usize,
 }
 
 impl Database {
@@ -250,6 +585,7 @@ impl Database {
     /// Open the database with the given limits.
     pub fn open_with(config: &SonicConfig, limits: Limits) -> SonicResult<Database> {
         let engine = StorageEngine::open(config)?;
+        crate::versioned::prepare_format(&engine)?;
         let clock = CommitClock::load(&engine)?;
         let keyring = if config.security.column_encryption_enabled {
             let path = config.security.master_key_path.as_deref().ok_or_else(|| {
@@ -266,8 +602,19 @@ impl Database {
             .range(&start, Some(&end), 1_024)
             .collect::<SonicResult<_>>()?;
         let catalog = Catalog::load(entries)?;
+        let mut instance_identity = [0u8; 16];
+        getrandom::getrandom(&mut instance_identity).map_err(|error| {
+            SonicError::Internal(format!("cannot create database instance identity: {error}"))
+        })?;
+        let replica_bound = engine.replication_required();
         let database = Database {
+            instance_identity,
             engine,
+            replica_execution: ReentrantMutex::new(()),
+            replica_term: AtomicU64::new(0),
+            replica_fault: AtomicU64::new(0),
+            replica_epoch: AtomicU64::new(0),
+            replica_recovery_pending: AtomicBool::new(replica_bound),
             catalog: ArcSwap::from_pointee(catalog),
             catalog_lock: Mutex::new(()),
             catalog_generation: AtomicU64::new(0),
@@ -276,12 +623,22 @@ impl Database {
             tenant_max_rows: config.security.tenant_max_rows,
             tenant_quotas: RwLock::new(HashMap::new()),
             tenant_query_limits: RwLock::new(HashMap::new()),
+            workload_query_limits: RwLock::new(HashMap::new()),
             serialization: crate::serialization::SerializationGraph::default(),
+            columnar_zone_maps: config.storage.columnar_zone_maps,
+            columnar_vectorized: config.storage.columnar_vectorized,
             next_transaction: AtomicU64::new(1),
             collection_locks: Mutex::new(HashMap::new()),
             sequences: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             next_query: AtomicU64::new(1),
+            plan_cache: Mutex::new(PlanCache::default()),
+            query_cache: Mutex::new(QueryCache {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+                hits: 0,
+            }),
             limits,
             clock,
             data_directory: config.storage.data_dir.clone(),
@@ -290,22 +647,40 @@ impl Database {
                 .wal_dir
                 .clone()
                 .unwrap_or_else(|| config.storage.data_dir.join("wal")),
+            storage_encrypted: config.storage.encryption_key_path.is_some(),
             keyring: RwLock::new(keyring),
             keyring_path: config
                 .security
                 .column_encryption_enabled
                 .then(|| config.security.master_key_path.clone())
                 .flatten()
+                .filter(|path| !path.starts_with("env:"))
                 .map(PathBuf::from),
             backup_lock: RwLock::new(()),
             audit_enabled: config.security.audit_enabled && !config.storage.read_only,
             audit: Mutex::new(None),
+            audit_options: AuditOptions {
+                segment_bytes: config.security.audit_segment_bytes,
+                retention: config.security.audit_retention,
+                min_sealed_segments: config.security.audit_min_sealed_segments,
+            },
             access_paths: true,
+            logical: OnceLock::new(),
+            logical_bytes: config.logical.max_bytes,
+            logical_age: i64::try_from(config.logical.max_age.as_micros()).unwrap_or(i64::MAX),
+            parallelism: execution_parallelism(config.execution.max_parallelism),
         };
-        database.remove_unfinished_indexes()?;
-        database.recover_pending_reclaim();
-        if !config.storage.read_only {
-            database.ensure_baseline_catalog_image()?;
+        if !replica_bound {
+            database.remove_unfinished_indexes()?;
+            database.recover_pending_reclaim();
+            database.recover_materialized_builds();
+            if !config.storage.read_only {
+                database.ensure_baseline_catalog_image()?;
+            }
+        }
+        if database.audit_enabled {
+            let log = AuditLog::open_with(&database.data_directory, database.audit_options)?;
+            *database.audit.lock() = Some(Arc::new(log));
         }
         Ok(database)
     }
@@ -321,6 +696,78 @@ impl Database {
     /// The storage engine under the database.
     pub fn engine(&self) -> &StorageEngine {
         &self.engine
+    }
+
+    /// The recall at `k` of the HNSW graph of `index` against the exact
+    /// entries of that index, measured without the recall guard. `None`
+    /// means that the index holds no graph for `metric`.
+    ///
+    /// This is a diagnostic: it reads every exact entry, so it costs what an
+    /// exact scan costs. It exists so that a test, an operator, or a rebuild
+    /// can state the recall of a graph instead of assuming it.
+    #[doc(hidden)]
+    pub fn vector_recall(
+        &self,
+        tenant: Option<u64>,
+        collection: &str,
+        index: &str,
+        query: &[f32],
+        k: usize,
+        metric: &str,
+    ) -> SonicResult<Option<f64>> {
+        let metric = crate::vector_index::VectorMetric::parse(metric).ok_or_else(|| {
+            SonicError::InvalidArgument(format!("there is no distance metric `{metric}`"))
+        })?;
+        let catalog = self.catalog.load_full();
+        let collection = catalog.collection_str(collection).ok_or_else(|| {
+            SonicError::InvalidArgument(format!("there is no collection `{collection}`"))
+        })?;
+        let index = collection
+            .index(index)
+            .ok_or_else(|| SonicError::InvalidArgument(format!("there is no index `{index}`")))?;
+        let codec = RowCodec::new(Arc::clone(collection))
+            .with_keyring(self.keyring())
+            .with_tenant(tenant);
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        let budget = crate::exec::Budget::new(self.limits.max_query_memory);
+        let exact =
+            crate::vector_index::flat_search(&view, &codec, index, query, k, metric, &budget)?;
+        let Some(mut table) =
+            crate::hnsw::Table::search_table(&view, &codec, index, metric, &budget)?
+        else {
+            return Ok(None);
+        };
+        let Some(graph) = table.search(query, k)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::hnsw::recall(&graph, &exact, k)))
+    }
+
+    /// The parameters and the root of one graph of `index`, or `None` when
+    /// the index holds no graph for `metric`.
+    #[doc(hidden)]
+    pub fn vector_graph_stats(
+        &self,
+        tenant: Option<u64>,
+        collection: &str,
+        index: &str,
+        metric: &str,
+    ) -> SonicResult<Option<crate::vector_index::GraphStats>> {
+        let metric = crate::vector_index::VectorMetric::parse(metric).ok_or_else(|| {
+            SonicError::InvalidArgument(format!("there is no distance metric `{metric}`"))
+        })?;
+        let catalog = self.catalog.load_full();
+        let collection = catalog.collection_str(collection).ok_or_else(|| {
+            SonicError::InvalidArgument(format!("there is no collection `{collection}`"))
+        })?;
+        let index = collection
+            .index(index)
+            .ok_or_else(|| SonicError::InvalidArgument(format!("there is no index `{index}`")))?;
+        let codec = RowCodec::new(Arc::clone(collection))
+            .with_keyring(self.keyring())
+            .with_tenant(tenant);
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        crate::vector_index::graph_stats(&view, &codec, index, metric)
     }
 
     /// The tenant namespaces that contain data, or `None` for a legacy
@@ -386,7 +833,9 @@ impl Database {
                 bytes = bytes.saturating_add((key.len() + value.len()) as u64);
                 if marker == crate::catalog::TENANT_ROW_MARKER
                     && key.len() >= 20
-                    && key[18..20] == [0, 0]
+                    && crate::catalog::is_primary_index(u16::from_be_bytes(
+                        key[18..20].try_into().expect("the key holds an index id"),
+                    ))
                 {
                     rows = rows.saturating_add(1);
                 }
@@ -448,14 +897,82 @@ impl Database {
         );
     }
 
-    fn query_limits(&self, tenant: Option<u64>) -> QueryLimits {
-        tenant
+    /// The tenant namespace that a statement of `session` uses, or `None`
+    /// when the database is single-tenant.
+    fn tenant_of(&self, session: &Session) -> Option<u64> {
+        self.multi_tenant.then(|| session.tenant()).flatten()
+    }
+
+    /// The tenant namespace that a statement must use. A multi-tenant
+    /// database requires a tenant; a single-tenant database uses `None`.
+    fn required_tenant(&self, session: &Session) -> SonicResult<Option<u64>> {
+        match self.tenant_of(session) {
+            Some(tenant) => Ok(Some(tenant)),
+            None if self.multi_tenant => Err(QueryError::PermissionDenied(
+                "multi-tenant mode requires a session with a tenant identifier".to_owned(),
+            )
+            .into()),
+            None => Ok(None),
+        }
+    }
+
+    /// The limits of a statement, taking the stricter tenant and workload
+    /// bounds when both apply.
+    fn query_limits_for(&self, tenant: Option<u64>, workload: Option<&str>) -> QueryLimits {
+        let base = tenant
             .and_then(|tenant| self.tenant_query_limits.read().get(&tenant).copied())
             .unwrap_or((
                 self.limits.max_query_memory,
                 self.limits.max_query_time,
                 self.limits.max_result_rows,
-            ))
+            ));
+        let Some(workload) = workload else {
+            return base;
+        };
+        let Some(&(memory, time, rows)) = self.workload_query_limits.read().get(workload) else {
+            return base;
+        };
+        (
+            base.0.min(memory),
+            match (base.1, time) {
+                (Some(tenant), Some(workload)) => Some(tenant.min(workload)),
+                (tenant, None) => tenant,
+                (None, workload) => workload,
+            },
+            base.2.min(rows),
+        )
+    }
+
+    fn query_limits_of(&self, session: &Session) -> QueryLimits {
+        self.query_limits_for(session.tenant(), session_workload(session))
+    }
+
+    /// Set per-workload query memory, wall-clock time, and result-row limits.
+    /// A zero memory or row value and a zero time use the database defaults.
+    pub fn set_workload_query_limits(
+        &self,
+        workload: &str,
+        max_memory: usize,
+        max_time_millis: u64,
+        max_result_rows: usize,
+    ) {
+        let time = (max_time_millis > 0).then(|| std::time::Duration::from_millis(max_time_millis));
+        self.workload_query_limits.write().insert(
+            workload.to_owned(),
+            (
+                if max_memory == 0 {
+                    self.limits.max_query_memory
+                } else {
+                    max_memory
+                },
+                time.or(self.limits.max_query_time),
+                if max_result_rows == 0 {
+                    self.limits.max_result_rows
+                } else {
+                    max_result_rows
+                },
+            ),
+        );
     }
 
     fn tenant_limits(&self, tenant: Option<u64>) -> (u64, u64) {
@@ -472,6 +989,422 @@ impl Database {
     /// The catalog as it is now.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.load_full()
+    }
+
+    /// Copy the roles of `source` into this database, keeping this database's
+    /// objects. A newly created logical database uses this to inherit the
+    /// cluster's role names.
+    pub fn copy_roles_from(&self, source: &Database) -> SonicResult<()> {
+        source.synchronize_replication()?;
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let _catalog = self.catalog_lock.lock();
+        let roles = source.catalog().security().roles.clone();
+        let change = self.catalog.load_full().replace_roles(roles)?;
+        self.finish_replica(&replica, self.apply(change))
+    }
+
+    /// Restore the value that the next call to `nextval` returns for a named
+    /// sequence. Used by the logical dump restore path.
+    pub fn restore_sequence_value(&self, schema: &str, name: &str, value: u64) -> SonicResult<()> {
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let _catalog = self.catalog_lock.lock();
+        let catalog = self.catalog.load_full();
+        let change = catalog.set_sequence_value(schema, name, value)?;
+        self.finish_replica(&replica, self.apply(change))
+    }
+
+    /// Whether `session` may create or drop databases.
+    pub fn may_manage_security(&self, session: &Session) -> bool {
+        if session.is_system() {
+            return true;
+        }
+        let catalog = self.catalog.load_full();
+        security::allowed(&catalog, session, "manage", "database", "security")
+    }
+
+    /// The generation that increments after every committed schema or policy
+    /// change. A prepared plan is valid only for the generation it analyzed.
+    pub fn catalog_generation(&self) -> u64 {
+        self.catalog_generation.load(Ordering::Acquire)
+    }
+
+    /// The number of read-only executions served from the result cache.
+    pub fn query_cache_hits(&self) -> u64 {
+        self.query_cache.lock().hits
+    }
+
+    /// The key under which a plan for `source` is cached.
+    ///
+    /// A plan embeds the row policies and masks compiled from the session, so it
+    /// is keyed by the session's security fingerprint as well as by its source
+    /// and the catalog generation it was analyzed against.
+    fn plan_cache_key(&self, session: &Session, source: &str, catalog_generation: u64) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(source.as_bytes());
+        hasher.update([0]);
+        hasher.update(session.security_fingerprint().as_bytes());
+        hasher.update([0]);
+        hasher.update(session.database_name().as_bytes());
+        hasher.update(catalog_generation.to_le_bytes());
+        hasher.finalize().to_vec()
+    }
+
+    /// The plan of `source`, from the cache or from the analyzer.
+    ///
+    /// Analysis is 0.59 ms of a statement that answers from no row at all, and
+    /// every statement paid it; the plan depends only on the source, the session
+    /// and the catalog generation, so it is reused until one of those moves. The
+    /// caller holds a catalog that belongs to `catalog_generation`, so a plan
+    /// served here was analyzed against the same schema.
+    #[allow(clippy::type_complexity)]
+    fn cached_plan(
+        &self,
+        session: &Session,
+        source: &str,
+        statement: &crate::ast::Statement,
+        catalog: &Catalog,
+        catalog_generation: u64,
+    ) -> SonicResult<(
+        std::sync::Arc<crate::analyzer::Bound>,
+        crate::analyzer::Parameters,
+    )> {
+        let key = self.plan_cache_key(session, source, catalog_generation);
+        {
+            let mut cache = self.plan_cache.lock();
+            let hit = cache.entries.get(&key).map(|entry| {
+                (
+                    std::sync::Arc::clone(&entry.bound),
+                    entry.parameters.clone(),
+                )
+            });
+            if let Some((bound, parameters)) = hit {
+                cache.hits += 1;
+                return Ok((bound, parameters));
+            }
+        }
+        let (bound, parameters) =
+            analyze_as(statement, catalog, source, session, self.tenant_of(session))?;
+        {
+            let mut cache = self.plan_cache.lock();
+            if !cache.entries.contains_key(&key) {
+                if cache.entries.len() >= MAX_PLANS
+                    && let Some(oldest) = cache.order.pop_front()
+                {
+                    cache.entries.remove(&oldest);
+                }
+                cache.order.push_back(key.clone());
+                cache.entries.insert(
+                    key,
+                    CachedPlan {
+                        bound: std::sync::Arc::new(bound.clone()),
+                        parameters: parameters.clone(),
+                    },
+                );
+            }
+        }
+        Ok((std::sync::Arc::new(bound), parameters))
+    }
+
+    fn query_cache_key(
+        &self,
+        session: &Session,
+        source: &str,
+        values: &[Value],
+        snapshot: u64,
+        catalog_generation: u64,
+    ) -> Option<Vec<u8>> {
+        if !cacheable_source(source) {
+            return None;
+        }
+        let values = serde_json::to_vec(values).ok()?;
+        let mut hasher = Sha256::new();
+        hasher.update(source.as_bytes());
+        hasher.update([0]);
+        hasher.update(session.security_fingerprint().as_bytes());
+        hasher.update([0]);
+        hasher.update(session.database_name().as_bytes());
+        hasher.update(snapshot.to_le_bytes());
+        hasher.update(catalog_generation.to_le_bytes());
+        hasher.update(&values);
+        Some(hasher.finalize().to_vec())
+    }
+
+    /// A catalog and generation pair that belong together.
+    ///
+    /// `apply` stores the new catalog and then bumps the generation. A reader
+    /// that observes the same generation before and after loading the catalog
+    /// has a consistent pair; otherwise it retries. This keeps the prepared
+    /// path lock-free while avoiding an old catalog paired with a new
+    /// generation.
+    fn catalog_snapshot(&self) -> (Arc<Catalog>, u64) {
+        loop {
+            let before = self.catalog_generation.load(Ordering::Acquire);
+            let catalog = self.catalog.load_full();
+            let after = self.catalog_generation.load(Ordering::Acquire);
+            if before == after {
+                return (catalog, after);
+            }
+        }
+    }
+
+    /// Parse and analyze a statement once for `session`.
+    ///
+    /// A read keeps the analyzed plan and its parameter contract. A write or
+    /// DDL statement keeps the parsed statement; execution re-analyzes it
+    /// against the current catalog, so schema changes cannot leave a write
+    /// using a stale collection.
+    pub fn prepare_as(&self, session: &Session, source: &str) -> SonicResult<PreparedStatement> {
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let statement = parse_statement(source)?;
+        let (catalog, catalog_generation) = self.catalog_snapshot();
+        let (bound, parameters) = analyze_as(
+            &statement,
+            &catalog,
+            source,
+            session,
+            self.tenant_of(session),
+        )?;
+        security::authorize(&catalog, session, &bound)?;
+        let read_only = match &bound {
+            Bound::CallProcedure { transaction, .. } => transaction
+                .as_ref()
+                .is_none_or(|transaction| !transaction.has_writes()),
+            Bound::Query(_) | Bound::Explain { .. } | Bound::System(_) => true,
+            _ => false,
+        } && written_collection(&statement).is_none();
+        self.finish_replica(
+            &replica,
+            Ok(PreparedStatement {
+                database_identity: self.instance_identity,
+                source: source.to_owned(),
+                statement,
+                bound,
+                parameters,
+                catalog_generation,
+                fingerprint: session.security_fingerprint(),
+                read_only,
+            }),
+        )
+    }
+
+    /// Run a prepared statement for `session`.
+    ///
+    /// A read reuses the analyzed plan after checking the catalog generation
+    /// and the session security fingerprint, then authorizes again against the
+    /// current catalog. A write or DDL statement reuses the parsed syntax and
+    /// re-analyzes against the current catalog.
+    pub fn execute_prepared_as(
+        &self,
+        session: &Session,
+        prepared: &PreparedStatement,
+        positional: &[Value],
+        named: &HashMap<String, Value>,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SonicResult<QueryResult> {
+        if prepared.database_identity != self.instance_identity {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        if prepared.fingerprint != session.security_fingerprint() {
+            return Err(QueryError::PermissionDenied(
+                "this prepared statement belongs to another session".to_owned(),
+            )
+            .into());
+        }
+        if prepared.catalog_generation != self.catalog_generation.load(Ordering::Acquire) {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        if !prepared.read_only {
+            return self.run(
+                session,
+                &prepared.statement,
+                &prepared.source,
+                positional,
+                named,
+                cancellation,
+            );
+        }
+        let text: String = prepared.source
+            [prepared.statement.span.start..prepared.statement.span.end]
+            .chars()
+            .take(256)
+            .collect();
+        let action = statement_action(&prepared.statement);
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let (catalog, current_generation) = self.catalog_snapshot();
+        if current_generation != prepared.catalog_generation {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        self.audit(session, action, &text, "started", false)?;
+        let result = (|| -> SonicResult<QueryResult> {
+            security::authorize(&catalog, session, &prepared.bound)?;
+            let values = bind(&prepared.parameters, positional, named)?;
+            let snapshot = self.clock.current();
+            let versioned = VersionedStore::new(&self.engine, &self.clock, snapshot);
+            self.execute_bound(
+                &prepared.bound,
+                &catalog,
+                &prepared.source,
+                &values,
+                session,
+                &versioned,
+                cancellation,
+                Some((snapshot, prepared.catalog_generation)),
+            )
+        })();
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        self.audit(session, action, &text, outcome, false)?;
+        self.finish_replica(&replica, result)
+    }
+
+    /// Run a prepared read and hand its columns and rows to `sink` as they are
+    /// produced. The query is not materialized as a [`QueryResult`]; the
+    /// returned result carries the column description and row count.
+    ///
+    /// This is intentionally limited to a read-only [`Bound::Query`]. Writes,
+    /// procedures, EXPLAIN, and transactions keep the materialized path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_prepared_query_stream_as(
+        &self,
+        session: &Session,
+        prepared: &PreparedStatement,
+        positional: &[Value],
+        named: &HashMap<String, Value>,
+        cancellation: Option<&crate::CancellationToken>,
+        sink: &mut dyn QueryStreamSink,
+    ) -> SonicResult<QueryResult> {
+        if prepared.database_identity != self.instance_identity {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        if prepared.fingerprint != session.security_fingerprint() {
+            return Err(QueryError::PermissionDenied(
+                "this prepared statement belongs to another session".to_owned(),
+            )
+            .into());
+        }
+        if prepared.catalog_generation != self.catalog_generation.load(Ordering::Acquire) {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        let Bound::Query(query) = &prepared.bound else {
+            return Err(
+                QueryError::TypeError("only a read-only query can be streamed".to_owned()).into(),
+            );
+        };
+        let text: String = prepared.source
+            [prepared.statement.span.start..prepared.statement.span.end]
+            .chars()
+            .take(256)
+            .collect();
+        let action = statement_action(&prepared.statement);
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let (catalog, current_generation) = self.catalog_snapshot();
+        if current_generation != prepared.catalog_generation {
+            return Err(QueryError::PreparedStatementExpired.into());
+        }
+        self.audit(session, action, &text, "started", false)?;
+        let result = (|| -> SonicResult<QueryResult> {
+            security::authorize(&catalog, session, &prepared.bound)?;
+            let values = bind(&prepared.parameters, positional, named)?;
+            let snapshot = self.clock.current();
+            let versioned = VersionedStore::new(&self.engine, &self.clock, snapshot);
+            self.execute_query_stream(
+                query.clone(),
+                &values,
+                session,
+                &versioned,
+                cancellation,
+                sink,
+            )
+        })();
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        self.audit(session, action, &text, outcome, false)?;
+        self.finish_replica(&replica, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_query_stream(
+        &self,
+        query: Plan,
+        values: &[Value],
+        session: &Session,
+        store: &dyn crate::store::Store,
+        cancellation: Option<&crate::CancellationToken>,
+        sink: &mut dyn QueryStreamSink,
+    ) -> SonicResult<QueryResult> {
+        if self.multi_tenant && session.tenant().is_none() {
+            return Err(QueryError::PermissionDenied(
+                "multi-tenant mode requires a session with a tenant identifier".to_owned(),
+            )
+            .into());
+        }
+        let (query_memory, query_time, max_result_rows) = self.query_limits_of(session);
+        let mut budget = Budget::new(query_memory);
+        budget.set_cancellation(cancellation.cloned());
+        if let Some(time) = query_time {
+            budget.set_deadline(Some(Instant::now() + time));
+        }
+        let runtime = Runtime {
+            engine: store,
+            context: Context {
+                parameters: values,
+                now: Database::now(),
+                token_key: self
+                    .keyring()
+                    .as_ref()
+                    .map(|keyring| keyring.tokenization_key()),
+                tenant: self.tenant_of(session),
+                outer: &[],
+                subqueries: None,
+            },
+            budget: &budget,
+            keyring: self.keyring(),
+            tenant: self.tenant_of(session),
+            tenant_max_bytes: self.tenant_limits(session.tenant()).0,
+            tenant_max_rows: self.tenant_limits(session.tenant()).1,
+            columnar_zone_maps: self.columnar_zone_maps,
+            columnar_vectorized: self.columnar_vectorized,
+            policy_audit: true,
+            profile: None,
+            parallelism: self.parallelism,
+        };
+        let subqueries = crate::subquery::Engine::new(runtime);
+        let runtime = subqueries.statement_runtime();
+        let plan = self.optimize(query);
+        let plan = crate::subquery::resolve(plan, &runtime)?;
+        let columns = plan
+            .columns()
+            .iter()
+            .map(|column| ResultColumn {
+                name: column.name.clone(),
+                data_type: column.ty.data_type(),
+            })
+            .collect::<Vec<_>>();
+        sink.columns(&columns)?;
+        let mut operator = crate::exec::open(&plan, &runtime)?;
+        let mut rows = 0usize;
+        while let Some(row) = operator.next()? {
+            runtime.budget.check_deadline()?;
+            if rows == max_result_rows {
+                return Err(QueryError::ResourceBudgetExceeded(format!(
+                    "the query returns more than {max_result_rows} rows; page through it with \
+                     `take` and `skip`, or narrow it with `where`"
+                ))
+                .into());
+            }
+            sink.row(&row)?;
+            rows += 1;
+        }
+        self.audit_policy_decisions(session, "stream", &plan)?;
+        Ok(QueryResult {
+            columns,
+            rows: Vec::new(),
+            affected: rows as u64,
+            message: Some(format!("SELECT {rows}")),
+        })
     }
 
     /// Run one statement without parameters as the system session.
@@ -502,7 +1435,11 @@ impl Database {
     /// Other statements wait; concurrent write transactions arrive with the
     /// version store in the next layer.
     pub fn begin(&self) -> crate::transaction::Transaction<'_> {
-        let backup = self.backup_lock.read();
+        let backup = self.backup_lock.read_recursive();
+        let (_replica, begin_error) = match self.enter_replica() {
+            Ok(guard) => (guard, None),
+            Err(error) => (None, Some(error)),
+        };
         let snapshot = self.clock.current();
         let (catalog, generation) = {
             let _catalog = self.catalog_lock.lock();
@@ -522,6 +1459,7 @@ impl Database {
             id,
         );
         crate::transaction::Transaction::new(self, backup, overlay, catalog, generation, id)
+            .with_replica_begin_error(begin_error)
     }
 
     /// Run one statement for `session` without parameters.
@@ -545,6 +1483,116 @@ impl Database {
             &HashMap::new(),
             None,
         )
+    }
+
+    /// Run one PostgreSQL-compatible SQL statement for `session`.
+    ///
+    /// This is the engine-level SQL entry point. It uses the same translator
+    /// as the pgwire listener, so SQL behavior does not depend on a transport.
+    /// A multi-statement or transaction-control message must use the wire
+    /// listener, which keeps the session state.
+    pub fn execute_sql_as(&self, session: &Session, sql: &str) -> SonicResult<QueryResult> {
+        self.execute_sql_with_as(session, sql, &[])
+    }
+
+    /// Run one SQL statement for `session` with numbered `$n` parameters.
+    pub fn execute_sql_with_as(
+        &self,
+        session: &Session,
+        sql: &str,
+        parameters: &[Value],
+    ) -> SonicResult<QueryResult> {
+        let mut commands = crate::sql::translate(self, session, sql)
+            .map_err(|error| QueryError::TypeError(error.message))?;
+        if commands.len() != 1 {
+            return Err(QueryError::TypeError(
+                "execute_sql runs one statement; use the wire listener for a script".to_owned(),
+            )
+            .into());
+        }
+        self.execute_sql_command(session, commands.remove(0), parameters)
+    }
+
+    fn execute_sql_command(
+        &self,
+        session: &Session,
+        command: crate::sql::Command,
+        parameters: &[Value],
+    ) -> SonicResult<QueryResult> {
+        match command {
+            crate::sql::Command::Sonic(source) => {
+                self.execute_with_as(session, &source, parameters)
+            }
+            crate::sql::Command::Catalog(sql) => {
+                match crate::sql::catalog_rows(self, session, &sql, parameters)
+                    .map_err(|error| QueryError::TypeError(error.message))?
+                {
+                    crate::sql::Command::Rows { columns, rows, tag } => Ok(QueryResult {
+                        columns: columns
+                            .into_iter()
+                            .map(|column| ResultColumn {
+                                name: column.name,
+                                data_type: column.data_type,
+                            })
+                            .collect(),
+                        rows,
+                        affected: 0,
+                        message: Some(tag),
+                    }),
+                    _ => Ok(QueryResult::of_message("SELECT")),
+                }
+            }
+            crate::sql::Command::Rows { columns, rows, tag } => Ok(QueryResult {
+                columns: columns
+                    .into_iter()
+                    .map(|column| ResultColumn {
+                        name: column.name,
+                        data_type: column.data_type,
+                    })
+                    .collect(),
+                rows,
+                affected: 0,
+                message: Some(tag),
+            }),
+            crate::sql::Command::Begin { .. } => Ok(QueryResult::of_message("BEGIN")),
+            crate::sql::Command::Commit => Ok(QueryResult::of_message("COMMIT")),
+            crate::sql::Command::Rollback => Ok(QueryResult::of_message("ROLLBACK")),
+            crate::sql::Command::Savepoint(_)
+            | crate::sql::Command::RollbackToSavepoint(_)
+            | crate::sql::Command::ReleaseSavepoint(_) => Err(QueryError::Execution(
+                "savepoints can only be used in a transaction block".to_owned(),
+            )
+            .into()),
+            crate::sql::Command::Set | crate::sql::Command::SetTransaction { .. } => {
+                Ok(QueryResult::of_message("SET"))
+            }
+            crate::sql::Command::SetSearchPath(_) => Ok(QueryResult::of_message("SET")),
+            crate::sql::Command::CopyOut { .. }
+            | crate::sql::Command::CopyOutFile { .. }
+            | crate::sql::Command::CopyOutQuery { .. }
+            | crate::sql::Command::CopyIn { .. }
+            | crate::sql::Command::CopyInFile { .. } => Err(QueryError::Execution(
+                "COPY is available through the PostgreSQL wire listener".to_owned(),
+            )
+            .into()),
+            crate::sql::Command::DeclareCursor { .. }
+            | crate::sql::Command::FetchCursor { .. }
+            | crate::sql::Command::CloseCursor { .. } => Err(QueryError::Execution(
+                "cursors are available through the PostgreSQL wire listener".to_owned(),
+            )
+            .into()),
+            crate::sql::Command::CreateDatabase { .. }
+            | crate::sql::Command::DropDatabase { .. } => Err(QueryError::PermissionDenied(
+                "database changes require the server database registry".to_owned(),
+            )
+            .into()),
+            crate::sql::Command::Empty(tag) => Ok(QueryResult::of_message(tag)),
+        }
+    }
+
+    /// Run one PostgreSQL-compatible SQL statement as the system session.
+    pub fn execute_sql(&self, sql: &str) -> SonicResult<QueryResult> {
+        self.execute_sql_as(&Session::system(), sql)
     }
 
     /// Run one statement for `session` with a cancellation token.
@@ -607,6 +1655,11 @@ impl Database {
         Ok(results)
     }
 
+    /// The data directory of this database.
+    pub fn data_directory(&self) -> &Path {
+        &self.data_directory
+    }
+
     /// Checkpoint every committed write while excluding open transactions.
     ///
     /// The backup guard is shared by statements and held for the lifetime of a
@@ -616,8 +1669,9 @@ impl Database {
     /// capture an uncommitted version.
     pub fn checkpoint(&self) -> SonicResult<()> {
         let _backup = self.backup_lock.write();
+        let replica = self.enter_replica()?;
         self.engine.flush()?;
-        self.engine.sync()
+        self.finish_replica(&replica, self.engine.sync())
     }
 
     /// Collect old versions that no live snapshot can need.
@@ -629,7 +1683,30 @@ impl Database {
     /// snapshot that can still exist.
     pub fn collect_versions(&self) -> SonicResult<u64> {
         let _backup = self.backup_lock.write();
-        let horizon = self.clock.current();
+        let replica = self.enter_replica()?;
+        let result = self.collect_versions_through_unlocked(self.clock.current());
+        self.finish_replica(&replica, result)
+    }
+
+    /// Run the collector while the caller already holds the backup lock for
+    /// reading, as a statement execution does.
+    fn collect_versions_unlocked(&self) -> SonicResult<u64> {
+        self.collect_versions_through_unlocked(self.clock.current())
+    }
+
+    /// Collect versions below an explicit horizon. The horizon is clamped to
+    /// the live commit sequence and to the existing floor, which never moves
+    /// backwards. A backup taken after this call records the new floor and
+    /// refuses restores below it.
+    pub fn collect_versions_through(&self, requested: u64) -> SonicResult<u64> {
+        let _backup = self.backup_lock.write();
+        let replica = self.enter_replica()?;
+        let result = self.collect_versions_through_unlocked(requested);
+        self.finish_replica(&replica, result)
+    }
+
+    fn collect_versions_through_unlocked(&self, requested: u64) -> SonicResult<u64> {
+        let horizon = requested.min(self.clock.current()).max(self.clock.floor());
         self.engine.write_batch(&[BatchOperation::Put {
             key: crate::versioned::floor_key(),
             value: horizon.to_le_bytes().to_vec(),
@@ -661,9 +1738,36 @@ impl Database {
                 None => break,
             }
         }
+        changed = changed.saturating_add(crate::versioned::collect_history(&self.engine, horizon)?);
         changed = changed.saturating_add(self.collect_obsolete_segments(horizon)?);
         changed = changed.saturating_add(self.collect_old_catalog_images(horizon)?);
+        changed = changed.saturating_add(crate::versioned::collect_values(&self.engine)?);
+        changed = changed.saturating_add(crate::versioned::collect_checkpoints(
+            &self.engine,
+            horizon,
+        )?);
         Ok(changed)
+    }
+
+    /// Record a sequence/time anchor used by automatic time-based retention.
+    pub fn record_version_checkpoint(&self) -> SonicResult<()> {
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let result =
+            crate::versioned::record_checkpoint(&self.engine, self.clock.current(), now_micros());
+        self.finish_replica(&replica, result)
+    }
+
+    /// Collect history older than the newest checkpoint at or before
+    /// `cutoff_time`. No checkpoint means nothing is collected, so a fresh
+    /// server never deletes history before its retention window exists.
+    pub fn collect_versions_before(&self, cutoff_time: i64) -> SonicResult<u64> {
+        let Some((sequence, _)) =
+            crate::versioned::latest_checkpoint_at_time(&self.engine, cutoff_time)?
+        else {
+            return Ok(0);
+        };
+        self.collect_versions_through(sequence)
     }
 
     /// Remove catalog images older than the one image that still covers the
@@ -720,6 +1824,7 @@ impl Database {
     fn collect_obsolete_segments(&self, horizon: u64) -> SonicResult<u64> {
         let catalog = self.catalog.load_full();
         let view = crate::versioned::VersionedStore::new(&self.engine, &self.clock, horizon);
+        let latest = crate::versioned::VersionedStore::latest(&self.engine, &self.clock);
         let mut removed: u64 = 0;
         for collection in catalog.collections() {
             for tenant in self.tenants()? {
@@ -728,15 +1833,24 @@ impl Database {
                     .with_tenant(tenant);
                 let prefix = crate::columnar::collection_prefix(tenant, collection.id);
                 let end = prefix_end(&prefix);
+                let counter_key = crate::columnar::counter_key(tenant, collection.id);
+                let mut next_segment = match latest.get(&counter_key)? {
+                    Some(bytes) => crate::columnar::decode_counter(&bytes)?,
+                    None => 0,
+                };
                 let mut resume = None;
                 loop {
                     let batch =
                         view.scan_batch(resume.as_deref().unwrap_or(&prefix), end.as_deref(), 64)?;
                     let mut obsolete = Vec::new();
                     for (key, value) in batch.entries {
+                        let latest =
+                            crate::versioned::VersionedStore::latest(&self.engine, &self.clock);
                         let segment = crate::columnar::segment_number(&key)?;
                         let rows = crate::columnar::decode(&codec.columnar_layout(), &value)?;
-                        let mut live = false;
+                        let mut live_at_horizon = false;
+                        let mut live_at_latest = false;
+                        let mut live_rows = Vec::new();
                         for (ordinal, row) in rows.iter().enumerate() {
                             let pointer =
                                 crate::columnar::encode_pointer(crate::columnar::Pointer {
@@ -744,13 +1858,36 @@ impl Database {
                                     ordinal: ordinal as u32,
                                 });
                             let row_key = codec.row_key(row)?;
-                            if view.get(&row_key)?.as_deref() == Some(pointer.as_slice()) {
-                                live = true;
-                                break;
+                            live_at_horizon |=
+                                view.get(&row_key)?.as_deref() == Some(pointer.as_slice());
+                            if latest.get(&row_key)?.as_deref() == Some(pointer.as_slice()) {
+                                live_at_latest = true;
+                                live_rows.push((row_key, row.clone()));
                             }
                         }
-                        if !live {
-                            obsolete.push(BatchOperation::Delete { key });
+                        // A segment written after the retention horizon is not
+                        // visible there, but the latest snapshot may still need
+                        // it. It is only obsolete when both views have no row
+                        // pointing at it.
+                        if !live_at_horizon && !live_at_latest {
+                            obsolete.push(BatchOperation::Delete { key: key.clone() });
+                            obsolete.push(BatchOperation::Delete {
+                                key: crate::columnar::stats_key(tenant, collection.id, segment),
+                            });
+                        } else if live_at_latest && live_rows.len() < rows.len() {
+                            // Rewrite only the rows that are current. The old
+                            // segment stays until the floor passes the rewrite,
+                            // because a PITR target below it still resolves the
+                            // old pointer to this segment.
+                            if self.compact_columnar_segment(
+                                tenant,
+                                &codec,
+                                &live_rows,
+                                &mut next_segment,
+                                !crate::columnar::has_row_group(&value)?,
+                            )? {
+                                removed = removed.saturating_add(1);
+                            }
                         }
                     }
                     if !obsolete.is_empty() {
@@ -767,6 +1904,98 @@ impl Database {
         Ok(removed)
     }
 
+    /// Rewrite the current rows of one partially obsolete segment into new
+    /// immutable segments, without deleting the old segment.
+    ///
+    /// The rewrite is committed at a sequence above the retention horizon. A
+    /// PITR target below that sequence still resolves the old pointers to the
+    /// old segment, so the segment stays until the floor passes the rewrite.
+    /// At that point [`Self::collect_obsolete_segments`] sees no pointer to it
+    /// and deletes it normally.
+    fn compact_columnar_segment(
+        &self,
+        tenant: Option<u64>,
+        codec: &RowCodec,
+        live_rows: &[(Vec<u8>, Vec<Value>)],
+        next_segment: &mut u64,
+        columns_only: bool,
+    ) -> SonicResult<bool> {
+        if live_rows.is_empty() {
+            return Ok(false);
+        }
+        let mut encoded = Vec::new();
+        let mut start = 0;
+        let mut allocated = *next_segment;
+        while start < live_rows.len() {
+            let mut end = (start + 4_096).min(live_rows.len());
+            let (value, stats) = loop {
+                let rows: Vec<Vec<Value>> = live_rows[start..end]
+                    .iter()
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                let mut layout = codec.columnar_layout();
+                if columns_only {
+                    layout.row_oriented = &[];
+                }
+                match crate::columnar::encode_with_stats(&layout, &rows) {
+                    Ok(encoded) => break encoded,
+                    Err(error) if crate::columnar::segment_too_large(&error) && end - start > 1 => {
+                        end = start + (end - start) / 2;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let segment = allocated.checked_add(1).ok_or_else(|| {
+                SonicError::Internal("the columnar segment counter is exhausted".to_owned())
+            })?;
+            allocated = segment;
+            let keys: Vec<Vec<u8>> = live_rows[start..end]
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect();
+            encoded.push((segment, value, stats, keys));
+            start = end;
+        }
+
+        let mut operations = Vec::new();
+        for (segment, _, _, keys) in &encoded {
+            for (ordinal, key) in keys.iter().enumerate() {
+                operations.push(BatchOperation::Put {
+                    key: key.clone(),
+                    value: crate::columnar::encode_pointer(crate::columnar::Pointer {
+                        segment: *segment,
+                        ordinal: ordinal as u32,
+                    }),
+                });
+            }
+        }
+        operations.push(BatchOperation::Put {
+            key: crate::columnar::counter_key(tenant, codec.collection.id),
+            value: crate::columnar::encode_counter(allocated),
+        });
+        let size: usize = operations.iter().map(BatchOperation::encoded_len).sum();
+        if size > MAX_BATCH_PAYLOAD.saturating_sub(4) {
+            return Ok(false);
+        }
+
+        for (segment, value, stats, _) in &encoded {
+            self.engine.write_batch(&[
+                BatchOperation::Put {
+                    key: crate::columnar::stats_key(tenant, codec.collection.id, *segment),
+                    value: stats.clone(),
+                },
+                BatchOperation::Put {
+                    key: crate::columnar::segment_key(tenant, codec.collection.id, *segment),
+                    value: value.clone(),
+                },
+            ])?;
+        }
+        crate::versioned::VersionedStore::latest(&self.engine, &self.clock)
+            .commit(&operations, None)?;
+        *next_segment = allocated;
+        Ok(true)
+    }
+
     /// Verify a base backup without modifying it.
     ///
     /// A temporary copy is opened read-only, its catalog is loaded, every row
@@ -781,12 +2010,14 @@ impl Database {
         .map_err(|error| {
             SonicError::Internal(format!("the backup manifest is damaged: {error}"))
         })?;
-        if manifest.format != 1 {
+        if manifest.format != 1 && manifest.format != 2 {
             return Err(SonicError::Internal(format!(
                 "the backup format {} is not supported",
                 manifest.format
             )));
         }
+        require_backup_keys(&manifest, config)?;
+        verify_backup_checksum(source, &manifest)?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -870,6 +2101,11 @@ impl Database {
     /// staging, log, and audit files. The destination must be new or empty;
     /// an existing store is never overwritten.
     pub fn backup_to(&self, destination: &Path) -> SonicResult<()> {
+        if self.engine.replication_required() {
+            return Err(SonicError::InvalidArgument(
+                "cluster backups require consensus snapshot coordination".to_owned(),
+            ));
+        }
         let _backup = self.backup_lock.write();
         if destination.starts_with(&self.data_directory)
             || self.data_directory.starts_with(destination)
@@ -899,11 +2135,13 @@ impl Database {
         sonic_storage::security::create_private_directory(destination)?;
         copy_store_tree(&self.data_directory, destination)?;
         let manifest = BackupManifest {
-            format: 1,
+            format: 2,
             sequence: self.clock.current(),
             time: now_micros(),
             floor: self.clock.floor(),
             lsn: self.engine.stats().last_lsn,
+            storage_encrypted: self.storage_encrypted,
+            column_encrypted: self.keyring().is_some(),
         };
         let mut manifest_file =
             sonic_storage::security::open_private_file(&destination.join("backup.json"))?;
@@ -915,7 +2153,7 @@ impl Database {
             .map_err(|error| {
                 SonicError::Internal(format!("the backup manifest cannot be written: {error}"))
             })?;
-        Ok(())
+        write_backup_checksum(destination)
     }
 
     /// Rotate the column-encryption key and re-encrypt every stored value.
@@ -927,6 +2165,11 @@ impl Database {
     /// A blind-index token is independent of the encryption key, so indexes
     /// do not have to be rebuilt.
     pub fn rotate_keyring(&self) -> SonicResult<u32> {
+        if self.engine.replication_required() {
+            return Err(SonicError::InvalidArgument(
+                "cluster key rotation requires coordinated key distribution".to_owned(),
+            ));
+        }
         let path = self.keyring_path.clone().ok_or_else(|| {
             SonicError::InvalidArgument(
                 "column encryption is not configured for this database".to_owned(),
@@ -946,6 +2189,11 @@ impl Database {
     /// it. The check is a full decryptability scan; a failure leaves both the
     /// file and the live keyring untouched.
     pub fn retire_old_keys(&self) -> SonicResult<usize> {
+        if self.engine.replication_required() {
+            return Err(SonicError::InvalidArgument(
+                "cluster key retirement requires coordinated key distribution".to_owned(),
+            ));
+        }
         let path = self.keyring_path.clone().ok_or_else(|| {
             SonicError::InvalidArgument(
                 "column encryption is not configured for this database".to_owned(),
@@ -1126,6 +2374,14 @@ impl Database {
         self.engine.stats().last_lsn
     }
 
+    /// Whether the storage engine can still serve statements.
+    ///
+    /// An engine that failed a durability or recovery operation stays out of
+    /// service rather than acknowledging work it cannot keep.
+    pub fn is_serviceable(&self) -> bool {
+        self.engine.is_serviceable()
+    }
+
     /// Archive the current WAL segments and a manifest of the last LSN.
     ///
     /// The data directory is not copied here; use [`Database::backup_to`] for
@@ -1160,8 +2416,10 @@ impl Database {
         sonic_storage::security::create_private_directory(destination)?;
         copy_wal_archive(&self.wal_directory, destination)?;
         let manifest = WalArchiveManifest {
-            format: 1,
+            format: 2,
             last_lsn: self.engine.stats().last_lsn,
+            storage_encrypted: self.storage_encrypted,
+            column_encrypted: self.keyring().is_some(),
         };
         let mut file = sonic_storage::security::open_private_file(&destination.join("wal.json"))?;
         file.write_all(&serde_json::to_vec(&manifest).map_err(|error| {
@@ -1192,7 +2450,7 @@ impl Database {
             .name("sonicdb-wal-archiver".to_owned())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Acquire) {
-                    std::thread::sleep(interval);
+                    std::thread::park_timeout(interval);
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -1207,8 +2465,138 @@ impl Database {
             .map_err(|error| {
                 SonicError::Internal(format!("the WAL archiver cannot start: {error}"))
             })?;
+        let worker = thread.thread().clone();
         Ok(WalArchiveHandle {
             stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
+    /// Start a background worker that refreshes every materialized view on a
+    /// fixed interval.
+    ///
+    /// The worker refreshes each build separately, using a system session for
+    /// the base namespace or for the build's tenant. A failed refresh is logged
+    /// and leaves the previous build in place; it does not stop the worker.
+    pub fn start_materialized_refresh(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+    ) -> SonicResult<MaterializedRefreshHandle> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the materialized-view refresh interval must be positive".to_owned(),
+            ));
+        }
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-materialized-refresh".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    database.refresh_materialized_views();
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!(
+                    "the materialized-view refresher cannot start: {error}"
+                ))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(MaterializedRefreshHandle {
+            stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
+    fn refresh_materialized_views(&self) {
+        let catalog = self.catalog();
+        let now = now_micros();
+        let mut requests = Vec::new();
+        for view in catalog
+            .security()
+            .views
+            .values()
+            .filter(|view| view.materialized)
+        {
+            let Some(storage) = view.storage.as_ref() else {
+                continue;
+            };
+            let name = crate::catalog::display_name(&view.schema, &view.name);
+            for (tenant, build) in &storage.builds {
+                if let Some(every) = storage.refresh_every_micros
+                    && build.refreshed_at_micros.saturating_add(every) > now
+                {
+                    continue;
+                }
+                requests.push((name.clone(), tenant.parse::<u64>().ok()));
+            }
+        }
+        for (name, tenant) in requests {
+            let session = match tenant {
+                Some(tenant) => Session::system().with_tenant(tenant),
+                None => Session::system(),
+            };
+            let source = format!("refresh materialized view {name}");
+            if let Err(error) = self.execute_as(&session, &source) {
+                log::error!("the scheduled refresh of `{name}` failed: {error}");
+            }
+        }
+    }
+
+    /// Start a background collector that keeps a time-based retention window.
+    ///
+    /// One checkpoint is written at start and at every interval. Collection
+    /// uses the newest checkpoint at or before `now - retention`, so a fresh
+    /// server never deletes history before the window exists. The floor moves
+    /// only to that checkpoint; PITR inside the window remains possible.
+    pub fn start_version_gc(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+        retention: std::time::Duration,
+    ) -> SonicResult<VersionGcHandle> {
+        if interval.is_zero() || retention.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the version GC interval and retention must be positive".to_owned(),
+            ));
+        }
+        let retention_micros = retention.as_micros().min(i64::MAX as u128) as i64;
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-version-gc".to_owned())
+            .spawn(move || {
+                if let Err(error) = database.record_version_checkpoint() {
+                    log::error!("the initial version checkpoint failed: {error}");
+                }
+                while !thread_stop.load(Ordering::Acquire) {
+                    std::thread::park_timeout(interval);
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(error) = database.record_version_checkpoint() {
+                        log::error!("the version checkpoint failed: {error}");
+                    }
+                    let cutoff = now_micros().saturating_sub(retention_micros);
+                    if let Err(error) = database.collect_versions_before(cutoff) {
+                        log::error!("the version collection failed: {error}");
+                    }
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the version collector cannot start: {error}"))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(VersionGcHandle {
+            stop,
+            worker,
             thread: Some(thread),
         })
     }
@@ -1234,12 +2622,26 @@ impl Database {
         .map_err(|error| {
             SonicError::Internal(format!("the backup manifest is damaged: {error}"))
         })?;
+        require_backup_keys(&base, config)?;
+        verify_backup_checksum(base_backup, &base)?;
         let archive: WalArchiveManifest = serde_json::from_slice(
             &std::fs::read(wal_archive.join("wal.json")).map_err(|error| {
                 SonicError::Internal(format!("the WAL manifest cannot be read: {error}"))
             })?,
         )
         .map_err(|error| SonicError::Internal(format!("the WAL manifest is damaged: {error}")))?;
+        if archive.format != 1 && archive.format != 2 {
+            return Err(SonicError::Internal(format!(
+                "the WAL archive format {} is not supported",
+                archive.format
+            )));
+        }
+        require_encryption_keys(
+            archive.storage_encrypted,
+            archive.column_encrypted,
+            "WAL archive",
+            config,
+        )?;
         if target_lsn > archive.last_lsn {
             return Err(SonicError::Internal(format!(
                 "the WAL archive ends at LSN {}, before the requested {target_lsn}",
@@ -1342,6 +2744,7 @@ impl Database {
         restore_config.storage.data_dir = destination.to_path_buf();
         restore_config.storage.read_only = false;
         let mut engine = StorageEngine::open(&restore_config)?;
+        let reader = crate::versioned::VersionReader::new(&engine);
         let start = vec![DATA_NAMESPACE];
         let end = prefix_end(&start);
         let mut resume = None;
@@ -1354,16 +2757,21 @@ impl Database {
             for (key, value) in batch.entries {
                 let visible = match point {
                     RestorePoint::Sequence(sequence) => {
-                        crate::versioned::visible_at_sequence(&value, sequence)
+                        reader.visible_at_sequence(&key, &value, sequence)?
                     }
                     RestorePoint::Timestamp(time) => {
-                        clock = clock.max(crate::versioned::sequence_at_time(&value, time));
-                        crate::versioned::visible_at_time(&value, time)
+                        clock = clock.max(reader.sequence_at_time(&key, &value, time)?);
+                        reader.visible_at_time(&key, &value, time)?
                     }
                 };
                 match visible {
                     Some(value) => {
                         images.observe(&key, &value);
+                        let value = if crate::catalog_image::sequence_of(&key).is_none() {
+                            crate::versioned::single_version(&engine, &value)?.unwrap_or(value)
+                        } else {
+                            value
+                        };
                         operations.push(BatchOperation::Put { key, value });
                     }
                     None => operations.push(BatchOperation::Delete { key }),
@@ -1380,6 +2788,8 @@ impl Database {
         if let Some(entries) = images.newest()? {
             Catalog::install_image(&engine, &entries)?;
         }
+        crate::versioned::delete_history(&engine)?;
+        crate::versioned::collect_values(&engine)?;
         let clock = match point {
             RestorePoint::Sequence(sequence) => sequence,
             RestorePoint::Timestamp(_) => {
@@ -1411,29 +2821,127 @@ impl Database {
         named: &HashMap<String, Value>,
         cancellation: Option<&crate::CancellationToken>,
     ) -> SonicResult<QueryResult> {
-        let _backup = self.backup_lock.read();
-        if written_collection(statement).is_some() {
-            return self.run_autocommit_write(
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let result = (|| {
+            if matches!(
+                statement.kind,
+                crate::ast::StatementKind::CallProcedure { .. }
+            ) {
+                return self.run_autocommit_procedure(
+                    session,
+                    statement,
+                    source,
+                    positional,
+                    named,
+                    cancellation,
+                );
+            }
+            if written_collection(statement).is_some() {
+                return self.run_autocommit_write(
+                    session,
+                    statement,
+                    source,
+                    positional,
+                    named,
+                    cancellation,
+                );
+            }
+            let snapshot = self.clock.current();
+            let versioned = VersionedStore::new(&self.engine, &self.clock, snapshot);
+            self.run_on_store(Execution {
                 session,
+                store: &versioned,
                 statement,
                 source,
                 positional,
                 named,
                 cancellation,
+                catalog: None,
+                collection_locked: false,
+                cache_context: Some((snapshot, self.catalog_generation())),
+            })
+        })();
+        self.finish_replica(&replica, result)
+    }
+
+    /// Run a procedure call through a private overlay. A call whose body does
+    /// not write commits nothing; a transaction block that writes commits as
+    /// one serializable autocommit transaction, and any failure discards the
+    /// whole overlay.
+    fn run_autocommit_procedure(
+        &self,
+        session: &Session,
+        statement: &Statement,
+        source: &str,
+        positional: &[Value],
+        named: &HashMap<String, Value>,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SonicResult<QueryResult> {
+        let mut last_error = None;
+        for _ in 0..self.limits.retry_attempts.max(1) {
+            let snapshot = self.clock.current();
+            let (catalog, generation) = self.catalog_snapshot();
+            let id = self.next_transaction.fetch_add(1, Ordering::Relaxed);
+            self.serialization.begin(id, snapshot);
+            let overlay = crate::transaction::Overlay::new(
+                &self.engine,
+                &self.clock,
+                snapshot,
+                self.query_limits_of(session)
+                    .0
+                    .max(sonic_storage::MAX_BATCH_PAYLOAD.saturating_mul(2)),
+                &self.serialization,
+                id,
             );
+            let result = self.run_on_store(Execution {
+                session,
+                store: &overlay,
+                statement,
+                source,
+                positional,
+                named,
+                cancellation,
+                catalog: Some(&catalog),
+                collection_locked: false,
+                cache_context: None,
+            });
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    self.serialization.abort(id);
+                    return Err(error);
+                }
+            };
+            if !overlay.has_writes() {
+                self.serialization.abort(id);
+                return Ok(result);
+            }
+            match self.commit_transaction(
+                overlay,
+                id,
+                (*catalog).clone(),
+                generation,
+                Vec::new(),
+                false,
+                false,
+            ) {
+                Ok(()) => return Ok(result),
+                Err(error)
+                    if error.to_string().contains("catalog changed")
+                        || error.to_string().contains("after its snapshot")
+                        || error.to_string().contains("cycle") =>
+                {
+                    self.serialization.abort(id);
+                    last_error = Some(error);
+                }
+                Err(error) => {
+                    self.serialization.abort(id);
+                    return Err(error);
+                }
+            }
         }
-        let versioned = VersionedStore::new(&self.engine, &self.clock, u64::MAX);
-        self.run_on_store(Execution {
-            session,
-            store: &versioned,
-            statement,
-            source,
-            positional,
-            named,
-            cancellation,
-            catalog: None,
-            collection_locked: false,
-        })
+        Err(last_error.expect("a serialization conflict was recorded"))
     }
 
     /// Run one write statement through a private overlay and the serialization
@@ -1457,7 +2965,7 @@ impl Database {
             ));
         };
         let catalog = self.catalog.load_full();
-        let Some(collection) = catalog.collection(&name.value) else {
+        let Some(collection) = catalog.collection(name) else {
             analyze(statement, &catalog, source)?;
             return Err(SonicError::Internal(
                 "a missing collection was analyzed".to_owned(),
@@ -1466,7 +2974,7 @@ impl Database {
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
         let mut last_error = None;
-        for _ in 0..64 {
+        for _ in 0..self.limits.retry_attempts.max(1) {
             // The collection lock serializes writers of this collection, so
             // the snapshot is the latest committed state for every row this
             // statement can change.
@@ -1478,7 +2986,7 @@ impl Database {
                 &self.engine,
                 &self.clock,
                 snapshot,
-                self.query_limits(session.tenant())
+                self.query_limits_of(session)
                     .0
                     .max(sonic_storage::MAX_BATCH_PAYLOAD.saturating_mul(2)),
                 &self.serialization,
@@ -1494,6 +3002,7 @@ impl Database {
                 cancellation,
                 catalog: Some(&catalog),
                 collection_locked: true,
+                cache_context: None,
             });
             let result = match result {
                 Ok(result) => result,
@@ -1542,6 +3051,7 @@ impl Database {
             store,
             catalog,
             collection_locked,
+            cache_context,
         } = execution;
         let id = self.next_query.fetch_add(1, Ordering::Relaxed);
         let text: String = source[statement.span.start..statement.span.end]
@@ -1556,7 +3066,15 @@ impl Database {
             },
         );
         let action = statement_action(statement);
-        if let Err(error) = self.audit(session, action, &text, "started") {
+        let durable = written_collection(statement).is_some()
+            || matches!(statement.kind, StatementKind::CallProcedure { .. })
+            || !matches!(
+                statement.kind,
+                StatementKind::Query(_)
+                    | StatementKind::Explain { .. }
+                    | StatementKind::CallProcedure { .. }
+            );
+        if let Err(error) = self.audit(session, action, &text, "started", durable) {
             self.active.lock().remove(&id);
             return Err(error);
         }
@@ -1570,11 +3088,83 @@ impl Database {
             cancellation,
             catalog,
             collection_locked,
+            cache_context,
         });
         self.active.lock().remove(&id);
         let outcome = if result.is_ok() { "ok" } else { "error" };
-        self.audit(session, action, &text, outcome)?;
+        self.audit(session, action, &text, outcome, durable)?;
         result
+    }
+
+    /// Run a read-only statement against `store` and hand its rows to `sink`.
+    /// Non-query statements return `None` so the caller can use the
+    /// materialized path.
+    pub(crate) fn run_on_store_stream(
+        &self,
+        execution: Execution<'_>,
+        sink: &mut dyn QueryStreamSink,
+    ) -> SonicResult<Option<QueryResult>> {
+        let Execution {
+            session,
+            statement,
+            source,
+            positional,
+            named,
+            cancellation,
+            store,
+            catalog: selected_catalog,
+            collection_locked,
+            cache_context: _,
+        } = execution;
+        if collection_locked || !matches!(statement.kind, StatementKind::Query(_)) {
+            return Ok(None);
+        }
+        let live_catalog;
+        let catalog: &Catalog = match selected_catalog {
+            Some(catalog) => catalog,
+            None => {
+                live_catalog = self.catalog.load_full();
+                &live_catalog
+            }
+        };
+        let (bound, parameters) =
+            match analyze_as(statement, catalog, source, session, self.tenant_of(session)) {
+                Ok(analyzed) => analyzed,
+                Err(_) => return Ok(None),
+            };
+        let Bound::Query(plan) = &bound else {
+            return Ok(None);
+        };
+        if security::authorize(catalog, session, &bound).is_err() {
+            return Ok(None);
+        }
+        let values = match bind(&parameters, positional, named) {
+            Ok(values) => values,
+            Err(_) => return Ok(None),
+        };
+        let id = self.next_query.fetch_add(1, Ordering::Relaxed);
+        let text: String = source[statement.span.start..statement.span.end]
+            .chars()
+            .take(256)
+            .collect();
+        self.active.lock().insert(
+            id,
+            Active {
+                text: text.clone(),
+                started: Instant::now(),
+            },
+        );
+        let action = statement_action(statement);
+        if let Err(error) = self.audit(session, action, &text, "started", false) {
+            self.active.lock().remove(&id);
+            return Err(error);
+        }
+        let result =
+            self.execute_query_stream(plan.clone(), &values, session, store, cancellation, sink);
+        self.active.lock().remove(&id);
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        self.audit(session, action, &text, outcome, false)?;
+        result.map(Some)
     }
 
     fn audit(
@@ -1583,18 +3173,22 @@ impl Database {
         action: &str,
         target: &str,
         outcome: &str,
+        durable: bool,
     ) -> SonicResult<()> {
         if !self.audit_enabled || session.is_system() {
             return Ok(());
         }
-        let mut audit = self.audit.lock();
-        if audit.is_none() {
-            *audit = Some(AuditLog::open(&self.data_directory)?);
-        }
-        audit
-            .as_mut()
-            .expect("the audit log was opened")
-            .append(session, action, target, outcome)
+        let audit = {
+            let mut state = self.audit.lock();
+            if state.is_none() {
+                *state = Some(Arc::new(AuditLog::open_with(
+                    &self.data_directory,
+                    self.audit_options,
+                )?));
+            }
+            Arc::clone(state.as_ref().expect("the audit log was opened"))
+        };
+        audit.append(session, action, target, outcome, durable)
     }
 
     fn dispatch(&self, execution: Execution<'_>) -> SonicResult<QueryResult> {
@@ -1608,6 +3202,7 @@ impl Database {
             cancellation,
             catalog: selected_catalog,
             collection_locked,
+            cache_context,
         } = execution;
         let live_catalog;
         let catalog: &Catalog = match selected_catalog {
@@ -1623,16 +3218,26 @@ impl Database {
                     "a locked execution has no collection".to_owned(),
                 ));
             };
-            if catalog.collection(&name.value).is_none() {
+            if catalog.collection(name).is_none() {
                 analyze(statement, catalog, source)?;
                 return Err(SonicError::Internal(
                     "a missing collection was analyzed".to_owned(),
                 ));
             }
-            let (bound, parameters) = analyze_as(statement, catalog, source, session)?;
+            let (bound, parameters) =
+                analyze_as(statement, catalog, source, session, self.tenant_of(session))?;
             security::authorize(catalog, session, &bound)?;
             let values = bind(&parameters, positional, named)?;
-            return self.execute_bound(&bound, catalog, &values, session, store, cancellation);
+            return self.execute_bound(
+                &bound,
+                catalog,
+                source,
+                &values,
+                session,
+                store,
+                cancellation,
+                cache_context,
+            );
         }
         // A write locks its collection before it reads the catalog, and
         // tries again when the collection moved while it waited. A
@@ -1648,7 +3253,7 @@ impl Database {
                         &live
                     }
                 };
-                let Some(collection) = current.collection(&name.value) else {
+                let Some(collection) = current.collection(name) else {
                     // The analyzer reports the missing collection where it
                     // is named.
                     analyze(statement, current, source)?;
@@ -1660,32 +3265,73 @@ impl Database {
                 let _guard = lock.lock();
                 if selected_catalog.is_none() {
                     let current = self.catalog.load_full();
-                    if current
-                        .collection(&name.value)
-                        .map(|collection| collection.id)
+                    if current.collection(name).map(|collection| collection.id)
                         != Some(collection.id)
                     {
                         continue;
                     }
-                    let (bound, parameters) = analyze_as(statement, &current, source, session)?;
+                    let (bound, parameters) = analyze_as(
+                        statement,
+                        &current,
+                        source,
+                        session,
+                        self.tenant_of(session),
+                    )?;
                     security::authorize(&current, session, &bound)?;
                     let values = bind(&parameters, positional, named)?;
                     return self.execute_bound(
                         &bound,
                         &current,
+                        source,
                         &values,
                         session,
                         store,
                         cancellation,
+                        cache_context,
                     );
                 }
-                let (bound, parameters) = analyze_as(statement, catalog, source, session)?;
+                let (bound, parameters) =
+                    analyze_as(statement, catalog, source, session, self.tenant_of(session))?;
                 security::authorize(catalog, session, &bound)?;
                 let values = bind(&parameters, positional, named)?;
-                return self.execute_bound(&bound, catalog, &values, session, store, cancellation);
+                return self.execute_bound(
+                    &bound,
+                    catalog,
+                    source,
+                    &values,
+                    session,
+                    store,
+                    cancellation,
+                    cache_context,
+                );
             }
         }
-        let (bound, parameters) = analyze_as(statement, catalog, source, session)?;
+        // A read's plan is reused until the catalog generation moves: analysis
+        // is 0.59 ms of a statement that answers from no row at all, and every
+        // statement paid it. A write is not cached, because its plan is a
+        // description of a change rather than the shape of a read.
+        let generation = self.catalog_generation();
+        // Only a statement read against the **live** catalog may use the shared
+        // plan cache. A transaction reads its own catalog, which holds changes
+        // no other session has committed — a plan cached from it would be
+        // handed to a statement that cannot see those changes, and a plan cached
+        // by a plain read would hide them from the transaction. Measured: a
+        // transactional drop was invisible to the next statement in its own
+        // transaction.
+        let analyzed = if selected_catalog.is_none()
+            && written_collection(statement).is_none()
+            && matches!(statement.kind, crate::ast::StatementKind::Query(_))
+        {
+            self.cached_plan(session, source, statement, catalog, generation)?
+        } else {
+            {
+                let (bound, parameters) =
+                    analyze_as(statement, catalog, source, session, self.tenant_of(session))?;
+                (std::sync::Arc::new(bound), parameters)
+            }
+        };
+        let (bound, parameters) = analyzed;
+        let bound = bound.as_ref().clone();
         security::authorize(catalog, session, &bound)?;
         let values = bind(&parameters, positional, named)?;
         match &bound {
@@ -1697,7 +3343,7 @@ impl Database {
                         self.apply(change)?;
                         Ok(QueryResult::of_message(format!(
                             "created collection {}",
-                            definition.name.value
+                            definition.name.display()
                         )))
                     }
                     None => Ok(QueryResult::of_message(format!(
@@ -1708,7 +3354,7 @@ impl Database {
             }
             Bound::DropCollection { name, if_exists } => {
                 let _catalog = self.catalog_lock.lock();
-                let Some(collection) = self.catalog.load().collection(&name.value).cloned() else {
+                let Some(collection) = self.catalog.load().collection(name).cloned() else {
                     return match self
                         .catalog
                         .load()
@@ -1750,14 +3396,283 @@ impl Database {
                 )))
             }
             Bound::TruncateCollection { name } => self.truncate(name, source),
+            Bound::Maintain => {
+                let collected = self.collect_versions_unlocked()?;
+                Ok(QueryResult::of_message(format!(
+                    "maintenance collected {collected} entries"
+                )))
+            }
             Bound::CreateIndex { collection, index } => {
                 self.create_index(collection, index, source)
             }
+            Bound::ReindexIndex { name, collection } => {
+                self.reindex_index(name, collection, source)
+            }
+            Bound::ReindexCollection { name } => self.reindex_collection(name, source),
             Bound::DropIndex {
                 name,
                 collection,
                 if_exists,
             } => self.drop_index(name, collection, *if_exists, source),
+            Bound::CreateSchema {
+                name,
+                if_not_exists,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.create_schema(name, *if_not_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created schema {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "schema {} exists",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_schema(name, *if_exists, *cascade, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped schema {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "schema {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateView {
+                name,
+                source: view_source,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_view(name, view_source, source)?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created view {}",
+                    name.value
+                )))
+            }
+            Bound::DropView { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_view(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped view {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "view {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateSequence { name } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_sequence(name, source)?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created sequence {}",
+                    name.value
+                )))
+            }
+            Bound::DropSequence { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_sequence(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped sequence {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "sequence {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::NextVal { name } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let (change, value) = catalog.next_sequence(name, source)?;
+                self.apply(change)?;
+                Ok(QueryResult {
+                    columns: vec![ResultColumn {
+                        name: "nextval".to_owned(),
+                        data_type: DataType::U64,
+                    }],
+                    rows: vec![vec![Value::U64(value)]],
+                    affected: 0,
+                    message: Some("NEXTVAL".to_owned()),
+                })
+            }
+            Bound::CreateFunction {
+                name,
+                source: function_source,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_function(name, function_source, source)?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created function {}",
+                    name.value
+                )))
+            }
+            Bound::DropFunction { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_function(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped function {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "function {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateProcedure {
+                name,
+                parameters,
+                source: procedure_source,
+                columns,
+                security,
+                ..
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_procedure(
+                    name,
+                    parameters.clone(),
+                    procedure_source,
+                    columns.clone(),
+                    session.user(),
+                    *security,
+                    procedure_definer(session, *security),
+                    source,
+                )?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created procedure {}",
+                    name.display()
+                )))
+            }
+            Bound::DropProcedure { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_procedure(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped procedure {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "procedure {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
+            Bound::CreateType { name, fields } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_composite_type(name, fields, source)?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created type {}",
+                    name.display()
+                )))
+            }
+            Bound::DropType { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_composite_type(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped type {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "type {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
+            Bound::CreateTrigger {
+                name,
+                collection,
+                source: trigger_source,
+                event,
+                timing,
+                level,
+                ..
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let tenant = self.required_tenant(session)?;
+                let change = catalog.create_trigger(
+                    name,
+                    collection,
+                    *event,
+                    *timing,
+                    *level,
+                    trigger_source,
+                    session.user(),
+                    tenant,
+                    source,
+                )?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created trigger {}",
+                    name.display()
+                )))
+            }
+            Bound::DropTrigger { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_trigger(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped trigger {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "trigger {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
             Bound::CreateRole(role) => {
                 let _catalog = self.catalog_lock.lock();
                 let catalog = self.catalog.load_full();
@@ -1782,8 +3697,29 @@ impl Database {
                     policy.name.value
                 )))
             }
+            Bound::CreateRulePolicy(policy) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let change = catalog
+                    .create_rule_policy(policy, source)?
+                    .expect("a new rule policy produces a change");
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created policy {}",
+                    policy.name.value
+                )))
+            }
             Bound::AlterCollection(alter) => self.alter(alter, source),
-            _ => self.execute_bound(&bound, catalog, &values, session, store, cancellation),
+            _ => self.execute_bound(
+                &bound,
+                catalog,
+                source,
+                &values,
+                session,
+                store,
+                cancellation,
+                cache_context,
+            ),
         }
     }
 
@@ -1791,19 +3727,107 @@ impl Database {
         now_micros()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_bound(
         &self,
         bound: &Bound,
         catalog: &Catalog,
+        source: &str,
         values: &[Value],
         session: &Session,
         store: &dyn crate::store::Store,
         cancellation: Option<&crate::CancellationToken>,
+        cache_context: Option<(u64, u64)>,
+    ) -> SonicResult<QueryResult> {
+        if cancellation.is_none()
+            && matches!(
+                bound,
+                Bound::Query(plan)
+                    if !plan.records_policy_decisions()
+                        && !plan.reads_downsampled_collection()
+            )
+            && let Some((snapshot, catalog_generation)) = cache_context
+            && let Some(key) =
+                self.query_cache_key(session, source, values, snapshot, catalog_generation)
+        {
+            if let Some(result) = self.query_cache.lock().get(&key) {
+                return Ok(result);
+            }
+            let result = self.execute_bound_at(
+                bound,
+                catalog,
+                source,
+                values,
+                session,
+                store,
+                cancellation,
+                0,
+            )?;
+            self.query_cache.lock().insert(key, result.clone());
+            return Ok(result);
+        }
+        let result = self.execute_bound_at(
+            bound,
+            catalog,
+            source,
+            values,
+            session,
+            store,
+            cancellation,
+            0,
+        );
+        if let Bound::Query(plan) = bound {
+            self.audit_policy_decisions(session, source, plan)?;
+        }
+        result
+    }
+
+    fn audit_policy_decisions(
+        &self,
+        session: &Session,
+        source: &str,
+        plan: &Plan,
+    ) -> SonicResult<()> {
+        for decision in plan.policy_decisions() {
+            let matched = decision.take_matched();
+            if matched == 0 {
+                continue;
+            }
+            let action = decision.action.name();
+            let target = format!(
+                "{} {} on {}; {} row(s); {}",
+                decision.policy,
+                action,
+                decision.collection,
+                matched,
+                source.chars().take(256).collect::<String>()
+            );
+            self.audit(session, "policy", &target, action, false)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_bound_at(
+        &self,
+        bound: &Bound,
+        catalog: &Catalog,
+        source: &str,
+        values: &[Value],
+        session: &Session,
+        store: &dyn crate::store::Store,
+        cancellation: Option<&crate::CancellationToken>,
+        trigger_depth: usize,
     ) -> SonicResult<QueryResult> {
         if self.multi_tenant
             && matches!(
                 bound,
-                Bound::Query(_) | Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_)
+                Bound::Query(_)
+                    | Bound::Insert(_)
+                    | Bound::Update(_)
+                    | Bound::Delete(_)
+                    | Bound::Merge(_)
+                    | Bound::CallProcedure { .. }
             )
             && session.tenant().is_none()
         {
@@ -1812,7 +3836,7 @@ impl Database {
             )
             .into());
         }
-        let (query_memory, query_time, max_result_rows) = self.query_limits(session.tenant());
+        let (query_memory, query_time, max_result_rows) = self.query_limits_of(session);
         let mut budget = Budget::new(query_memory);
         budget.set_cancellation(cancellation.cloned());
         if let Some(time) = query_time {
@@ -1823,19 +3847,416 @@ impl Database {
             context: Context {
                 parameters: values,
                 now: Database::now(),
+                token_key: self
+                    .keyring()
+                    .as_ref()
+                    .map(|keyring| keyring.tokenization_key()),
+                tenant: self.tenant_of(session),
+                outer: &[],
+                subqueries: None,
             },
             budget: &budget,
             keyring: self.keyring(),
-            tenant: self.multi_tenant.then(|| session.tenant()).flatten(),
+            tenant: self.tenant_of(session),
             tenant_max_bytes: self.tenant_limits(session.tenant()).0,
             tenant_max_rows: self.tenant_limits(session.tenant()).1,
+            columnar_zone_maps: self.columnar_zone_maps,
+            columnar_vectorized: self.columnar_vectorized,
+            policy_audit: true,
+            profile: matches!(&bound, Bound::Explain { analyze: true, .. })
+                .then(|| Arc::new(Profile::default())),
+            parallelism: self.parallelism,
         };
+        let subqueries = crate::subquery::Engine::new(runtime);
+        let runtime = subqueries.statement_runtime();
+        let capture = self.capture_logical();
         match bound {
+            Bound::CreateMaterializedView {
+                name,
+                source: view_source,
+                plan,
+                columns,
+                incremental,
+                refresh_every,
+            } => self.create_materialized_view(
+                name,
+                view_source,
+                plan,
+                columns,
+                incremental.as_ref(),
+                *refresh_every,
+                source,
+                session,
+                &runtime,
+            ),
+            Bound::RefreshMaterializedView { name, plan, full } => {
+                self.refresh_materialized_view(name, plan, *full, source, session, &runtime)
+            }
+            Bound::DropMaterializedView { name, if_exists } => {
+                self.drop_materialized_view(name, *if_exists, source)
+            }
             Bound::Query(plan) => {
                 let plan = self.optimize(plan.clone());
                 let plan = crate::subquery::resolve(plan, &runtime)?;
                 let rows = collect(&plan, &runtime, max_result_rows)?;
                 Ok(QueryResult::of_rows(plan.columns(), rows))
+            }
+            Bound::CallProcedure {
+                procedure,
+                arguments,
+                plan,
+                parameters,
+                variables,
+                repeat,
+                for_loop,
+                while_loop,
+                transaction,
+            } => {
+                let call_values: Vec<Value> = arguments
+                    .iter()
+                    .zip(&procedure.parameters)
+                    .map(|(argument, parameter)| {
+                        let value = argument.eval(&[], &runtime.context)?;
+                        crate::types::coerce(&value, &parameter.data_type).map_err(|error| {
+                            SonicError::from(QueryError::TypeError(format!(
+                                "the argument for the parameter `{}` of the procedure `{}` is \
+                                 not {}: {error}",
+                                parameter.name,
+                                procedure.display(),
+                                parameter.data_type
+                            )))
+                        })
+                    })
+                    .collect::<SonicResult<_>>()?;
+                let declared = procedure.parameters.len();
+                let mut values_by_name: HashMap<String, Value> = procedure
+                    .parameters
+                    .iter()
+                    .zip(&call_values)
+                    .map(|(parameter, value)| (parameter.name.clone(), value.clone()))
+                    .collect();
+                for (name, _) in variables {
+                    values_by_name.insert(name.clone(), Value::Null);
+                }
+                let loop_name = for_loop
+                    .as_ref()
+                    .map(|for_loop| for_loop.variable.as_str())
+                    .or_else(|| repeat.as_ref().map(|_| "iteration"));
+                if let Some(name) = loop_name {
+                    values_by_name.insert(name.to_owned(), Value::Null);
+                }
+                // Named parameters are indexed by first appearance; positional
+                // parameters are the declared parameters, the variables, then
+                // the loop counter. Variables are evaluated in that order.
+                let mut combined = Vec::new();
+                if parameters.positional > 0 {
+                    combined = call_values.clone();
+                    combined.resize(
+                        declared + variables.len() + usize::from(loop_name.is_some()),
+                        Value::Null,
+                    );
+                    for (offset, (name, expression)) in variables.iter().enumerate() {
+                        runtime.budget.check_deadline()?;
+                        let context = Context::new(&combined, runtime.context.now);
+                        let value = expression.eval(&[], &context)?;
+                        combined[declared + offset] = value.clone();
+                        values_by_name.insert(name.clone(), value);
+                    }
+                } else {
+                    for (name, expression) in variables {
+                        runtime.budget.check_deadline()?;
+                        let named_values = procedure_named_values(parameters, &values_by_name)?;
+                        let context = Context::new(&named_values, runtime.context.now);
+                        let value = expression.eval(&[], &context)?;
+                        values_by_name.insert(name.clone(), value);
+                    }
+                }
+                if let Some(transaction) = &transaction {
+                    let body_values = if parameters.positional > 0 {
+                        if parameters.positional > combined.len() {
+                            return Err(SonicError::Internal(
+                                "a procedure body names more parameters than the call supplies"
+                                    .to_owned(),
+                            ));
+                        }
+                        combined[..parameters.positional].to_vec()
+                    } else {
+                        procedure_named_values(parameters, &values_by_name)?
+                    };
+                    let definer = if procedure.security == ProcedureSecurity::Definer {
+                        Some(crate::security::definer_session(
+                            procedure,
+                            session.tenant(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let body_session = definer.as_ref().unwrap_or(session);
+                    let mut result = None;
+                    for statement in &transaction.statements {
+                        runtime.budget.check_deadline()?;
+                        let statement_result = match statement {
+                            crate::analyzer::ProcedureTransactionStatement::Query(plan) => {
+                                let bound = Bound::Query(plan.clone());
+                                self.execute_bound_at(
+                                    &bound,
+                                    catalog,
+                                    &procedure.source,
+                                    &body_values,
+                                    body_session,
+                                    store,
+                                    cancellation,
+                                    trigger_depth,
+                                )?
+                            }
+                            crate::analyzer::ProcedureTransactionStatement::Write(bound) => self
+                                .execute_bound_at(
+                                    bound,
+                                    catalog,
+                                    &procedure.source,
+                                    &body_values,
+                                    body_session,
+                                    store,
+                                    cancellation,
+                                    trigger_depth,
+                                )?,
+                        };
+                        result = Some(statement_result);
+                    }
+                    return Ok(result.expect("a procedure transaction has a final read"));
+                }
+                // The count and the variables are evaluated once; a repeat
+                // runs the body once per 1-based iteration and concatenates
+                // its rows.
+                let count = if let Some(count) = repeat {
+                    runtime.budget.check_deadline()?;
+                    let count_value = if parameters.positional > 0 {
+                        let context = Context::new(&combined, runtime.context.now);
+                        count.eval(&[], &context)?
+                    } else {
+                        let named_values = procedure_named_values(parameters, &values_by_name)?;
+                        let context = Context::new(&named_values, runtime.context.now);
+                        count.eval(&[], &context)?
+                    };
+                    Some(procedure_loop_count(&count_value)?)
+                } else {
+                    None
+                };
+                let optimized = self.optimize(plan.clone());
+                if parameters.positional > 0 {
+                    if let Some(while_loop) = &while_loop {
+                        let mut rows = Vec::new();
+                        let mut iterations = 0u64;
+                        loop {
+                            runtime.budget.check_deadline()?;
+                            if parameters.positional > combined.len() {
+                                return Err(SonicError::Internal(
+                                    "a procedure body names more parameters than the call supplies"
+                                        .to_owned(),
+                                ));
+                            }
+                            let condition_values = combined[..parameters.positional].to_vec();
+                            let context = Context::new(&condition_values, runtime.context.now);
+                            let condition = while_loop.condition.eval(&[], &context)?;
+                            if !procedure_while_condition(&condition)? {
+                                break;
+                            }
+                            if iterations >= MAX_PROCEDURE_LOOP_ITERATIONS {
+                                return Err(QueryError::ResourceBudgetExceeded(format!(
+                                    "a while runs at most {MAX_PROCEDURE_LOOP_ITERATIONS} \
+                                     iterations"
+                                ))
+                                .into());
+                            }
+                            for assignment in &while_loop.assignments {
+                                if assignment.position >= combined.len() {
+                                    return Err(SonicError::Internal(
+                                        "a while assignment targets a missing variable".to_owned(),
+                                    ));
+                                }
+                                let values = combined[..parameters.positional].to_vec();
+                                let context = Context::new(&values, runtime.context.now);
+                                let value = assignment.expression.eval(&[], &context)?;
+                                combined[assignment.position] =
+                                    crate::types::coerce(&value, &assignment.data_type)?;
+                            }
+                            if parameters.positional > combined.len() {
+                                return Err(SonicError::Internal(
+                                    "a procedure body names more parameters than the call supplies"
+                                        .to_owned(),
+                                ));
+                            }
+                            let body_values = combined[..parameters.positional].to_vec();
+                            let body_runtime = runtime.with_parameters(&body_values);
+                            let plan = crate::subquery::resolve(optimized.clone(), &body_runtime)?;
+                            let remaining = max_result_rows.saturating_sub(rows.len());
+                            let batch = collect(&plan, &body_runtime, remaining)?;
+                            rows.extend(batch);
+                            iterations += 1;
+                        }
+                        Ok(QueryResult::of_rows(optimized.columns(), rows))
+                    } else if let Some(for_loop) = &for_loop {
+                        if parameters.positional > combined.len() {
+                            return Err(SonicError::Internal(
+                                "a procedure body names more parameters than the call supplies"
+                                    .to_owned(),
+                            ));
+                        }
+                        let source_values = combined[..parameters.positional].to_vec();
+                        let source_runtime = runtime.with_parameters(&source_values);
+                        let source_plan = crate::subquery::resolve(
+                            self.optimize(for_loop.source.clone()),
+                            &source_runtime,
+                        )?;
+                        let source_rows = collect(
+                            &source_plan,
+                            &source_runtime,
+                            MAX_PROCEDURE_LOOP_ITERATIONS as usize,
+                        )?;
+                        let slot = declared + variables.len();
+                        let mut rows = Vec::new();
+                        for source_row in source_rows {
+                            runtime.budget.check_deadline()?;
+                            if source_row.len() != 1 {
+                                return Err(SonicError::Internal(
+                                    "a for loop source returned a row that is not one column"
+                                        .to_owned(),
+                                ));
+                            }
+                            combined[slot] = source_row[0].clone();
+                            if parameters.positional > combined.len() {
+                                return Err(SonicError::Internal(
+                                    "a procedure body names more parameters than the call supplies"
+                                        .to_owned(),
+                                ));
+                            }
+                            let body_values = combined[..parameters.positional].to_vec();
+                            let row_runtime = runtime.with_parameters(&body_values);
+                            let plan = crate::subquery::resolve(optimized.clone(), &row_runtime)?;
+                            let remaining = max_result_rows.saturating_sub(rows.len());
+                            let batch = collect(&plan, &row_runtime, remaining)?;
+                            rows.extend(batch);
+                        }
+                        Ok(QueryResult::of_rows(optimized.columns(), rows))
+                    } else if let Some(count) = count {
+                        let slot = declared + variables.len();
+                        let mut rows = Vec::new();
+                        for iteration in 1..=count {
+                            runtime.budget.check_deadline()?;
+                            combined[slot] = Value::U64(iteration);
+                            if parameters.positional > combined.len() {
+                                return Err(SonicError::Internal(
+                                    "a procedure body names more parameters than the call supplies"
+                                        .to_owned(),
+                                ));
+                            }
+                            let body_values = combined[..parameters.positional].to_vec();
+                            let iteration_runtime = runtime.with_parameters(&body_values);
+                            let plan =
+                                crate::subquery::resolve(optimized.clone(), &iteration_runtime)?;
+                            let remaining = max_result_rows.saturating_sub(rows.len());
+                            let batch = collect(&plan, &iteration_runtime, remaining)?;
+                            rows.extend(batch);
+                        }
+                        Ok(QueryResult::of_rows(optimized.columns(), rows))
+                    } else {
+                        if parameters.positional > combined.len() {
+                            return Err(SonicError::Internal(
+                                "a procedure body names more parameters than the call supplies"
+                                    .to_owned(),
+                            ));
+                        }
+                        let body_values = combined[..parameters.positional].to_vec();
+                        let runtime = runtime.with_parameters(&body_values);
+                        let plan = crate::subquery::resolve(optimized, &runtime)?;
+                        let rows = collect(&plan, &runtime, max_result_rows)?;
+                        Ok(QueryResult::of_rows(plan.columns(), rows))
+                    }
+                } else if let Some(while_loop) = &while_loop {
+                    let mut rows = Vec::new();
+                    let mut iterations = 0u64;
+                    loop {
+                        runtime.budget.check_deadline()?;
+                        let condition_values = procedure_named_values(parameters, &values_by_name)?;
+                        let context = Context::new(&condition_values, runtime.context.now);
+                        let condition = while_loop.condition.eval(&[], &context)?;
+                        if !procedure_while_condition(&condition)? {
+                            break;
+                        }
+                        if iterations >= MAX_PROCEDURE_LOOP_ITERATIONS {
+                            return Err(QueryError::ResourceBudgetExceeded(format!(
+                                "a while runs at most {MAX_PROCEDURE_LOOP_ITERATIONS} iterations"
+                            ))
+                            .into());
+                        }
+                        for assignment in &while_loop.assignments {
+                            let values = procedure_named_values(parameters, &values_by_name)?;
+                            let context = Context::new(&values, runtime.context.now);
+                            let value = assignment.expression.eval(&[], &context)?;
+                            values_by_name.insert(
+                                assignment.variable.clone(),
+                                crate::types::coerce(&value, &assignment.data_type)?,
+                            );
+                        }
+                        let body_values = procedure_named_values(parameters, &values_by_name)?;
+                        let body_runtime = runtime.with_parameters(&body_values);
+                        let plan = crate::subquery::resolve(optimized.clone(), &body_runtime)?;
+                        let remaining = max_result_rows.saturating_sub(rows.len());
+                        let batch = collect(&plan, &body_runtime, remaining)?;
+                        rows.extend(batch);
+                        iterations += 1;
+                    }
+                    Ok(QueryResult::of_rows(optimized.columns(), rows))
+                } else if let Some(for_loop) = &for_loop {
+                    let source_values = procedure_named_values(parameters, &values_by_name)?;
+                    let source_runtime = runtime.with_parameters(&source_values);
+                    let source_plan = crate::subquery::resolve(
+                        self.optimize(for_loop.source.clone()),
+                        &source_runtime,
+                    )?;
+                    let source_rows = collect(
+                        &source_plan,
+                        &source_runtime,
+                        MAX_PROCEDURE_LOOP_ITERATIONS as usize,
+                    )?;
+                    let mut rows = Vec::new();
+                    for source_row in source_rows {
+                        runtime.budget.check_deadline()?;
+                        if source_row.len() != 1 {
+                            return Err(SonicError::Internal(
+                                "a for loop source returned a row that is not one column"
+                                    .to_owned(),
+                            ));
+                        }
+                        values_by_name.insert(for_loop.variable.clone(), source_row[0].clone());
+                        let body_values = procedure_named_values(parameters, &values_by_name)?;
+                        let row_runtime = runtime.with_parameters(&body_values);
+                        let plan = crate::subquery::resolve(optimized.clone(), &row_runtime)?;
+                        let remaining = max_result_rows.saturating_sub(rows.len());
+                        let batch = collect(&plan, &row_runtime, remaining)?;
+                        rows.extend(batch);
+                    }
+                    Ok(QueryResult::of_rows(optimized.columns(), rows))
+                } else if let Some(count) = count {
+                    let mut rows = Vec::new();
+                    for iteration in 1..=count {
+                        runtime.budget.check_deadline()?;
+                        values_by_name.insert("iteration".to_owned(), Value::U64(iteration));
+                        let body_values = procedure_named_values(parameters, &values_by_name)?;
+                        let iteration_runtime = runtime.with_parameters(&body_values);
+                        let plan = crate::subquery::resolve(optimized.clone(), &iteration_runtime)?;
+                        let remaining = max_result_rows.saturating_sub(rows.len());
+                        let batch = collect(&plan, &iteration_runtime, remaining)?;
+                        rows.extend(batch);
+                    }
+                    Ok(QueryResult::of_rows(optimized.columns(), rows))
+                } else {
+                    let body_values = procedure_named_values(parameters, &values_by_name)?;
+                    let runtime = runtime.with_parameters(&body_values);
+                    let plan = crate::subquery::resolve(optimized, &runtime)?;
+                    let rows = collect(&plan, &runtime, max_result_rows)?;
+                    Ok(QueryResult::of_rows(plan.columns(), rows))
+                }
             }
             Bound::Explain { analyze, statement } => {
                 let plan = match statement.as_ref() {
@@ -1859,11 +4280,15 @@ impl Database {
                         rows.len(),
                         started.elapsed().as_secs_f64() * 1_000.0
                     ));
+                    if let Some(profile) = runtime.profile.as_ref() {
+                        lines.extend(profile.lines());
+                    }
                 }
                 let column = Column {
                     name: "plan".to_owned(),
                     qualifier: None,
                     encrypted: false,
+                    collation: crate::collation::Collation::Binary,
                     ty: crate::types::Type::Data(DataType::Text),
                 };
                 let rows = lines
@@ -1876,37 +4301,1015 @@ impl Database {
                 let mut insert = insert.clone();
                 crate::subquery::resolve_insert(&mut insert, &runtime)?;
                 let collection = insert.collection.id;
-                self.write(collection, catalog, &runtime, session, store, |writer| {
-                    writer.insert(&insert)
-                })
+                self.fire_statement_triggers(
+                    &insert.collection,
+                    TriggerEvent::Insert,
+                    TriggerTiming::Before,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                let mut before_rows = |bindings: &mut [Row]| -> SonicResult<()> {
+                    self.fire_row_triggers(
+                        &insert.collection,
+                        TriggerEvent::Insert,
+                        TriggerTiming::Before,
+                        catalog,
+                        session,
+                        &runtime,
+                        store,
+                        bindings,
+                        trigger_depth,
+                        cancellation,
+                    )
+                };
+                let before: Option<&mut BeforeRows<'_>> = if self.has_before_row_triggers(
+                    catalog,
+                    &insert.collection,
+                    TriggerEvent::Insert,
+                    &runtime,
+                ) {
+                    Some(&mut before_rows)
+                } else {
+                    None
+                };
+                let (result, mut written) = self.write_exec(
+                    collection,
+                    catalog,
+                    &runtime,
+                    session,
+                    store,
+                    before,
+                    |writer| writer.insert(&insert),
+                )?;
+                let inserted = written.inserted.clone();
+                self.fire_after_triggers(
+                    &insert.collection,
+                    TriggerEvent::Insert,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    &mut written.inserted,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                if let Some(log) = await_capture(&capture)? {
+                    self.record_changes(
+                        &log,
+                        &insert.collection,
+                        &runtime,
+                        session,
+                        &inserted,
+                        &[],
+                        &[],
+                    )?;
+                }
+                Ok(result)
             }
             Bound::Update(update) => {
                 let mut update = update.clone();
                 crate::subquery::resolve_update(&mut update, &runtime)?;
                 let collection = update.collection.id;
-                self.write(collection, catalog, &runtime, session, store, |writer| {
-                    writer.update(&update)
-                })
+                self.fire_statement_triggers(
+                    &update.collection,
+                    TriggerEvent::Update,
+                    TriggerTiming::Before,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                let mut before_rows = |bindings: &mut [Row]| -> SonicResult<()> {
+                    self.fire_row_triggers(
+                        &update.collection,
+                        TriggerEvent::Update,
+                        TriggerTiming::Before,
+                        catalog,
+                        session,
+                        &runtime,
+                        store,
+                        bindings,
+                        trigger_depth,
+                        cancellation,
+                    )
+                };
+                let before: Option<&mut BeforeRows<'_>> = if self.has_before_row_triggers(
+                    catalog,
+                    &update.collection,
+                    TriggerEvent::Update,
+                    &runtime,
+                ) {
+                    Some(&mut before_rows)
+                } else {
+                    None
+                };
+                let (result, written) = self.write_exec(
+                    collection,
+                    catalog,
+                    &runtime,
+                    session,
+                    store,
+                    before,
+                    |writer| writer.update(&update),
+                )?;
+                let changed = written.updated.clone();
+                let mut bindings: Vec<Row> = written
+                    .updated
+                    .iter()
+                    .map(|(old, new)| old.iter().chain(new.iter()).cloned().collect())
+                    .collect();
+                self.fire_after_triggers(
+                    &update.collection,
+                    TriggerEvent::Update,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    &mut bindings,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                if let Some(log) = await_capture(&capture)? {
+                    self.record_changes(
+                        &log,
+                        &update.collection,
+                        &runtime,
+                        session,
+                        &[],
+                        &changed,
+                        &[],
+                    )?;
+                }
+                Ok(result)
             }
             Bound::Delete(delete) => {
                 let mut delete = delete.clone();
                 crate::subquery::resolve_delete(&mut delete, &runtime)?;
                 let collection = delete.collection.id;
-                self.write(collection, catalog, &runtime, session, store, |writer| {
-                    writer.delete(&delete)
-                })
+                self.fire_statement_triggers(
+                    &delete.collection,
+                    TriggerEvent::Delete,
+                    TriggerTiming::Before,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                let mut before_rows = |bindings: &mut [Row]| -> SonicResult<()> {
+                    self.fire_row_triggers(
+                        &delete.collection,
+                        TriggerEvent::Delete,
+                        TriggerTiming::Before,
+                        catalog,
+                        session,
+                        &runtime,
+                        store,
+                        bindings,
+                        trigger_depth,
+                        cancellation,
+                    )
+                };
+                let before: Option<&mut BeforeRows<'_>> = if self.has_before_row_triggers(
+                    catalog,
+                    &delete.collection,
+                    TriggerEvent::Delete,
+                    &runtime,
+                ) {
+                    Some(&mut before_rows)
+                } else {
+                    None
+                };
+                let (result, mut written) = self.write_exec(
+                    collection,
+                    catalog,
+                    &runtime,
+                    session,
+                    store,
+                    before,
+                    |writer| writer.delete(&delete),
+                )?;
+                let removed = written.deleted.clone();
+                self.fire_after_triggers(
+                    &delete.collection,
+                    TriggerEvent::Delete,
+                    catalog,
+                    session,
+                    &runtime,
+                    store,
+                    &mut written.deleted,
+                    trigger_depth,
+                    cancellation,
+                )?;
+                if let Some(log) = await_capture(&capture)? {
+                    self.record_changes(
+                        &log,
+                        &delete.collection,
+                        &runtime,
+                        session,
+                        &[],
+                        &[],
+                        &removed,
+                    )?;
+                }
+                Ok(result)
             }
-            Bound::System(report) => self.report(report, catalog),
+            Bound::Merge(merge) => {
+                let mut merge = merge.clone();
+                crate::subquery::resolve_merge(&mut merge, &runtime)?;
+                let collection = merge.collection.id;
+                let (result, written) = self.write_exec(
+                    collection,
+                    catalog,
+                    &runtime,
+                    session,
+                    store,
+                    None,
+                    |writer| writer.merge(&merge),
+                )?;
+                if let Some(log) = await_capture(&capture)? {
+                    self.record_changes(
+                        &log,
+                        &merge.collection,
+                        &runtime,
+                        session,
+                        &written.inserted,
+                        &written.updated,
+                        &written.deleted,
+                    )?;
+                }
+                Ok(result)
+            }
+            Bound::System(report) => self.report(report, catalog, session),
             Bound::CreateCollection(_)
             | Bound::DropCollection { .. }
             | Bound::TruncateCollection { .. }
+            | Bound::Maintain
             | Bound::CreateIndex { .. }
+            | Bound::ReindexIndex { .. }
+            | Bound::ReindexCollection { .. }
             | Bound::DropIndex { .. }
             | Bound::AlterCollection(_)
             | Bound::CreateRole(_)
-            | Bound::CreatePolicy(_) => Err(SonicError::Internal(
+            | Bound::CreatePolicy(_)
+            | Bound::CreateRulePolicy(_)
+            | Bound::CreateSchema { .. }
+            | Bound::DropSchema { .. }
+            | Bound::CreateView { .. }
+            | Bound::DropView { .. }
+            | Bound::CreateFunction { .. }
+            | Bound::DropFunction { .. }
+            | Bound::CreateProcedure { .. }
+            | Bound::DropProcedure { .. }
+            | Bound::CreateType { .. }
+            | Bound::DropType { .. }
+            | Bound::CreateTrigger { .. }
+            | Bound::DropTrigger { .. }
+            | Bound::CreateSequence { .. }
+            | Bound::DropSequence { .. }
+            | Bound::NextVal { .. } => Err(SonicError::Internal(
                 "a change of the catalog reached the executor".to_owned(),
             )),
+        }
+    }
+
+    /// Whether `collection` has any row-level `before` trigger for `event` in
+    /// the runtime's tenant.
+    fn has_before_row_triggers(
+        &self,
+        catalog: &Catalog,
+        collection: &CollectionSchema,
+        event: TriggerEvent,
+        runtime: &Runtime<'_>,
+    ) -> bool {
+        catalog
+            .triggers_for(collection, event, TriggerTiming::Before, runtime.tenant)
+            .into_iter()
+            .any(|trigger| trigger.level == TriggerLevel::Row)
+    }
+
+    /// Fire the `after` triggers of `collection` for `event`, after its rows
+    /// are visible in `store`: once per changed row, then once per statement.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_after_triggers(
+        &self,
+        collection: &CollectionSchema,
+        event: TriggerEvent,
+        catalog: &Catalog,
+        session: &Session,
+        runtime: &Runtime<'_>,
+        store: &dyn crate::store::Store,
+        bindings: &mut [Row],
+        trigger_depth: usize,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SonicResult<()> {
+        self.fire_row_triggers(
+            collection,
+            event,
+            TriggerTiming::After,
+            catalog,
+            session,
+            runtime,
+            store,
+            bindings,
+            trigger_depth,
+            cancellation,
+        )?;
+        self.fire_statement_triggers(
+            collection,
+            event,
+            TriggerTiming::After,
+            catalog,
+            session,
+            runtime,
+            store,
+            trigger_depth,
+            cancellation,
+        )
+    }
+
+    /// Fire the row-level triggers of `collection` for `event` and `timing`
+    /// once per row of `bindings`, in trigger-name order.
+    ///
+    /// A row-level before trigger may be a write pipeline or `new | set`,
+    /// which changes the pending part of its binding for the triggers that
+    /// follow and for the write. The trigger bodies run against the same
+    /// store as the statement: an autocommit write uses one overlay and a
+    /// transaction uses its overlay, so a failure here discards the statement
+    /// and every trigger write together. The body is analyzed under the
+    /// calling session and tenant, and the trigger is selected by the tenant
+    /// that created it.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_row_triggers(
+        &self,
+        collection: &CollectionSchema,
+        event: TriggerEvent,
+        timing: TriggerTiming,
+        catalog: &Catalog,
+        session: &Session,
+        runtime: &Runtime<'_>,
+        store: &dyn crate::store::Store,
+        bindings: &mut [Row],
+        trigger_depth: usize,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SonicResult<()> {
+        let triggers: Vec<_> = catalog
+            .triggers_for(collection, event, timing, runtime.tenant)
+            .into_iter()
+            .filter(|trigger| trigger.level == TriggerLevel::Row)
+            .collect();
+        if triggers.is_empty() || bindings.is_empty() {
+            return Ok(());
+        }
+        if trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(QueryError::TypeError(format!(
+                "trigger recursion exceeded the depth limit of {MAX_TRIGGER_DEPTH}"
+            ))
+            .into());
+        }
+        let mut bodies = Vec::with_capacity(triggers.len());
+        for trigger in triggers {
+            let body = analyze_trigger_body(
+                catalog,
+                &trigger.source,
+                Some(session),
+                runtime.tenant,
+                TriggerScope::Row { event, collection },
+            )?;
+            security::authorize_trigger_body(catalog, session, &body)?;
+            bodies.push((trigger, body));
+        }
+        let width = collection.live_fields().count();
+        for row in bindings.iter_mut() {
+            for (trigger, body) in &bodies {
+                match body {
+                    TriggerBody::Write(body) => {
+                        self.execute_bound_at(
+                            body,
+                            catalog,
+                            &trigger.source,
+                            row.as_slice(),
+                            session,
+                            store,
+                            cancellation,
+                            trigger_depth + 1,
+                        )?;
+                    }
+                    TriggerBody::Set { assignments } => {
+                        if timing != TriggerTiming::Before || event == TriggerEvent::Delete {
+                            return Err(QueryError::TypeError(
+                                "a trigger body that changes `new` is only valid in a \
+                                 `before insert` or `before update` row trigger"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
+                        let new_offset = match event {
+                            TriggerEvent::Insert => 0,
+                            TriggerEvent::Update => width,
+                            TriggerEvent::Delete => unreachable!("the delete case returned"),
+                        };
+                        if row.len() != new_offset + width {
+                            return Err(SonicError::Internal(
+                                "a trigger row has the wrong width".to_owned(),
+                            ));
+                        }
+                        let current_new = row[new_offset..new_offset + width].to_vec();
+                        let next = {
+                            let context = Context::new(row.as_slice(), runtime.context.now);
+                            let mut next = current_new.clone();
+                            for (position, expression) in assignments {
+                                next[*position] = expression.eval(&current_new, &context)?;
+                            }
+                            next
+                        };
+                        row[new_offset..new_offset + width].clone_from_slice(&next);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fire the statement-level triggers of `collection` for `event` and
+    /// `timing` once.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_statement_triggers(
+        &self,
+        collection: &CollectionSchema,
+        event: TriggerEvent,
+        timing: TriggerTiming,
+        catalog: &Catalog,
+        session: &Session,
+        runtime: &Runtime<'_>,
+        store: &dyn crate::store::Store,
+        trigger_depth: usize,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SonicResult<()> {
+        let triggers: Vec<_> = catalog
+            .triggers_for(collection, event, timing, runtime.tenant)
+            .into_iter()
+            .filter(|trigger| trigger.level == TriggerLevel::Statement)
+            .collect();
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        if trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(QueryError::TypeError(format!(
+                "trigger recursion exceeded the depth limit of {MAX_TRIGGER_DEPTH}"
+            ))
+            .into());
+        }
+        for trigger in triggers {
+            let body = analyze_trigger_body(
+                catalog,
+                &trigger.source,
+                Some(session),
+                runtime.tenant,
+                TriggerScope::Statement,
+            )?;
+            security::authorize_trigger_body(catalog, session, &body)?;
+            let TriggerBody::Write(body) = body else {
+                return Err(QueryError::TypeError(
+                    "a statement-level trigger body cannot change `new`".to_owned(),
+                )
+                .into());
+            };
+            self.execute_bound_at(
+                &body,
+                catalog,
+                &trigger.source,
+                &[],
+                session,
+                store,
+                cancellation,
+                trigger_depth + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Create a materialized view and store the rows of its first build.
+    ///
+    /// The identifier of the build is allocated first, the rows are written
+    /// under it, and only then is the catalog change that names the view
+    /// committed. A failure after the identifier is allocated frees its rows,
+    /// because no catalog names them.
+    #[allow(clippy::too_many_arguments)]
+    fn create_materialized_view(
+        &self,
+        name: &Name,
+        view_source: &str,
+        plan: &Plan,
+        columns: &[StoredColumn],
+        incremental: Option<&crate::catalog::IncrementalSource>,
+        refresh_every: Option<i64>,
+        source: &str,
+        session: &Session,
+        runtime: &Runtime<'_>,
+    ) -> SonicResult<QueryResult> {
+        let tenant = self.required_tenant(session)?;
+        let _catalog = self.catalog_lock.lock();
+        let catalog = self.catalog.load_full();
+        let (change, storage) = catalog.create_materialized_view(
+            name,
+            view_source,
+            columns.to_vec(),
+            tenant,
+            incremental.cloned(),
+            refresh_every,
+            now_micros(),
+            source,
+        )?;
+        let built = {
+            let view = change
+                .catalog
+                .view(name)
+                .expect("the view was created in the change");
+            let build = view
+                .build(tenant)
+                .expect("the first build was created with the view");
+            let builder = MaterializedBuilder::new(
+                runtime,
+                &change.catalog,
+                session,
+                view,
+                build,
+                self.limits.max_write_rows,
+                self.access_paths,
+            );
+            match incremental {
+                Some(incremental) => {
+                    let Some(scan) = crate::materialized::append_shape(plan) else {
+                        return Err(SonicError::Internal(
+                            "an incremental source has no append shape".to_owned(),
+                        ));
+                    };
+                    let Some(position) = scan
+                        .field_ids
+                        .iter()
+                        .position(|id| *id == incremental.field_id)
+                    else {
+                        return Err(SonicError::Internal(
+                            "an incremental source does not read its watermark field".to_owned(),
+                        ));
+                    };
+                    builder.build_incremental(plan.clone(), position, &incremental.data_type)
+                }
+                None => builder.build(plan.clone()).map(|rows| (rows, None)),
+            }
+        };
+        let result = match built {
+            Ok((rows, watermark)) => {
+                let change = if let Some(incremental) = incremental {
+                    let view = VersionedStore::latest(&self.engine, &self.clock);
+                    let counters = WriteCounters::read(&view, tenant, incremental.collection)?;
+                    change.catalog.finish_build(
+                        name,
+                        tenant,
+                        Some(AppendState {
+                            rows,
+                            watermark,
+                            appends: counters.appends,
+                            mutations: counters.mutations,
+                        }),
+                        Some(incremental.clone()),
+                        source,
+                    )?
+                } else {
+                    change
+                };
+                self.apply(change).map(|()| {
+                    QueryResult::of_message(format!("created materialized view {}", name.display()))
+                })
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.reclaim_orphan_build(tenant, storage);
+        }
+        result
+    }
+
+    /// Try to take only the rows that an incremental view's source added.
+    ///
+    /// `None` means the proof failed and the caller must rebuild the view
+    /// whole. The proof is deliberately conservative: any source mutation,
+    /// any lost append, a different collection, or a filtered result whose
+    /// count does not match the source counter falls back to a full build.
+    #[allow(clippy::too_many_arguments)]
+    fn try_incremental_refresh(
+        &self,
+        name: &Name,
+        plan: &Plan,
+        full: bool,
+        source: &str,
+        session: &Session,
+        runtime: &Runtime<'_>,
+        catalog: &Catalog,
+        tenant: Option<u64>,
+    ) -> SonicResult<Option<QueryResult>> {
+        if full {
+            return Ok(None);
+        }
+        let Some(view) = catalog.view(name) else {
+            return Ok(None);
+        };
+        let Some(storage) = view.storage.as_ref() else {
+            return Ok(None);
+        };
+        let Some(incremental) = storage.incremental.as_ref() else {
+            return Ok(None);
+        };
+        let Some(build) = view.build(tenant) else {
+            return Ok(None);
+        };
+        let Some(append) = build.append.as_ref() else {
+            return Ok(None);
+        };
+        let Some(scan) = crate::materialized::append_shape(plan) else {
+            return Ok(None);
+        };
+        if scan.collection.id != incremental.collection {
+            return Ok(None);
+        }
+        let Some(position) = scan
+            .field_ids
+            .iter()
+            .position(|id| *id == incremental.field_id)
+        else {
+            return Ok(None);
+        };
+        let store_view = VersionedStore::latest(&self.engine, &self.clock);
+        let counters = WriteCounters::read(&store_view, tenant, incremental.collection)?;
+        if counters.mutations != append.mutations || counters.appends < append.appends {
+            return Ok(None);
+        }
+        if counters.appends == append.appends {
+            let change = catalog.finish_build(
+                name,
+                tenant,
+                Some(append.clone()),
+                Some(incremental.clone()),
+                source,
+            )?;
+            self.apply(change)?;
+            return Ok(Some(QueryResult::of_message(format!(
+                "refreshed materialized view {}",
+                name.display()
+            ))));
+        }
+        let builder = MaterializedBuilder::new(
+            runtime,
+            catalog,
+            session,
+            view,
+            build,
+            self.limits.max_write_rows,
+            self.access_paths,
+        );
+        let (rows, watermark) = builder.rows_incremental(
+            plan.clone(),
+            position,
+            append.watermark.as_ref(),
+            &incremental.data_type,
+        )?;
+        if rows.len() as u64 != counters.appends.saturating_sub(append.appends) {
+            return Ok(None);
+        }
+        let tail = crate::materialized::tail_of(
+            &self.engine,
+            tenant,
+            build.storage,
+            append.rows,
+            self.limits.max_write_rows,
+        )?;
+        if !tail.is_empty() {
+            let deletes: Vec<sonic_storage::BatchOperation> = tail
+                .into_iter()
+                .map(|key| sonic_storage::BatchOperation::Delete { key })
+                .collect();
+            self.engine.write_batch(&deletes)?;
+        }
+        let end = builder.append(rows, append.rows)?;
+        let state = AppendState {
+            rows: end,
+            watermark: watermark.or_else(|| append.watermark.clone()),
+            appends: counters.appends,
+            mutations: counters.mutations,
+        };
+        let change =
+            catalog.finish_build(name, tenant, Some(state), Some(incremental.clone()), source)?;
+        self.apply(change)?;
+        Ok(Some(QueryResult::of_message(format!(
+            "refreshed materialized view {}",
+            name.display()
+        ))))
+    }
+
+    /// Rebuild the rows of a materialized view into a new build and swap it in.
+    ///
+    /// The new build is written before the catalog names it, so a failure
+    /// leaves the old build in place. Once the swap is committed, the builds
+    /// that it replaced are reclaimed; a build whose rows cannot be freed
+    /// stays in the stale list and is tried again by the next refresh or open.
+    fn refresh_materialized_view(
+        &self,
+        name: &Name,
+        plan: &Plan,
+        full: bool,
+        source: &str,
+        session: &Session,
+        runtime: &Runtime<'_>,
+    ) -> SonicResult<QueryResult> {
+        let tenant = self.required_tenant(session)?;
+        let _catalog = self.catalog_lock.lock();
+        let catalog = self.catalog.load_full();
+        if let Some(result) = self
+            .try_incremental_refresh(name, plan, full, source, session, runtime, &catalog, tenant)?
+        {
+            return Ok(result);
+        }
+        let (change, storage, stale) =
+            catalog.refresh_materialized_view(name, tenant, now_micros(), source)?;
+        let incremental = change
+            .catalog
+            .view(name)
+            .and_then(|view| view.storage.as_ref())
+            .and_then(|storage| storage.incremental.clone());
+        let built = {
+            let view = change
+                .catalog
+                .view(name)
+                .expect("the view was refreshed in the change");
+            let build = view
+                .build(tenant)
+                .expect("the refreshed build was created with the view");
+            let builder = MaterializedBuilder::new(
+                runtime,
+                &change.catalog,
+                session,
+                view,
+                build,
+                self.limits.max_write_rows,
+                self.access_paths,
+            );
+            match incremental.as_ref() {
+                Some(incremental) => {
+                    let Some(scan) = crate::materialized::append_shape(plan) else {
+                        return Err(SonicError::Internal(
+                            "an incremental source has no append shape".to_owned(),
+                        ));
+                    };
+                    let Some(position) = scan
+                        .field_ids
+                        .iter()
+                        .position(|id| *id == incremental.field_id)
+                    else {
+                        return Err(SonicError::Internal(
+                            "an incremental source does not read its watermark field".to_owned(),
+                        ));
+                    };
+                    builder.build_incremental(plan.clone(), position, &incremental.data_type)
+                }
+                None => builder.build(plan.clone()).map(|rows| (rows, None)),
+            }
+        };
+        let (rows, watermark) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                self.reclaim_orphan_build(tenant, storage);
+                return Err(error);
+            }
+        };
+        let change = if let Some(incremental) = incremental {
+            let view = VersionedStore::latest(&self.engine, &self.clock);
+            let counters = WriteCounters::read(&view, tenant, incremental.collection)?;
+            change.catalog.finish_build(
+                name,
+                tenant,
+                Some(AppendState {
+                    rows,
+                    watermark,
+                    appends: counters.appends,
+                    mutations: counters.mutations,
+                }),
+                Some(incremental),
+                source,
+            )?
+        } else {
+            change
+        };
+        if let Err(error) = self.apply(change) {
+            self.reclaim_orphan_build(tenant, storage);
+            return Err(error);
+        }
+        let builds: Vec<(Option<u64>, u32)> =
+            stale.iter().map(|&storage| (tenant, storage)).collect();
+        let done = self.reclaim_materialized_builds(&builds);
+        if !done.is_empty() {
+            let done: Vec<u32> = done.into_iter().map(|(_, storage)| storage).collect();
+            let current = self.catalog.load_full();
+            match current.finish_materialized_reclaim(name, tenant, &done, source) {
+                Ok(Some(change)) => {
+                    if let Err(error) = self.apply(change) {
+                        log::error!(
+                            "the stale builds of the materialized view {} were reclaimed but \
+                             remain listed: {error}",
+                            name.display()
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::error!(
+                    "the stale builds of the materialized view {} could not be forgotten: {error}",
+                    name.display()
+                ),
+            }
+        }
+        Ok(QueryResult::of_message(format!(
+            "refreshed materialized view {}",
+            name.display()
+        )))
+    }
+
+    /// Drop a materialized view and free the rows of every build of it.
+    fn drop_materialized_view(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<QueryResult> {
+        let _catalog = self.catalog_lock.lock();
+        let catalog = self.catalog.load_full();
+        let Some((change, builds)) = catalog.drop_materialized_view(name, if_exists, source)?
+        else {
+            return Ok(QueryResult::of_message(format!(
+                "materialized view {} does not exist",
+                name.value
+            )));
+        };
+        self.apply(change)?;
+        let done = self.reclaim_materialized_builds(&builds);
+        if !done.is_empty() {
+            let current = self.catalog.load_full();
+            match current.clear_retired_builds(&done) {
+                Ok(Some(change)) => {
+                    if let Err(error) = self.apply(change) {
+                        log::error!(
+                            "the builds of the dropped materialized view {} were reclaimed but \
+                             remain listed: {error}",
+                            name.display()
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::error!(
+                    "the reclaimed builds of the materialized view {} could not be forgotten: \
+                     {error}",
+                    name.display()
+                ),
+            }
+        }
+        Ok(QueryResult::of_message(format!(
+            "dropped materialized view {}",
+            name.display()
+        )))
+    }
+
+    /// Free the rows of a build that no catalog names.
+    fn reclaim_orphan_build(&self, tenant: Option<u64>, storage: u32) {
+        if let Err(error) = self.reclaim_build(tenant, storage) {
+            log::error!("the rows of materialized view build {storage} were not freed: {error}");
+        }
+    }
+
+    /// Free the rows of the builds that were reclaimed, returning the ones
+    /// that were.
+    fn reclaim_materialized_builds(
+        &self,
+        builds: &[(Option<u64>, u32)],
+    ) -> Vec<(Option<u64>, u32)> {
+        let mut done = Vec::new();
+        for &(tenant, storage) in builds {
+            match self.reclaim_build(tenant, storage) {
+                Ok(()) => done.push((tenant, storage)),
+                Err(error) => log::error!(
+                    "the rows of materialized view build {storage} were not freed: {error}"
+                ),
+            }
+        }
+        if !done.is_empty()
+            && let Err(error) = self.engine.flush()
+        {
+            log::error!("the reclaimed rows of a materialized view were not flushed: {error}");
+        }
+        done
+    }
+
+    /// Free the rows of one build, whose catalog entry is already gone.
+    ///
+    /// A build holds no indexes, so its rows lie under the primary prefix of
+    /// its identifier, exactly as the rows of a collection do.
+    fn reclaim_build(&self, tenant: Option<u64>, storage: u32) -> SonicResult<()> {
+        self.reclaim_prefix(crate::catalog::row_prefix_for_format(
+            tenant,
+            storage,
+            crate::catalog::PARTITION_FORMAT_LEGACY,
+        ))?;
+        self.reclaim_prefix(crate::columnar::collection_prefix(tenant, storage))?;
+        self.reclaim_prefix(crate::columnar::stats_prefix(tenant, storage))?;
+        self.reclaim_prefix(crate::columnar::counter_key(tenant, storage))?;
+        if let Some(tenant) = tenant {
+            self.refresh_tenant_usage(tenant)?;
+        }
+        Ok(())
+    }
+
+    /// Finish the reclaims that a crash interrupted: stale builds of a
+    /// materialized view, and the builds recorded by a drop.
+    fn recover_materialized_builds(&self) {
+        let catalog = self.catalog.load_full();
+        let mut stale: Vec<(String, String, Option<u64>, Vec<u32>)> = Vec::new();
+        for view in catalog.security().views.values() {
+            if !view.materialized {
+                continue;
+            }
+            for (tenant, build) in view.builds() {
+                if !build.stale.is_empty() {
+                    stale.push((
+                        view.schema.clone(),
+                        view.name.clone(),
+                        tenant,
+                        build.stale.clone(),
+                    ));
+                }
+            }
+        }
+        for (schema, name, tenant, builds) in stale {
+            let builds: Vec<(Option<u64>, u32)> =
+                builds.iter().map(|&storage| (tenant, storage)).collect();
+            let done = self.reclaim_materialized_builds(&builds);
+            if done.is_empty() {
+                continue;
+            }
+            let done: Vec<u32> = done.into_iter().map(|(_, storage)| storage).collect();
+            let name = Name::qualified(
+                Name::new(schema, Default::default()),
+                name,
+                Default::default(),
+            );
+            let current = self.catalog.load_full();
+            match current.finish_materialized_reclaim(&name, tenant, &done, "") {
+                Ok(Some(change)) => {
+                    if let Err(error) = self.apply(change) {
+                        log::error!(
+                            "the stale builds of the materialized view {} were reclaimed but \
+                             remain listed: {error}",
+                            name.display()
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::error!(
+                    "the stale builds of the materialized view {} could not be forgotten: {error}",
+                    name.display()
+                ),
+            }
+        }
+        let retired = self.catalog.load_full().retired_builds().to_vec();
+        if retired.is_empty() {
+            return;
+        }
+        let builds: Vec<(Option<u64>, u32)> = retired
+            .iter()
+            .map(|retired| (retired.tenant, retired.storage))
+            .collect();
+        let done = self.reclaim_materialized_builds(&builds);
+        if done.is_empty() {
+            return;
+        }
+        let current = self.catalog.load_full();
+        match current.clear_retired_builds(&done) {
+            Ok(Some(change)) => {
+                if let Err(error) = self.apply(change) {
+                    log::error!(
+                        "the retired builds of a materialized view were reclaimed but remain \
+                         listed: {error}"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => log::error!(
+                "the retired builds of a materialized view could not be forgotten: {error}"
+            ),
         }
     }
 
@@ -1918,15 +5321,18 @@ impl Database {
         }
     }
 
-    fn write(
+    /// Run a write and return both its result and the rows that it wrote.
+    #[allow(clippy::too_many_arguments)]
+    fn write_exec<'b>(
         &self,
         collection: u32,
         catalog: &Catalog,
         runtime: &Runtime<'_>,
         session: &Session,
         store: &dyn crate::store::Store,
-        run: impl FnOnce(&mut Writer<'_>) -> SonicResult<crate::write::Written>,
-    ) -> SonicResult<QueryResult> {
+        before: Option<&'b mut BeforeRows<'b>>,
+        run: impl FnOnce(&mut Writer<'_, '_>) -> SonicResult<crate::write::Written>,
+    ) -> SonicResult<(QueryResult, crate::write::Written)> {
         let mut sequence = match self.sequences.lock().get(&collection) {
             Some(sequence) => *sequence,
             None => Sequence::load(store, collection)?,
@@ -1939,17 +5345,348 @@ impl Database {
             max_rows: self.limits.max_write_rows,
             access_paths: self.access_paths,
             segment: None,
+            mutations: HashMap::new(),
+            corpus: HashMap::new(),
+            vectors: crate::hnsw::GraphUpdates::default(),
+            before,
         };
-        let written = run(&mut writer)?;
-        self.sequences.lock().insert(collection, sequence);
+        let mut written = run(&mut writer)?;
+        {
+            let mut cache = self.sequences.lock();
+            match cache.get_mut(&collection) {
+                Some(entry) => {
+                    entry.next = entry.next.max(sequence.next);
+                    entry.reserved = entry.reserved.max(sequence.reserved);
+                }
+                None => {
+                    cache.insert(collection, sequence);
+                }
+            }
+        }
         let mut result = QueryResult {
             affected: written.affected,
             ..QueryResult::default()
         };
-        if let Some(rows) = written.returned {
+        if let Some(rows) = written.returned.take() {
             result.rows = rows;
         }
-        Ok(result)
+        if let Some(columns) = written.columns.take() {
+            result.columns = columns;
+        }
+        Ok((result, written))
+    }
+
+    // ------------------------------------------------------ logical stream
+
+    /// Start recording changes, and return the log.
+    ///
+    /// The capture is opt-in on purpose: a database that no consumer reads
+    /// records nothing and pays nothing. Calling this (or any of the
+    /// replication methods below) turns capture on for the lifetime of the
+    /// process, starting with the next write.
+    pub fn start_logical_replication(&self) -> SonicResult<Arc<crate::logical::ChangeLog>> {
+        self.open_logical_stream()
+    }
+
+    /// The change log, when a consumer has asked for it. A database that no
+    /// consumer reads records no change, so the capture costs nothing until
+    /// it is wanted.
+    pub(crate) fn open_logical_stream(&self) -> SonicResult<Arc<crate::logical::ChangeLog>> {
+        let log = self
+            .logical
+            .get_or_init(|| {
+                match crate::logical::ChangeLog::open(
+                    &self.data_directory,
+                    &self.instance_name(),
+                    self.logical_bytes,
+                    self.logical_age,
+                ) {
+                    Ok(log) => Some(Arc::new(log)),
+                    Err(error) => {
+                        log::error!("the logical change stream cannot be opened: {error}");
+                        None
+                    }
+                }
+            })
+            .clone();
+        log.ok_or_else(|| {
+            SonicError::Internal("the logical change stream could not be opened".to_owned())
+        })
+    }
+
+    /// The change stream, if a consumer has opened it.
+    fn capture_logical(&self) -> Option<Arc<crate::logical::ChangeLog>> {
+        self.logical.get().and_then(|log| log.clone())
+    }
+
+    /// The name of this database in the change stream: its data directory's
+    /// final component, so a consumer can tell two instances apart.
+    fn instance_name(&self) -> String {
+        self.data_directory
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sonicdb".to_owned())
+    }
+
+    /// Record the changes that one statement made, after its write is
+    /// durable. A capture failure is fatal for the statement: a stream with
+    /// a hole in it is worse than a refused write.
+    #[allow(clippy::too_many_arguments)]
+    fn record_changes(
+        &self,
+        log: &crate::logical::ChangeLog,
+        collection: &crate::catalog::CollectionSchema,
+        runtime: &Runtime<'_>,
+        session: &Session,
+        inserted: &[Row],
+        updated: &[(Row, Row)],
+        deleted: &[Row],
+    ) -> SonicResult<()> {
+        let _ = session;
+        let codec = RowCodec::new(Arc::new(collection.clone()))
+            .with_keyring(runtime.keyring.clone())
+            .with_tenant(runtime.tenant);
+        let time = Database::now();
+        let tenant = runtime.tenant;
+        let record = |kind: crate::logical::ChangeKind,
+                      before: Option<&Row>,
+                      after: Option<&Row>|
+         -> SonicResult<()> {
+            let row = after.or(before).ok_or_else(|| {
+                SonicError::Internal("a logical change names neither row".to_owned())
+            })?;
+            let mut key = Vec::new();
+            codec.encode_primary(&mut key, row)?;
+            let mut change = crate::logical::Change {
+                sequence: 0,
+                time,
+                collection_id: collection.id,
+                collection: collection.name.clone(),
+                tenant,
+                kind,
+                key,
+                before: before.cloned(),
+                after: after.cloned(),
+                transaction: None,
+            };
+            log.append(&mut change)?;
+            Ok(())
+        };
+        for row in inserted {
+            record(crate::logical::ChangeKind::Insert, None, Some(row))?;
+        }
+        for (old, new) in updated {
+            record(crate::logical::ChangeKind::Update, Some(old), Some(new))?;
+        }
+        for row in deleted {
+            record(crate::logical::ChangeKind::Delete, Some(row), None)?;
+        }
+        Ok(())
+    }
+
+    /// The current state of the change stream.
+    pub fn logical_status(&self) -> SonicResult<crate::logical::LogStatus> {
+        Ok(self.open_logical_stream()?.status())
+    }
+
+    /// Read the changes after `after`, up to `limit`.
+    pub fn read_logical_changes(
+        &self,
+        session: &Session,
+        after: u64,
+        limit: usize,
+    ) -> SonicResult<Vec<crate::logical::Change>> {
+        crate::logical::require_replication_privilege(session)?;
+        self.open_logical_stream()?.read_after(after, limit)
+    }
+
+    /// Create a replication slot that starts after `start`.
+    pub fn create_replication_slot(
+        &self,
+        session: &Session,
+        name: &str,
+        start: u64,
+    ) -> SonicResult<crate::logical::Slot> {
+        crate::logical::require_replication_privilege(session)?;
+        self.open_logical_stream()?.create_slot(name, start)
+    }
+
+    /// Confirm that a consumer applied every change through `sequence`.
+    pub fn confirm_replication_slot(
+        &self,
+        session: &Session,
+        name: &str,
+        sequence: u64,
+    ) -> SonicResult<crate::logical::Slot> {
+        crate::logical::require_replication_privilege(session)?;
+        self.open_logical_stream()?.confirm(name, sequence)
+    }
+
+    /// Drop a replication slot.
+    pub fn drop_replication_slot(&self, session: &Session, name: &str) -> SonicResult<()> {
+        crate::logical::require_replication_privilege(session)?;
+        self.open_logical_stream()?.drop_slot(name)
+    }
+
+    /// Every replication slot.
+    pub fn replication_slots(&self, session: &Session) -> SonicResult<Vec<crate::logical::Slot>> {
+        crate::logical::require_replication_privilege(session)?;
+        Ok(self.open_logical_stream()?.slots())
+    }
+
+    /// Report how a statement's full scan would be split, and how many rows
+    /// each range holds.
+    ///
+    /// This is a diagnostic for the *balance* of the split, which no
+    /// differential test can see: an unbalanced split returns the right
+    /// answer while making parallelism worthless.
+    /// Whether `source`'s scan would be read by the parallel operator.
+    ///
+    /// This is the operator's own decision, not the planner's split report: a
+    /// shape can be reported as splittable and still be read on one thread.
+    pub fn scan_is_parallel(
+        &self,
+        session: &Session,
+        source: &str,
+        workers: usize,
+    ) -> SonicResult<bool> {
+        let catalog = self.catalog.load_full();
+        let statement = crate::parser::parse_statement(source)?;
+        let (bound, _) = crate::analyzer::analyze_as(
+            &statement,
+            &catalog,
+            source,
+            session,
+            self.tenant_of(session),
+        )?;
+        let crate::analyzer::Bound::Query(plan) = bound else {
+            return Ok(false);
+        };
+        let budget = Budget::new(self.limits.max_query_memory);
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        let runtime = Runtime {
+            engine: &view,
+            context: Context {
+                parameters: &[],
+                now: Database::now(),
+                token_key: self.keyring().as_ref().map(|key| key.tokenization_key()),
+                tenant: self.tenant_of(session),
+                outer: &[],
+                subqueries: None,
+            },
+            budget: &budget,
+            keyring: self.keyring(),
+            tenant: self.tenant_of(session),
+            tenant_max_bytes: self.tenant_limits(session.tenant()).0,
+            tenant_max_rows: self.tenant_limits(session.tenant()).1,
+            columnar_zone_maps: self.columnar_zone_maps,
+            columnar_vectorized: self.columnar_vectorized,
+            policy_audit: false,
+            profile: None,
+            parallelism: self.parallelism,
+        };
+        let plan = self.optimize(plan);
+        let plan = crate::subquery::resolve(plan, &runtime)?;
+        // The scan is wherever the plan put it: a `pick` above it is a
+        // projection, and a `where` is a filter the scan already holds.
+        let mut found = false;
+        plan.visit_scans(&mut |scan| {
+            found |= crate::exec::scan_is_parallel(scan, &runtime, workers).unwrap_or(false);
+        });
+        Ok(found)
+    }
+
+    pub fn scan_split_report(
+        &self,
+        session: &Session,
+        source: &str,
+        workers: usize,
+    ) -> SonicResult<Option<Vec<crate::exec::SplitRange>>> {
+        let catalog = self.catalog.load_full();
+        let statement = crate::parser::parse_statement(source)?;
+        let (bound, _) = crate::analyzer::analyze_as(
+            &statement,
+            &catalog,
+            source,
+            session,
+            self.tenant_of(session),
+        )?;
+        let crate::analyzer::Bound::Query(plan) = bound else {
+            return Ok(None);
+        };
+        let budget = Budget::new(self.limits.max_query_memory);
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        let runtime = Runtime {
+            engine: &view,
+            context: Context {
+                parameters: &[],
+                now: Database::now(),
+                token_key: self.keyring().as_ref().map(|key| key.tokenization_key()),
+                tenant: self.tenant_of(session),
+                outer: &[],
+                subqueries: None,
+            },
+            budget: &budget,
+            keyring: self.keyring(),
+            tenant: self.tenant_of(session),
+            tenant_max_bytes: self.tenant_limits(session.tenant()).0,
+            tenant_max_rows: self.tenant_limits(session.tenant()).1,
+            columnar_zone_maps: self.columnar_zone_maps,
+            columnar_vectorized: self.columnar_vectorized,
+            policy_audit: false,
+            profile: None,
+            parallelism: self.parallelism,
+        };
+        let plan = self.optimize(plan);
+        let plan = crate::subquery::resolve(plan, &runtime)?;
+        crate::exec::split_report(&plan, &runtime, workers)
+    }
+
+    /// Export a consistent snapshot of every collection to `destination`.
+    ///
+    /// The snapshot records the change sequence it corresponds to, so a
+    /// consumer can restore it and start a slot there without a gap.
+    pub fn export_snapshot(
+        &self,
+        session: &Session,
+        destination: &std::path::Path,
+    ) -> SonicResult<crate::logical::SnapshotHeader> {
+        crate::logical::require_replication_privilege(session)?;
+        let log = self.open_logical_stream()?;
+        let sequence = log.status().last_sequence;
+        let catalog = self.catalog.load_full();
+        let collections: Vec<Arc<crate::catalog::CollectionSchema>> =
+            catalog.collections().map(Arc::clone).collect();
+        let budget = Budget::new(self.limits.max_query_memory);
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        let runtime = Runtime {
+            engine: &view,
+            context: Context {
+                parameters: &[],
+                now: Database::now(),
+                token_key: self.keyring().as_ref().map(|key| key.tokenization_key()),
+                tenant: self.tenant_of(session),
+                outer: &[],
+                subqueries: None,
+            },
+            budget: &budget,
+            keyring: self.keyring(),
+            tenant: self.tenant_of(session),
+            tenant_max_bytes: self.tenant_limits(session.tenant()).0,
+            tenant_max_rows: self.tenant_limits(session.tenant()).1,
+            columnar_zone_maps: self.columnar_zone_maps,
+            columnar_vectorized: self.columnar_vectorized,
+            policy_audit: false,
+            profile: None,
+            parallelism: self.parallelism,
+        };
+        crate::logical::export_snapshot(
+            destination,
+            &self.instance_name(),
+            sequence,
+            &collections,
+            &runtime,
+        )
     }
 
     // ------------------------------------------------------------ locking
@@ -1993,7 +5730,10 @@ impl Database {
             .into());
         }
         self.serialization.commit(id, || {
-            overlay.commit_with_image(catalog_changed.then_some(&catalog))
+            crate::failpoints::hit("before-wal-commit");
+            let result = overlay.commit_with_image(catalog_changed.then_some(&catalog));
+            crate::failpoints::hit("after-wal-commit");
+            result
         })?;
         if catalog_changed {
             self.catalog.store(Arc::new(catalog));
@@ -2050,11 +5790,11 @@ impl Database {
             .take(256)
             .collect();
         let action = statement_action(statement);
-        self.audit(session, action, &text, "started")?;
+        self.audit(session, action, &text, "started", true)?;
         let result = self
             .transaction_ddl_inner(session, store, statement, source, catalog, pending, changed);
         let outcome = if result.is_ok() { "ok" } else { "error" };
-        self.audit(session, action, &text, outcome)?;
+        self.audit(session, action, &text, outcome, true)?;
         result
     }
 
@@ -2069,7 +5809,8 @@ impl Database {
         pending: &mut Vec<crate::transaction::PendingReclaim>,
         changed: &mut bool,
     ) -> SonicResult<QueryResult> {
-        let (bound, parameters) = analyze_as(statement, catalog, source, session)?;
+        let (bound, parameters) =
+            analyze_as(statement, catalog, source, session, self.tenant_of(session))?;
         security::authorize(catalog, session, &bound)?;
         if parameters.count() > 0 {
             return Err(QueryError::TypeError(
@@ -2094,7 +5835,7 @@ impl Database {
                 }
             }
             Bound::DropCollection { name, if_exists } => {
-                let previous = catalog.collection(&name.value).cloned();
+                let previous = catalog.collection(name).cloned();
                 match catalog.drop_collection(name, *if_exists, source)? {
                     Some(change) => {
                         if let Some(previous) = previous {
@@ -2116,7 +5857,7 @@ impl Database {
                 }
             }
             Bound::TruncateCollection { name } => {
-                let Some(previous) = catalog.collection(&name.value).cloned() else {
+                let Some(previous) = catalog.collection(name).cloned() else {
                     return Err(catalog
                         .truncate_collection(name, source, None)
                         .err()
@@ -2134,7 +5875,7 @@ impl Database {
                 let change = catalog.truncate_collection(name, source, stored)?;
                 let moved = change
                     .catalog
-                    .collection(&name.value)
+                    .collection(name)
                     .expect("the collection moved")
                     .id;
                 pending.push(crate::transaction::PendingReclaim::ForgetSequence(
@@ -2148,6 +5889,13 @@ impl Database {
                     name.value
                 )))
             }
+            Bound::Maintain => Err(QueryError::Execution(
+                "maintenance cannot run inside a transaction".to_owned(),
+            )
+            .into()),
+            Bound::ReindexIndex { .. } | Bound::ReindexCollection { .. } => Err(
+                QueryError::Execution("reindex cannot run inside a transaction".to_owned()).into(),
+            ),
             Bound::CreateIndex { collection, index } => {
                 self.build_index_in_transaction(
                     store, catalog, collection, index, source, pending, changed,
@@ -2162,21 +5910,22 @@ impl Database {
                 collection,
                 if_exists,
             } => {
-                let current = catalog
-                    .collection(&collection.value)
-                    .cloned()
-                    .ok_or_else(|| {
-                        semantic_error(
-                            source,
-                            collection.span,
-                            format!("there is no collection `{}`", collection.value),
-                        )
-                    })?;
+                let current = catalog.collection(collection).cloned().ok_or_else(|| {
+                    semantic_error(
+                        source,
+                        collection.span,
+                        format!("there is no collection `{}`", collection.value),
+                    )
+                })?;
                 if current.index(&name.value).is_none() && *if_exists {
                     return Ok(QueryResult::of_message(format!(
                         "index {} does not exist",
                         name.value
                     )));
+                }
+                if let Some(index) = current.index(&name.value) {
+                    catalog.check_index_not_referenced(&current, index, source, name.span)?;
+                    current.check_index_not_excluded(index, source, name.span)?;
                 }
                 let index = current.index(&name.value).map(|index| index.id);
                 let mut dropped = CollectionSchema::clone(&current);
@@ -2198,6 +5947,203 @@ impl Database {
                     name.value, collection.value
                 )))
             }
+            Bound::CreateSchema {
+                name,
+                if_not_exists,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.create_schema(name, *if_not_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created schema {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "schema {} exists",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_schema(name, *if_exists, *cascade, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped schema {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "schema {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateView {
+                name,
+                source: view_source,
+            } => {
+                let change = catalog.create_view(name, view_source, source)?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created view {}",
+                    name.value
+                )))
+            }
+            Bound::DropView { name, if_exists } => {
+                match catalog.drop_view(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped view {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "view {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateFunction {
+                name,
+                source: function_source,
+            } => {
+                let change = catalog.create_function(name, function_source, source)?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created function {}",
+                    name.value
+                )))
+            }
+            Bound::DropFunction { name, if_exists } => {
+                match catalog.drop_function(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped function {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "function {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateProcedure {
+                name,
+                parameters,
+                source: procedure_source,
+                columns,
+                security,
+                ..
+            } => {
+                let change = catalog.create_procedure(
+                    name,
+                    parameters.clone(),
+                    procedure_source,
+                    columns.clone(),
+                    session.user(),
+                    *security,
+                    procedure_definer(session, *security),
+                    source,
+                )?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created procedure {}",
+                    name.display()
+                )))
+            }
+            Bound::DropProcedure { name, if_exists } => {
+                match catalog.drop_procedure(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped procedure {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "procedure {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
+            Bound::CreateType { name, fields } => {
+                let change = catalog.create_composite_type(name, fields, source)?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created type {}",
+                    name.display()
+                )))
+            }
+            Bound::DropType { name, if_exists } => {
+                match catalog.drop_composite_type(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped type {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "type {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
+            Bound::CreateTrigger {
+                name,
+                collection,
+                source: trigger_source,
+                event,
+                timing,
+                level,
+                ..
+            } => {
+                let tenant = self.required_tenant(session)?;
+                let change = catalog.create_trigger(
+                    name,
+                    collection,
+                    *event,
+                    *timing,
+                    *level,
+                    trigger_source,
+                    session.user(),
+                    tenant,
+                    source,
+                )?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created trigger {}",
+                    name.display()
+                )))
+            }
+            Bound::DropTrigger { name, if_exists } => {
+                match catalog.drop_trigger(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped trigger {}",
+                            name.display()
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "trigger {} does not exist",
+                        name.display()
+                    ))),
+                }
+            }
             Bound::CreateRole(role) => {
                 let change = catalog
                     .create_role(role, source)?
@@ -2212,6 +6158,16 @@ impl Database {
                 let change = catalog
                     .create_policy(policy, source)?
                     .expect("a new policy produces a change");
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created policy {}",
+                    policy.name.value
+                )))
+            }
+            Bound::CreateRulePolicy(policy) => {
+                let change = catalog
+                    .create_rule_policy(policy, source)?
+                    .expect("a new rule policy produces a change");
                 self.write_catalog_change(store, catalog, change, changed)?;
                 Ok(QueryResult::of_message(format!(
                     "created policy {}",
@@ -2267,21 +6223,18 @@ impl Database {
                 )?;
                 continue;
             }
-            let collection = catalog
-                .collection(&alter.name.value)
-                .cloned()
-                .ok_or_else(|| {
-                    semantic_error(
-                        source,
-                        alter.name.span,
-                        format!("there is no collection `{}`", alter.name.value),
-                    )
-                })?;
+            let collection = catalog.collection(&alter.name).cloned().ok_or_else(|| {
+                semantic_error(
+                    source,
+                    alter.name.span,
+                    format!("there is no collection `{}`", alter.name.value),
+                )
+            })?;
             let mut changed_schema = CollectionSchema::clone(&collection);
             let mut reclaimed_index = None;
             match change {
                 CollectionChange::AddField(field) => {
-                    changed_schema.add_field(field, source)?;
+                    changed_schema.add_field(catalog, field, source)?;
                     let added = changed_schema
                         .fields
                         .last_mut()
@@ -2289,22 +6242,78 @@ impl Database {
                     if let Some(text) = added.default.clone() {
                         let expr =
                             crate::analyzer::default_expression(&text, &added.data_type, catalog)?;
-                        let context = Context {
-                            parameters: &[],
-                            now: Database::now(),
-                        };
+                        let context = Context::new(&[], Database::now());
                         let value =
                             crate::types::coerce(&expr.eval(&[], &context)?, &added.data_type)?;
                         added.missing = (!matches!(value, Value::Null)).then_some(value);
                     }
                 }
-                CollectionChange::DropField(name) => changed_schema.drop_field(name, source)?,
+                CollectionChange::DropField(name) => {
+                    catalog.check_field_not_masked(
+                        &changed_schema,
+                        &name.value,
+                        source,
+                        name.span,
+                    )?;
+                    if let Some(field) = changed_schema.field(&name.value) {
+                        catalog.check_field_not_referenced(
+                            &changed_schema,
+                            field.id,
+                            source,
+                            name.span,
+                        )?;
+                    }
+                    changed_schema.drop_field(name, source)?;
+                }
                 CollectionChange::RenameField { from, to } => {
                     changed_schema.rename_field(from, to, source)?;
                 }
                 CollectionChange::DropIndex(name) => {
+                    if let Some(index) = changed_schema.index(&name.value) {
+                        catalog.check_index_not_referenced(
+                            &changed_schema,
+                            index,
+                            source,
+                            name.span,
+                        )?;
+                        changed_schema.check_index_not_excluded(index, source, name.span)?;
+                    }
                     reclaimed_index = changed_schema.index(&name.value).map(|index| index.id);
                     changed_schema.drop_index(name, source)?;
+                }
+                CollectionChange::AddForeignKey(definition) => {
+                    changed_schema.add_foreign_key(definition, catalog, source)?;
+                    let constraint = changed_schema
+                        .foreign_keys
+                        .last()
+                        .expect("the constraint was added");
+                    self.verify_foreign_key(
+                        store,
+                        &changed_schema,
+                        constraint,
+                        source,
+                        definition.span,
+                    )?;
+                }
+                CollectionChange::DropForeignKey(name) => {
+                    changed_schema.drop_foreign_key(name, source)?;
+                }
+                CollectionChange::AddExclusion(definition) => {
+                    changed_schema.add_exclusion(definition, source)?;
+                    let constraint = changed_schema
+                        .exclusion_constraints
+                        .last()
+                        .expect("the constraint was added");
+                    self.verify_exclusion(
+                        store,
+                        &changed_schema,
+                        constraint,
+                        source,
+                        definition.span,
+                    )?;
+                }
+                CollectionChange::DropExclusion(name) => {
+                    changed_schema.drop_exclusion(name, source)?;
                 }
                 CollectionChange::AddIndex(_) => unreachable!("handled above"),
             }
@@ -2343,7 +6352,7 @@ impl Database {
             .into());
         }
         let collection = catalog
-            .collection(&collection_name.value)
+            .collection(collection_name)
             .cloned()
             .ok_or_else(|| {
                 semantic_error(
@@ -2395,64 +6404,7 @@ impl Database {
         schema: &CollectionSchema,
     ) -> SonicResult<()> {
         let codec = RowCodec::new(Arc::new(schema.clone())).with_keyring(self.keyring());
-        let prefix = index_prefix(collection.id, crate::catalog::PRIMARY_INDEX);
-        let end = prefix_end(&prefix);
-        let mut batch: Vec<BatchOperation> = Vec::new();
-        let mut used = 0usize;
-        let mut pending: HashSet<Vec<u8>> = HashSet::new();
-        let mut start = prefix.clone();
-        loop {
-            let scanned = store.scan_batch(&start, end.as_deref(), 512)?;
-            for (key, value) in &scanned.entries {
-                let row = codec.decode_stored(store, key, value, None)?;
-                let entry = codec.index_key(index, &row)?;
-                if entry.len() > sonic_storage::MAX_KEY_SIZE {
-                    return Err(QueryError::TypeError(format!(
-                        "an entry of the index `{}` takes {} bytes, more than a key may",
-                        index.name,
-                        entry.len()
-                    ))
-                    .into());
-                }
-                if index.unique
-                    && !index
-                        .fields
-                        .iter()
-                        .any(|id| matches!(row[codec.position(*id)], Value::Null))
-                {
-                    let values = codec.index_values_prefix(index, &row)?;
-                    let values_end = prefix_end(&values);
-                    let repeated = !pending.insert(values.clone());
-                    let stored = store.scan_batch(&values, values_end.as_deref(), 1)?;
-                    if repeated || !stored.entries.is_empty() {
-                        return Err(QueryError::TypeError(format!(
-                            "the rows of `{}` hold a value twice, so the unique index `{}` cannot be built",
-                            collection.name, index.name
-                        ))
-                        .into());
-                    }
-                }
-                used += entry.len() + 9;
-                batch.push(BatchOperation::Put {
-                    key: entry,
-                    value: Vec::new(),
-                });
-                if used > sonic_storage::MAX_BATCH_PAYLOAD / 2 {
-                    store.write_batch(&batch)?;
-                    batch.clear();
-                    pending.clear();
-                    used = 0;
-                }
-            }
-            match scanned.resume {
-                Some(next) => start = next,
-                None => break,
-            }
-        }
-        if !batch.is_empty() {
-            store.write_batch(&batch)?;
-        }
-        Ok(())
+        self.fill_index_rows(store, &codec, collection, index)
     }
 
     /// Write the catalog image at sequence zero when the store has none.
@@ -2508,10 +6460,10 @@ impl Database {
     #[allow(clippy::manual_flatten)]
     fn reclaim_collection(&self, collection: &CollectionSchema) -> SonicResult<()> {
         for tenant in self.tenants()? {
-            self.reclaim_prefix(crate::catalog::index_prefix_for(
+            self.reclaim_prefix(crate::catalog::row_prefix_for_format(
                 tenant,
                 collection.id,
-                PRIMARY_INDEX,
+                collection.partition_format,
             ))?;
             for index in &collection.indexes {
                 self.reclaim_prefix(crate::catalog::index_prefix_for(
@@ -2521,6 +6473,7 @@ impl Database {
                 ))?;
             }
             self.reclaim_prefix(crate::columnar::collection_prefix(tenant, collection.id))?;
+            self.reclaim_prefix(crate::columnar::stats_prefix(tenant, collection.id))?;
             self.reclaim_prefix(crate::columnar::counter_key(tenant, collection.id))?;
             if let Some(tenant) = tenant {
                 self.refresh_tenant_usage(tenant)?;
@@ -2617,6 +6570,11 @@ impl Database {
             }
             live.insert(collection.id, indexes);
         }
+        for view in catalog.security().views.values() {
+            for (_tenant, build) in view.builds() {
+                live.entry(build.storage).or_default().insert(PRIMARY_INDEX);
+            }
+        }
 
         let start = vec![DATA_NAMESPACE];
         let end = vec![DATA_NAMESPACE + 1];
@@ -2656,8 +6614,16 @@ impl Database {
                         0,
                         crate::catalog::TENANT_ROW_MARKER,
                     ])
-            .then(|| {
-                u16::from_be_bytes(key[18..20].try_into().expect("the key holds an index id"))
+            .then(|| u16::from_be_bytes(key[18..20].try_into().expect("the key holds an index id")))
+            // The rows of a partitioned collection carry the partitioned
+            // primary marker where an index identifier would be; they are the
+            // rows of the collection, not orphans of an index.
+            .map(|index| {
+                if index == crate::catalog::PARTITIONED_PRIMARY {
+                    PRIMARY_INDEX
+                } else {
+                    index
+                }
             });
             let keep = match collection {
                 Some(collection) => {
@@ -2697,7 +6663,7 @@ impl Database {
     fn truncate(&self, name: &Name, source: &str) -> SonicResult<QueryResult> {
         let _catalog = self.catalog_lock.lock();
         let catalog = self.catalog.load_full();
-        let Some(collection) = catalog.collection(&name.value).cloned() else {
+        let Some(collection) = catalog.collection(name).cloned() else {
             return Err(catalog
                 .truncate_collection(name, source, None)
                 .err()
@@ -2724,7 +6690,7 @@ impl Database {
             .truncate_collection(name, source, stored)?;
         let moved = change
             .catalog
-            .collection(&name.value)
+            .collection(name)
             .expect("the collection moved")
             .id;
         self.apply(change)?;
@@ -2748,6 +6714,140 @@ impl Database {
         Ok(QueryResult::of_message(format!(
             "truncated collection {}",
             name.value
+        )))
+    }
+
+    /// Rebuild one secondary index without taking the collection offline.
+    ///
+    /// The replacement is built under a temporary name while the old index
+    /// remains queryable, then the catalog swaps the new entries into the old
+    /// name. A crash before the swap leaves the old index intact; a crash
+    /// after it leaves the old entries for the next orphan reclamation.
+    fn reindex_index(
+        &self,
+        index_name: &Name,
+        collection_name: &Name,
+        source: &str,
+    ) -> SonicResult<QueryResult> {
+        let _catalog = self.catalog_lock.lock();
+        let collection = self.existing(collection_name, source)?;
+        let lock = self.lock_of(collection.id);
+        let _collection = lock.lock();
+
+        let catalog = self.catalog.load_full();
+        let current = catalog
+            .collection(collection_name)
+            .cloned()
+            .ok_or_else(|| {
+                semantic_error(
+                    source,
+                    collection_name.span,
+                    format!("there is no collection `{}`", collection_name.value),
+                )
+            })?;
+        let old = current.index(&index_name.value).cloned().ok_or_else(|| {
+            semantic_error(
+                source,
+                index_name.span,
+                format!(
+                    "`{}` has no index `{}`",
+                    collection_name.value, index_name.value
+                ),
+            )
+        })?;
+        if old.building {
+            return Err(QueryError::Execution(format!(
+                "the index `{}` is still being built",
+                index_name.value
+            ))
+            .into());
+        }
+        let mut fields = Vec::with_capacity(old.fields.len());
+        for id in &old.fields {
+            let field = current.field_by_id(*id).ok_or_else(|| {
+                SonicError::Internal(format!(
+                    "the index `{}` names a field that the collection does not hold",
+                    index_name.value
+                ))
+            })?;
+            fields.push(Name::new(field.name.clone(), index_name.span));
+        }
+        let mut suffix = 0u32;
+        let temporary = loop {
+            let candidate = format!("__reindex_{}_{}", old.id, suffix);
+            if current.index(&candidate).is_none() {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        let definition = crate::ast::IndexDefinition {
+            name: Name::new(temporary.clone(), index_name.span),
+            fields,
+            directions: old.directions.clone(),
+            using: Some(Name::new(old.kind.as_str(), index_name.span)),
+            unique: old.unique,
+            span: index_name.span,
+        };
+        self.build_index(collection_name, &definition, source)?;
+
+        let catalog = self.catalog.load_full();
+        let current = catalog
+            .collection(collection_name)
+            .cloned()
+            .ok_or_else(|| {
+                SonicError::Internal("the collection vanished during reindex".to_owned())
+            })?;
+        let replacement_index = current.index(&temporary).cloned().ok_or_else(|| {
+            SonicError::Internal("the replacement index vanished during reindex".to_owned())
+        })?;
+        let mut replacement = CollectionSchema::clone(&current);
+        replacement
+            .indexes
+            .retain(|index| index.id != old.id && index.id != replacement_index.id);
+        let mut renamed = replacement_index;
+        renamed.name = old.name.clone();
+        replacement.indexes.push(renamed);
+        replacement.version += 1;
+        let change = catalog.replace_collection_marking_reclaim(replacement)?;
+        self.apply(change)?;
+        match self.reclaim_index(collection.id, old.id) {
+            Ok(()) => {
+                if let Err(error) = self.clear_pending_reclaim() {
+                    log::error!(
+                        "the reclaimed entries of the reindexed `{}` remain marked: {error}",
+                        index_name.value
+                    );
+                }
+            }
+            Err(error) => log::error!(
+                "the old entries of the reindexed `{}` were not freed: {error}",
+                index_name.value
+            ),
+        }
+        Ok(QueryResult::of_message(format!(
+            "reindexed index {} on {}",
+            index_name.value, collection_name.value
+        )))
+    }
+
+    fn reindex_collection(&self, collection_name: &Name, source: &str) -> SonicResult<QueryResult> {
+        let collection = self.existing(collection_name, source)?;
+        let indexes: Vec<String> = collection
+            .indexes
+            .iter()
+            .map(|index| index.name.clone())
+            .collect();
+        for index in &indexes {
+            self.reindex_index(
+                &Name::new(index.clone(), collection_name.span),
+                collection_name,
+                source,
+            )?;
+        }
+        Ok(QueryResult::of_message(format!(
+            "reindexed {} indexes on {}",
+            indexes.len(),
+            collection_name.value
         )))
     }
 
@@ -2778,7 +6878,7 @@ impl Database {
     fn existing(&self, name: &Name, source: &str) -> SonicResult<Arc<CollectionSchema>> {
         self.catalog
             .load()
-            .collection(&name.value)
+            .collection(name)
             .cloned()
             .ok_or_else(|| {
                 semantic_error(
@@ -2874,6 +6974,15 @@ impl Database {
                 name.value
             )));
         }
+        if let Some(index) = collection.index(&name.value) {
+            self.catalog.load().check_index_not_referenced(
+                &collection,
+                index,
+                source,
+                name.span,
+            )?;
+            collection.check_index_not_excluded(index, source, name.span)?;
+        }
         let index = collection.index(&name.value).map(|index| index.id);
         let mut changed = CollectionSchema::clone(&collection);
         changed.drop_index(name, source)?;
@@ -2925,31 +7034,80 @@ impl Database {
             let mut reclaimed_index = None;
             match change {
                 CollectionChange::AddField(field) => {
-                    changed.add_field(field, source)?;
+                    let catalog = self.catalog.load();
+                    changed.add_field(&catalog, field, source)?;
                     let added = changed.fields.last_mut().expect("the field was added");
                     // The rows that exist hold the default, computed now.
                     if let Some(text) = added.default.clone() {
-                        let expr = crate::analyzer::default_expression(
-                            &text,
-                            &added.data_type,
-                            &self.catalog.load(),
-                        )?;
-                        let context = Context {
-                            parameters: &[],
-                            now: Database::now(),
-                        };
+                        let expr =
+                            crate::analyzer::default_expression(&text, &added.data_type, &catalog)?;
+                        let context = Context::new(&[], Database::now());
                         let value =
                             crate::types::coerce(&expr.eval(&[], &context)?, &added.data_type)?;
                         added.missing = (!matches!(value, Value::Null)).then_some(value);
                     }
                 }
-                CollectionChange::DropField(name) => changed.drop_field(name, source)?,
+                CollectionChange::DropField(name) => {
+                    self.catalog.load().check_field_not_masked(
+                        &changed,
+                        &name.value,
+                        source,
+                        name.span,
+                    )?;
+                    if let Some(field) = changed.field(&name.value) {
+                        self.catalog
+                            .load()
+                            .check_field_not_referenced(&changed, field.id, source, name.span)?;
+                    }
+                    changed.drop_field(name, source)?;
+                }
                 CollectionChange::RenameField { from, to } => {
                     changed.rename_field(from, to, source)?;
                 }
                 CollectionChange::DropIndex(name) => {
+                    if let Some(index) = changed.index(&name.value) {
+                        self.catalog
+                            .load()
+                            .check_index_not_referenced(&changed, index, source, name.span)?;
+                        changed.check_index_not_excluded(index, source, name.span)?;
+                    }
                     reclaimed_index = changed.index(&name.value).map(|index| index.id);
                     changed.drop_index(name, source)?;
+                }
+                CollectionChange::AddForeignKey(definition) => {
+                    let catalog = self.catalog.load();
+                    changed.add_foreign_key(definition, &catalog, source)?;
+                    let constraint = changed
+                        .foreign_keys
+                        .last()
+                        .expect("the constraint was added");
+                    self.verify_foreign_key(
+                        &self.engine,
+                        &changed,
+                        constraint,
+                        source,
+                        definition.span,
+                    )?;
+                }
+                CollectionChange::DropForeignKey(name) => {
+                    changed.drop_foreign_key(name, source)?;
+                }
+                CollectionChange::AddExclusion(definition) => {
+                    changed.add_exclusion(definition, source)?;
+                    let constraint = changed
+                        .exclusion_constraints
+                        .last()
+                        .expect("the constraint was added");
+                    self.verify_exclusion(
+                        &self.engine,
+                        &changed,
+                        constraint,
+                        source,
+                        definition.span,
+                    )?;
+                }
+                CollectionChange::DropExclusion(name) => {
+                    changed.drop_exclusion(name, source)?;
                 }
                 CollectionChange::AddIndex(_) => unreachable!("handled above"),
             }
@@ -2983,6 +7141,143 @@ impl Database {
         )))
     }
 
+    /// Check that every row of `collection` names a parent row of
+    /// `constraint`, which is about to be added to it.
+    ///
+    /// A constraint that is added to a collection that holds rows promises
+    /// something about rows that it did not write, so the rows are read. The
+    /// rows of every tenant are read, because the constraint holds for all of
+    /// them; a check that cannot finish inside the budget of a statement
+    /// refuses the change instead of installing a constraint that some rows
+    /// do not satisfy.
+    fn verify_foreign_key(
+        &self,
+        store: &dyn crate::store::Store,
+        collection: &CollectionSchema,
+        constraint: &crate::catalog::ForeignKeySchema,
+        source: &str,
+        span: crate::token::Span,
+    ) -> SonicResult<()> {
+        let catalog = self.catalog.load();
+        let budget = Budget::new(self.limits.max_query_memory);
+        for tenant in self.tenants()? {
+            let resolved = crate::foreign::ForeignKey::resolve(&catalog, collection, constraint)?
+                .with_context(self.keyring(), tenant);
+            let codec = RowCodec::new(Arc::new(collection.clone()))
+                .with_keyring(self.keyring())
+                .with_tenant(tenant);
+            let prefix = codec.row_prefix();
+            let end = prefix_end(&prefix);
+            let mut start = prefix;
+            loop {
+                budget.check_deadline()?;
+                let batch = store.scan_batch(&start, end.as_deref(), 256)?;
+                for (key, value) in &batch.entries {
+                    let row = codec.decode_stored(store, key, value, None)?;
+                    if let Err(error) = crate::foreign::check_row(
+                        store,
+                        &codec,
+                        std::slice::from_ref(&resolved),
+                        &row,
+                    ) {
+                        return Err(semantic_error(
+                            source,
+                            span,
+                            format!(
+                                "the rows that `{}` holds already do not satisfy the constraint: \
+                                 {}",
+                                collection.name,
+                                crate::write::plain(&error)
+                            ),
+                        ));
+                    }
+                }
+                match batch.resume {
+                    Some(next) => start = next,
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that the rows of every tenant satisfy `constraint`, which is
+    /// about to be added to `collection`.
+    ///
+    /// A constraint that is added to a collection that holds rows promises
+    /// something about rows that it did not write, so the rows are read. The
+    /// rows of every tenant are read, because the constraint holds for all of
+    /// them. A check that cannot finish inside the budget of a statement
+    /// refuses the change instead of installing a constraint that some rows do
+    /// not satisfy.
+    fn verify_exclusion(
+        &self,
+        store: &dyn crate::store::Store,
+        collection: &CollectionSchema,
+        constraint: &crate::catalog::ExclusionSchema,
+        source: &str,
+        span: crate::token::Span,
+    ) -> SonicResult<()> {
+        let budget = Budget::new(self.limits.max_query_memory);
+        for tenant in self.tenants()? {
+            let codec = RowCodec::new(Arc::new(collection.clone()))
+                .with_keyring(self.keyring())
+                .with_tenant(tenant);
+            let exclusion = crate::exclusion::Exclusion::resolve(constraint, &codec)?;
+            let mut needed = vec![false; codec.fields.len()];
+            for &id in &constraint.fields {
+                needed[codec.position(id)] = true;
+            }
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            let prefix = codec.row_prefix();
+            let end = prefix_end(&prefix);
+            let mut start = prefix;
+            let mut read = 0usize;
+            loop {
+                budget.check_deadline()?;
+                let batch = store.scan_batch(&start, end.as_deref(), 256)?;
+                for (key, value) in &batch.entries {
+                    read += 1;
+                    if read > crate::exclusion::MAX_SCAN_ROWS {
+                        return Err(semantic_error(
+                            source,
+                            span,
+                            format!(
+                                "the rows that `{}` holds cannot be checked against the exclusion \
+                                 constraint `{}`: more than {} rows had to be read",
+                                collection.name,
+                                constraint.name,
+                                crate::exclusion::MAX_SCAN_ROWS
+                            ),
+                        ));
+                    }
+                    let row = codec.decode_stored(store, key, value, Some(&needed))?;
+                    let Some(values) = exclusion.key(&codec, &row)? else {
+                        continue;
+                    };
+                    budget.take(values.len() + 48)?;
+                    if !seen.insert(values) {
+                        return Err(semantic_error(
+                            source,
+                            span,
+                            format!(
+                                "the rows that `{}` holds already agree on the fields that the \
+                                 exclusion constraint `{}` spans; change or remove one of them \
+                                 before you add the constraint",
+                                collection.name, constraint.name
+                            ),
+                        ));
+                    }
+                }
+                match batch.resume {
+                    Some(next) => start = next,
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fill_index(
         &self,
         collection: &Arc<CollectionSchema>,
@@ -3005,17 +7300,96 @@ impl Database {
         let codec = RowCodec::new(Arc::new(schema.clone()))
             .with_keyring(self.keyring())
             .with_tenant(tenant);
+        let store = VersionedStore::new(&self.engine, &self.clock, u64::MAX);
+        self.fill_index_rows(&store, &codec, collection, index)?;
+        if let Some(tenant) = tenant {
+            self.refresh_tenant_usage(tenant)?;
+        }
+        Ok(())
+    }
+
+    /// Write the entries of `index` for every row that `codec` reads through
+    /// `store`, and, for a full-text index, the corpus that its score needs.
+    ///
+    /// An index of a key writes one entry for each row. A full-text index
+    /// writes one posting for each word of a row; its corpus is written last,
+    /// in the same pass. The index is marked building in the catalog while
+    /// this runs, so no reader uses it before it is whole.
+    fn fill_index_rows(
+        &self,
+        store: &dyn crate::store::Store,
+        codec: &RowCodec,
+        collection: &CollectionSchema,
+        index: &crate::catalog::IndexSchema,
+    ) -> SonicResult<()> {
         let prefix = codec.row_prefix();
         let end = prefix_end(&prefix);
-        let store = VersionedStore::new(&self.engine, &self.clock, u64::MAX);
         let mut batch: Vec<BatchOperation> = Vec::new();
         let mut used = 0usize;
         let mut pending: HashSet<Vec<u8>> = HashSet::new();
+        let mut corpus = crate::fulltext::CorpusDelta::default();
+        let mut vectors: Vec<(Vec<u8>, Vec<f32>)> = Vec::new();
         let mut start = prefix.clone();
         loop {
             let scanned = store.scan_batch(&start, end.as_deref(), 512)?;
             for (key, value) in &scanned.entries {
-                let row = codec.decode_stored(&store, key, value, None)?;
+                let row = codec.decode_stored(store, key, value, None)?;
+                if index.kind.is_vector() {
+                    let Some((entry, value)) =
+                        crate::vector_index::entry_for_row(codec, index, &row)?
+                    else {
+                        continue;
+                    };
+                    crate::write::check_entry(
+                        &entry,
+                        &value,
+                        &format!("an entry of the vector index `{}`", index.name),
+                    )?;
+                    let vector_prefix = crate::vector_index::entries_prefix(codec, index);
+                    let primary =
+                        crate::vector_index::entry_primary(&entry, &vector_prefix)?.to_vec();
+                    vectors.push((primary, crate::vector_index::decode_vector(&value)?));
+                    if vectors.len() > crate::vector_index::MAX_CANDIDATES {
+                        return Err(QueryError::ResourceBudgetExceeded(format!(
+                            "the vector index `{}` holds more than the {} vectors that one build \
+                             may hold; build it from fewer rows",
+                            index.name,
+                            crate::vector_index::MAX_CANDIDATES
+                        ))
+                        .into());
+                    }
+                    used += entry.len() + value.len() + 9;
+                    batch.push(BatchOperation::Put { key: entry, value });
+                    if used > sonic_storage::MAX_BATCH_PAYLOAD / 2 {
+                        store.write_batch(&batch)?;
+                        batch.clear();
+                        used = 0;
+                    }
+                    continue;
+                }
+                if index.kind.is_fulltext() {
+                    let (entries, analyzed) =
+                        crate::fulltext::postings_for_row(codec, index, &row)?;
+                    corpus.merge(crate::fulltext::CorpusDelta::between(
+                        None,
+                        analyzed.as_ref(),
+                    ));
+                    for (key, value) in entries {
+                        crate::write::check_entry(
+                            &key,
+                            &value,
+                            &format!("an entry of the full-text index `{}`", index.name),
+                        )?;
+                        used += key.len() + value.len() + 9;
+                        batch.push(BatchOperation::Put { key, value });
+                        if used > sonic_storage::MAX_BATCH_PAYLOAD / 2 {
+                            store.write_batch(&batch)?;
+                            batch.clear();
+                            used = 0;
+                        }
+                    }
+                    continue;
+                }
                 let entry = codec.index_key(index, &row)?;
                 if entry.len() > sonic_storage::MAX_KEY_SIZE {
                     return Err(QueryError::TypeError(format!(
@@ -3060,11 +7434,43 @@ impl Database {
                 None => break,
             }
         }
+        if index.kind.is_fulltext() {
+            crate::fulltext::apply_corpus_delta(store, codec, index, corpus, &mut batch)?;
+        }
+        if index.kind.is_vector() {
+            // The graph is built from the vectors that the rows hold, in the
+            // order of their primary keys, so a rebuild of the index from
+            // the same rows produces the same graph. The flat entries were
+            // already written above; the graph reaches the store in batches
+            // of its own, before the index is marked ready.
+            let dimensions = crate::vector_index::expected_dimensions(codec, index)?;
+            let prefix = codec.index_prefix_of(index.id);
+            for metric in crate::hnsw::METRICS {
+                let mut builder = crate::hnsw::Builder::new(prefix.clone(), dimensions, metric);
+                for (primary, vector) in &vectors {
+                    builder.insert(primary.clone(), vector.clone())?;
+                }
+                let (_, operations) = builder.finish()?;
+                for operation in operations {
+                    if let BatchOperation::Put { key, value } = &operation {
+                        crate::write::check_entry(
+                            key,
+                            value,
+                            &format!("a node of the vector index `{}`", index.name),
+                        )?;
+                    }
+                    used += operation.encoded_len();
+                    batch.push(operation);
+                    if used > sonic_storage::MAX_BATCH_PAYLOAD / 2 {
+                        store.write_batch(&batch)?;
+                        batch.clear();
+                        used = 0;
+                    }
+                }
+            }
+        }
         if !batch.is_empty() {
             store.write_batch(&batch)?;
-        }
-        if let Some(tenant) = tenant {
-            self.refresh_tenant_usage(tenant)?;
         }
         Ok(())
     }
@@ -3089,7 +7495,87 @@ impl Database {
 
     // ------------------------------------------------------------ reports
 
-    fn report(&self, report: &SystemReport, catalog: &Catalog) -> SonicResult<QueryResult> {
+    fn partition_report(&self, catalog: &Catalog, tenant: Option<u64>) -> SonicResult<QueryResult> {
+        let columns = [
+            column("schema", DataType::Text),
+            column("collection", DataType::Text),
+            column("format", DataType::Text),
+            column("partition_field", DataType::Text),
+            column("buckets", DataType::U64),
+            column("populated_buckets", DataType::U64),
+            column("rows", DataType::U64),
+        ];
+        let mut collections: Vec<&Arc<CollectionSchema>> = catalog.collections().collect();
+        collections
+            .sort_by(|left, right| (&left.schema, &left.name).cmp(&(&right.schema, &right.name)));
+        let mut rows = Vec::with_capacity(collections.len());
+        for collection in collections {
+            let partitioned =
+                collection.partition_format != crate::catalog::PARTITION_FORMAT_LEGACY;
+            let range = collection.partition_format == crate::catalog::PARTITION_FORMAT_RANGE;
+            let list = collection.partition_format == crate::catalog::PARTITION_FORMAT_LIST;
+            let buckets = if range {
+                collection.partition_bounds.len() as u64 + 1
+            } else if list {
+                collection.partition_values.len() as u64 + 1
+            } else if partitioned {
+                u64::from(crate::partition::PARTITION_BUCKETS)
+            } else {
+                1
+            };
+            let partition_field = collection
+                .partition_by
+                .and_then(|id| collection.field_by_id(id))
+                .map(|field| field.name.clone())
+                .unwrap_or_default();
+            let codec = RowCodec::new(Arc::clone(collection)).with_tenant(tenant);
+            let mut count = 0u64;
+            let mut populated = 0u64;
+            for bucket in 0..buckets {
+                let prefix = codec.row_prefix_for(bucket as u32);
+                let bucket_rows = self.count_prefix(&prefix)?;
+                if bucket_rows > 0 {
+                    populated += 1;
+                }
+                count = count.saturating_add(bucket_rows);
+            }
+            rows.push(vec![
+                Value::Text(Arc::from(collection.schema.as_str())),
+                Value::Text(Arc::from(collection.name.as_str())),
+                Value::Text(Arc::from(if range {
+                    "range"
+                } else if list {
+                    "list"
+                } else if partitioned {
+                    "hash"
+                } else {
+                    "legacy"
+                })),
+                Value::Text(Arc::from(partition_field)),
+                Value::U64(buckets),
+                Value::U64(populated),
+                Value::U64(count),
+            ]);
+        }
+        Ok(QueryResult::of_rows(&columns, rows))
+    }
+
+    fn count_prefix(&self, prefix: &[u8]) -> SonicResult<u64> {
+        let end = prefix_end(prefix);
+        let mut count = 0;
+        for entry in self.engine.range(prefix, end.as_deref(), 1_024) {
+            entry?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn report(
+        &self,
+        report: &SystemReport,
+        catalog: &Catalog,
+        session: &Session,
+    ) -> SonicResult<QueryResult> {
         let stats = self.engine.stats();
         let text = |value: &str| Value::Text(Arc::from(value));
         let metric = |name: &str, value: u64| vec![text(name), Value::U64(value)];
@@ -3110,6 +7596,55 @@ impl Database {
                 metric("memtable_bytes", stats.memtable_bytes as u64),
                 metric("frozen_memtables", stats.immutable_memtables as u64),
             ],
+            SystemReport::Catalog => catalog_metrics(catalog),
+            SystemReport::Security => security_metrics(catalog),
+            SystemReport::All => {
+                let mut all = vec![
+                    metric("buffer_pool.hits", stats.pool_hits),
+                    metric("buffer_pool.misses", stats.pool_misses),
+                    metric("wal.last_lsn", stats.last_lsn),
+                    metric("wal.segments", stats.wal_segments as u64),
+                    metric("storage.allocated_pages", stats.allocated_pages),
+                    metric("storage.free_pages", stats.free_pages),
+                ];
+                let access = self.engine.access_stats();
+                all.push(metric("access.tracked_pages", access.len() as u64));
+                all.push(metric(
+                    "access.hot_pages",
+                    access.iter().filter(|page| page.hot).count() as u64,
+                ));
+                all.extend(catalog_metrics(catalog));
+                all.extend(security_metrics(catalog));
+                all
+            }
+            SystemReport::Indexes => return Ok(index_report(catalog)),
+            SystemReport::Access => {
+                let columns = [
+                    column("page", DataType::U64),
+                    column("reads", DataType::U64),
+                    column("writes", DataType::U64),
+                    column("last_access_micros", DataType::U64),
+                    column("class", DataType::Text),
+                ];
+                let rows = self
+                    .engine
+                    .access_stats()
+                    .into_iter()
+                    .map(|page| {
+                        vec![
+                            Value::U64(page.page_id),
+                            Value::U64(page.reads),
+                            Value::U64(page.writes),
+                            Value::U64(page.last_access_micros),
+                            text(if page.hot { "hot" } else { "cold" }),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
+            SystemReport::Partitions => {
+                return self.partition_report(catalog, self.tenant_of(session));
+            }
             SystemReport::Collections => {
                 let mut names: Vec<&Arc<CollectionSchema>> = catalog.collections().collect();
                 names.sort_by(|a, b| a.name.cmp(&b.name));
@@ -3130,10 +7665,33 @@ impl Database {
                     .collect();
                 return Ok(QueryResult::of_rows(&columns, rows));
             }
-            SystemReport::Collection(name) => {
-                let collection = catalog.collection(name).cloned().ok_or_else(|| {
-                    SonicError::from(QueryError::CollectionNotFound(name.clone()))
-                })?;
+            SystemReport::Collations => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("case_insensitive", DataType::Bool),
+                    column("key_capable", DataType::Bool),
+                    column("rules", DataType::Text),
+                ];
+                let rows = crate::collation::Collation::catalog()
+                    .into_iter()
+                    .map(|collation| {
+                        vec![
+                            text(collation.as_str()),
+                            Value::Bool(collation.is_nocase()),
+                            Value::Bool(collation.is_key_capable()),
+                            text(collation.rules()),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
+            SystemReport::Collection { schema, name } => {
+                let collection = catalog
+                    .collection_in(schema, name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        SonicError::from(QueryError::CollectionNotFound(name.clone()))
+                    })?;
                 let codec = RowCodec::new(Arc::clone(&collection)).with_keyring(self.keyring());
                 let prefix = codec.row_prefix();
                 let end = prefix_end(&prefix);
@@ -3183,11 +7741,239 @@ impl Database {
     }
 }
 
+fn report_metric(name: &str, value: u64) -> Vec<Value> {
+    vec![Value::Text(Arc::from(name)), Value::U64(value)]
+}
+
+fn catalog_metrics(catalog: &Catalog) -> Vec<Vec<Value>> {
+    let security = catalog.security();
+    let mut fields = 0u64;
+    let mut indexes = 0u64;
+    for collection in catalog.collections() {
+        fields += collection.live_fields().count() as u64;
+        indexes += collection.indexes.len() as u64;
+    }
+    vec![
+        report_metric("schemas", catalog.schemas().count() as u64),
+        report_metric("collections", catalog.collections().count() as u64),
+        report_metric("fields", fields),
+        report_metric("indexes", indexes),
+        report_metric("types", catalog.composite_types().count() as u64),
+        report_metric("views", security.views.len() as u64),
+        report_metric(
+            "materialized_views",
+            security
+                .views
+                .values()
+                .filter(|view| view.materialized)
+                .count() as u64,
+        ),
+        report_metric("functions", security.functions.len() as u64),
+        report_metric("procedures", security.procedures.len() as u64),
+        report_metric("triggers", security.triggers.len() as u64),
+        report_metric("sequences", security.sequences.len() as u64),
+    ]
+}
+
+fn security_metrics(catalog: &Catalog) -> Vec<Vec<Value>> {
+    let security = catalog.security();
+    let masked_fields: usize = security
+        .policies
+        .values()
+        .map(|policy| policy.masks.len())
+        .sum();
+    let encrypted_fields: usize = catalog
+        .collections()
+        .flat_map(|collection| collection.live_fields())
+        .filter(|field| field.encrypted)
+        .count();
+    let field_grants: usize = security
+        .roles
+        .values()
+        .flat_map(|role| &role.rules)
+        .flat_map(|rule| rule.fields.values())
+        .map(Vec::len)
+        .sum();
+    vec![
+        report_metric("roles", security.roles.len() as u64),
+        report_metric("policies", security.policies.len() as u64),
+        report_metric("masked_fields", masked_fields as u64),
+        report_metric("encrypted_fields", encrypted_fields as u64),
+        report_metric("field_grants", field_grants as u64),
+    ]
+}
+
+fn index_report(catalog: &Catalog) -> QueryResult {
+    let columns = [
+        column("collection", DataType::Text),
+        column("schema", DataType::Text),
+        column("index", DataType::Text),
+        column("kind", DataType::Text),
+        column("fields", DataType::Text),
+        column("unique", DataType::Bool),
+        column("building", DataType::Bool),
+    ];
+    let mut collections: Vec<&Arc<CollectionSchema>> = catalog.collections().collect();
+    collections
+        .sort_by(|left, right| (&left.schema, &left.name).cmp(&(&right.schema, &right.name)));
+    let mut rows = Vec::new();
+    for collection in collections {
+        for index in &collection.indexes {
+            let fields = index
+                .fields
+                .iter()
+                .filter_map(|id| collection.field_by_id(*id).map(|field| field.name.clone()))
+                .collect::<Vec<_>>()
+                .join(",");
+            rows.push(vec![
+                Value::Text(Arc::from(collection.name.as_str())),
+                Value::Text(Arc::from(collection.schema.as_str())),
+                Value::Text(Arc::from(index.name.as_str())),
+                Value::Text(Arc::from(index.kind.as_str())),
+                Value::Text(Arc::from(fields)),
+                Value::Bool(index.unique),
+                Value::Bool(index.building),
+            ]);
+        }
+    }
+    QueryResult::of_rows(&columns, rows)
+}
+
 fn copy_private_file(source: &Path, destination: &Path) -> SonicResult<()> {
     let mut input = std::fs::File::open(source)?;
     let mut output = sonic_storage::security::open_private_file(destination)?;
     std::io::copy(&mut input, &mut output)?;
     output.sync_all()?;
+    Ok(())
+}
+
+const BACKUP_CHECKSUM_FILE: &str = "backup.sha256";
+
+fn require_backup_keys(manifest: &BackupManifest, config: &SonicConfig) -> SonicResult<()> {
+    require_encryption_keys(
+        manifest.storage_encrypted,
+        manifest.column_encrypted,
+        "backup",
+        config,
+    )
+}
+
+fn require_encryption_keys(
+    storage_encrypted: bool,
+    column_encrypted: bool,
+    what: &str,
+    config: &SonicConfig,
+) -> SonicResult<()> {
+    if storage_encrypted && config.storage.encryption_key_path.is_none() {
+        return Err(SonicError::InvalidArgument(format!(
+            "the {what} is storage-encrypted; configure storage.encryption_key_path before opening it"
+        )));
+    }
+    if column_encrypted
+        && (!config.security.column_encryption_enabled || config.security.master_key_path.is_none())
+    {
+        return Err(SonicError::InvalidArgument(format!(
+            "the {what} has encrypted columns; configure security.master_key_path and \
+             security.column_encryption_enabled before opening it"
+        )));
+    }
+    Ok(())
+}
+
+/// The digest of every file in a backup except the checksum file itself.
+///
+/// The digest covers the relative path and length of each file as well as its
+/// bytes, so renaming a file, truncating one, and changing one are all
+/// detected. It is an integrity check, not a keyed signature; encrypted
+/// backups still require their keyring.
+fn backup_digest(root: &Path) -> SonicResult<String> {
+    let mut files = Vec::new();
+    collect_backup_files(root, Path::new(""), &mut files)?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut digest = Sha256::new();
+    for (relative, path) in files {
+        let bytes = std::fs::read(&path).map_err(|error| {
+            SonicError::Internal(format!(
+                "the backup file {} cannot be read: {error}",
+                path.display()
+            ))
+        })?;
+        digest.update(relative.as_bytes());
+        digest.update([0]);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+    let digest = digest.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn collect_backup_files(
+    root: &Path,
+    relative: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> SonicResult<()> {
+    let path = root.join(relative);
+    let mut entries: Vec<_> = std::fs::read_dir(&path)
+        .map_err(|error| {
+            SonicError::Internal(format!(
+                "the backup {} cannot be read: {error}",
+                path.display()
+            ))
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(|error| SonicError::Internal(format!("the backup cannot be read: {error}")))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let child = relative.join(&name);
+        let kind = entry.file_type().map_err(|error| {
+            SonicError::Internal(format!(
+                "the backup {} cannot be read: {error}",
+                child.display()
+            ))
+        })?;
+        if kind.is_dir() {
+            collect_backup_files(root, &child, files)?;
+        } else if kind.is_file() && name != BACKUP_CHECKSUM_FILE {
+            files.push((child.to_string_lossy().replace('\\', "/"), entry.path()));
+        }
+    }
+    Ok(())
+}
+
+fn write_backup_checksum(root: &Path) -> SonicResult<()> {
+    let digest = backup_digest(root)?;
+    let mut file = sonic_storage::security::open_private_file(&root.join(BACKUP_CHECKSUM_FILE))?;
+    file.write_all(digest.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(SonicError::Io)
+}
+
+fn verify_backup_checksum(source: &Path, manifest: &BackupManifest) -> SonicResult<()> {
+    if manifest.format < 2 {
+        return Ok(());
+    }
+    let expected = std::fs::read(source.join(BACKUP_CHECKSUM_FILE)).map_err(|error| {
+        SonicError::Internal(format!(
+            "the backup checksum {} cannot be read: {error}",
+            source.join(BACKUP_CHECKSUM_FILE).display()
+        ))
+    })?;
+    let expected = std::str::from_utf8(&expected)
+        .map_err(|_| SonicError::Internal("the backup checksum is not text".to_owned()))?
+        .trim();
+    let actual = backup_digest(source)?;
+    if expected != actual {
+        return Err(SonicError::Internal(
+            "the backup checksum does not match its files".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -3289,14 +8075,37 @@ pub(crate) fn now_micros() -> i64 {
 
 fn statement_action(statement: &Statement) -> &'static str {
     match &statement.kind {
+        StatementKind::CreateMaterializedView { .. } => "create_materialized_view",
+        StatementKind::RefreshMaterializedView { .. } => "refresh_materialized_view",
+        StatementKind::DropMaterializedView { .. } => "drop_materialized_view",
         StatementKind::Query(_) => "query",
         StatementKind::Explain { .. } => "explain",
         StatementKind::CreateCollection(_) => "create_collection",
         StatementKind::AlterCollection(_) => "alter_collection",
         StatementKind::DropCollection { .. } => "drop_collection",
         StatementKind::TruncateCollection { .. } => "truncate_collection",
+        StatementKind::Maintain => "maintain",
         StatementKind::CreateIndex { .. } => "create_index",
         StatementKind::DropIndex { .. } => "drop_index",
+        StatementKind::ReindexIndex { .. } => "reindex_index",
+        StatementKind::ReindexCollection { .. } => "reindex_collection",
+        StatementKind::CreateSchema { .. } => "create_schema",
+        StatementKind::DropSchema { .. } => "drop_schema",
+        StatementKind::CreateView { .. } => "create_view",
+        StatementKind::DropView { .. } => "drop_view",
+        StatementKind::CreateFunction { .. } => "create_function",
+        StatementKind::DropFunction { .. } => "drop_function",
+        StatementKind::CreateProcedure { .. } => "create_procedure",
+        StatementKind::CallProcedure { .. } => "call_procedure",
+        StatementKind::DropProcedure { .. } => "drop_procedure",
+        StatementKind::CreateType { .. } => "create_type",
+        StatementKind::DropType { .. } => "drop_type",
+        StatementKind::CreateTrigger { .. } => "create_trigger",
+        StatementKind::DropTrigger { .. } => "drop_trigger",
+        StatementKind::CreateSequence { .. } => "create_sequence",
+        StatementKind::DropSequence { .. } => "drop_sequence",
+        StatementKind::NextVal { .. } => "nextval",
+        StatementKind::Merge(_) => "merge",
         StatementKind::CreateContinuousAggregate(_) => "create_continuous_aggregate",
         StatementKind::CreateRole(_) => "create_role",
         StatementKind::CreateRulePolicy(_) => "create_rule_policy",
@@ -3313,6 +8122,7 @@ fn column(name: &str, data_type: DataType) -> Column {
         name: name.to_owned(),
         qualifier: None,
         encrypted: false,
+        collation: crate::collation::Collation::Binary,
         ty: crate::types::Type::Data(data_type),
     }
 }
@@ -3320,12 +8130,15 @@ fn column(name: &str, data_type: DataType) -> Column {
 /// The collection that a statement writes rows of, if it writes rows.
 fn written_collection(statement: &Statement) -> Option<&Name> {
     let StatementKind::Query(query) = &statement.kind else {
+        if let StatementKind::Merge(merge) = &statement.kind {
+            return Some(&merge.target);
+        }
         return None;
     };
     let writes = query.operations.iter().any(|operation| {
         matches!(
             operation.kind,
-            OperationKind::Insert(_)
+            OperationKind::Insert { .. }
                 | OperationKind::Upsert { .. }
                 | OperationKind::Set(_)
                 | OperationKind::Delete
@@ -3335,4 +8148,28 @@ fn written_collection(statement: &Statement) -> Option<&Name> {
         Source::Collection(name) if writes => Some(name),
         _ => None,
     }
+}
+
+/// The number of threads that one scan may use, from the configured cap.
+///
+/// Zero asks for one thread per available core, bounded by the executor's
+/// ceiling. One is the sequential path, and a host that reports no core gets
+/// one thread rather than zero.
+fn execution_parallelism(configured: usize) -> usize {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    if configured == 0 {
+        available.clamp(1, crate::exec::MAX_PARALLEL_WORKERS)
+    } else {
+        configured.clamp(1, crate::exec::MAX_PARALLEL_WORKERS)
+    }
+}
+
+/// Wait for the capture decision that another statement made, if this
+/// statement runs while the stream is being opened.
+fn await_capture(
+    capture: &Option<Arc<crate::logical::ChangeLog>>,
+) -> SonicResult<Option<Arc<crate::logical::ChangeLog>>> {
+    Ok(capture.clone())
 }

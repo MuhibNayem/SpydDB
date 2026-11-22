@@ -127,23 +127,14 @@ impl Images {
     /// Decode the newest visible image, if any.
     pub(crate) fn newest(&self) -> SonicResult<Option<CatalogEntries>> {
         let Some((&sequence, manifest)) = self.manifests.iter().next_back() else {
-            eprintln!("DEBUG: no image manifests");
             return Ok(None);
         };
-        eprintln!(
-            "DEBUG: newest image {sequence}, manifests {:?}",
-            self.manifests.keys().collect::<Vec<_>>()
-        );
         let chunks = self
             .chunks
             .range((sequence, 0)..=(sequence, u32::MAX))
             .map(|((_, index), value)| (*index, value.clone()))
             .collect();
         let entries = decode(manifest, &chunks)?;
-        eprintln!(
-            "DEBUG: image {sequence} entries {:?}",
-            entries.iter().map(|(key, _)| key).collect::<Vec<_>>()
-        );
         Ok(Some(entries))
     }
 }
