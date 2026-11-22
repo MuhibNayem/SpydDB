@@ -7,6 +7,7 @@ members = [
     "crates/sonic-query",
     "crates/sonic-server",
     "crates/sonic-storage",
+    "crates/sonic-raft",
 ]
 
 [workspace.package]
@@ -46,9 +47,6 @@ arc-swap = "1"
 
 # Secret scrubbing
 zeroize = "1"
-
-# Testing
-criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 
 [profile.release]

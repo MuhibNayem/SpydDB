@@ -44,10 +44,15 @@ cargo build --release -p sonic-server --bin sonic-server
 ./target/release/sonic-server --config examples/server.json
 ```
 
-The configuration includes `data_dir`, `bind_address`, `port`,
-`metrics_bind`, `max_connections`, `tls`, `tokens`, `scram`, and an optional
-`bootstrap_role`. A non-loopback bind without TLS is refused. The binary
+The configuration includes `data_dir`, `environment`, `bind_address`, `port`,
+`metrics_bind`, `max_connections`, `tls`, `tokens`, `scram`, `pgwire_bind`,
+the audit segment/retention settings, the version GC interval/retention
+settings, the columnar acceleration switches, and an optional `bootstrap_role`. A
+non-loopback bind without TLS is refused. The binary
 provisions a missing bootstrap role, then drains on `SIGINT` or `SIGTERM`.
+Setting `environment` to `production` applies the engine's security gate: the
+server then refuses to start without TLS, RBAC, row-level security, the audit
+log, and synchronous log durability.
 
 For password authentication, generate a stored SCRAM verifier and put the
 resulting JSON object in the `scram` array:
@@ -60,20 +65,66 @@ printf '%s\n' "$SONIC_PASSWORD" | \
 The password never appears in the configuration. Prefer TLS or a loopback
 bind; a token or SCRAM secret in a shared file is still a secret to protect.
 
+### Query over HTTP
+
+Setting `http_bind` opens an authenticated HTTP/1.1 query API beside
+SonicWire. It reuses the server's TLS/mTLS material, credential table, tenant
+quotas, cancellation registry, audit log, and metrics:
+
+```sh
+curl --cacert docker/tls/ca.crt https://localhost:8080/v1/health
+
+curl --cacert docker/tls/ca.crt https://localhost:8080/v1/query \
+  -H 'Authorization: Bearer <token-from-the-config>' \
+  -H 'Content-Type: application/json' \
+  -d '{"sql":"system | stats wal"}'
+```
+
+`GET /v1/health` is unauthenticated so a load balancer can use it. Every
+other route needs `Authorization: Bearer <token>`, and a plaintext
+non-loopback `http_bind` is refused. The contract, error codes, limits, CORS
+behaviour, and cancellation route are in
+[docs/HTTP_API.md](docs/HTTP_API.md).
+
+The native Java 21 SDK in [`clients/java`](clients/java) wraps this API with
+typed `SonicValue` parameters, streaming decode, client-chosen cancellation,
+read-only transport retries, prepared statements, and a measured benchmark. It
+is SonicQL-native: no JDBC, no SQL dialect, no `?` placeholders.
+
+`POST /v1/prepare` parses and analyzes a statement once; `POST /v1/execute`
+reuses the read plan under a catalog-generation and session-security key.
+Writes reuse the parsed syntax but are re-analyzed. The cache is bounded,
+owner-scoped, and expires on any DDL, role, policy, or session change; see
+[docs/HTTP_API.md](docs/HTTP_API.md).
+
 The Compose stack and a local certificate generator live in `docker/`. The
-wire contract is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the
-stable client surface is that protocol and `sonic-cli`. The server has no
-gRPC endpoint yet.
+SonicWire contract is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the
+PostgreSQL compatibility listener is documented in
+[`docs/PGWIRE.md`](docs/PGWIRE.md). The canonical feature inventory is
+[`docs/OMNI_FEATURE_MATRIX.md`](docs/OMNI_FEATURE_MATRIX.md); the binding identity
+rules are in [`docs/UNIQUENESS.md`](docs/UNIQUENESS.md); the cross-model
+acceptance query is in [`docs/OMNI_QUERY.md`](docs/OMNI_QUERY.md); its measured
+workload is in [`docs/OMNI_BENCHMARK.md`](docs/OMNI_BENCHMARK.md); the Phase 1
+log-shipping spine is in [`docs/REPLICATION.md`](docs/REPLICATION.md), and logical
+replication and snapshot export are in
+[`docs/LOGICAL_REPLICATION.md`](docs/LOGICAL_REPLICATION.md). Parallel scans,
+runtime-compiled expressions, and the search functions are in
+[`docs/ENGINE_PERFORMANCE.md`](docs/ENGINE_PERFORMANCE.md); model inference and
+graph traversal are in [`docs/ML_GRAPH_INFERENCE.md`](docs/ML_GRAPH_INFERENCE.md);
+federated identity is in [`docs/IDENTITY.md`](docs/IDENTITY.md) and the compliance
+evidence pack in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md). The stable SonicQL
+client surface is that protocol and `sonic-cli`; `sonicdb.v1.Sonicdb` is the gRPC
+service.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
 | 2 | SonicQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog, window functions, uncorrelated subqueries | **Complete** |
-| 3 | Columnar segments, compression, vectorised and spill-capable execution, full-text and geospatial indexes | In progress: immutable columnar segments with dictionary encoding, pointer-based MVCC, batched segment scans, schema evolution, segment GC, and external sort spill; zone maps, SIMD kernels, columnar aggregates/joins, parallel scheduler, full-text, and geospatial pending |
-| 4 | RBAC, row-level security, column encryption, audit, authentication, tenant quotas, independent penetration testing | In progress: RBAC/RLS/audit, token and SCRAM auth, TLS/mTLS, server admission quotas, AES-256-GCM-SIV column encryption, keyed blind indexes, collection-wide masking, ABAC session attributes; physical tenant namespaces with per-tenant byte/row quotas and overrides, role-targeted masks, and independent penetration testing pending |
-| 5 | Transactions, isolation levels, MVCC, online backup/restore, point-in-time recovery | In progress: persistent MVCC snapshots, conflict validation, version collection, checkpoint barrier, live backup, automatic WAL archive refresh, exact-LSN replay, logical sequence/timestamp PITR with retention floor, transactional DDL with a private catalog overlay and catalog-generation conflict detection, versioned catalog images for PITR rewind, serialization-graph SSI for explicit and autocommit writes; RPO/RTO measurement and separate-host drills pending |
-| 6 | SonicWire, gRPC, CLI, TLS, cancellation/timeouts, hot configuration reload, graceful drain | In progress: standalone server binary and JSON config, SonicWire TCP, token and SCRAM authentication, TLS 1.3/mTLS, cancellation, credential reload, drain, interactive CLI, client pool, per-tenant admission/rate limits; gRPC pending |
-| 7 | Hot/cold migration, retention, downsampling, continuous aggregates | Planned |
+| 3 | Columnar segments, compression, vectorised and spill-capable execution, full-text and geospatial indexes | In progress: immutable columnar segments with dictionary, run-length, and LZ4 compression, pointer-based MVCC, batched scans, conservative zone maps, chunk predicates, column count/aggregate, AVX2 integer masks with scalar fallback, schema evolution, segment compaction and GC, and external sort spill, columnar joins, full-text and geospatial indexes, highlighting and search application functions, JSON model inference and graph traversal, and runtime-compiled predicates; parallel scans are implemented but measured at roughly parity on resident rows because the scan is bound by the shared B-tree walk, so a wider speed-up awaits a statement-lifetime worker pool and a concurrently readable page table |
+| 4 | RBAC, row-level security, column encryption, audit, authentication, tenant quotas, independent penetration testing | In progress: RBAC/RLS/audit, token and SCRAM auth, TLS/mTLS, server admission quotas, AES-256-GCM-SIV column encryption, keyed blind indexes, collection-wide masking, ABAC session attributes; physical tenant namespaces with per-tenant byte/row quotas and overrides, role-targeted masks, JWT/OIDC/SAML/LDAP/Kerberos identity federation, and a reproducible compliance evidence pack (SBOM, licence gate, audit-chain verifier, control mapping); an independent penetration test remains external |
+| 5 | Transactions, isolation levels, MVCC, online backup/restore, point-in-time recovery | In progress: persistent MVCC snapshots, conflict validation, version collection, checkpoint barrier, live backup, automatic WAL archive refresh, exact-LSN replay, logical sequence/timestamp PITR with retention floor, transactional DDL with a private catalog overlay and catalog-generation conflict detection, versioned catalog images for PITR rewind, serialization-graph SSI for explicit and autocommit writes, and logical replication with replication slots and consistent snapshot export; RPO/RTO measurement and separate-host drills pending |
+| 6 | SonicWire, gRPC, CLI, TLS, cancellation/timeouts, hot configuration reload, graceful drain | In progress: standalone server binary and JSON config, SonicWire TCP, token and SCRAM authentication, TLS 1.3/mTLS, cancellation, credential reload, drain, interactive CLI, client pool, per-tenant admission/rate limits, and gRPC |
+| 7 | Hot/cold migration, retention, downsampling, continuous aggregates | In progress: retention and checkpoint GC, read-time downsampling/rollups, and scheduled continuous aggregates; hot/cold migration pending |
 | 8 | OpenTelemetry, diagnostics, soak/chaos testing, SLOs/runbooks, upgrade/rollback, cross-platform release qualification | In progress: Prometheus metrics, health/readiness, JSON tracing spans, Grafana dashboard template, SLO/runbook and load-ceiling templates, heavy soak; OTLP export, published ceiling, upgrade automation, cross-platform qualification pending |
 | 9 | Distribution, automatic failover, disaster recovery | Future |
 

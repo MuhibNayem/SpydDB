@@ -1,0 +1,7 @@
+[build]
+incremental = false
+# A release build of `sonic-query` starts one rustc per core, and each of them
+# holds a gigabyte or two at its peak: 22 jobs took 21 GB of a 30 GB machine and
+# made it unusable. Four keeps the peak a few gigabytes and costs little wall
+# clock, because the heaviest crates are few.
+jobs = 4

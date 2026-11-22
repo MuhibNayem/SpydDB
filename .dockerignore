@@ -4,3 +4,12 @@ target
 *.log
 sonic-data
 crates/*/target
+clients
+docs
+fuzz
+dashboards
+examples
+scripts
+**/node_modules
+**/__pycache__
+*.md

@@ -32,3 +32,9 @@ dist/
 
 # Generated development certificates and the keys that go with them
 /docker/tls/
+
+# Compliance pack and evidence bundles are build output, not sources
+/compliance-pack/
+
+# Compiled Java client
+clients/java/target/
