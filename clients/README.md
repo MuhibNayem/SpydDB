@@ -1,14 +1,15 @@
 # Official SonicDB clients
 
-SonicDB speaks one wire protocol, **SonicWire**: framed JSON over TCP with
-token or SCRAM-SHA-256 authentication, TLS, and query cancellation. These
-packages implement that protocol directly; neither needs a Rust toolchain at
-runtime, and neither wraps the `sonic-cli` binary.
+SonicDB speaks **SonicWire** (framed JSON over TCP with token or
+SCRAM-SHA-256 authentication, TLS, and cancellation) and an authenticated
+**HTTP query API**. These packages implement that protocol surface directly;
+none needs a Rust toolchain at runtime, and none wraps the `sonic-cli` binary.
 
 | Package | Path | Transport | ORM |
 | --- | --- | --- | --- |
-| `sonicdb` (Python) | [`python/`](./python) | sync, thread-safe pool | declarative models, query builder, schema sync, migrations |
-| `@sonicdb/client` (TypeScript) | [`typescript/`](./typescript) | async, promise-based pool | declarative models, query builder, schema sync, migrations |
+| `sonicdb` (Python) | [`python/`](./python) | sync SonicWire, thread-safe pool | declarative models, query builder, schema sync, migrations |
+| `@sonicdb/client` (TypeScript) | [`typescript/`](./typescript) | async SonicWire, promise-based pool | declarative models, query builder, schema sync, migrations |
+| `sonicdb-client` (Java 21) | [`java/`](./java) | HTTPS + JSON, native SonicQL | none: typed values and rows, no SQL/JDBC |
 
 ## Quick start
 
@@ -47,6 +48,21 @@ const db = Database.connect(
 );
 await db.createAll();
 await User.create({ email: "ada@example.test" });
+```
+
+Java (native SonicQL, no SQL dialect):
+
+```java
+try (SonicClient client = SonicClient.builder()
+        .endpoint("https://127.0.0.1:8080")
+        .tokenFromEnv("SONIC_TOKEN")
+        .ca(Path.of("ca.crt"))
+        .build()) {
+    SonicResult result = client.query(
+            "users | where email == $1 | pick id, email",
+            SonicValue.string("ada@example.test"));
+    long id = result.row(0).getLong("id");
+}
 ```
 
 ## What the server does not support yet
@@ -109,7 +125,15 @@ npm test
 npx tsc --noEmit
 ```
 
-Both integration suites start `target/debug/sonic-server` (or
-`$SONIC_SERVER_BIN`) on a loopback port with a temporary data directory, token
-credentials, and a generated SCRAM verifier. TLS tests generate a throwaway CA
-with `openssl`.
+Java:
+
+```sh
+cd clients/java
+mvn test          # live tests need SONIC_URL, SONIC_TOKEN, SONIC_CA
+```
+
+The Python and TypeScript integration suites start `target/debug/sonic-server`
+(or `$SONIC_SERVER_BIN`) on a loopback port with a temporary data directory,
+token credentials, and a generated SCRAM verifier. TLS tests generate a
+throwaway CA with `openssl`. The Java suite runs against a live `SONIC_URL`
+and is skipped when it is unset.
