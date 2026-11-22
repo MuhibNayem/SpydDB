@@ -76,9 +76,6 @@ typedef struct {
     /* Parameters, as the text the protocol binds. */
     char **parameters;
     int parameter_count;
-    int *parameter_indices; /* 1-based parameter numbers SQLBindParameter named */
-    SQLULEN *parameter_lengths;
-    SQLLEN *parameter_indicators;
     long affected;
     int has_result;
     char state[6];
@@ -1704,10 +1701,179 @@ SQLRETURN SQL_API SQLPrimaryKeys(SQLHSTMT statement_handle, SQLCHAR *catalog,
     return SQLExecDirect(statement_handle, (SQLCHAR *)sql, SQL_NTS);
 }
 
+/* The type list a driver manager and a BI tool read to build their own type
+ * mapping.
+ *
+ * It answers from the server's `pg_type`, not from a table in this file: the
+ * identifiers a result column carries are the identifiers in this list, so a
+ * tool that maps one maps the other. `data_type` filters it to one ODBC type,
+ * which is what a caller passing anything but `SQL_ALL_TYPES` asks for.
+ *
+ * The columns are the ODBC-defined ones and in the ODBC-defined order, because
+ * the driver manager reads them by position. The ODBC type is computed from
+ * the PostgreSQL name rather than stored on the server, so a server that adds a
+ * type this driver has never heard of answers with its name and a text type
+ * rather than with nothing at all. */
+static SQLSMALLINT sonic_odbc_type_named(const char *name) {
+    if (strcmp(name, "boolean") == 0) return SQL_BIT;
+    if (strcmp(name, "bytea") == 0) return SQL_BINARY;
+    if (strcmp(name, "bigint") == 0) return SQL_BIGINT;
+    if (strcmp(name, "integer") == 0) return SQL_INTEGER;
+    if (strcmp(name, "smallint") == 0) return SQL_SMALLINT;
+    if (strcmp(name, "real") == 0) return SQL_REAL;
+    if (strcmp(name, "double precision") == 0) return SQL_DOUBLE;
+    if (strcmp(name, "numeric") == 0) return SQL_NUMERIC;
+    if (strcmp(name, "date") == 0) return SQL_TYPE_DATE;
+    if (strcmp(name, "time") == 0) return SQL_TYPE_TIME;
+    if (strcmp(name, "timestamp") == 0 || strcmp(name, "timestamptz") == 0)
+        return SQL_TYPE_TIMESTAMP;
+    if (strcmp(name, "uuid") == 0) return SQL_GUID;
+    return SQL_VARCHAR;
+}
+
 SQLRETURN SQL_API SQLGetTypeInfo(SQLHSTMT statement_handle, SQLSMALLINT data_type) {
-    (void)data_type;
-    return SQLExecDirect(statement_handle,
-                         (SQLCHAR *)"SELECT 'int8' AS type_name", SQL_NTS);
+    SonicStatement *statement = (SonicStatement *)statement_handle;
+    if (statement == NULL || statement->connection == NULL) {
+        return SQL_ERROR;
+    }
+    /* Read the server's list, then answer it in the shape ODBC defines. The
+     * server's own `pg_type` is the only place the identifiers are written
+     * down, so a type added there reaches a tool without this file changing. */
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT typname, typlen, oid, typarray FROM pg_type ORDER BY oid");
+    if (SQLExecDirect(statement_handle, (SQLCHAR *)sql, SQL_NTS) != SQL_SUCCESS) {
+        return SQL_ERROR;
+    }
+    int source_rows = statement->row_count;
+    int source_columns = statement->column_count;
+    if (source_columns < 4) {
+        return SQL_NO_DATA;
+    }
+    /* A private copy of the list, because the statement's result is about to be
+     * replaced by the answer built from it. */
+    char ***source = calloc((size_t)source_rows, sizeof(char **));
+    if (source == NULL) {
+        return SQL_ERROR;
+    }
+    for (int index = 0; index < source_rows; index++) {
+        source[index] = calloc(4, sizeof(char *));
+        if (source[index] == NULL) {
+            for (int freed = 0; freed < index; freed++) {
+                for (int column = 0; column < 4; column++) free(source[freed][column]);
+                free(source[freed]);
+            }
+            free(source);
+            return SQL_ERROR;
+        }
+        for (int column = 0; column < 4; column++) {
+            const char *value = statement->rows[index][column];
+            source[index][column] = value != NULL ? strdup(value) : NULL;
+        }
+    }
+    sonic_statement_clear(statement);
+    const int columns = 19;
+    statement->column_count = columns;
+    statement->columns = calloc((size_t)columns, sizeof(SonicColumn));
+    statement->has_result = 1;
+    if (statement->columns == NULL) {
+        for (int index = 0; index < source_rows; index++) {
+            for (int column = 0; column < 4; column++) free(source[index][column]);
+            free(source[index]);
+        }
+        free(source);
+        return SQL_ERROR;
+    }
+    static const char *names[19] = {
+        "TYPE_NAME",      "DATA_TYPE",     "COLUMN_SIZE",     "LITERAL_PREFIX",
+        "LITERAL_SUFFIX", "CREATE_PARAMS", "NULLABLE",        "CASE_SENSITIVE",
+        "SEARCHABLE",     "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE", "AUTO_UNIQUE_VALUE",
+        "LOCAL_TYPE_NAME", "MINIMUM_SCALE", "MAXIMUM_SCALE",   "SQL_DATA_TYPE",
+        "SQL_DATETIME_SUB", "NUM_PREC_RADIX", "INTERVAL_PRECISION",
+    };
+    for (int column = 0; column < columns; column++) {
+        statement->columns[column].name = strdup(names[column]);
+        statement->columns[column].type_oid = 25;
+        statement->columns[column].type_size = -1;
+    }
+    int capacity = source_rows;
+    statement->rows = calloc((size_t)capacity, sizeof(char **));
+    if (statement->rows == NULL) {
+        for (int index = 0; index < source_rows; index++) {
+            for (int column = 0; column < 4; column++) free(source[index][column]);
+            free(source[index]);
+        }
+        free(source);
+        return SQL_ERROR;
+    }
+    for (int index = 0; index < source_rows; index++) {
+        const char *name = source[index][0] != NULL ? source[index][0] : "";
+        SQLSMALLINT odbc_type = sonic_odbc_type_named(name);
+        /* The ODBC type this server maps to, when the caller named one. */
+        if (data_type != SQL_ALL_TYPES && data_type != odbc_type) {
+            continue;
+        }
+        long length = source[index][1] != NULL ? strtol(source[index][1], NULL, 10) : -1;
+        const char *size = length > 0 ? source[index][1] : "65535";
+        const char *prefix = "";
+        const char *suffix = "";
+        if (odbc_type == SQL_VARCHAR || odbc_type == SQL_BINARY ||
+            odbc_type == SQL_TYPE_DATE || odbc_type == SQL_TYPE_TIME ||
+            odbc_type == SQL_TYPE_TIMESTAMP || odbc_type == SQL_GUID) {
+            prefix = "'";
+            suffix = "'";
+        }
+        const char *values[19] = {
+            name,
+            NULL,
+            size,
+            prefix,
+            suffix,
+            "",
+            "1",
+            (odbc_type == SQL_VARCHAR || odbc_type == SQL_GUID) ? "1" : "0",
+            "3",
+            (odbc_type == SQL_BIGINT) ? "1" : "0",
+            "0",
+            NULL,
+            name,
+            "0",
+            "0",
+            NULL,
+            NULL,
+            "10",
+            NULL,
+        };
+        statement->rows[statement->row_count] = calloc((size_t)columns, sizeof(char *));
+        if (statement->rows[statement->row_count] == NULL) {
+            break;
+        }
+        char number[32];
+        for (int column = 0; column < columns; column++) {
+            const char *value = values[column];
+            if (column == 1 || column == 15) {
+                snprintf(number, sizeof(number), "%d", odbc_type);
+                value = number;
+            } else if (column == 16) {
+                /* The sub-type of a date/time type, which is 1 for a date, 2
+                 * for a time and 3 for a timestamp, and zero for the rest. */
+                int sub = odbc_type == SQL_TYPE_DATE   ? 1
+                          : odbc_type == SQL_TYPE_TIME ? 2
+                          : odbc_type == SQL_TYPE_TIMESTAMP ? 3
+                                                            : 0;
+                snprintf(number, sizeof(number), "%d", sub);
+                value = number;
+            }
+            statement->rows[statement->row_count][column] = value != NULL ? strdup(value) : NULL;
+        }
+        statement->row_count++;
+    }
+    for (int index = 0; index < source_rows; index++) {
+        for (int column = 0; column < 4; column++) free(source[index][column]);
+        free(source[index]);
+    }
+    free(source);
+    return SQL_SUCCESS;
 }
 
 SQLRETURN SQL_API SQLForeignKeys(SQLHSTMT statement, SQLCHAR *a, SQLSMALLINT b, SQLCHAR *c,

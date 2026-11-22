@@ -572,3 +572,208 @@ fn a_json_external_table_reads_objects_in_a_declared_order() {
     assert_eq!(rows[1][0], Value::U64(2));
     assert_eq!(rows[1][1], Value::Text("two".into()));
 }
+
+#[test]
+fn a_streaming_or_remote_declaration_is_refused_when_nothing_can_read_it() {
+    // A table that is created and then fails on every query is a surface that
+    // looks present and is not. Every kind that needs something this binary
+    // does not hold must be refused by the statement that declares it, and the
+    // refusal must name what is missing.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+
+    // A topic, with no broker installed.
+    let error = database
+        .execute(
+            "create external table events (id u64, label text) using kafka \"events\" \
+             options (topic = \"events\") format \"json\"",
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("broker"), "{message}");
+    assert!(message.contains("install_connector"), "{message}");
+
+    // An object, with no object-store transport installed.
+    let error = database
+        .execute(
+            "create external table remote (id u64) using s3 \"s3://bucket/key.csv\" \
+             format \"csv\"",
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("object store"), "{message}");
+    assert!(message.contains("install_transport"), "{message}");
+
+    // A URL, with no HTTP transport installed.
+    let error = database
+        .execute(
+            "create external table feed (id u64) using http \"https://example.test/x.csv\" \
+             format \"csv\"",
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("HTTP"), "{message}");
+    assert!(message.contains("install_transport"), "{message}");
+}
+
+#[test]
+fn an_installed_broker_makes_a_kafka_table_readable() {
+    use std::sync::Arc;
+    use sonic_connect::kafka_connector::KafkaConnector;
+    use sonic_connect::stream::InMemoryBroker;
+
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    let broker = InMemoryBroker::new();
+    broker.create_topic("events", 1);
+    broker.create_topic("quiet", 1);
+    broker.produce("events", 0, br#"{"id": 1, "label": "one"}"#.to_vec());
+    broker.produce("events", 0, br#"{"id": 2, "label": "two"}"#.to_vec());
+    database.install_connector(Arc::new(KafkaConnector::new(broker)));
+
+    // The same declaration that was refused a moment ago is now created, and
+    // it answers the topic's messages.
+    database
+        .execute(
+            "create external table events (id u64, label text) using kafka \"events\" \
+             options (topic = \"events\") format \"json\"",
+        )
+        .unwrap();
+    let answered = rows(&database, "events | sort id");
+    assert_eq!(
+        answered,
+        vec![
+            vec![Value::U64(1), Value::Text("one".into())],
+            vec![Value::U64(2), Value::Text("two".into())],
+        ],
+        "the topic's messages are the table's rows"
+    );
+
+    // An empty topic is an empty answer, not an error: a read that found
+    // nothing and a read that could not happen are different answers.
+    database
+        .execute(
+            "create external table quiet (id u64) using kafka \"quiet\" \
+             options (topic = \"quiet\") format \"json\"",
+        )
+        .unwrap();
+    assert!(rows(&database, "quiet | count")[0][0] == Value::U64(0));
+}
+
+#[test]
+fn a_kafka_declaration_with_an_option_no_broker_reads_is_refused() {
+    use std::sync::Arc;
+    use sonic_connect::kafka_connector::KafkaConnector;
+    use sonic_connect::stream::InMemoryBroker;
+
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    database.install_connector(Arc::new(KafkaConnector::new(InMemoryBroker::new())));
+    // The connector reads the declaration when the table is created, so a
+    // typo in an option is refused by the statement rather than by the first
+    // query somebody runs.
+    let error = database
+        .execute(
+            "create external table events (id u64) using kafka \"events\" \
+             options (topic = \"events\", topik = \"typo\") format \"json\"",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("topik"), "{error}");
+}
+
+#[test]
+fn the_type_list_a_driver_browses_is_the_one_result_columns_carry() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+
+    // `pg_type` is what an ODBC driver's SQLGetTypeInfo reads. It must list
+    // the same identifiers the wire protocol tags a column with, or a tool
+    // that maps a column to its list maps it to the wrong type.
+    let listed = database
+        .execute_sql("select typname, oid from pg_type order by oid")
+        .unwrap()
+        .rows;
+    assert!(!listed.is_empty(), "the type list is empty");
+    let mut names: Vec<String> = Vec::new();
+    for row in &listed {
+        let Value::Text(name) = &row[0] else {
+            panic!("a type has no name: {row:?}");
+        };
+        names.push(name.to_string());
+    }
+    for expected in ["boolean", "bigint", "text", "real", "numeric", "date", "uuid"] {
+        assert!(names.iter().any(|name| name == expected), "{expected} is missing");
+    }
+
+    // The one a driver is most likely to mis-map: an integer column carries
+    // the identifier `pg_type` gives `bigint`, which is 20.
+    let declared = database
+        .execute_sql("select oid from pg_type where typname = 'bigint'")
+        .unwrap()
+        .rows;
+    assert_eq!(declared[0][0], Value::U32(20));
+}
+
+#[test]
+fn an_installed_transport_makes_an_object_declaration_readable() {
+    use std::sync::Arc;
+    use sonic_connect::error::{ConnectError, ConnectResult};
+    use sonic_connect::transport::{Fetched, Location, Transport};
+
+    /// A transport over one object, which is all an S3 client is from the
+    /// reader's side: it resolves a bucket and a key to bytes.
+    struct OneObject {
+        bucket: String,
+        key: String,
+        body: Arc<Vec<u8>>,
+    }
+
+    impl Transport for OneObject {
+        fn fetch(&self, location: &Location) -> ConnectResult<Fetched> {
+            match location {
+                Location::Object { bucket, key } if *bucket == self.bucket && *key == self.key => {
+                    Ok(Fetched {
+                        body: Arc::clone(&self.body),
+                        len: Some(self.body.len() as u64),
+                    })
+                }
+                other => Err(ConnectError::permanent(format!(
+                    "this transport holds one object and `{other}` is not it"
+                ))),
+            }
+        }
+
+        fn handles(&self, location: &Location) -> bool {
+            matches!(location, Location::Object { .. })
+        }
+
+        fn name(&self) -> &str {
+            "one-object"
+        }
+    }
+
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    let body = b"id,note\n7,remote\n".to_vec();
+
+    // Without the transport the declaration is refused, which is the half that
+    // used to be a table that was created and could never be read.
+    let declaration = "create external table remote (id u64, note text) using s3 \
+                       \"s3://bucket/orders.csv\" format \"csv\"";
+    assert!(
+        database.execute(declaration).is_err(),
+        "an object with no transport must not be declared readable"
+    );
+
+    database.install_transport(Arc::new(OneObject {
+        bucket: "bucket".to_owned(),
+        key: "orders.csv".to_owned(),
+        body: Arc::new(body),
+    }));
+    database.execute(declaration).unwrap();
+    assert_eq!(
+        rows(&database, "remote | sort id"),
+        vec![vec![Value::U64(7), Value::Text("remote".into())]],
+        "the object's rows are the table's rows"
+    );
+}

@@ -249,21 +249,133 @@ impl Registry {
     }
 }
 
-/// A connector a deployment can install, so a declaration of its kind compiles.
+/// A declaration an external table makes, as the connector that answers it
+/// reads it.
 ///
-/// The kinds this build ships are `file`, `s3`, `http`, `kafka` and `lake`; a
-/// deployment adds its own by implementing this and registering it.
+/// This is the declaration, not the plan: a connector is given the kind, the
+/// location and the options a person wrote, and answers the columns and the
+/// rows. It never sees a plan, an operator or a catalog, so a connector can be
+/// tested without a database and the engine's scheduling stays out of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Declaration<'a> {
+    /// The kind, as `USING` wrote it.
+    pub using: &'a str,
+    /// The location, as written.
+    pub location: &'a str,
+    /// The format, when the declaration named one.
+    pub format: Option<&'a str>,
+    /// The compression, when the declaration named one.
+    pub compression: Option<&'a str>,
+    /// The options, such as a Kafka topic.
+    pub options: &'a std::collections::BTreeMap<String, String>,
+    /// The columns and the types they were declared with, in order.
+    pub columns: &'a [(String, sonic_core::types::datum::DataType)],
+}
+
+impl<'a> Declaration<'a> {
+    /// The names of the declared columns, in the order the declaration wrote
+    /// them.
+    pub fn column_names(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The type a column was declared with.
+    pub fn column_type(&self, name: &str) -> Option<&sonic_core::types::datum::DataType> {
+        self.columns
+            .iter()
+            .find(|(column, _)| column.eq_ignore_ascii_case(name))
+            .map(|(_, data_type)| data_type)
+    }
+}
+
+/// A connector a deployment can install.
+///
+/// This build ships `file`, `s3`, `http` and `lake`, which are answered by the
+/// format readers and the installed transport rather than by a connector of
+/// their own. A kind that needs something this binary does not hold — a Kafka
+/// broker, an object-store client — is installed by the deployment, and until
+/// one is, a declaration of that kind is refused when it is created rather than
+/// answering an error on every query.
 pub trait Connector: Send + Sync {
     /// The kind of declaration it answers, as `CREATE EXTERNAL TABLE … USING`
     /// writes it.
     fn kind(&self) -> &str;
 
-    /// Compile a spec of this kind.
-    fn compile(&self, spec: &Spec) -> ConnectResult<Arc<Registry>>;
+    /// The columns a declaration of this kind reads.
+    ///
+    /// A declaration that names its columns is answered from them; a connector
+    /// that can also discover them from its source checks that every declared
+    /// column exists, which is what refuses a typo at create time.
+    fn schema(&self, declaration: &Declaration<'_>) -> ConnectResult<SourceSchema>;
 
-    /// A name for logs.
+    /// Every row the source holds now, in the declared column order.
+    fn rows(
+        &self,
+        declaration: &Declaration<'_>,
+    ) -> ConnectResult<Vec<Vec<sonic_core::types::datum::Value>>>;
+
+    /// A name for logs and for an error that names what was tried.
     fn name(&self) -> &str {
         self.kind()
+    }
+}
+
+/// The connectors a database has installed.
+///
+/// A database holds one of these: `CREATE EXTERNAL TABLE` asks it whether a
+/// declaration's kind can be answered, and a scan asks it for the rows. A kind
+/// nobody installed is refused with the kinds that are, so the error names what
+/// is missing rather than reporting a query that returned nothing.
+#[derive(Clone, Default)]
+pub struct Connectors {
+    installed: std::collections::BTreeMap<String, Arc<dyn Connector>>,
+}
+
+impl std::fmt::Debug for Connectors {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Connectors")
+            .field("installed", &self.installed.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Connectors {
+    /// No connector installed.
+    pub fn new() -> Connectors {
+        Connectors::default()
+    }
+
+    /// Install a connector, replacing one of the same kind.
+    pub fn install(&mut self, connector: Arc<dyn Connector>) {
+        self.installed
+            .insert(connector.kind().to_ascii_lowercase(), connector);
+    }
+
+    /// The connector for a kind, when one is installed.
+    pub fn get(&self, kind: &str) -> Option<&Arc<dyn Connector>> {
+        self.installed.get(&kind.to_ascii_lowercase())
+    }
+
+    /// Every kind that is installed, in order.
+    pub fn kinds(&self) -> Vec<&str> {
+        self.installed
+            .values()
+            .map(|connector| connector.kind())
+            .collect()
+    }
+
+    /// Whether a kind is installed.
+    pub fn has(&self, kind: &str) -> bool {
+        self.installed.contains_key(&kind.to_ascii_lowercase())
+    }
+
+    /// Whether nothing is installed.
+    pub fn is_empty(&self) -> bool {
+        self.installed.is_empty()
     }
 }
 

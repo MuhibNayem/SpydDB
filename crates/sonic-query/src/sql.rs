@@ -1455,6 +1455,8 @@ pub fn catalog_rows(
         primary_key_rows(&catalog, select, parameters)
     } else if tables.iter().any(|table| table == "pg_attribute") {
         attribute_rows(&catalog, select, filter.as_deref())
+    } else if tables.iter().any(|table| table == "pg_type") {
+        type_rows(&catalog, select)
     } else if tables.iter().any(|table| table == "pg_namespace")
         && !tables.iter().any(|table| table == "pg_class")
     {
@@ -1651,9 +1653,9 @@ fn catalog_columns_for(select: &Select) -> Vec<SqlColumn> {
             | "typnotnull"
             | "indnullsnotdistinct" => SonicDataType::Bool,
             "oid" | "array_oid" | "relnamespace" | "attrelid" | "attnum" | "atttypid"
-            | "typlen" | "typnamespace" | "typrelid" | "typelem" | "typarray" | "conrelid"
+            | "typnamespace" | "typrelid" | "typelem" | "typarray" | "conrelid"
             | "conindid" | "confrelid" | "indexrelid" | "indrelid" => SonicDataType::U32,
-            "indnkeyatts" => SonicDataType::I16,
+            "indnkeyatts" | "typlen" => SonicDataType::I16,
             "reltuples" => SonicDataType::F32,
             _ => SonicDataType::Text,
         };
@@ -2080,6 +2082,73 @@ fn namespace_rows(select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     (columns, rows)
 }
 
+/// `pg_type`: the types this server has, which `SQLGetTypeInfo` reads.
+///
+/// A driver asks for this list before it reads a column, so that it knows which
+/// of its own types a value will arrive as. It answers from
+/// [`crate::type_catalog`], which is also what the wire protocol tags a column
+/// with, so the identifier a client reads here is the one it will see on a
+/// result column rather than a second table that agrees until it is edited.
+fn type_rows(catalog: &Catalog, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let _ = catalog;
+    let columns = catalog_columns_for(select);
+    // A driver asks for one type or for all of them; the filter is the
+    // declaration's own `typname`, not a bound parameter.
+    let filter = catalog_filter(select, "typname");
+    let mut rows = Vec::new();
+    for entry in crate::type_catalog::TYPES {
+        // A type with no identifier is one a client cannot be told about: its
+        // values are always sent as `text`, so `text` is the honest answer.
+        if entry.oid == 0 {
+            continue;
+        }
+        if let Some(filter) = &filter
+            && !entry.name.eq_ignore_ascii_case(filter)
+        {
+            continue;
+        }
+        let mut values = HashMap::new();
+        values.insert("oid".to_owned(), Value::U32(entry.oid));
+        values.insert("typname".to_owned(), Value::Text(entry.name.into()));
+        values.insert("typlen".to_owned(), Value::I16(entry.size));
+        values.insert("typtype".to_owned(), Value::Text("b".into()));
+        values.insert("typbasetype".to_owned(), Value::U32(0));
+        values.insert("typarray".to_owned(), Value::U32(entry.array_oid));
+        values.insert("typelem".to_owned(), Value::U32(0));
+        values.insert("typnamespace".to_owned(), Value::U32(11));
+        values.insert("typrelid".to_owned(), Value::U32(0));
+        values.insert("typnotnull".to_owned(), Value::Bool(false));
+        values.insert("typisdefined".to_owned(), Value::Bool(true));
+        values.insert("typbyval".to_owned(), Value::Bool(entry.size != -1));
+        values.insert("typispreferred".to_owned(), Value::Bool(false));
+        values.insert(
+            "typcategory".to_owned(),
+            Value::Text(type_category(entry.name).into()),
+        );
+        values.insert("typdelim".to_owned(), Value::Text(",".into()));
+        values.insert("typalign".to_owned(), Value::Text("i".into()));
+        values.insert("typstorage".to_owned(), Value::Text("p".into()));
+        rows.push(project_row(&columns, &values));
+    }
+    (columns, rows)
+}
+
+/// PostgreSQL's one-letter category of a type, which a client sorts its type
+/// list by: `B` boolean, `N` numeric, `S` string, `D` date/time, `U` user,
+/// `A` array, `R` range.
+fn type_category(name: &str) -> &'static str {
+    match name {
+        "boolean" => "B",
+        "bigint" | "integer" | "smallint" | "numeric" | "real" | "double precision" => "N",
+        "text" | "bytea" | "uuid" | "jsonb" | "inet" | "cidr" | "macaddr" | "xml" | "hstore"
+        | "vector" | "geometry" => "S",
+        "date" | "time" | "timestamp" | "timestamptz" => "D",
+        "bit" | "varbit" => "V",
+        "int4range" | "int8range" | "daterange" | "tsrange" => "R",
+        _ => "U",
+    }
+}
+
 fn project_row(columns: &[SqlColumn], values: &HashMap<String, Value>) -> Vec<Value> {
     columns
         .iter()
@@ -2087,35 +2156,15 @@ fn project_row(columns: &[SqlColumn], values: &HashMap<String, Value>) -> Vec<Va
         .collect()
 }
 
+/// The name a driver reads for a column's type.
+///
+/// It comes from the same table [`SQLGetTypeInfo`] answers from, so a value a
+/// client fetched as `bigint` is one the type list calls a `SQL_BIGINT` rather
+/// than a type a tool has to guess at.
+///
+/// [`SQLGetTypeInfo`]: crate::type_catalog
 fn pg_type_name(data_type: &SonicDataType) -> &'static str {
-    match data_type {
-        SonicDataType::Bool => "boolean",
-        SonicDataType::U8
-        | SonicDataType::U16
-        | SonicDataType::U32
-        | SonicDataType::U64
-        | SonicDataType::I8
-        | SonicDataType::I16
-        | SonicDataType::I32
-        | SonicDataType::I64 => "bigint",
-        SonicDataType::F32 => "real",
-        SonicDataType::F64 => "double precision",
-        SonicDataType::Decimal { .. } => "numeric",
-        SonicDataType::String { .. } | SonicDataType::Text => "text",
-        SonicDataType::Bytes => "bytea",
-        SonicDataType::Timestamp => "timestamp without time zone",
-        SonicDataType::Date => "date",
-        SonicDataType::Uuid => "uuid",
-        SonicDataType::Json => "jsonb",
-        SonicDataType::Inet => "inet",
-        SonicDataType::Cidr => "cidr",
-        SonicDataType::Macaddr => "macaddr",
-        SonicDataType::Bit { .. } => "bit",
-        SonicDataType::VarBit { .. } => "bit varying",
-        SonicDataType::Xml => "xml",
-        SonicDataType::Range { kind } => kind.name(),
-        _ => "text",
-    }
+    crate::type_catalog::entry(data_type).name
 }
 
 fn constant_select(

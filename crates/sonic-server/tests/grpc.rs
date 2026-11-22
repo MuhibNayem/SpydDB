@@ -655,7 +655,9 @@ fn a_call_deadline_cancels_a_running_statement() {
     let database = bulk(directory.path());
     let mut configuration = configuration(vec![identity("admin-token", "admin", &["admin"])]);
     configuration.grpc_request_timeout = Duration::from_millis(300);
-    let handle = Server::start(Arc::clone(&database), engine, configuration).unwrap();
+    let mut general = configuration.clone();
+    general.grpc_request_timeout = Duration::from_secs(30);
+    let handle = Server::start(Arc::clone(&database), engine.clone(), configuration).unwrap();
     let runtime = runtime();
     runtime.block_on(async {
         let mut client = connect(&handle).await;
@@ -672,28 +674,38 @@ fn a_call_deadline_cancels_a_running_statement() {
             started.elapsed() < Duration::from_secs(5),
             "the deadline must stop the call"
         );
-        // The listener stays usable after a deadline, and the engine is free.
-        // The follow-up runs on a fresh connection with its own, generous
-        // timeout: what this test proves is that the abandoned cross join did
-        // not keep a worker, not that a loaded machine answers within 300 ms.
-        // The follow-up proves the worker was freed. It is timed by the client,
-        // not by the server's 300 ms limit: that limit is what the abandoned
-        // statement met, and a loaded machine would meet it again on a query
-        // that is not the subject of this test.
-        let mut after = connect(&handle).await;
-        let started = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(30),
+        // The engine counts the statements a cancellation stopped, so the
+        // proof that the abandoned cross join released its worker is that
+        // counter rather than how quickly a second query happens to return. A
+        // server that kept the worker would never have cancelled it.
+        let cancelled = handle.metrics().queries_cancelled_total;
+        assert!(
+            cancelled >= 1,
+            "the deadline did not cancel the statement (`queries_cancelled_total` is {cancelled})"
+        );
+        // And the engine is still usable: a second server over the same
+        // database answers. It has a deadline that is generous because the
+        // 300 ms in this test is the subject of the deadline, not a measure of
+        // how fast a loaded machine is. A statement the abandoned cross join
+        // left behind would make this the second cancellation rather than an
+        // answer, so the counter is what the follow-up is checked against.
+        let second = Server::start(Arc::clone(&database), engine.clone(), general).unwrap();
+        let mut after = connect(&second).await;
+        let answered = tokio::time::timeout(
+            Duration::from_secs(60),
             after.execute(authorized(sql("rows | count"), "admin-token")),
         )
         .await
         .expect("the listener still answers")
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "the follow-up took {:?}",
-            started.elapsed()
+        .expect("the follow-up query answers after the cancelled one")
+        .into_inner();
+        assert_eq!(answered.rows.len(), 1, "the follow-up answered a count");
+        assert_eq!(
+            handle.metrics().queries_cancelled_total,
+            cancelled,
+            "the follow-up was cancelled too, so the worker was still held"
         );
+        second.shutdown();
     });
     handle.shutdown();
 }

@@ -38,6 +38,7 @@ pub mod format;
 pub mod http;
 pub mod json;
 pub mod kafka;
+pub mod kafka_connector;
 pub mod lake;
 pub mod parquet;
 pub mod registry;
@@ -49,7 +50,7 @@ pub mod transport;
 
 pub use error::{ConnectError, ConnectResult};
 pub use format::{Compression, Format};
-pub use registry::{Connector, Registry};
+pub use registry::{Connector, Connectors, Declaration, Registry};
 pub use sink::{Sink, SinkBatch};
 pub use source::{Batch, Column, Source, SourceSchema};
 pub use store::{ObjectMeta, ObjectStore};

@@ -382,6 +382,13 @@ pub struct Runtime<'a> {
     /// The most threads that one scan of the statement may use. One means
     /// every scan is sequential.
     pub parallelism: usize,
+    /// The connectors a deployment installed, so a scan of a declared kind is
+    /// answered by one. `None` means none, which is what a runtime built
+    /// without a database — a test of an operator, a plan — has.
+    pub connectors: Option<&'a sonic_connect::Connectors>,
+    /// The transports a location is read through. `None` means the local one,
+    /// which is what a runtime built without a database has.
+    pub transports: Option<&'a std::sync::Arc<sonic_connect::transport::TransportChain>>,
 }
 
 /// The sentinel of a budget with no deadline.
@@ -451,6 +458,8 @@ impl<'a> Runtime<'a> {
             policy_audit: self.policy_audit,
             profile: self.profile.clone(),
             parallelism: self.parallelism,
+            connectors: self.connectors,
+            transports: self.transports,
         }
     }
 
@@ -478,6 +487,8 @@ impl<'a> Runtime<'a> {
             policy_audit: self.policy_audit,
             profile: self.profile.clone(),
             parallelism: self.parallelism,
+            connectors: self.connectors,
+            transports: self.transports,
         }
     }
 }
@@ -4643,6 +4654,10 @@ impl<'a> WorkerRuntime<'a> {
             profile: None,
             // A worker does not split again: the ranges are already cut.
             parallelism: 1,
+            // A worker reads a collection's range, never an external table, so
+            // there are no connectors or transports for it to consult.
+            connectors: None,
+            transports: None,
         }
     }
 }
@@ -5445,31 +5460,80 @@ impl Operator for ExternalOperator<'_> {
 /// cannot be parsed is refused by the statement that wrote it rather than by
 /// the first query. A streaming or lake declaration is checked for its shape
 /// only, because consuming a topic at create time would advance it.
-pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResult<()> {
+pub fn verify_external(
+    table: &crate::catalog::ExternalTableSchema,
+    connectors: &sonic_connect::Connectors,
+    transports: &std::sync::Arc<sonic_connect::transport::TransportChain>,
+) -> SonicResult<()> {
     use sonic_connect::registry::{BuiltinReader, Registry, Spec};
     use sonic_connect::transport::Location;
 
-    if matches!(table.using.as_str(), "kafka" | "lake") {
-        // A topic or a lake table is reached through its connector; the
-        // declaration's own options are what can be checked now. A lake
-        // declaration's `format` names the lake format (delta, iceberg, hudi),
-        // not the format of its data files, which their extensions give.
-        if table.using == "lake" {
-            let Some(lake) = table
-                .format
-                .as_deref()
-                .or_else(|| table.options.get("format").map(String::as_str))
-            else {
+    // A lake declaration is reached through its snapshot; its `format` names
+    // the lake format (delta, iceberg, hudi), not the format of its data files,
+    // which their extensions give.
+    if table.using == "lake" {
+        let Some(lake) = table
+            .format
+            .as_deref()
+            .or_else(|| table.options.get("format").map(String::as_str))
+        else {
+            return Err(SonicError::InvalidArgument(format!(
+                "the lake table `{}` names no format (delta, iceberg or hudi)",
+                table.display()
+            )));
+        };
+        sonic_connect::lake::LakeFormat::parse(lake).map_err(connect_error)?;
+        return Ok(());
+    }
+    // A kind an installed connector answers is proven readable by that
+    // connector, and only by it: the declaration's options are its to read.
+    // This is what makes `USING kafka` a working surface when a broker is
+    // installed and a refusal when one is not, rather than a table that is
+    // created and then fails on every query.
+    if let Some(connector) = connectors.get(&table.using) {
+        let declaration = declaration_of(table);
+        let schema = connector.schema(&declaration).map_err(connect_error)?;
+        for (name, _) in &table.columns {
+            if schema.position(name).is_none() {
                 return Err(SonicError::InvalidArgument(format!(
-                    "the lake table `{}` names no format (delta, iceberg or hudi)",
-                    table.display()
+                    "the external table `{}` declares the column `{name}`, which `{}` does not hold",
+                    table.display(),
+                    table.location
                 )));
-            };
-            sonic_connect::lake::LakeFormat::parse(lake).map_err(connect_error)?;
+            }
         }
         return Ok(());
     }
+    if table.using == "kafka" {
+        return Err(SonicError::InvalidArgument(format!(
+            "the external table `{}` reads the topic `{}` through a broker, and this binary has \
+             no broker installed: a deployment supplies one with `install_connector`, or \
+             schedules an Ingestor over the topic so its messages are written into a collection \
+             and read from there",
+            table.display(),
+            table
+                .options
+                .get("topic")
+                .map(String::as_str)
+                .unwrap_or(&table.location)
+        )));
+    }
     let location = Location::parse(&table.location).map_err(connect_error)?;
+    // A location that needs a transport this binary does not hold is refused
+    // now, with the reason, rather than stored and failed on its first query.
+    let needs_transport = matches!(location, Location::Object { .. } | Location::Http(_));
+    if needs_transport && !transports.has_remote() {
+        let scheme = match location {
+            Location::Object { .. } => "an object store (s3://)",
+            _ => "an HTTP transport (http:// and https://)",
+        };
+        return Err(SonicError::InvalidArgument(format!(
+            "the external table `{}` reads `{}`, which needs {scheme}, and this binary has \
+             none installed: a deployment installs one with `install_transport`",
+            table.display(),
+            table.location
+        )));
+    }
     let mut spec = Spec::at(location);
     if let Some(format) = &table.format {
         spec.format = Some(sonic_connect::Format::parse(format).map_err(connect_error)?);
@@ -5482,7 +5546,7 @@ pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResu
     let registry = Registry::compile(
         spec,
         std::sync::Arc::new(BuiltinReader),
-        std::sync::Arc::new(sonic_connect::transport::TransportChain::local(0)),
+        transports.clone() as std::sync::Arc<dyn sonic_connect::Transport>,
     )
     .map_err(connect_error)?;
     for (name, _) in &table.columns {
@@ -5495,6 +5559,24 @@ pub fn verify_external(table: &crate::catalog::ExternalTableSchema) -> SonicResu
         }
     }
     Ok(())
+}
+
+/// The declaration an installed connector reads.
+///
+/// A connector never sees a plan, an operator or a catalog, so this is the
+/// whole of what it is given: the kind, the location, the options a person
+/// wrote, and the columns and types they declared.
+pub fn declaration_of(
+    table: &crate::catalog::ExternalTableSchema,
+) -> sonic_connect::Declaration<'_> {
+    sonic_connect::Declaration {
+        using: &table.using,
+        location: &table.location,
+        format: table.format.as_deref(),
+        compression: table.compression.as_deref(),
+        options: &table.options,
+        columns: &table.columns,
+    }
 }
 
 /// Read every row of an external table, in the order it declares.
@@ -5531,17 +5613,36 @@ fn read_external(
     // reader infers the rest and the declared ones are coerced after.
     spec.declared = Vec::new();
     spec.options = table.options.clone();
-    // A Kafka table is read by consuming its topic: the declaration names the
-    // topic, the group and the format, and a read takes what the topic holds
-    // now. A pipeline that must not miss a message schedules an `Ingestor`
-    // instead, because a read starts at the beginning of the topic each time.
-    if table.using == "kafka" {
-        return read_kafka(table, runtime);
+    // A kind an installed connector answers is read by that connector, and the
+    // declaration's options are its to read. This is the same seam that
+    // refused the declaration when nothing was installed, so a table that was
+    // created is a table that can be read.
+    if let Some(connector) = runtime.connectors.and_then(|connectors| connectors.get(&table.using))
+    {
+        let declaration = declaration_of(table);
+        let rows = connector.rows(&declaration).map_err(connect_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut values = Vec::with_capacity(row.len());
+            for (slot, value) in row.into_iter().enumerate() {
+                let target = table.columns.get(slot).map(|(_, data_type)| data_type);
+                match target {
+                    Some(data_type) => values.push(crate::types::coerce(&value, data_type)?),
+                    None => values.push(value),
+                }
+            }
+            runtime.budget.take(row_size(&values))?;
+            out.push(values);
+        }
+        return Ok(out);
     }
+    let transports = runtime.transports.cloned().unwrap_or_else(|| {
+        std::sync::Arc::new(sonic_connect::transport::TransportChain::local(0))
+    });
     let registry = Registry::compile(
         spec,
         std::sync::Arc::new(sonic_connect::registry::BuiltinReader),
-        std::sync::Arc::new(sonic_connect::transport::TransportChain::local(0)),
+        transports,
     )
     .map_err(connect_error)?;
     let rows = registry.rows().map_err(connect_error)?;
@@ -5575,38 +5676,6 @@ fn read_external(
         out.push(values);
     }
     Ok(out)
-}
-
-/// Read a Kafka table by consuming what its topic holds.
-///
-/// The declaration's options name the topic, the group and the format. A read
-/// consumes from the beginning of every partition it is assigned, which is what
-/// makes a query over the table answer the topic's contents; a pipeline that
-/// must not replay schedules an [`Ingestor`](crate::stream::Ingestor), whose
-/// checkpoint is what makes it resume.
-fn read_kafka(
-    table: &crate::catalog::ExternalTableSchema,
-    _runtime: &Runtime<'_>,
-) -> SonicResult<Vec<Row>> {
-    use sonic_connect::kafka::KafkaTable;
-
-    let columns: Vec<String> = table.columns.iter().map(|(name, _)| name.clone()).collect();
-    let declaration = KafkaTable::from_options(&table.options, columns).map_err(connect_error)?;
-    // The declaration's options are checked before anything is read, which is
-    // the part a query can do on its own: which topic, which group, which
-    // format. The messages themselves live in a broker, and a broker is a
-    // deployment's connection rather than something a query opens. Answering
-    // from a broker this function made would be answering from a topic that is
-    // always empty, which is worse than saying so.
-    let partitions = declaration.partitions.unwrap_or(1).max(1) as i32;
-    let _ = partitions;
-    Err(SonicError::InvalidArgument(format!(
-        "the external table `{}` reads the topic `{}` through a broker, and this build has no \
-         broker installed: a deployment supplies one, or schedules an Ingestor over the \
-         topic so its messages are written into a collection and read from there",
-        table.display(),
-        declaration.topic
-    )))
 }
 
 /// Read every row of a lake table, through its snapshot.

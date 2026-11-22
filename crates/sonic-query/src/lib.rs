@@ -51,6 +51,7 @@ pub mod stream;
 mod subquery;
 pub mod token;
 mod transaction;
+pub mod type_catalog;
 pub mod types;
 mod vector;
 pub mod vector_index;

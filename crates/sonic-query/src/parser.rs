@@ -1128,7 +1128,12 @@ impl Parser<'_> {
                 self.advance();
                 while !matches!(self.kind(), TokenKind::RightParen) {
                     let key = self.word("an option name")?;
-                    if !matches!(self.kind(), TokenKind::Equal) {
+                    // A single `=` is `Assign`; `Equal` is the `==` a
+                    // comparison writes. The option grammar is an assignment,
+                    // so checking for `Equal` refused every option a person
+                    // could write — which meant no Kafka table could be
+                    // declared at all.
+                    if !matches!(self.kind(), TokenKind::Assign | TokenKind::Equal) {
                         return self.unexpected("`=`");
                     }
                     self.advance();

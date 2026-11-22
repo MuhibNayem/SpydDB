@@ -212,6 +212,54 @@ int main(void) {
     check(SQLFetch(statement) == SQL_SUCCESS, "the table list has a row");
     check_text(table_name, "odbc_probe", "the table list names it");
 
+    /* The type list, which is what a BI tool builds its type mapping from.
+     * A stub that answered one fabricated row would make every tool map every
+     * column to the same type. */
+    check(SQLFreeStmt(statement, SQL_CLOSE) == SQL_SUCCESS, "the cursor is closed");
+    check(SQLGetTypeInfo(statement, SQL_ALL_TYPES) == SQL_SUCCESS, "the type list is read");
+    SQLSMALLINT type_columns = 0;
+    check(SQLNumResultCols(statement, &type_columns) == SQL_SUCCESS && type_columns == 19,
+          "the type list has the ODBC columns");
+    char type_name[64] = {0};
+    SQLLEN type_indicator = 0;
+    long type_code = 0;
+    SQLLEN code_indicator = 0;
+    check(SQLBindCol(statement, 1, SQL_C_CHAR, type_name, sizeof(type_name), &type_indicator) ==
+              SQL_SUCCESS,
+          "the type name is bound");
+    check(SQLBindCol(statement, 2, SQL_C_SLONG, &type_code, sizeof(type_code), &code_indicator) ==
+              SQL_SUCCESS,
+          "the type code is bound");
+    int listed = 0;
+    int saw_bigint = 0;
+    int saw_varchar = 0;
+    int saw_timestamp = 0;
+    while (SQLFetch(statement) == SQL_SUCCESS) {
+        listed++;
+        if (strcmp(type_name, "bigint") == 0) {
+            saw_bigint = type_code == SQL_BIGINT;
+        }
+        if (strcmp(type_name, "text") == 0) {
+            saw_varchar = type_code == SQL_VARCHAR;
+        }
+        if (strcmp(type_name, "timestamp") == 0) {
+            saw_timestamp = type_code == SQL_TYPE_TIMESTAMP;
+        }
+    }
+    check(listed > 5, "the type list names more than five types");
+    check(saw_bigint, "bigint is a SQL_BIGINT");
+    check(saw_varchar, "text is a SQL_VARCHAR");
+    check(saw_timestamp, "timestamp is a SQL_TYPE_TIMESTAMP");
+
+    /* One type, asked for by name: the same call filters. */
+    check(SQLFreeStmt(statement, SQL_CLOSE) == SQL_SUCCESS, "the type cursor is closed");
+    check(SQLGetTypeInfo(statement, SQL_INTEGER) == SQL_SUCCESS, "one type is asked for");
+    int only_integer = 1;
+    while (SQLFetch(statement) == SQL_SUCCESS) {
+        only_integer &= type_code == SQL_INTEGER;
+    }
+    check(only_integer, "asking for one type answers only that type");
+
     check(SQLFreeStmt(statement, SQL_CLOSE) == SQL_SUCCESS, "the catalog cursor is closed");
     check(SQLColumns(statement, NULL, 0, NULL, 0, (SQLCHAR *)"odbc_probe", SQL_NTS, NULL, 0) ==
               SQL_SUCCESS,

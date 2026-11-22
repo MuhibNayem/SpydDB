@@ -3579,83 +3579,18 @@ fn column_type_oid(column: &SqlColumn) -> u32 {
     }
 }
 
+/// The wire identifier of a column's type.
+///
+/// One table answers this, in `sonic_query::type_catalog`, so the identifier a
+/// result column carries is the same one the server's type list reports. Two
+/// mappings that agreed until one was edited would make a client read a column
+/// as a type the server does not have.
 fn type_oid(data_type: &DataType) -> u32 {
-    match data_type {
-        DataType::Bool => 16,
-        DataType::Bytes => 17,
-        DataType::U8
-        | DataType::U16
-        | DataType::U32
-        | DataType::U64
-        | DataType::I8
-        | DataType::I16
-        | DataType::I32
-        | DataType::I64 => 20,
-        DataType::F32 => 700,
-        DataType::F64 => 701,
-        DataType::Decimal { .. } => 1700,
-        DataType::String { .. } | DataType::Text => 25,
-        DataType::Timestamp => 1114,
-        DataType::Date => 1082,
-        DataType::Uuid => 2950,
-        DataType::Json => 3802,
-        DataType::Hstore => 25,
-        // The identifiers that PostgreSQL gives its network, bit, and XML
-        // types, so that a client reads the column as it reads a PostgreSQL
-        // column of the same type.
-        DataType::Inet => 869,
-        DataType::Cidr => 650,
-        DataType::Macaddr => 829,
-        DataType::Bit { .. } => 1560,
-        DataType::VarBit { .. } => 1562,
-        DataType::Xml => 142,
-        DataType::Array { element } => array_oid(element),
-        // The identifiers that PostgreSQL gives the four range types, so that
-        // a client reads the column as it reads a PostgreSQL column of the
-        // same type. The text form of a range is the canonical one.
-        DataType::Range { kind } => match kind {
-            sonic_core::types::range::RangeKind::Int4 => 3904,
-            sonic_core::types::range::RangeKind::Int8 => 3926,
-            sonic_core::types::range::RangeKind::Date => 3912,
-            sonic_core::types::range::RangeKind::Timestamp => 3908,
-        },
-        DataType::Composite { .. } => 25,
-        DataType::Vector { .. }
-        | DataType::GeoPoint
-        | DataType::GeoPolygon
-        | DataType::Enum { .. } => 25,
-    }
+    sonic_query::type_catalog::oid(data_type)
 }
 
 fn type_size(data_type: &DataType) -> i16 {
-    match data_type {
-        DataType::Bool => 1,
-        DataType::I8 | DataType::U8 => 1,
-        DataType::I16 | DataType::U16 => 2,
-        DataType::I32 | DataType::U32 | DataType::F32 | DataType::Date => 4,
-        DataType::I64
-        | DataType::U64
-        | DataType::F64
-        | DataType::Timestamp
-        | DataType::Decimal { .. } => 8,
-        DataType::Uuid => 16,
-        DataType::Macaddr => 6,
-        _ => -1,
-    }
-}
-
-fn array_oid(element: &DataType) -> u32 {
-    match element {
-        DataType::Bool => 1000,
-        DataType::Bytes => 1001,
-        DataType::I32 | DataType::I64 => 1016,
-        DataType::U32 | DataType::U64 => 1016,
-        DataType::F32 => 1021,
-        DataType::F64 => 1022,
-        DataType::Uuid => 2951,
-        DataType::Text | DataType::String { .. } => 1009,
-        _ => 1009,
-    }
+    sonic_query::type_catalog::size(data_type)
 }
 
 fn encode_array(items: &[Value], element: &DataType) -> String {

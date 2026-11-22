@@ -573,6 +573,18 @@ pub struct Database {
     /// The most threads that one scan may use. One makes every scan
     /// sequential.
     parallelism: usize,
+    /// The connectors a deployment installed for `CREATE EXTERNAL TABLE`.
+    ///
+    /// A kind that needs something this binary does not hold — a Kafka broker,
+    /// an object-store client — is installed here. Until one is, a declaration
+    /// of that kind is refused when it is created rather than answering an
+    /// error on every query.
+    connectors: RwLock<sonic_connect::registry::Connectors>,
+    /// The transports a deployment installed for `s3://` and `https://`.
+    ///
+    /// A chain, so a deployment adds one in front of the local one and every
+    /// other location still resolves.
+    transports: RwLock<Option<Arc<sonic_connect::transport::TransportChain>>>,
 }
 
 impl Database {
@@ -669,6 +681,8 @@ impl Database {
             logical_bytes: config.logical.max_bytes,
             logical_age: i64::try_from(config.logical.max_age.as_micros()).unwrap_or(i64::MAX),
             parallelism: execution_parallelism(config.execution.max_parallelism),
+            connectors: RwLock::new(sonic_connect::registry::Connectors::new()),
+            transports: RwLock::new(None),
         };
         if !replica_bound {
             database.remove_unfinished_indexes()?;
@@ -683,6 +697,45 @@ impl Database {
             *database.audit.lock() = Some(Arc::new(log));
         }
         Ok(database)
+    }
+
+    /// Install a connector for an external table kind.
+    ///
+    /// This is how a deployment makes `USING kafka` readable: the connector
+    /// reads the declaration and answers its rows, and the engine calls it the
+    /// same way it calls the file readers. Until one is installed, a
+    /// declaration of that kind is refused by `CREATE EXTERNAL TABLE` with the
+    /// reason, rather than being stored and failing on every query.
+    pub fn install_connector(&self, connector: Arc<dyn sonic_connect::Connector>) {
+        self.connectors.write().install(connector);
+    }
+
+    /// The connectors installed for external tables.
+    pub fn connectors(&self) -> sonic_connect::Connectors {
+        self.connectors.read().clone()
+    }
+
+    /// Install the transports that read `s3://` and `https://`.
+    ///
+    /// The local transport is always the last one, so a deployment adds an
+    /// object-store or HTTP transport in front of it and a `file://` location
+    /// still resolves.
+    pub fn install_transport(&self, transport: Arc<dyn sonic_connect::Transport>) {
+        let mut transports = vec![transport];
+        transports.push(Arc::new(sonic_connect::transport::LocalTransport::new(0)));
+        *self.transports.write() = Some(Arc::new(
+            sonic_connect::transport::TransportChain::new(transports),
+        ));
+    }
+
+    /// The transports a location is read through.
+    ///
+    /// A deployment that installed none gets the local one, which is what makes
+    /// a `file://` external table work in a binary that has no network at all.
+    pub(crate) fn transports(&self) -> Arc<sonic_connect::transport::TransportChain> {
+        self.transports.read().clone().unwrap_or_else(|| {
+            Arc::new(sonic_connect::transport::TransportChain::local(0))
+        })
     }
 
     /// Turn off the choice of indexes and key ranges, so that every scan
@@ -1347,6 +1400,8 @@ impl Database {
         if let Some(time) = query_time {
             budget.set_deadline(Some(Instant::now() + time));
         }
+        let connectors = self.connectors();
+        let transports = self.transports();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -1370,6 +1425,8 @@ impl Database {
             policy_audit: true,
             profile: None,
             parallelism: self.parallelism,
+            connectors: Some(&connectors),
+            transports: Some(&transports),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -3458,7 +3515,12 @@ impl Database {
             Bound::CreateExternalTable(definition) => {
                 let _catalog = self.catalog_lock.lock();
                 let catalog = self.catalog.load_full();
-                match catalog.create_external_table(definition, source)? {
+                match catalog.create_external_table(
+                    definition,
+                    source,
+                    &self.connectors(),
+                    &self.transports(),
+                )? {
                     Some(change) => {
                         self.apply(change)?;
                         Ok(QueryResult::of_message(format!(
@@ -3880,6 +3942,8 @@ impl Database {
         if let Some(time) = query_time {
             budget.set_deadline(Some(Instant::now() + time));
         }
+        let connectors = self.connectors();
+        let transports = self.transports();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -3904,6 +3968,8 @@ impl Database {
             profile: matches!(&bound, Bound::Explain { analyze: true, .. })
                 .then(|| Arc::new(Profile::default())),
             parallelism: self.parallelism,
+            connectors: Some(&connectors),
+            transports: Some(&transports),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -5604,6 +5670,8 @@ impl Database {
         };
         let budget = Budget::new(self.limits.max_query_memory);
         let view = VersionedStore::latest(&self.engine, &self.clock);
+        let connectors = self.connectors();
+        let transports = self.transports();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5624,6 +5692,8 @@ impl Database {
             policy_audit: false,
             profile: None,
             parallelism: self.parallelism,
+            connectors: Some(&connectors),
+            transports: Some(&transports),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -5656,6 +5726,8 @@ impl Database {
         };
         let budget = Budget::new(self.limits.max_query_memory);
         let view = VersionedStore::latest(&self.engine, &self.clock);
+        let connectors = self.connectors();
+        let transports = self.transports();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5676,6 +5748,8 @@ impl Database {
             policy_audit: false,
             profile: None,
             parallelism: self.parallelism,
+            connectors: Some(&connectors),
+            transports: Some(&transports),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -5699,6 +5773,8 @@ impl Database {
             catalog.collections().map(Arc::clone).collect();
         let budget = Budget::new(self.limits.max_query_memory);
         let view = VersionedStore::latest(&self.engine, &self.clock);
+        let connectors = self.connectors();
+        let transports = self.transports();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5719,6 +5795,8 @@ impl Database {
             policy_audit: false,
             profile: None,
             parallelism: self.parallelism,
+            connectors: Some(&connectors),
+            transports: Some(&transports),
         };
         crate::logical::export_snapshot(
             destination,

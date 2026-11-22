@@ -234,6 +234,25 @@ impl TransportChain {
     pub fn local(max_bytes: u64) -> TransportChain {
         TransportChain::new(vec![Arc::new(LocalTransport::new(max_bytes))])
     }
+
+    /// The names of the transports in the order they are tried.
+    ///
+    /// This is how a refusal names what a binary holds: an error that says
+    /// "none installed" is only true if the chain says so.
+    pub fn names(&self) -> Vec<&str> {
+        self.transports
+            .iter()
+            .map(|transport| transport.name())
+            .collect()
+    }
+
+    /// Whether any transport other than the local one is installed, which is
+    /// what a location that is not a file needs.
+    pub fn has_remote(&self) -> bool {
+        self.transports
+            .iter()
+            .any(|transport| transport.name() != "local")
+    }
 }
 
 impl Transport for TransportChain {
