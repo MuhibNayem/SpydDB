@@ -52,6 +52,14 @@ pub struct SonicConfig {
 
     /// Observability / telemetry configuration.
     pub telemetry: TelemetryConfig,
+
+    /// Snapshot export and logical replication configuration.
+    #[serde(default)]
+    pub logical: LogicalConfig,
+
+    /// Query execution settings.
+    #[serde(default)]
+    pub execution: ExecutionConfig,
 }
 
 impl SonicConfig {
@@ -275,7 +283,7 @@ pub struct StorageConfig {
 
     /// Hot-to-cold migration threshold (data older than this migrates to column store).
     ///
-    /// Reserved for the migration of Phase 7; Phase 1 does not read it.
+    /// Used by the opt-in server storage-tiering scheduler.
     pub hot_cold_threshold: Duration,
 
     /// Synchronise the log after every write.
@@ -284,6 +292,14 @@ pub struct StorageConfig {
     /// requires the batch or the asynchronous durability, and production
     /// requires it switched on.
     pub sync_writes: bool,
+
+    /// Whether a columnar scan may skip segments from their zone maps.
+    #[serde(default = "default_true")]
+    pub columnar_zone_maps: bool,
+
+    /// Whether columnar scans use chunk predicates and column aggregates.
+    #[serde(default = "default_true")]
+    pub columnar_vectorized: bool,
 
     /// Whether the store is opened for reading only.
     ///
@@ -358,6 +374,8 @@ impl Default for StorageConfig {
             compaction_threads: 2,
             hot_cold_threshold: Duration::from_secs(24 * 3600), // 24 hours
             sync_writes: true,
+            columnar_zone_maps: true,
+            columnar_vectorized: true,
             read_only: false,
             max_bytes: 0,
             reserve_bytes: 0,
@@ -482,8 +500,21 @@ pub struct TransactionConfig {
     /// Interval between garbage collection passes for old MVCC versions.
     pub gc_interval: Duration,
 
+    /// Time-based retention for historical versions and point-in-time
+    /// recovery. Zero disables the automatic collector.
+    #[serde(default = "default_version_retention")]
+    pub version_retention: Duration,
+
     /// Maximum number of concurrent active transactions.
     pub max_active_transactions: usize,
+}
+
+fn default_version_retention() -> Duration {
+    Duration::from_secs(7 * 24 * 3600)
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for TransactionConfig {
@@ -491,7 +522,8 @@ impl Default for TransactionConfig {
         Self {
             default_isolation: IsolationLevel::Snapshot,
             lock_timeout: Duration::from_secs(30),
-            gc_interval: Duration::from_secs(10),
+            gc_interval: Duration::from_secs(60),
+            version_retention: default_version_retention(),
             max_active_transactions: 4096,
         }
     }
@@ -516,6 +548,50 @@ pub enum IsolationLevel {
 
     /// Eventual consistency. No coordination, fastest reads.
     Eventual,
+}
+
+/// Query execution settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecutionConfig {
+    /// The most threads that one scan of one statement may use. Zero, the
+    /// default, means one thread per available core, capped at eight; one
+    /// makes every scan sequential.
+    #[serde(default)]
+    pub max_parallelism: usize,
+}
+
+/// Snapshot export and logical replication settings.
+///
+/// The change stream is always available to a consumer; these settings bound
+/// what it costs. A stream that is never read records nothing, because the
+/// capture is opened on first demand and a statement checks the switch once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogicalConfig {
+    /// Retain at most this many bytes of change log. Zero keeps every
+    /// segment until an age floor or a consumer removes it.
+    #[serde(default = "default_logical_max_bytes")]
+    pub max_bytes: u64,
+
+    /// Remove a change segment older than this once no slot needs it.
+    #[serde(default = "default_logical_max_age")]
+    pub max_age: Duration,
+}
+
+fn default_logical_max_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_logical_max_age() -> Duration {
+    Duration::from_secs(24 * 3600)
+}
+
+impl Default for LogicalConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_logical_max_bytes(),
+            max_age: default_logical_max_age(),
+        }
+    }
 }
 
 /// Security subsystem settings.
@@ -561,8 +637,29 @@ pub struct SecurityConfig {
     /// Path to the master encryption key or KMS URI.
     pub master_key_path: Option<String>,
 
-    /// Audit log retention duration.
+    /// Audit log retention duration. Zero keeps every segment forever.
+    #[serde(default = "default_audit_retention")]
     pub audit_retention: Duration,
+
+    /// Target size of one audit segment in bytes.
+    #[serde(default = "default_audit_segment_bytes")]
+    pub audit_segment_bytes: u64,
+
+    /// Number of sealed audit segments kept regardless of their age.
+    #[serde(default = "default_audit_min_sealed_segments")]
+    pub audit_min_sealed_segments: usize,
+}
+
+fn default_audit_retention() -> Duration {
+    Duration::from_secs(7 * 365 * 24 * 3600)
+}
+
+fn default_audit_segment_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_audit_min_sealed_segments() -> usize {
+    1
 }
 
 impl Default for SecurityConfig {
@@ -582,7 +679,9 @@ impl Default for SecurityConfig {
             rbac_enabled: true,
             abac_enabled: false,
             master_key_path: None,
-            audit_retention: Duration::from_secs(7 * 365 * 24 * 3600), // 7 years
+            audit_retention: default_audit_retention(),
+            audit_segment_bytes: default_audit_segment_bytes(),
+            audit_min_sealed_segments: default_audit_min_sealed_segments(),
         }
     }
 }
@@ -621,6 +720,11 @@ pub struct NetworkConfig {
 
     /// Path to CA certificate for mTLS client verification.
     pub mtls_ca_path: Option<String>,
+
+    /// Client source networks that may connect, in CIDR form. An empty list
+    /// accepts every peer.
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
 }
 
 impl Default for NetworkConfig {
@@ -636,6 +740,7 @@ impl Default for NetworkConfig {
             tls_key_path: None,
             mtls_enabled: false,
             mtls_ca_path: None,
+            allowed_cidrs: Vec::new(),
         }
     }
 }

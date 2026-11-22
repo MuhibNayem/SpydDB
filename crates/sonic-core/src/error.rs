@@ -52,6 +52,14 @@ pub enum SonicError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// Replication could not authorize or finish an operation. An uncertain
+    /// outcome requires application-level reconciliation, not blind retries.
+    #[error("replication unavailable: {message}")]
+    Replication {
+        message: String,
+        outcome_unknown: bool,
+    },
+
     /// Internal invariant violation (should never happen; indicates a bug).
     #[error("internal error: {0}")]
     Internal(String),
@@ -236,6 +244,9 @@ pub enum QueryError {
 
     /// A transaction's write set conflicts with a newer committed version.
     SerializationConflict(String),
+
+    /// A prepared statement's cached plan is stale; prepare it again.
+    PreparedStatementExpired,
 }
 
 impl fmt::Display for QueryError {
@@ -262,6 +273,9 @@ impl fmt::Display for QueryError {
             QueryError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             QueryError::SerializationConflict(msg) => {
                 write!(f, "serialization conflict: {msg}")
+            }
+            QueryError::PreparedStatementExpired => {
+                write!(f, "the prepared statement has expired; prepare it again")
             }
         }
     }
