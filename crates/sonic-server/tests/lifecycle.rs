@@ -258,3 +258,50 @@ fn a_suspended_database_wakes_when_the_registry_is_asked_for_it() {
     let (suspends, wakes) = lifecycle.counters();
     assert_eq!((suspends, wakes), (1, 1));
 }
+
+#[test]
+fn the_capacity_endpoint_reports_what_a_scaler_decides_from() {
+    // A deployment that grows by running more processes needs to know what one
+    // of them is doing: how many connections are in flight against the limit,
+    // and how many databases the lifecycle has parked. A scrape is a time
+    // series; this is three numbers now.
+    let root = TempDir::new().unwrap();
+    let engine = config(root.path());
+    let mut configuration = sonic_server::ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        metrics_bind: Some("127.0.0.1:0".to_owned()),
+        ..sonic_server::ServerConfig::default()
+    };
+    configuration.tokens = vec![sonic_server::ClientIdentity {
+        token: "capacity-token".to_owned(),
+        user: "bench".to_owned(),
+        roles: vec!["admin".to_owned()],
+        tenant: None,
+        attributes: Default::default(),
+    }];
+    configuration.idle_suspend_millis = 1;
+    configuration.idle_sweep_millis = 1;
+    let handle = sonic_server::Server::start(
+        Arc::new(Database::open(&engine).unwrap()),
+        engine,
+        configuration,
+    )
+    .unwrap();
+    let address = handle.metrics_address().expect("the ops endpoint is bound");
+    let report = std::net::TcpStream::connect(address).and_then(|mut stream| {
+        use std::io::{Read, Write};
+        stream.write_all(b"GET /capacity HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        let mut body = String::new();
+        stream.read_to_string(&mut body)?;
+        Ok(body)
+    })
+    .expect("the endpoint answers");
+    assert!(report.contains("200 OK"), "{report}");
+    for key in ["in_flight=", "limit=", "utilisation=", "databases=", "suspended="] {
+        assert!(report.contains(key), "the report has no `{key}`: {report}");
+    }
+    // A limit the deployment set is reported, not zero.
+    assert!(!report.contains("limit=0"), "{report}");
+    handle.shutdown();
+}

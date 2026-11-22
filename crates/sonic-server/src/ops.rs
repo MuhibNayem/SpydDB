@@ -17,6 +17,41 @@ use sonic_core::{SonicError, SonicResult as Result};
 
 use crate::metrics::Metrics;
 
+/// What an autoscaler reads to decide whether this process can take more work.
+///
+/// This is not a metrics scrape: a scrape is a time series, and a decision to
+/// add a process needs three numbers now. `in_flight` is the connections doing
+/// work, `limit` is how many the configuration allows, and `suspended` is how
+/// many databases the lifecycle has parked — a scaler that sees every process
+/// idle at once knows the workload is quiet rather than that every process is
+/// broken.
+#[derive(Clone)]
+pub(crate) struct Capacity {
+    pub(crate) in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) limit: usize,
+    pub(crate) databases: Arc<crate::Databases>,
+}
+
+impl Capacity {
+    /// The report, as `key=value` lines so a probe reads it without a parser.
+    pub(crate) fn report(&self) -> String {
+        let in_flight = self.in_flight.load(Ordering::Acquire);
+        let limit = self.limit.max(1);
+        let lifecycles = self.databases.lifecycles();
+        let suspended = lifecycles
+            .iter()
+            .filter(|lifecycle| {
+                lifecycle.state() == crate::lifecycle::LifecycleState::Suspended
+            })
+            .count();
+        format!(
+            "in_flight={in_flight}\nlimit={limit}\nutilisation={:.3}\ndatabases={}\nsuspended={suspended}\n",
+            in_flight as f64 / limit as f64,
+            lifecycles.len(),
+        )
+    }
+}
+
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
 pub(crate) fn start(
@@ -24,6 +59,7 @@ pub(crate) fn start(
     metrics: Arc<Metrics>,
     draining: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    capacity: Capacity,
 ) -> Result<(SocketAddr, JoinHandle<()>)> {
     let address = address
         .to_socket_addrs()
@@ -44,7 +80,7 @@ pub(crate) fn start(
     let address = listener.local_addr().map_err(SonicError::Io)?;
     let thread = thread::Builder::new()
         .name("sonicwire-metrics".to_owned())
-        .spawn(move || accept_loop(listener, metrics, draining, running))
+        .spawn(move || accept_loop(listener, metrics, draining, running, capacity))
         .map_err(|error| {
             SonicError::Internal(format!("the metrics listener cannot start: {error}"))
         })?;
@@ -56,11 +92,12 @@ fn accept_loop(
     metrics: Arc<Metrics>,
     draining: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    capacity: Capacity,
 ) {
     while running.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = serve(stream, &metrics, &draining);
+                let _ = serve(stream, &metrics, &draining, &capacity);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -70,7 +107,12 @@ fn accept_loop(
     }
 }
 
-fn serve(mut stream: TcpStream, metrics: &Metrics, draining: &AtomicBool) -> io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    metrics: &Metrics,
+    draining: &AtomicBool,
+    capacity: &Capacity,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -112,6 +154,10 @@ fn serve(mut stream: TcpStream, metrics: &Metrics, draining: &AtomicBool) -> io:
         }
         "/readyz" => respond(&mut stream, 200, "OK", "ready\n"),
         "/metrics" => respond(&mut stream, 200, "OK", &metrics.exposition()),
+        // What an autoscaler or a load balancer reads: how much of this
+        // process is in use. A deployment that grows by running more of them
+        // decides from this rather than from a guess at the query load.
+        "/capacity" => respond(&mut stream, 200, "OK", &capacity.report()),
         _ => respond(&mut stream, 404, "Not Found", "not found\n"),
     }
 }

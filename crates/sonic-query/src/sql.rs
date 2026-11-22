@@ -1967,6 +1967,27 @@ fn walk_selection(expression: &Expr, column: &str, out: &mut Option<String>) {
                 *out = Some(value.trim_matches('%').to_owned());
             }
         }
+        // `LIKE` is its own expression, not a binary operator, so a filter a
+        // driver writes as `table_name LIKE 'x'` was never seen at all.
+        Expr::Like {
+            expr, pattern, ..
+        } => {
+            let matches_column = matches!(
+                expr.as_ref(),
+                Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column)
+            );
+            if !matches_column {
+                return;
+            }
+            if let Expr::Value(value) = pattern.as_ref()
+                && let SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) =
+                    &value.value
+            {
+                // A pattern with no wildcard is the exact name; one with a
+                // leading or trailing wildcard narrows to what it can.
+                *out = Some(text.trim_matches('%').to_owned());
+            }
+        }
         Expr::Nested(inner) => walk_selection(inner, column, out),
         _ => {}
     }

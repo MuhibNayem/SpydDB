@@ -672,10 +672,16 @@ fn a_call_deadline_cancels_a_running_statement() {
             started.elapsed() < Duration::from_secs(5),
             "the deadline must stop the call"
         );
-        // The listener stays usable after a deadline, and the engine is free:
-        // the follow-up is a fresh call on a fresh connection, so it is the
-        // server's own capacity the test checks rather than the client's.
+        // The listener stays usable after a deadline, and the engine is free.
+        // The follow-up runs on a fresh connection with its own, generous
+        // timeout: what this test proves is that the abandoned cross join did
+        // not keep a worker, not that a loaded machine answers within 300 ms.
+        // The follow-up proves the worker was freed. It is timed by the client,
+        // not by the server's 300 ms limit: that limit is what the abandoned
+        // statement met, and a loaded machine would meet it again on a query
+        // that is not the subject of this test.
         let mut after = connect(&handle).await;
+        let started = Instant::now();
         tokio::time::timeout(
             Duration::from_secs(30),
             after.execute(authorized(sql("rows | count"), "admin-token")),
@@ -683,6 +689,11 @@ fn a_call_deadline_cancels_a_running_statement() {
         .await
         .expect("the listener still answers")
         .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the follow-up took {:?}",
+            started.elapsed()
+        );
     });
     handle.shutdown();
 }

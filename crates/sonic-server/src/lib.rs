@@ -1465,6 +1465,11 @@ impl Server {
                     Arc::clone(&metrics),
                     Arc::clone(&draining),
                     Arc::clone(&metrics_running),
+                    ops::Capacity {
+                        in_flight: Arc::clone(&active),
+                        limit: engine.network.max_connections,
+                        databases: Arc::clone(&databases),
+                    },
                 )?;
                 (Some(address), Some(thread))
             }
