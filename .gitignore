@@ -38,3 +38,6 @@ dist/
 
 # Compiled Java client
 clients/java/target/
+
+# The JDBC driver's build output
+clients/jdbc/target/

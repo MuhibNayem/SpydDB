@@ -4577,6 +4577,11 @@ impl Catalog {
     }
 
     /// Every schema of the database, in name order.
+    /// The views, for a caller that lists what a schema holds.
+    pub fn views(&self) -> impl Iterator<Item = &ViewSchema> {
+        self.security.views.values()
+    }
+
     pub fn schemas(&self) -> impl Iterator<Item = &str> {
         self.schemas.iter().map(String::as_str)
     }

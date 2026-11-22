@@ -449,9 +449,10 @@ fn translate_query(
     if select.from.is_empty() {
         return constant_select(session, catalog, select);
     }
-    if select_tables(select)
+    if select
+        .from
         .iter()
-        .any(|table| is_catalog_table(table))
+        .any(|table| relation_is_catalog(&table.relation))
     {
         return Ok(Command::Catalog(query.to_string()));
     }
@@ -1343,9 +1344,34 @@ fn relation_name(name: &ObjectName) -> Result<String, SqlError> {
     Ok(parts.join("."))
 }
 
-fn is_catalog_table(name: &str) -> bool {
-    name.starts_with("pg_") || name.starts_with("information_schema")
+/// Whether a relation is one of the catalog views a driver reads.
+///
+/// The schema is part of the answer: `information_schema.columns` is a catalog
+/// relation and a collection called `columns` in `public` is not.
+fn relation_is_catalog(relation: &TableFactor) -> bool {
+    let TableFactor::Table { name, .. } = relation else {
+        return false;
+    };
+    let qualified = qualified_name(name);
+    qualified.starts_with("information_schema.")
+        || qualified.starts_with("pg_catalog.")
+        || qualified
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.starts_with("pg_"))
 }
+
+/// The whole relation name, joined by dots, so a schema-qualified catalog
+/// relation is recognised: `object_name` keeps only its last part.
+fn qualified_name(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .map(|identifier| identifier.value.clone())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 
 /// Result description for a catalog query, known before execution so Parse
 /// and Describe can answer without running the query.
@@ -1364,7 +1390,7 @@ pub fn catalog_columns(sql: &str) -> Vec<SqlColumn> {
 
 pub fn catalog_rows(
     database: &Database,
-    _session: &Session,
+    session: &Session,
     sql: &str,
     parameters: &[Value],
 ) -> Result<Command, SqlError> {
@@ -1394,7 +1420,35 @@ pub fn catalog_rows(
     }) && !parameters.iter().any(|value| {
         matches!(value, Value::Text(value) | Value::String(value) if value.as_ref() == "r" || value.as_ref() == "p")
     });
-    let (columns, rows) = if outer_derived
+    let qualified: Vec<String> = select
+        .from
+        .iter()
+        .filter_map(|table| match &table.relation {
+            TableFactor::Table { name, .. } => Some(qualified_name(name)),
+            _ => None,
+        })
+        .collect();
+    let (columns, rows) = if qualified
+        .iter()
+        .any(|table| table.ends_with("information_schema.tables"))
+    {
+        information_schema_tables(&catalog, session, select)
+    } else if qualified
+        .iter()
+        .any(|table| table.ends_with("information_schema.columns"))
+    {
+        information_schema_columns(&catalog, session, select)
+    } else if qualified
+        .iter()
+        .any(|table| table.ends_with("information_schema.schemata"))
+    {
+        information_schema_schemata(&catalog, session, select)
+    } else if qualified
+        .iter()
+        .any(|table| table.ends_with("information_schema.key_column_usage"))
+    {
+        information_schema_keys(&catalog, session, select)
+    } else if outer_derived
         && tables
             .iter()
             .any(|table| table == "pg_constraint" || table == "pg_index")
@@ -1413,9 +1467,99 @@ pub fn catalog_rows(
     } else {
         (catalog_columns_for(select), Vec::new())
     };
+    // An aggregate over a catalog relation counts what it listed: a driver
+    // asks `SELECT count(*) FROM information_schema.tables` and a projection
+    // would answer one null per row rather than the count.
+    if let Some(aggregate) = aggregate_over_catalog(select, &columns, &rows) {
+        return Ok(aggregate);
+    }
     Ok(Command::Rows {
         columns,
         rows,
+        tag: "SELECT".to_owned(),
+    })
+}
+
+/// Answer an aggregate over the rows a catalog relation produced.
+///
+/// Only the shapes a driver asks are modelled — `count(*)`, `count(col)`,
+/// `min`, `max`, `sum` — because anything more would be a second query engine
+/// over the catalog views.
+fn aggregate_over_catalog(
+    select: &Select,
+    rows_columns: &[SqlColumn],
+    rows: &[Vec<Value>],
+) -> Option<Command> {
+    if select.projection.len() != 1 {
+        return None;
+    }
+    let SelectItem::UnnamedExpr(expr) = &select.projection[0] else {
+        return None;
+    };
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    if function.over.is_some() || !function.filter.is_none() {
+        return None;
+    }
+    let name = qualified_name(&function.name).to_ascii_lowercase();
+    let name = name.rsplit('.').next().unwrap_or(&name).to_owned();
+    let args = function_args(&function.args);
+    let argument = match args {
+        [] => None,
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => None,
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(identifier)))] => {
+            rows_columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&identifier.value))
+        }
+        _ => return None,
+    };
+    let value = match name.as_str() {
+        "count" => Value::U64(match argument {
+            None => rows.len() as u64,
+            Some(position) => rows
+                .iter()
+                .filter(|row| row.get(position).is_some_and(|value| !value.is_null()))
+                .count() as u64,
+        }),
+        "min" | "max" => {
+            let position = argument?;
+            let mut best: Option<Value> = None;
+            for row in rows {
+                let Some(value) = row.get(position) else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                let better = match &best {
+                    None => true,
+                    Some(current) => match crate::types::compare(value, current) {
+                        Some(ordering) if name == "min" => ordering.is_lt(),
+                        Some(ordering) => ordering.is_gt(),
+                        None => false,
+                    },
+                };
+                if better {
+                    best = Some(value.clone());
+                }
+            }
+            best.unwrap_or(Value::Null)
+        }
+        _ => return None,
+    };
+    let column_name = match &select.projection[0] {
+        SelectItem::UnnamedExpr(_) => name,
+        SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+        _ => return None,
+    };
+    Some(Command::Rows {
+        columns: vec![SqlColumn {
+            name: column_name,
+            data_type: SonicDataType::U64,
+        }],
+        rows: vec![vec![value]],
         tag: "SELECT".to_owned(),
     })
 }
@@ -1599,6 +1743,171 @@ fn class_rows(
         rows.push(project_row(&columns, &values));
     }
     (columns, rows)
+}
+
+/// `information_schema.tables`, which a JDBC driver reads to list a schema.
+///
+/// The standard's own column names are what a driver selects, so the map is
+/// keyed by them: `table_catalog`, `table_schema`, `table_name`, `table_type`.
+fn information_schema_tables(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let want_table = catalog_filter(select, "table_name");
+    let want_schema = catalog_filter(select, "table_schema");
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        if want_table
+            .as_deref()
+            .is_some_and(|name| !collection.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if want_schema
+            .as_deref()
+            .is_some_and(|name| !collection.schema.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let mut values = HashMap::new();
+        values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+        values.insert(
+            "table_schema".to_owned(),
+            Value::Text(collection.schema.clone().into()),
+        );
+        values.insert(
+            "table_name".to_owned(),
+            Value::Text(collection.name.clone().into()),
+        );
+        values.insert("table_type".to_owned(), Value::Text("BASE TABLE".into()));
+        rows.push(project_row(&columns, &values));
+    }
+    // A view is a table a caller can read, and JDBC reports it as one.
+    for view in catalog.views() {
+        let mut values = HashMap::new();
+        values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+        values.insert("table_schema".to_owned(), Value::Text(view.schema.clone().into()));
+        values.insert("table_name".to_owned(), Value::Text(view.name.clone().into()));
+        values.insert("table_type".to_owned(), Value::Text("VIEW".into()));
+        rows.push(project_row(&columns, &values));
+    }
+    (columns, rows)
+}
+
+/// `information_schema.columns`, one row per field.
+fn information_schema_columns(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let want_table = catalog_filter(select, "table_name");
+    let want_schema = catalog_filter(select, "table_schema");
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        if want_table
+            .as_deref()
+            .is_some_and(|name| !collection.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if want_schema
+            .as_deref()
+            .is_some_and(|name| !collection.schema.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        for field in collection.live_fields() {
+            let mut values = HashMap::new();
+            values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+            values.insert(
+                "table_schema".to_owned(),
+                Value::Text(collection.schema.clone().into()),
+            );
+            values.insert(
+                "table_name".to_owned(),
+                Value::Text(collection.name.clone().into()),
+            );
+            values.insert("column_name".to_owned(), Value::Text(field.name.clone().into()));
+            values.insert("data_type".to_owned(), Value::Text(pg_type_name(&field.data_type).into()));
+            values.insert("is_nullable".to_owned(), Value::Text("YES".into()));
+            values.insert("ordinal_position".to_owned(), Value::U64(collection.live_fields().position(|f| f.id == field.id).unwrap_or(0) as u64 + 1));
+            rows.push(project_row(&columns, &values));
+        }
+    }
+    (columns, rows)
+}
+
+/// `information_schema.schemata`: the schemas a session may read.
+fn information_schema_schemata(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let mut rows = Vec::new();
+    for schema in catalog.schemas() {
+        let mut values = HashMap::new();
+        values.insert("catalog_name".to_owned(), Value::Text(session.database_name().into()));
+        values.insert("schema_name".to_owned(), Value::Text(schema.into()));
+        rows.push(project_row(&columns, &values));
+    }
+    (columns, rows)
+}
+
+/// `information_schema.key_column_usage`: the fields of a primary key.
+fn information_schema_keys(catalog: &Catalog, session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let mut rows = Vec::new();
+    for collection in catalog.collections() {
+        for (order, position) in collection.primary_key.iter().enumerate() {
+            let Some(field) = collection.field_by_id(*position) else {
+                continue;
+            };
+            let mut values = HashMap::new();
+            values.insert("table_catalog".to_owned(), Value::Text(session.database_name().into()));
+            values.insert("table_schema".to_owned(), Value::Text(collection.schema.clone().into()));
+            values.insert("table_name".to_owned(), Value::Text(collection.name.clone().into()));
+            values.insert("column_name".to_owned(), Value::Text(field.name.clone().into()));
+            values.insert("ordinal_position".to_owned(), Value::U64(order as u64 + 1));
+            rows.push(project_row(&columns, &values));
+        }
+    }
+    (columns, rows)
+}
+
+
+/// The `table_name` or `table_schema` a catalog query filters on.
+///
+/// A driver asks `information_schema.columns` for one table's columns, so the
+/// view has to apply the filter: answering every table's columns gives a mapper
+/// the wrong width, which is what it was doing.
+fn catalog_filter(select: &Select, column: &str) -> Option<String> {
+    let selection = select.selection.as_ref()?;
+    let mut found = None;
+    walk_selection(selection, column, &mut found);
+    found
+}
+
+fn walk_selection(expression: &Expr, column: &str, out: &mut Option<String>) {
+    match expression {
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::And) {
+                walk_selection(left, column, out);
+                walk_selection(right, column, out);
+                return;
+            }
+            let matches_column = |side: &Expr| {
+                matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column))
+            };
+            let literal = |side: &Expr| match side {
+                Expr::Value(value) => match &value.value {
+                    SqlValue::SingleQuotedString(text)
+                    | SqlValue::DoubleQuotedString(text) => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let value = if matches_column(left) { literal(right) } else if matches_column(right) { literal(left) } else { None };
+            if let Some(value) = value {
+                // `LIKE` and `=` are the two a driver writes; a pattern without
+                // a wildcard is the exact name either way.
+                *out = Some(value.trim_matches('%').to_owned());
+            }
+        }
+        Expr::Nested(inner) => walk_selection(inner, column, out),
+        _ => {}
+    }
 }
 
 fn class_values(collection: &crate::catalog::CollectionSchema) -> HashMap<String, Value> {

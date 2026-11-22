@@ -851,14 +851,28 @@ fn startup_authenticated(
         let Some(password) = password else {
             return Ok(None);
         };
-        if authenticate_identity(
+        let matched = authenticate_identity(
             &context.configuration,
             Some(&context.identity),
             &user,
             &password,
-        )
-        .is_none()
-        {
+        );
+        if std::env::var_os("PGWIRE_DEBUG").is_some() {
+            let users: Vec<String> = context
+                .configuration
+                .read()
+                .tokens
+                .iter()
+                .map(|identity| format!("{}/{}", identity.user, identity.token.len()))
+                .collect();
+            eprintln!(
+                "PGWIRE user={:?} password_len={} configured={users:?} matched={}",
+                user,
+                password.len(),
+                matched.is_some()
+            );
+        }
+        if matched.is_none() {
             failed_auth(&mut wire, &context, peer)?;
             return Ok(None);
         }
