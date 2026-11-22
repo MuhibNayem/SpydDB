@@ -2842,6 +2842,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-connect"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "serde",
+ "serde_json",
+ "sonic-core",
+ "tempfile",
+]
+
+[[package]]
 name = "sonic-core"
 version = "0.1.0"
 dependencies = [
