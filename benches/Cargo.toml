@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 sonic-core = { path = "../crates/sonic-core" }
+sonic-query = { path = "../crates/sonic-query" }
 sonic-storage = { path = "../crates/sonic-storage" }
 tempfile.workspace = true
 

@@ -12,7 +12,20 @@ use sonic_core::config::{SonicConfig, WalDurability};
 use sonic_core::{SonicError, SonicResult};
 use sonic_storage::StorageEngine;
 
+pub mod analytical_bench;
+pub mod fingerprint;
+pub mod json;
+pub mod sql_bench;
 pub mod storage_bench;
+pub mod ycsb_bench;
+
+use crate::json::Json;
+
+/// The schema identifier of the machine-readable result documents.
+///
+/// The value changes when the shape of a document changes incompatibly, and
+/// `scripts/bench_report.py` refuses a document it does not know.
+pub const RESULT_SCHEMA: &str = "sonic-bench-result/1";
 
 /// A deterministic pseudo-random generator.
 ///
@@ -256,4 +269,21 @@ pub fn format_duration(nanoseconds: u64) -> String {
     } else {
         format!("{:.2} ms", nanoseconds as f64 / 1_000_000.0)
     }
+}
+
+/// The latency block shared by every machine-readable result document.
+///
+/// The values are raw nanoseconds, taken from the same recorder the human
+/// report formats, so a reader never has to re-parse a rendered duration.
+pub fn latency_json(latencies: &Latencies) -> Json {
+    Json::Object(vec![
+        ("unit", Json::text("nanoseconds")),
+        ("samples", Json::Integer(latencies.len() as u64)),
+        ("p50_ns", Json::Integer(latencies.percentile(50.0))),
+        ("p95_ns", Json::Integer(latencies.percentile(95.0))),
+        ("p99_ns", Json::Integer(latencies.percentile(99.0))),
+        ("min_ns", Json::Integer(latencies.min())),
+        ("max_ns", Json::Integer(latencies.max())),
+        ("mean_ns", Json::Real(latencies.mean())),
+    ])
 }
