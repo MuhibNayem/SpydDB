@@ -6,7 +6,7 @@
 
 mod durable;
 pub mod network;
-use durable::DurableLog;
+use durable::{DurableLog, decode_image};
 use parking_lot::RwLock;
 use protobuf::Message as PbMessage;
 use raft::{RawNode, StateRole, prelude::*};
@@ -671,9 +671,23 @@ impl Worker {
         while self.raw.has_ready() {
             let mut ready = self.raw.ready();
             if !ready.snapshot().is_empty() {
-                return Err(error(
-                    "snapshot installation is not yet supported; refusing unsafe empty state transfer",
-                ));
+                // A leader that compacted past this follower's log sends its
+                // applied state instead. The image is installed as the new
+                // application state at the snapshot's index, so the entries that
+                // follow it apply consecutively; the log and the consensus
+                // metadata belong to this node and are left alone.
+                let snapshot = ready.snapshot().clone();
+                let metadata = snapshot.get_metadata();
+                let index = metadata.index;
+                let term = metadata.term;
+                let conf = metadata.get_conf_state().clone();
+                let image = decode_image(&snapshot.data)
+                    .map_err(|e| error(&format!("a snapshot image is damaged: {e}")))?;
+                self.apply
+                    .install_image(index, &image)
+                    .map_err(|e| error(&format!("a snapshot could not be installed: {e}")))?;
+                self.raw.mut_store().install_snapshot_state(index, term, &conf)?;
+                *self.voters.write() = conf.get_voters().iter().copied().collect();
             }
             self.raw.mut_store().persist(ready.entries(), ready.hs())?;
             for state in ready.take_read_states() {

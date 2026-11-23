@@ -343,6 +343,96 @@ impl EngineInner {
         })
     }
 
+    /// One bounded batch of application keys from `start`, merged with the
+    /// memtables that have not been flushed, for a snapshot to walk.
+    fn replica_scan_batch(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SonicResult<crate::ScanBatch> {
+        self.ensure_readable()?;
+        let limit = limit.max(1);
+        let (base, more) = self.tree.scan_limited(start, end, limit)?;
+        let mut merged: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = base
+            .into_iter()
+            .map(|(key, value)| (key, Some(value)))
+            .collect();
+        // The memtables are newer than the tree, so a key they hold replaces
+        // the tree's value, and a key they tombstone is dropped: the snapshot
+        // has to be the same image a reader sees.
+        let (buffered, _) = self.memtables.range_limited(start, end, limit);
+        for (key, value) in buffered {
+            merged.insert(key, value);
+        }
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = merged
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .take(limit)
+            .collect();
+        // Continue after the last key the batch answered: a key that a memtable
+        // tombstoned is not in `entries`, so the resume point is the greatest
+        // key examined rather than the greatest returned.
+        let resume = if more || entries.len() == limit {
+            entries.last().map(|(key, _)| successor(key))
+        } else {
+            None
+        };
+        Ok(crate::ScanBatch { entries, resume })
+    }
+
+    /// Every application key and value, in key order.
+    ///
+    /// The consensus metadata is left out: a snapshot is the application state,
+    /// not this node's log, applied index or identity.
+    pub(crate) fn replica_image(&self) -> SonicResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.ensure_readable()?;
+        let mut out = Vec::new();
+        let mut start: Option<Vec<u8>> = None;
+        loop {
+            let batch = match &start {
+                Some(start) => self.replica_scan_batch(start, None, 256)?,
+                None => self.replica_scan_batch(&[], None, 256)?,
+            };
+            for (key, value) in &batch.entries {
+                if key.first() == Some(&crate::replication::LOCAL_NAMESPACE) {
+                    continue;
+                }
+                out.push((key.clone(), value.clone()));
+            }
+            match batch.resume {
+                Some(resume) => start = Some(resume),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Install a snapshot's image: every application key replaced, at `index`.
+    pub(crate) fn replica_install(
+        &self,
+        index: u64,
+        image: &[(Vec<u8>, Vec<u8>)],
+    ) -> SonicResult<()> {
+        let _apply = self.replica_apply_lock.lock();
+        let existing = self.replica_image()?;
+        let mut operations: Vec<BatchOperation> = existing
+            .into_iter()
+            .map(|(key, _)| BatchOperation::Delete { key })
+            .collect();
+        operations.extend(image.iter().map(|(key, value)| BatchOperation::Put {
+            key: key.clone(),
+            value: value.clone(),
+        }));
+        for chunk in operations.chunks(64) {
+            self.apply_batch(chunk)?;
+        }
+        self.apply_batch(&[BatchOperation::Put {
+            key: crate::replication::APPLIED_KEY.to_vec(),
+            value: index.to_le_bytes().to_vec(),
+        }])
+    }
+
     pub(crate) fn replica_get(&self, key: &[u8]) -> SonicResult<Option<Vec<u8>>> {
         self.ensure_readable()?;
         if let Some(value) = self.memtables.get(key) {

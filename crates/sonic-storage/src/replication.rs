@@ -82,6 +82,16 @@ impl ReplicaApply {
         decode_index(self.get(APPLIED_KEY)?)
     }
 
+    /// Every application key and value, in key order, for a snapshot.
+    pub fn application_image(&self) -> SonicResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner.replica_image()
+    }
+
+    /// Replace the application state with a snapshot's image, at `index`.
+    pub fn install_image(&self, index: u64, image: &[(Vec<u8>, Vec<u8>)]) -> SonicResult<()> {
+        self.inner.replica_install(index, image)
+    }
+
     pub fn apply_committed(&self, index: u64, operations: &[BatchOperation]) -> SonicResult<()> {
         self.inner.replica_apply(index, operations)
     }
