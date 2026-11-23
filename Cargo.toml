@@ -9,6 +9,8 @@ members = [
     "crates/sonic-storage",
     "crates/sonic-raft",
     "crates/sonic-connect",
+    "crates/sonic-wire",
+    "crates/sonic-rust-driver",
 ]
 
 [workspace.package]

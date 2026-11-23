@@ -2942,6 +2942,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-rust-driver"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sonic-core",
+ "sonic-wire",
+ "tempfile",
+]
+
+[[package]]
 name = "sonic-server"
 version = "0.1.0"
 dependencies = [
@@ -2977,6 +2988,7 @@ dependencies = [
  "sonic-core",
  "sonic-query",
  "sonic-storage",
+ "sonic-wire",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3007,6 +3019,16 @@ dependencies = [
  "sonic-core",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "sonic-wire"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "serde",
+ "serde_json",
+ "sonic-core",
 ]
 
 [[package]]

@@ -1,0 +1,14 @@
+{
+    "name": "sonicdb/sonicdb",
+    "description": "The official PHP driver for SonicDB",
+    "type": "library",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "SonicDB\\": "src/"
+        }
+    }
+}

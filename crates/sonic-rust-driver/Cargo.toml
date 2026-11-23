@@ -1,0 +1,17 @@
+[package]
+name = "sonic-rust-driver"
+description = "The official Rust driver for SonicDB"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sonic-core = { path = "../sonic-core" }
+sonic-wire = { path = "../sonic-wire" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+chrono.workspace = true
