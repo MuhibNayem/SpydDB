@@ -903,6 +903,16 @@ pub struct DataStreamSchema {
     /// the policy's view is.
     #[serde(default)]
     pub last_run_micros: i64,
+    /// How far each cold stage has migrated, keyed by the tenant and the
+    /// collection.
+    ///
+    /// A migration is bounded per tick, so a collection larger than one batch
+    /// needs several. Keeping the cursor here is what makes the next tick
+    /// continue rather than restart: a fresh cursor rescans the rows the first
+    /// tick already made cold, finds nothing to move, and the rest of the
+    /// collection never migrates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cursors: BTreeMap<String, crate::MigrationCursor>,
     #[serde(default)]
     pub created_micros: i64,
 }
@@ -6176,6 +6186,7 @@ impl Catalog {
             time_field: definition.time_field.value.clone(),
             stages,
             last_run_micros: 0,
+            cursors: BTreeMap::new(),
             created_micros: crate::now_micros(),
         };
         stream
@@ -6248,6 +6259,7 @@ impl Catalog {
         &self,
         name: &Name,
         at: i64,
+        cursors: &BTreeMap<String, crate::MigrationCursor>,
         source: &str,
     ) -> SonicResult<Option<CatalogChange>> {
         let schema = self.schema_of(name, source)?;
@@ -6258,6 +6270,7 @@ impl Catalog {
         let mut catalog = self.clone();
         if let Some(stream) = catalog.security.data_streams.get_mut(&key) {
             stream.last_run_micros = at;
+            stream.cursors = cursors.clone();
         }
         Ok(Some(CatalogChange {
             catalog: catalog.clone(),

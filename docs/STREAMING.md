@@ -86,6 +86,15 @@ A tick migrates through the tiering engine and deletes **through the engine**,
 so a lifecycle deletion is a real change: a change stream on the collection sees
 it like any other write.
 
+### Bounded batches resume
+
+A migration moves at most one batch per tick, so a collection larger than that
+needs several. The **cursor lives in the data-stream schema**: a cursor created
+fresh each tick would rescan the rows the previous tick had already made cold,
+find nothing to move, and the rest of the collection would never migrate. A
+300-row test proves the work completes across three ticks (128 + 128 + 44) and
+then stops.
+
 ### The event-time fix in the tiering engine
 
 The tiering engine's cutoff was the **commit** time. That is the right question
@@ -274,7 +283,7 @@ but failing must be visible.
 | file                          | tests | what it proves                                  |
 |-------------------------------|-------|-------------------------------------------------|
 | `tests/changestream.rs`       | 18    | cursors, replay, reopen, predicates, tenancy    |
-| `tests/ilm.rs`                | 15    | stage transitions, event-time migration, worker |
+| `tests/ilm.rs`                | 19    | stage transitions, event-time migration, worker, multi-tenant, resumable batches |
 | `tests/transform.rs`          | 14    | upsert vs replace, enrichment join, isolation   |
 | `tests/archive_minio.rs`      | 10    | archival against real MinIO                     |
 | `tests/pipeline_kafka.rs`     | 9     | pipelines against real Kafka                    |

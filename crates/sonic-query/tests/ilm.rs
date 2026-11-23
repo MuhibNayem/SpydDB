@@ -493,3 +493,40 @@ fn a_multi_tenant_lifecycle_does_nothing_when_no_namespace_holds_data() {
     let outcome = database.run_lifecycle(1_700_000_000_000_000).unwrap();
     assert!(outcome.is_empty(), "nothing to report: {outcome:?}");
 }
+
+#[test]
+fn a_collection_larger_than_one_batch_is_migrated_across_several_ticks() {
+    // A migration is bounded per tick, so a collection larger than one batch
+    // needs several. Each tick must continue where the last stopped: a fresh
+    // cursor rescans the rows the first tick already made cold, finds nothing
+    // to move, and the rest of the collection never migrates — which is what
+    // the first version did, stalling at one batch for ever.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    // Three hundred rows, all the same age, against a batch of 128.
+    let old = stamp(now, 100);
+    let rows: Vec<String> = (0..300)
+        .map(|id| format!("{{ id: {id}, ts: \"{old}\", payload: \"p\" }}"))
+        .collect();
+    run(&database, &format!("events | insert [{}]", rows.join(", ")));
+    run(
+        &database,
+        "create data stream batched on events by ts stages \
+         { hot, warm after 7d, delete after 3650d }",
+    );
+    let mut total = 0u64;
+    for _ in 0..6 {
+        let outcome = database.run_lifecycle(now).unwrap();
+        total += outcome.first().map(|(_, tick)| tick.migrated_rows).unwrap_or(0);
+    }
+    assert_eq!(
+        total, 300,
+        "every eligible row migrated across the ticks, not just the first batch"
+    );
+    // And a further tick moves nothing: the work is finished rather than
+    // continuing for ever.
+    let after = database.run_lifecycle(now).unwrap();
+    assert_eq!(after[0].1.migrated_rows, 0, "the pass is complete");
+}

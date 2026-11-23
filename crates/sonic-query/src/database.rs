@@ -2714,6 +2714,10 @@ impl Database {
             let stream_span = crate::token::Span::new(0, 0);
             let policy = stream.policy();
             let mut total = crate::ilm::TickOutcome::default();
+            // The migration cursors are the stream's, so a bounded batch
+            // continues where the last tick stopped instead of rescanning the
+            // rows it already made cold.
+            let mut cursors = stream.cursors.clone();
             let mut ran = false;
             for tenant in &sessions {
                 let session = match tenant {
@@ -2726,6 +2730,7 @@ impl Database {
                     &stream.collection,
                     &policy,
                     now,
+                    &mut cursors,
                 )?;
                 ran = true;
                 total.migrated_rows += outcome.migrated_rows;
@@ -2746,6 +2751,7 @@ impl Database {
             if let Some(change) = catalog.mark_data_stream_run(
                 &crate::ast::Name::new(stream.name.clone(), stream_span),
                 now,
+                &cursors,
                 "lifecycle",
             )? {
                 self.apply(change)?;
@@ -4214,14 +4220,33 @@ impl Database {
                     }
                 };
                 let store = sonic_connect::s3::S3ObjectStore::new(s3.for_bucket(&bucket));
+                // The archive records the key range it covers, so a later
+                // reader can tell which part of the collection is in it without
+                // reading every row. The collection's primary key decides it.
+                let key_range = read
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.first())
+                    .filter(|value| !matches!(value, Value::Null))
+                    .fold(None::<(String, String)>, |range, value| {
+                        let text = value.to_string();
+                        Some(match range {
+                            None => (text.clone(), text),
+                            Some((low, high)) => {
+                                let low = if text < low { text.clone() } else { low };
+                                let high = if text > high { text } else { high };
+                                (low, high)
+                            }
+                        })
+                    });
                 let manifest = crate::archive::write(
                     &store,
                     &prefix,
                     &definition.collection.value,
                     &fields,
                     &read.rows,
-                    None,
-                    None,
+                    key_range.as_ref().map(|(low, _)| low.clone()),
+                    key_range.as_ref().map(|(_, high)| high.clone()),
                 )?;
                 // The archive is registered as an external table over itself,
                 // so a query is an ordinary query: the planner, the filters and

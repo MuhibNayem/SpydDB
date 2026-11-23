@@ -223,6 +223,7 @@ pub fn run_policy(
     collection: &str,
     policy: &LifecyclePolicy,
     now: i64,
+    cursors: &mut std::collections::BTreeMap<String, crate::MigrationCursor>,
 ) -> SonicResult<TickOutcome> {
     let mut outcome = TickOutcome::default();
     let catalog = database.catalog();
@@ -274,7 +275,11 @@ pub fn run_policy(
                 // cutoff is the commit time, which would leave that row hot for
                 // a year, so the row's field and the cutoff are given to the
                 // engine as the predicate it applies to each candidate.
-                let cursor = &mut crate::MigrationCursor::default();
+                // The cursor is the stream's, not the tick's: a bounded batch
+                // that started over each time would rescan the rows it had
+                // already made cold and never reach the rest of the collection.
+                let key = format!("{collection}/{}", session.tenant().unwrap_or(0));
+                let cursor = cursors.entry(key).or_default();
                 let policy = crate::MigrationPolicy {
                     target: crate::StorageTier::Cold,
                     older_than_micros: None,

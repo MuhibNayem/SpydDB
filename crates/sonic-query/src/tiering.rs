@@ -4,7 +4,7 @@ use super::*;
 use std::time::Duration;
 
 /// Physical representation requested by an administrator or the age policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StorageTier {
     /// Inline row values. Ordinary writes to row collections use this tier.
     Hot,
@@ -70,11 +70,11 @@ pub struct MigrationPolicy {
 
 /// Resume state for one collection, tenant, and target. Reset it to start a
 /// fresh pass, including to pick up rows inserted behind the previous cursor.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MigrationCursor {
-    binding: Option<(u32, Option<u64>, StorageTier)>,
-    next: Option<Vec<u8>>,
-    finished: bool,
+    pub(crate) binding: Option<(u32, Option<u64>, StorageTier)>,
+    pub(crate) next: Option<Vec<u8>>,
+    pub(crate) finished: bool,
 }
 
 impl MigrationCursor {

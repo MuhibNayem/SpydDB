@@ -214,19 +214,18 @@ pub fn run_transform(
         )));
     }
 
-    // The source is a pipeline that only reads. Running it as one statement
-    // means the engine's planner, its policies, and its change log apply, and
-    // there is no second execution path to keep correct.
-    let rows = database.execute_as(session, &transform.source)?.rows;
-    let produced = rows.len() as u64;
+    // The source is a pipeline that only reads. Running it **once** as one
+    // statement means the engine's planner, its policies, and its change log
+    // apply, and there is no second execution path to keep correct. It is run
+    // once rather than twice because a source is not required to be
+    // deterministic — a source with `limit` or a sample would answer differently
+    // on the second run, and the columns would then describe the first answer
+    // while the rows came from the second.
+    let result = database.execute_as(session, &transform.source)?;
+    let produced = result.rows.len() as u64;
     if produced == 0 && transform.mode == WriteMode::Upsert {
         return Ok(RunOutcome::default());
     }
-
-    // The source's columns, so the write names them rather than relying on the
-    // target's order. The source is analyzed by the read above, so its columns
-    // are the ones the result carries.
-    let result = database.execute_as(session, &transform.source)?;
     let columns: Vec<String> = result.columns.iter().map(|column| column.name.clone()).collect();
     if columns.is_empty() {
         return Err(SonicError::InvalidArgument(format!(

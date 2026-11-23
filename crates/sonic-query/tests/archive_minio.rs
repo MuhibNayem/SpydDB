@@ -295,3 +295,43 @@ fn an_archive_of_an_empty_collection_answers_no_rows() {
     );
     assert_eq!(rows(&database, "nothing | agg count() as n")[0][0], Value::U64(0));
 }
+
+#[test]
+fn the_archive_records_the_key_range_it_covers() {
+    // The manifest names the range, so a reader can tell which part of the
+    // collection is in the archive without reading every row. A field that is
+    // always empty would be a claim without a fact behind it.
+    if !configured("the_archive_records_the_key_range_it_covers") {
+        return;
+    }
+    use sonic_connect::s3::S3ObjectStore;
+    use sonic_connect::store::ObjectStore;
+    use sonic_connect::sigv4::Credentials;
+
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let config = S3Config::from_env().unwrap();
+    let bucket = config.bucket.clone();
+    let prefix = unique("range");
+    run(
+        &database,
+        &format!("create archive ranged from orders to \"s3://{bucket}/{prefix}\""),
+    );
+    // Read the manifest back from the bucket and check the range it names.
+    let store = S3ObjectStore::new(
+        S3Config::new(
+            config.endpoint.clone(),
+            bucket,
+            Credentials::new(&config.credentials.access_key, &config.credentials.secret_key),
+        )
+        .with_region(config.region.clone()),
+    );
+    let body = store
+        .get(&format!("{prefix}/archive.json"))
+        .expect("the manifest is in the bucket");
+    let manifest = sonic_query::archive::ArchiveManifest::decode(&body).unwrap();
+    assert_eq!(manifest.rows, 3);
+    assert_eq!(manifest.from_key.as_deref(), Some("1"), "the lowest id");
+    assert_eq!(manifest.to_key.as_deref(), Some("3"), "the highest id");
+}
