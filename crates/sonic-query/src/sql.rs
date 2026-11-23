@@ -1490,6 +1490,14 @@ pub fn catalog_rows(
         (catalog_columns_for(select), Vec::new())
     } else if tables.iter().any(|table| table == "pg_class") {
         class_rows(&catalog, select, filter.as_deref())
+    } else if tables.iter().any(|table| table == "pg_settings") {
+        settings_rows(session, select)
+    } else if tables.iter().any(|table| table == "pg_database") {
+        database_rows(session, select)
+    } else if tables.iter().any(|table| table == "pg_roles") {
+        role_rows(session, &catalog, select)
+    } else if tables.iter().any(|table| table == "pg_proc") {
+        procedure_rows(select)
     } else {
         (catalog_columns_for(select), Vec::new())
     };
@@ -2181,6 +2189,134 @@ fn project_row(columns: &[SqlColumn], values: &HashMap<String, Value>) -> Vec<Va
         .collect()
 }
 
+/// Every setting a client may read, and its value for `session`.
+///
+/// One table, because three surfaces answer from it: `SHOW name`,
+/// `current_setting('name')`, and the `pg_settings` relation. A setting added
+/// here is readable from all three, and a value cannot be changed in one place
+/// and left stale in another.
+fn settings_of(session: &Session) -> Vec<(&'static str, String)> {
+    vec![
+        ("server_version", "16.0".to_owned()),
+        ("server_encoding", "UTF8".to_owned()),
+        ("client_encoding", "UTF8".to_owned()),
+        ("TimeZone", "UTC".to_owned()),
+        ("standard_conforming_strings", "on".to_owned()),
+        ("integer_datetimes", "on".to_owned()),
+        ("is_superuser", if session.is_system() { "on" } else { "off" }.to_owned()),
+        ("transaction_isolation", session.transaction_isolation().to_owned()),
+        (
+            "default_transaction_isolation",
+            session.default_transaction_isolation().to_owned(),
+        ),
+        ("search_path", format_search_path(session.search_path())),
+        ("application_name", String::new()),
+    ]
+}
+
+/// One setting's value, in the form `SHOW` and `current_setting` answer.
+fn setting_value(session: &Session, name: &str) -> Option<String> {
+    settings_of(session)
+        .into_iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// `pg_settings`: one row per setting, in the shape a driver reads.
+///
+/// A driver asks this to learn `server_version` and `TimeZone` before it sends
+/// a statement, and it reads `name` and `setting`; the other columns are filled
+/// so a client that selects `*` reads values rather than nulls.
+fn settings_rows(session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let rows = settings_of(session)
+        .into_iter()
+        .map(|(name, value)| {
+            let mut values = HashMap::new();
+            values.insert("name".to_owned(), Value::Text(name.into()));
+            values.insert("setting".to_owned(), Value::Text(value.as_str().into()));
+            values.insert("unit".to_owned(), Value::Null);
+            values.insert("category".to_owned(), Value::Text("Client Connection Defaults".into()));
+            values.insert("short_desc".to_owned(), Value::Text(name.into()));
+            values.insert("context".to_owned(), Value::Text("user".into()));
+            values.insert("vartype".to_owned(), Value::Text("string".into()));
+            values.insert("source".to_owned(), Value::Text("default".into()));
+            values.insert("boot_val".to_owned(), Value::Text(value.as_str().into()));
+            values.insert("reset_val".to_owned(), Value::Text(value.as_str().into()));
+            project_row(&columns, &values)
+        })
+        .collect();
+    (columns, rows)
+}
+
+/// `pg_database`: the database this session is connected to.
+///
+/// One row, because a pgwire session names one database at startup and the
+/// other databases of this server are reached by connecting to them, not by a
+/// query. A client that lists databases to build a picker gets the one that
+/// exists for it rather than an error.
+fn database_rows(session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    let mut values = HashMap::new();
+    let name = session.database_name();
+    values.insert("datname".to_owned(), Value::Text(name.into()));
+    // An identifier derived from the name, so two databases of one server
+    // differ and the same database reads the same identifier twice.
+    let oid = name.bytes().fold(0u32, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+    });
+    values.insert("oid".to_owned(), Value::U32(oid));
+    values.insert("datdba".to_owned(), Value::U32(10));
+    values.insert("encoding".to_owned(), Value::I32(6));
+    values.insert("datcollate".to_owned(), Value::Text("C".into()));
+    values.insert("datctype".to_owned(), Value::Text("C".into()));
+    values.insert("datistemplate".to_owned(), Value::Bool(false));
+    values.insert("datallowconn".to_owned(), Value::Bool(true));
+    values.insert("datconnlimit".to_owned(), Value::I32(-1));
+    values.insert("datacl".to_owned(), Value::Null);
+    let rows = vec![project_row(&columns, &values)];
+    (columns, rows)
+}
+
+/// `pg_roles`: the roles the catalog holds, plus the session's principal.
+fn role_rows(
+    session: &Session,
+    catalog: &Catalog,
+    select: &Select,
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    // The catalog's own roles, and the principal that is connected: a session
+    // is authenticated against a role of the server's credential table, which
+    // need not be a role the catalog holds a grant for.
+    let mut names: Vec<String> = catalog.security().roles.keys().cloned().collect();
+    if !names.iter().any(|name| name == session.user()) {
+        names.push(session.user().to_owned());
+    }
+    let rows = names
+        .into_iter()
+        .map(|name| {
+            let mut values = HashMap::new();
+            values.insert("rolname".to_owned(), Value::Text(name.as_str().into()));
+            values.insert("rolsuper".to_owned(), Value::Bool(false));
+            values.insert("rolinherit".to_owned(), Value::Bool(true));
+            values.insert("rolcreaterole".to_owned(), Value::Bool(false));
+            values.insert("rolcreatedb".to_owned(), Value::Bool(false));
+            values.insert("rolcanlogin".to_owned(), Value::Bool(true));
+            values.insert("rolconnlimit".to_owned(), Value::I32(-1));
+            values.insert("rolvaliduntil".to_owned(), Value::Null);
+            values.insert("oid".to_owned(), Value::U32(0));
+            project_row(&columns, &values)
+        })
+        .collect();
+    (columns, rows)
+}
+
+/// `pg_proc`: the routines the catalog can execute.
+fn procedure_rows(select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+    let columns = catalog_columns_for(select);
+    (columns, Vec::new())
+}
+
 /// The name a driver reads for a column's type.
 ///
 /// It comes from the same table [`SQLGetTypeInfo`] answers from, so a value a
@@ -2270,21 +2406,16 @@ fn constant_value(session: &Session, catalog: &Catalog, expr: &Expr) -> Result<V
                             _ => None,
                         })
                         .unwrap_or_default();
-                    Ok(Value::Text(
-                        match key.as_str() {
-                            "server_version" => "16.0".to_owned(),
-                            "server_encoding" | "client_encoding" => "UTF8".to_owned(),
-                            "TimeZone" => "UTC".to_owned(),
-                            "standard_conforming_strings" => "on".to_owned(),
-                            "transaction_isolation" => session.transaction_isolation().to_owned(),
-                            "default_transaction_isolation" => {
-                                session.default_transaction_isolation().to_owned()
-                            }
-                            "search_path" => format_search_path(session.search_path()),
-                            _ => String::new(),
-                        }
-                        .into(),
-                    ))
+                    // A setting that does not exist is an error rather than the
+                    // empty string: a client that asks for one and reads `""`
+                    // cannot tell it from a setting whose value is empty.
+                    match setting_value(session, &key) {
+                        Some(value) => Ok(Value::Text(value.into())),
+                        None => Err(SqlError::new(
+                            "42704",
+                            format!("unrecognized configuration parameter `{key}`"),
+                        )),
+                    }
                 }
                 "pg_typeof" => Ok(Value::Text("unknown".into())),
                 other => Err(SqlError::unsupported(format!("function {other}()"))),
@@ -2446,17 +2577,17 @@ fn value_type(value: &Value) -> SonicDataType {
 }
 
 fn show_variable(session: &Session, name: &str) -> Command {
-    let value = match name.to_ascii_lowercase().as_str() {
-        "server_version" => "16.0".to_owned(),
-        "server_encoding" | "client_encoding" => "UTF8".to_owned(),
-        "timezone" | "time zone" => "UTC".to_owned(),
-        "standard_conforming_strings" => "on".to_owned(),
-        "transaction_isolation" => session.transaction_isolation().to_owned(),
-        "default_transaction_isolation" => session.default_transaction_isolation().to_owned(),
-        "search_path" => format_search_path(session.search_path()),
-        "is_superuser" => if session.is_system() { "on" } else { "off" }.to_owned(),
-        _ => String::new(),
+    // `SHOW TIME ZONE` is two words, and the parser names a variable by its
+    // parts joined with `.`, so it arrives as `TIME.ZONE`. A name with a space
+    // is accepted as well, because a caller that builds the statement itself
+    // writes the words the way the standard spells them.
+    let normalised = name.replace('.', " ");
+    let key = if normalised.eq_ignore_ascii_case("time zone") {
+        "TimeZone"
+    } else {
+        name
     };
+    let value = setting_value(session, key).unwrap_or_default();
     Command::Rows {
         columns: vec![SqlColumn {
             name: name.to_owned(),

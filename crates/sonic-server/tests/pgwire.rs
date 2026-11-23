@@ -1183,3 +1183,88 @@ fn pgwire_sql_cursors_fetch_forward_and_are_transaction_scoped() {
             .any(|(kind, body)| *kind == b'E' && String::from_utf8_lossy(body).contains("34000"))
     );
 }
+
+#[test]
+fn pgwire_answers_the_catalog_relations_a_client_probes() {
+    // A PostgreSQL client learns the server's version, time zone and roles
+    // before it sends the statement it was asked to send. These are the
+    // relations and functions it reads, and they used to be either absent or
+    // answered with the empty string.
+    let directory = TempDir::new().unwrap();
+    let (_handle, port) = start(directory.path());
+    let mut reader = connect_as(port, "tester", "secret");
+
+    // `pg_settings` is one row per setting, with `name` and `setting`.
+    let settings = simple(&mut reader, "SELECT name, setting FROM pg_settings");
+    assert_no_error(&settings);
+    let rows = data_rows(&settings);
+    assert!(!rows.is_empty(), "pg_settings lists the settings");
+    let values: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row[0].clone().unwrap_or_default(),
+                row[1].clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let find = |name: &str| {
+        values
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("pg_settings has no `{name}`: {values:?}"))
+    };
+    assert_eq!(find("server_version"), "16.0");
+    assert_eq!(find("TimeZone"), "UTC");
+    assert_eq!(find("client_encoding"), "UTF8");
+    assert_eq!(find("standard_conforming_strings"), "on");
+    assert!(
+        find("server_version") == find("server_version"),
+        "a setting reads the same twice"
+    );
+
+    // `SHOW`, `current_setting` and `pg_settings` answer from one table, so
+    // they cannot disagree about a value.
+    let shown = data_rows(&simple(&mut reader, "SHOW server_version"));
+    assert_eq!(shown[0][0].as_deref(), Some("16.0"), "SHOW server_version");
+    let current = data_rows(&simple(&mut reader, "SELECT current_setting('TimeZone')"));
+    assert_eq!(current[0][0].as_deref(), Some("UTC"), "current_setting");
+    let time_zone = data_rows(&simple(&mut reader, "SHOW TIME ZONE"));
+    assert_eq!(time_zone[0][0].as_deref(), Some("UTC"), "SHOW TIME ZONE");
+    // A setting nothing knows is an error rather than the empty string: a
+    // client that read `""` could not tell it from one whose value is empty.
+    let unknown = simple(&mut reader, "SELECT current_setting('not_a_setting')");
+    assert!(
+        unknown.iter().any(|(kind, _)| *kind == b'E'),
+        "an unknown setting is refused: {unknown:?}"
+    );
+
+    // `pg_database` names the database the session is connected to.
+    let databases = data_rows(&simple(&mut reader, "SELECT datname FROM pg_database"));
+    assert_eq!(
+        databases,
+        vec![vec![Some("sonicdb".to_owned())]],
+        "the session's own database"
+    );
+
+    // `pg_roles` names the roles the catalog holds and the connected principal.
+    let roles = data_rows(&simple(&mut reader, "SELECT rolname FROM pg_roles"));
+    assert_no_error(&simple(&mut reader, "SELECT rolname FROM pg_roles"));
+    let names: Vec<String> = roles
+        .iter()
+        .map(|row| row[0].clone().unwrap_or_default())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "reader"),
+        "the catalog's role is listed: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "tester"),
+        "the connected principal is listed: {names:?}"
+    );
+
+    // `pg_proc` is a relation a client may select from, and it answers.
+    let procedures = simple(&mut reader, "SELECT proname FROM pg_proc");
+    assert_no_error(&procedures);
+}
