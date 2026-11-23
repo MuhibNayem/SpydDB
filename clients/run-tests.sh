@@ -91,6 +91,29 @@ else
     say c++ "no toolchain"
 fi
 
+# ---------------------------------------------------------------- .NET
+# The SDK is not usually installed. Where it is not, the script looks for an
+# unpacked one under $DOTNET_ROOT, which is how CI runs it without root:
+#
+#   curl -sSL -o sdk.tar.gz https://dotnetcli.azureedge.net/dotnet/Sdk/8.0.404/dotnet-sdk-8.0.404-linux-x64.tar.gz
+#   mkdir -p "$PWD/.dotnet" && tar -xzf sdk.tar.gz -C "$PWD/.dotnet"
+#   DOTNET_ROOT="$PWD/.dotnet" ./clients/run-tests.sh
+dotnet=${DOTNET_BIN:-$(command -v dotnet 2>/dev/null || true)}
+if [ -n "$dotnet" ]; then
+    if DOTNET_CLI_TELEMETRY_OPTOUT=1 "$dotnet" build clients/dotnet/Tests/Tests.csproj \
+        -v q >/dev/null 2>&1; then
+        if "$dotnet" run --project clients/dotnet/Tests/Tests.csproj >/dev/null 2>&1; then
+            say dotnet ok
+        else
+            say dotnet FAILED
+        fi
+    else
+        say dotnet "does not build"
+    fi
+else
+    say dotnet "no toolchain"
+fi
+
 # ---------------------------------------------------------------- PHP
 php=${PHP_BIN:-$(command -v php 2>/dev/null || true)}
 if [ -n "$php" ]; then

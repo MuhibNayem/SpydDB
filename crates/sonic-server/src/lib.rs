@@ -26,6 +26,7 @@
 #[cfg(test)]
 mod test_replication;
 
+pub mod balancer;
 pub mod grpc;
 pub mod protocol;
 pub mod scram;
