@@ -2199,3 +2199,88 @@ fn a_filtered_or_projected_columnar_join_matches_the_row_operator() {
         "a projected join over both stores"
     );
 }
+
+#[test]
+fn an_ordered_columnar_join_merges_instead_of_building_a_table() {
+    // Two sides that already deliver the join key in order are merged: the
+    // merge walk needs no hash table, so the memory a join holds is the rows it
+    // already read rather than a table over one side of them. The matrix named
+    // "no columnar merge join" as a gap; this holds the plan to it.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection mleft {
+            id: u64 primary, k: u64, label: text,
+            store column for (id, k, label)
+        }",
+    );
+    run(
+        &database,
+        "create collection mright {
+            id: u64 primary, k: u64, value: i64,
+            store column for (id, k, value)
+        }",
+    );
+    let left = (0..120u64)
+        .map(|index| format!("{{ id: {index}, k: {}, label: \"l{index}\" }}", index % 7))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let right = (0..80u64)
+        .map(|index| format!("{{ id: {index}, k: {}, value: {} }}", index % 7, index * 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&database, &format!("mleft | insert [{left}]"));
+    run(&database, &format!("mright | insert [{right}]"));
+
+    // Both sides sorted by the join key: the plan says `merge`, not `hash`.
+    let plan = run(
+        &database,
+        "explain mleft | sort k | join (mright | sort k) on mleft.k == mright.k | count",
+    );
+    let plan = plan
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Text(text)) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("join by merge"),
+        "an ordered join merges rather than building a table:\n{plan}"
+    );
+
+    // And it answers what the unordered join answers, which is the only thing
+    // that makes the operator worth having.
+    let merged = run(
+        &database,
+        "mleft | sort k | join (mright | sort k) on mleft.k == mright.k \
+         | pick mleft.id as lid, mright.id as rid | sort lid, rid",
+    );
+    let hashed = run(
+        &database,
+        "mleft | join mright on mleft.k == mright.k \
+         | pick mleft.id as lid, mright.id as rid | sort lid, rid",
+    );
+    assert!(!merged.rows.is_empty(), "the join matches rows");
+    assert_eq!(merged.rows, hashed.rows, "the two plans answer the same rows");
+    let unordered = run(
+        &database,
+        "explain mleft | join mright on mleft.k == mright.k | count",
+    );
+    let unordered = unordered
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Text(text)) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        unordered.contains("join by hash"),
+        "an unordered join is a hash join:\n{unordered}"
+    );
+}
