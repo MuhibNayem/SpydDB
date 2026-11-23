@@ -39,6 +39,7 @@ pub mod http;
 pub mod http_client;
 pub mod json;
 pub mod kafka;
+pub mod kms;
 pub mod kafka_client;
 pub mod kafka_connector;
 pub mod lake;

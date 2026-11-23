@@ -92,9 +92,20 @@ impl Keyring {
         })
     }
 
-    /// Load a keyring from its private JSON file, or from the environment
-    /// variable named by `env:VARIABLE`.
+    /// Load a keyring from its private JSON file, from the environment
+    /// variable named by `env:VARIABLE`, or from a key held in a key
+    /// management service.
+    ///
+    /// `kms://<key-id>/<file>` reads `<file>` as the wrapped data key and asks
+    /// the service for its plaintext; `kms://<key-id>@<region>/<file>` names
+    /// the region too, and without one the region comes from `AWS_REGION` or
+    /// `AWS_DEFAULT_REGION`. Credentials are the environment's, which is what
+    /// every AWS tool reads: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
+    /// `AWS_SESSION_TOKEN` when the credentials are temporary.
     pub fn load(path: &Path) -> SonicResult<Keyring> {
+        if let Some(reference) = path.to_str().filter(|path| path.starts_with("kms://")) {
+            return Keyring::load_from_kms(reference);
+        }
         if let Some(variable) = path.to_str().and_then(|path| path.strip_prefix("env:")) {
             let value = std::env::var(variable).map_err(|error| {
                 SonicError::InvalidArgument(format!(
@@ -108,6 +119,92 @@ impl Keyring {
             SonicError::InvalidArgument(format!("the keyring cannot be read: {error}"))
         })?;
         Keyring::from_json(&bytes)
+    }
+
+    /// A keyring whose key material is unwrapped by a key management service.
+    ///
+    /// The stored file is the ciphertext the service answered when the key was
+    /// provisioned, so the wrapping key never leaves the service and a copy of
+    /// the data directory is useless without permission to call `kms:Decrypt`.
+    /// The unwrapped key becomes key 1 and the active key; a keyring provisioned
+    /// this way holds only that one key, and a rotation writes a new file.
+    pub fn load_from_kms(reference: &str) -> SonicResult<Keyring> {
+        Keyring::load_from_kms_with(reference, &|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied rather than read.
+    ///
+    /// The environment is a parameter so that the path can be tested against a
+    /// local endpoint without every test in the process sharing one set of
+    /// variables — which is what reading them directly would force, and what a
+    /// test that changes a variable cannot avoid racing.
+    pub fn load_from_kms_with(
+        reference: &str,
+        environment: &dyn Fn(&str) -> Option<String>,
+    ) -> SonicResult<Keyring> {
+        let (key_id, file) = sonic_connect::kms::parse_reference(reference).ok_or_else(|| {
+            SonicError::InvalidArgument(format!(
+                "`{reference}` is not a `kms://<key-id>/<file>` reference"
+            ))
+        })?;
+        // The region may be named in the reference, which is what a deployment
+        // that reads one key from another region needs; otherwise it is the
+        // environment's, as every AWS tool reads it.
+        let (key_id, region) = match key_id.rsplit_once('@') {
+            Some((key_id, region)) if !region.is_empty() => (key_id.to_owned(), region.to_owned()),
+            _ => (
+                key_id,
+                environment("AWS_REGION")
+                    .or_else(|| environment("AWS_DEFAULT_REGION"))
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(
+                            "a `kms://` key names no region and neither `AWS_REGION` nor \
+                             `AWS_DEFAULT_REGION` is set"
+                                .to_owned(),
+                        )
+                    })?,
+            ),
+        };
+        let ciphertext = std::fs::read(&file).map_err(|error| {
+            SonicError::InvalidArgument(format!(
+                "the wrapped key `{file}` cannot be read: {error}"
+            ))
+        })?;
+        let mut config = sonic_connect::kms::KmsConfig::new(key_id, region);
+        if let (Some(access), Some(secret)) = (
+            environment("AWS_ACCESS_KEY_ID"),
+            environment("AWS_SECRET_ACCESS_KEY"),
+        ) {
+            let mut credentials = sonic_connect::sigv4::Credentials::new(access, secret);
+            if let Some(token) = environment("AWS_SESSION_TOKEN") {
+                credentials = credentials.with_session_token(token);
+            }
+            config = config.with_credentials(credentials);
+        }
+        if let Some(endpoint) = environment("AWS_ENDPOINT_URL_KMS") {
+            config = config.with_endpoint(endpoint);
+        }
+        let plaintext = sonic_connect::kms::Kms::new(config)
+            .decrypt(&ciphertext)
+            .map_err(|error| {
+                SonicError::InvalidArgument(format!("the key management service: {error}"))
+            })?;
+        if plaintext.len() != KEY_BYTES {
+            return Err(SonicError::InvalidArgument(format!(
+                "the service answered {} bytes of key material and {KEY_BYTES} are needed",
+                plaintext.len()
+            )));
+        }
+        let mut key = [0u8; KEY_BYTES];
+        key.copy_from_slice(&plaintext);
+        let blind_key = derive_blind_key(&key);
+        let mut keys = BTreeMap::new();
+        keys.insert(1, key);
+        Ok(Keyring {
+            active: 1,
+            keys,
+            blind_key,
+        })
     }
 
     /// Parse a keyring from its JSON representation.
@@ -384,6 +481,10 @@ fn associated_data(key_id: u32, caller: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tempfile::TempDir;
 
     #[test]
     fn a_value_round_trips_and_each_nonce_is_fresh() {
@@ -442,5 +543,152 @@ mod tests {
         )
         .unwrap();
         assert!(Keyring::load(&path).is_err());
+    }
+
+    /// A local endpoint that answers the KMS JSON API's `Decrypt`.
+    ///
+    /// The client is proved to speak the protocol rather than to agree with
+    /// itself: the bytes on the wire are an HTTP POST with the target header and
+    /// a base64 `CiphertextBlob`, and the answer is the service's own shape.
+    fn fake_kms(answer: Vec<u8>, status: u16) -> (String, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let answer = answer.clone();
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    let _ = stream.read_exact(&mut body);
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let (code, text) = if status == 200 {
+                        (
+                            200,
+                            serde_json::json!({ "Plaintext": BASE64.encode(&answer) })
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            status,
+                            serde_json::json!({
+                                "__type": "AccessDeniedException",
+                                "message": "not allowed",
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {code} X\r\ncontent-type: application/x-amz-json-1.1\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (address, calls)
+    }
+
+    #[test]
+    fn a_keyring_is_unwrapped_by_a_key_management_service() {
+        let key = [9u8; KEY_BYTES];
+        let (address, calls) = fake_kms(key.to_vec(), 200);
+        let directory = TempDir::new().unwrap();
+        let wrapped = directory.path().join("keyring.wrapped");
+        std::fs::write(&wrapped, b"the wrapped data key").unwrap();
+        let reference = format!(
+            "kms://arn:aws:kms:us-east-1:123456789012:key/abc@us-east-1#{}",
+            wrapped.display()
+        );
+        let environment = |name: &str| -> Option<String> {
+            match name {
+                "AWS_ENDPOINT_URL_KMS" => Some(format!("http://{address}")),
+                "AWS_ACCESS_KEY_ID" => Some("AKIDEXAMPLE".to_owned()),
+                "AWS_SECRET_ACCESS_KEY" => Some("secret".to_owned()),
+                _ => None,
+            }
+        };
+        let keyring = Keyring::load_from_kms_with(&reference, &environment).expect("unwrapped");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the service was asked once");
+        // The unwrapped key is the key: a value it seals opens with it, and a
+        // keyring built from the same bytes opens what the other sealed.
+        let sealed = keyring.encrypt(b"a secret value", b"users.name").unwrap();
+        assert_eq!(
+            keyring.decrypt(&sealed, b"users.name").unwrap(),
+            b"a secret value"
+        );
+        let again = Keyring::load_from_kms_with(&reference, &environment).expect("unwrapped again");
+        assert_eq!(
+            again.decrypt(&sealed, b"users.name").unwrap(),
+            b"a secret value",
+            "the same wrapped key answers the same keyring"
+        );
+        assert_eq!(keyring.key_count(), 1);
+        assert_eq!(keyring.active_key_id(), 1);
+    }
+
+    #[test]
+    fn a_service_that_refuses_the_key_is_reported_rather_than_guessed_at() {
+        let (address, _calls) = fake_kms(Vec::new(), 400);
+        let directory = TempDir::new().unwrap();
+        let wrapped = directory.path().join("keyring.wrapped");
+        std::fs::write(&wrapped, b"a key nobody may read").unwrap();
+        let reference = format!("kms://alias/sonicdb#{}", wrapped.display());
+        let environment = |name: &str| -> Option<String> {
+            match name {
+                "AWS_ENDPOINT_URL_KMS" => Some(format!("http://{address}")),
+                "AWS_REGION" => Some("us-east-1".to_owned()),
+                "AWS_ACCESS_KEY_ID" => Some("AKIDEXAMPLE".to_owned()),
+                "AWS_SECRET_ACCESS_KEY" => Some("secret".to_owned()),
+                _ => None,
+            }
+        };
+        let error = Keyring::load_from_kms_with(&reference, &environment).unwrap_err();
+        assert!(
+            error.to_string().contains("AccessDeniedException"),
+            "the refusal is named: {error}"
+        );
+    }
+
+    #[test]
+    fn a_reference_with_no_region_or_no_file_is_refused_by_name() {
+        let directory = TempDir::new().unwrap();
+        let wrapped = directory.path().join("keyring.wrapped");
+        std::fs::write(&wrapped, b"wrapped").unwrap();
+        // No region in the reference and none in the environment.
+        let error = Keyring::load_from_kms_with(
+            &format!("kms://alias/sonicdb#{}", wrapped.display()),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("AWS_REGION"), "{error}");
+        // A file that is not there.
+        let error = Keyring::load_from_kms_with("kms://alias/sonicdb#absent.wrapped", &|name| {
+            (name == "AWS_REGION").then(|| "us-east-1".to_owned())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
     }
 }
