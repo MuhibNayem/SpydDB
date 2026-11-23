@@ -30,7 +30,7 @@ impl SqlError {
         }
     }
 
-    fn unsupported(feature: impl std::fmt::Display) -> SqlError {
+    pub fn unsupported(feature: impl std::fmt::Display) -> SqlError {
         SqlError::new(
             "0A000",
             format!("SonicDB does not support this PostgreSQL construct yet: {feature}"),
@@ -81,6 +81,16 @@ impl From<TransactionIsolationLevel> for IsolationLevel {
 pub enum CopyFormat {
     Csv,
     Json,
+    /// A Parquet file: the format a lake and an export both use.
+    Parquet,
+    /// An ORC file.
+    Orc,
+    /// An Avro object container file.
+    Avro,
+    /// An Arrow IPC file.
+    Arrow,
+    /// Newline-delimited Protobuf, which needs a schema a declaration supplies.
+    Protobuf,
 }
 
 #[derive(Debug, Clone)]
@@ -2673,9 +2683,15 @@ fn copy_options(
                 format = match name.value.to_ascii_lowercase().as_str() {
                     "csv" => CopyFormat::Csv,
                     "json" => CopyFormat::Json,
+                    "parquet" => CopyFormat::Parquet,
+                    "orc" => CopyFormat::Orc,
+                    "avro" => CopyFormat::Avro,
+                    "arrow" => CopyFormat::Arrow,
+                    "protobuf" | "proto" => CopyFormat::Protobuf,
                     other => {
                         return Err(SqlError::unsupported(format!(
-                            "COPY format `{other}`; use csv or json"
+                            "COPY format `{other}`; use csv, json, parquet, orc, avro, arrow or \
+                             protobuf"
                         )));
                     }
                 };

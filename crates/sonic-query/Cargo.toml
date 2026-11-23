@@ -8,6 +8,17 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The columnar formats, read and written by their own implementations rather
+# than by a subset of each. `COPY ... (FORMAT parquet|arrow|avro|orc)` is the
+# surface; these crates are what makes it the format itself.
+arrow = { version = "59", default-features = false, features = ["ipc"] }
+parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd", "brotli", "lz4", "flate2", "flate2-rust_backend"] }
+apache-avro = { version = "0.23", default-features = false, features = ["snappy", "zstandard", "bzip", "xz"] }
+# The zero-copy byte buffer the Parquet and ORC readers take, and the uuid type
+# Avro's logical type names.
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+orc-rust = { version = "0.9", default-features = false }
 sonic-core = { path = "../sonic-core" }
 log.workspace = true
 sonic-storage = { path = "../sonic-storage" }

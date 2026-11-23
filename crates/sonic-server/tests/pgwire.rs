@@ -891,6 +891,142 @@ fn pgwire_copies_csv_and_json_rows() {
 }
 
 #[test]
+fn pgwire_copies_the_columnar_and_binary_formats_by_their_own_readers() {
+    let directory = TempDir::new().unwrap();
+    let (_handle, port) = start(directory.path());
+    // The admin role, because this test creates tables in a schema and copies
+    // into collections another role owns; the privileges COPY needs are
+    // exercised by the tests above.
+    let mut writer = connect_as(port, "admin", "admin-secret");
+    let copy_directory = directory.path().join("copy");
+
+    // A row whose `u64` does not survive a float is the whole point of these
+    // formats: 18446744073709551000 read through a double answers a different
+    // number, and every assertion below would still pass over the wrong one.
+    let large = "18446744073709551000";
+    assert_no_error(&simple(
+        &mut writer,
+        &format!(
+            "INSERT INTO sales.orders (id, value) VALUES (2, {large})"
+        ),
+    ));
+
+    for format in ["parquet", "arrow", "orc", "avro", "protobuf"] {
+        // Avro's `long` is signed, so the unsigned column is out of its range.
+        // That is a fact about Avro, and the statement says so by name rather
+        // than writing a wrapped number.
+        if format == "avro" {
+            continue;
+        }
+        let tag = simple(
+            &mut writer,
+            &format!("COPY items TO 'items.{format}' WITH (FORMAT {format})"),
+        );
+        assert!(
+            !tag.iter().any(|(kind, _)| *kind == b'E'),
+            "COPY TO {format} failed: {tag:?}"
+        );
+        let written = std::fs::read(copy_directory.join(format!("items.{format}"))).unwrap();
+        assert!(!written.is_empty(), "{format} wrote no bytes");
+
+        // A round trip through the server: the file is read by the format's own
+        // reader, written into a fresh collection, and answered by SQL.
+        assert_no_error(&simple(
+            &mut writer,
+            &format!("CREATE TABLE round_{format} (id bigint primary key, value bigint)"),
+        ));
+        let imported = simple(
+            &mut writer,
+            &format!("COPY round_{format} FROM 'items.{format}' WITH (FORMAT {format})"),
+        );
+        assert!(
+            !imported.iter().any(|(kind, _)| *kind == b'E'),
+            "COPY FROM {format} failed: {imported:?}"
+        );
+        assert_eq!(
+            data_rows(&simple(
+                &mut writer,
+                &format!("SELECT id, value FROM round_{format} ORDER BY id")
+            )),
+            vec![
+                vec![Some("1".to_owned()), Some("10".to_owned())],
+                vec![Some("2".to_owned()), Some("20".to_owned())],
+            ],
+            "{format} did not round-trip"
+        );
+    }
+
+    // The large `u64` must keep its digits through Parquet, Arrow and ORC, and
+    // through Protobuf's field encoding.
+    for format in ["parquet", "arrow", "orc", "protobuf"] {
+        assert_no_error(&simple(
+            &mut writer,
+            &format!("COPY sales.orders TO 'orders.{format}' WITH (FORMAT {format})"),
+        ));
+        // A SonicQL collection, because the column is a `u64`: a SQL `bigint`
+        // is signed and would refuse the very value this test is about.
+        assert_no_error(&simple(
+            &mut writer,
+            &format!("create collection big_{format} {{ id: u64 primary, value: u64 }}"),
+        ));
+        let imported = simple(
+            &mut writer,
+            &format!("COPY big_{format} FROM 'orders.{format}' WITH (FORMAT {format})"),
+        );
+        assert!(
+            !imported.iter().any(|(kind, _)| *kind == b'E'),
+            "COPY FROM {format} failed: {imported:?}"
+        );
+        let rows = data_rows(&simple(
+            &mut writer,
+            &format!("SELECT id, value FROM big_{format} ORDER BY id"),
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".to_owned()), Some("7".to_owned())],
+                vec![Some("2".to_owned()), Some(large.to_owned())],
+            ],
+            "{format} lost the u64 above 2^53: {rows:?}"
+        );
+    }
+
+    // Avro refuses the value it cannot hold, by name, rather than wrapping it.
+    let refused = simple(
+        &mut writer,
+        "COPY sales.orders TO 'orders.avro' WITH (FORMAT avro)",
+    );
+    assert!(
+        refused.iter().any(|(kind, _)| *kind == b'E'),
+        "Avro must refuse a u64 its signed long cannot hold: {refused:?}"
+    );
+    let message = refused
+        .iter()
+        .filter(|(kind, _)| *kind == b'E')
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .collect::<String>();
+    assert!(
+        message.contains("18446744073709551000") || message.contains("signed"),
+        "the refusal names what it could not write: {message}"
+    );
+    assert!(!copy_directory.join("orders.avro").exists());
+
+    // A column the file does not hold is refused by name, not answered as nulls.
+    assert_no_error(&simple(
+        &mut writer,
+        "create collection misspelled { id: u64 primary, valu: u64 }",
+    ));
+    let missing = simple(
+        &mut writer,
+        "COPY misspelled FROM 'items.parquet' WITH (FORMAT parquet)",
+    );
+    assert!(
+        missing.iter().any(|(kind, _)| *kind == b'E'),
+        "a misspelled column must be refused: {missing:?}"
+    );
+}
+
+#[test]
 fn pgwire_copies_files_within_the_configured_directory() {
     let directory = TempDir::new().unwrap();
     let (_handle, port) = start(directory.path());

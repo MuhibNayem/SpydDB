@@ -11,6 +11,7 @@ pub mod archive;
 pub mod ast;
 mod audit;
 mod cancel;
+pub mod bulk;
 pub mod catalog;
 pub mod changestream;
 mod catalog_image;

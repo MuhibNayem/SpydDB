@@ -549,6 +549,21 @@ struct CopyIn {
     data: Vec<u8>,
 }
 
+impl CopyIn {
+    /// The format's name, for a message that says which input it refused.
+    fn format_name(&self) -> &'static str {
+        match self.format {
+            sql::CopyFormat::Csv => "CSV",
+            sql::CopyFormat::Json => "JSON",
+            sql::CopyFormat::Parquet => "Parquet",
+            sql::CopyFormat::Orc => "ORC",
+            sql::CopyFormat::Avro => "Avro",
+            sql::CopyFormat::Arrow => "Arrow",
+            sql::CopyFormat::Protobuf => "Protobuf",
+        }
+    }
+}
+
 struct StreamSink<'a> {
     wire: &'a mut Wire,
     columns: Vec<SqlColumn>,
@@ -2030,6 +2045,53 @@ impl Connection {
         self.command_complete(&format!("COPY {count}"))
     }
 
+    /// A typed value as the JSON a bound parameter carries.
+    ///
+    /// `serde_json::Number` holds a `u64` in full, so an unsigned integer above
+    /// `i64::MAX` is written as the number it is; a JSON *text* of the digits
+    /// would reach the engine as a text and be refused by a `u64` column, which
+    /// is a different value rather than a lossy one.
+    fn json_of(value: &Value) -> serde_json::Value {
+        match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(flag) => serde_json::Value::Bool(*flag),
+            Value::I8(number) => (*number).into(),
+            Value::I16(number) => (*number).into(),
+            Value::I32(number) => (*number).into(),
+            Value::I64(number) => (*number).into(),
+            Value::U8(number) => (*number).into(),
+            Value::U16(number) => (*number).into(),
+            Value::U32(number) => (*number).into(),
+            Value::U64(number) => serde_json::Value::Number((*number).into()),
+            Value::F32(number) => serde_json::Number::from_f64(f64::from(*number))
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Value::F64(number) => serde_json::Number::from_f64(*number)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Value::Text(text) | Value::String(text) => {
+                serde_json::Value::String(text.to_string())
+            }
+            Value::Bytes(bytes) => serde_json::Value::String(
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            ),
+            Value::Timestamp(micros) => serde_json::json!({ "$timestamp": micros }),
+            Value::Date(days) => serde_json::json!({ "$date": days }),
+            Value::Json(json) => json.clone(),
+            Value::Decimal { mantissa, scale } => serde_json::json!({
+                "mantissa": mantissa.to_string(),
+                "scale": scale,
+            }),
+            Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(Self::json_of).collect())
+            }
+            other => serde_json::Value::String(other.to_string()),
+        }
+    }
+
     /// Resolve a COPY path inside the configured directory.
     ///
     /// Only ordinary relative components are accepted. The parent is
@@ -2261,7 +2323,59 @@ impl Connection {
                 let source = format!("{} | insert $1", copy.table);
                 Ok(self.execute_sonic(&source, &[value])?.affected)
             }
+            // A binary format's values are already typed, so it is decoded to
+            // values and written as a parameter rather than re-encoded as text:
+            // the text of a `u64` above 2^53 read back through a float is not
+            // the number the file held.
+            sql::CopyFormat::Parquet
+            | sql::CopyFormat::Arrow
+            | sql::CopyFormat::Orc
+            | sql::CopyFormat::Avro
+            | sql::CopyFormat::Protobuf => {
+                let rows = sonic_query::bulk::decode(&copy.format, &copy.data, &copy.columns)
+                    .map_err(|error| {
+                        SqlError::new(
+                            "22P04",
+                            format!("the {} input: {error}", copy.format_name()),
+                        )
+                    })?;
+                self.copy_values(&copy, rows)
+            }
         }
+    }
+
+    /// Write already-typed rows through the collection's insert.
+    ///
+    /// Each row is one parameter, and the values are the file's own, so a
+    /// `Timestamp` stays a timestamp and a `u64` keeps its digits.
+    fn copy_values(&self, copy: &CopyIn, rows: Vec<Vec<Value>>) -> Result<u64, SqlError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0u64;
+        for row in &rows {
+            if row.len() != copy.columns.len() {
+                return Err(SqlError::new(
+                    "22P04",
+                    format!(
+                        "a copied row has {} values, but {} columns were named",
+                        row.len(),
+                        copy.columns.len()
+                    ),
+                ));
+            }
+            let object: serde_json::Map<String, serde_json::Value> = copy
+                .columns
+                .iter()
+                .zip(row)
+                .map(|(column, value)| (column.name.clone(), Self::json_of(value)))
+                .collect();
+            let source = format!("{} | insert $1", copy.table);
+            written += self
+                .execute_sonic(&source, &[Value::Json(serde_json::Value::Object(object))])?
+                .affected;
+        }
+        Ok(written)
     }
 
     fn write_result(
@@ -3208,6 +3322,12 @@ fn copy_bytes(
     match format {
         sql::CopyFormat::Csv => Ok(copy_csv(&result.rows, columns, header)),
         sql::CopyFormat::Json => copy_json(&result.rows, columns),
+        sql::CopyFormat::Parquet
+        | sql::CopyFormat::Arrow
+        | sql::CopyFormat::Avro
+        | sql::CopyFormat::Orc
+        | sql::CopyFormat::Protobuf => sonic_query::bulk::encode(&format, columns, &result.rows)
+            .map_err(|error| SqlError::new("58030", format!("the COPY output: {error}"))),
     }
 }
 
