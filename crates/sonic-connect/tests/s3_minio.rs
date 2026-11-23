@@ -31,7 +31,7 @@ fn configured(test: &str) -> bool {
     if std::env::var("SONICDB_S3_ENDPOINT").is_ok() {
         return true;
     }
-    eprintln!("skipping `{test}`: SONICDB_S3_ENDPOINT is not set");
+    println!("SKIP `{test}`: SONICDB_S3_ENDPOINT is not set");
     false
 }
 

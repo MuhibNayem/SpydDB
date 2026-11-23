@@ -392,6 +392,11 @@ pub struct Runtime<'a> {
     /// The S3 store a lake table reads its snapshot from, when a deployment
     /// configured one. `None` means a lake table must name a local directory.
     pub s3: Option<&'a sonic_connect::s3::S3Config>,
+    /// An object store installed directly, for an archive or an ILM stage.
+    ///
+    /// This is the seam a test uses: an archive is read through the same
+    /// interface whether the bytes are in a bucket or in memory.
+    pub object_store: Option<&'a std::sync::Arc<dyn sonic_connect::ObjectStore>>,
 }
 
 /// The sentinel of a budget with no deadline.
@@ -464,6 +469,7 @@ impl<'a> Runtime<'a> {
             connectors: self.connectors,
             transports: self.transports,
             s3: self.s3,
+            object_store: self.object_store,
         }
     }
 
@@ -494,6 +500,7 @@ impl<'a> Runtime<'a> {
             connectors: self.connectors,
             transports: self.transports,
             s3: self.s3,
+            object_store: self.object_store,
         }
     }
 }
@@ -4664,6 +4671,7 @@ impl<'a> WorkerRuntime<'a> {
             connectors: None,
             transports: None,
             s3: None,
+            object_store: None,
         }
     }
 }
@@ -5753,18 +5761,40 @@ fn read_archive(
     table: &crate::catalog::ExternalTableSchema,
     runtime: &Runtime<'_>,
 ) -> SonicResult<Vec<Row>> {
-    use sonic_connect::store::ObjectStore;
-    let Some(config) = runtime.s3 else {
-        return Err(SonicError::InvalidArgument(format!(
-            "the archive `{}` reads `{}`, and this binary has no object store configured",
-            table.display(),
-            table.location
-        )));
-    };
+    // The store the archive is read through: the installed one when a test
+    // provided it, otherwise the S3 client for the archive's own bucket.
+    let store: std::sync::Arc<dyn sonic_connect::ObjectStore> =
+        match runtime.object_store {
+            Some(store) => std::sync::Arc::clone(store),
+            None => {
+                let Some(config) = runtime.s3 else {
+                    return Err(SonicError::InvalidArgument(format!(
+                        "the archive `{}` reads `{}`, and this binary has no object store \
+                         configured",
+                        table.display(),
+                        table.location
+                    )));
+                };
+                let location = sonic_connect::transport::Location::parse(&table.location)
+                    .map_err(connect_error)?;
+                let sonic_connect::transport::Location::Object { bucket, .. } = location else {
+                    return Err(SonicError::InvalidArgument(format!(
+                        "the archive `{}` names `{}`, which is not an s3:// location",
+                        table.display(),
+                        table.location
+                    )));
+                };
+                std::sync::Arc::new(sonic_connect::s3::S3ObjectStore::new(
+                    config.for_bucket(&bucket),
+                ))
+            }
+        };
     let location = sonic_connect::transport::Location::parse(&table.location)
         .map_err(connect_error)?;
-    let (bucket, prefix) = match &location {
-        sonic_connect::transport::Location::Object { bucket, key } => (bucket.clone(), key.clone()),
+    // The bucket is used when the S3 client has to be built; a store installed
+    // directly already serves it.
+    let prefix = match &location {
+        sonic_connect::transport::Location::Object { key, .. } => key.clone(),
         other => {
             return Err(SonicError::InvalidArgument(format!(
                 "the archive `{}` names `{other}`, which is not an s3:// location",
@@ -5772,9 +5802,6 @@ fn read_archive(
             )));
         }
     };
-    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(
-        sonic_connect::s3::S3ObjectStore::new(config.for_bucket(&bucket)),
-    );
     let archive = crate::archive::Archive::open(store, &prefix)?;
     let fields = archive.fields().to_vec();
     // The declared order wins over the archive's, so a query reads the columns

@@ -618,6 +618,19 @@ pub struct Database {
     ///
     /// [`Broker`]: sonic_connect::stream::Broker
     kafka: RwLock<Option<Arc<sonic_connect::kafka_client::KafkaBroker>>>,
+    /// An object store installed directly, instead of the S3 client.
+    ///
+    /// The S3 client is what a deployment uses; this is the seam a test uses,
+    /// so an archive can be proved without a bucket. Every archive path takes
+    /// its store from here, so the test exercises the same code a deployment
+    /// does rather than a parallel one.
+    object_store: RwLock<Option<Arc<dyn sonic_connect::ObjectStore>>>,
+    /// A broker installed directly, instead of a real cluster.
+    ///
+    /// The Kafka client is what a deployment uses; this is the seam a test
+    /// uses, so a pipeline is provable without a broker. Every pipeline read
+    /// takes its broker from here.
+    broker: RwLock<Option<Arc<dyn sonic_connect::stream::Broker>>>,
 }
 
 impl Database {
@@ -718,6 +731,8 @@ impl Database {
             transports: RwLock::new(None),
             s3: RwLock::new(None),
             kafka: RwLock::new(None),
+            object_store: RwLock::new(None),
+            broker: RwLock::new(None),
         };
         if !replica_bound {
             database.remove_unfinished_indexes()?;
@@ -797,6 +812,50 @@ impl Database {
             sonic_connect::transport::TransportChain::new(transports),
         ));
         *self.s3.write() = Some(config);
+    }
+
+    /// Install an object store directly, instead of the S3 client.
+    ///
+    /// This is the seam a test uses: every archive path takes its store from
+    /// here, so an archive, an ILM `archive` stage and a lake over a bucket are
+    /// all provable without a bucket — and the code they exercise is the code a
+    /// deployment runs.
+    pub fn install_object_store(&self, store: Arc<dyn sonic_connect::ObjectStore>) {
+        *self.object_store.write() = Some(store);
+    }
+
+    /// Install a broker directly, instead of a real cluster.
+    pub fn install_broker(&self, broker: Arc<dyn sonic_connect::stream::Broker>) {
+        *self.broker.write() = Some(broker);
+    }
+
+    /// The broker a pipeline reads through: the installed one, else the Kafka
+    /// cluster's.
+    pub fn pipeline_broker(&self) -> Option<Arc<dyn sonic_connect::stream::Broker>> {
+        if let Some(broker) = self.broker.read().clone() {
+            return Some(broker);
+        }
+        self.kafka
+            .read()
+            .clone()
+            .map(|broker| broker as Arc<dyn sonic_connect::stream::Broker>)
+    }
+
+    /// The store installed directly, when one was.
+    pub fn installed_store(&self) -> Option<Arc<dyn sonic_connect::ObjectStore>> {
+        self.object_store.read().clone()
+    }
+
+    /// The store an archive reads and writes, when one is available.
+    pub fn archive_store(&self, bucket: &str) -> Option<Arc<dyn sonic_connect::ObjectStore>> {
+        if let Some(store) = self.object_store.read().clone() {
+            return Some(store);
+        }
+        self.s3_config()
+            .map(|config| {
+                Arc::new(sonic_connect::s3::S3ObjectStore::new(config.for_bucket(bucket)))
+                    as Arc<dyn sonic_connect::ObjectStore>
+            })
     }
 
     /// The Kafka broker a pipeline reads through, when one was installed.
@@ -1484,6 +1543,11 @@ impl Database {
         let connectors = self.connectors();
         let transports = self.transports();
         let s3 = self.s3_config();
+        // The installed store serves every bucket; the S3 configuration does
+        // not, because a bucket is part of it. The runtime carries the
+        // installed one and the configuration, and resolves the rest per
+        // archive.
+        let object_store = self.installed_store();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -1510,6 +1574,7 @@ impl Database {
             connectors: Some(&connectors),
             transports: Some(&transports),
             s3: s3.as_ref(),
+            object_store: object_store.as_ref(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -2735,6 +2800,8 @@ impl Database {
                 ran = true;
                 total.migrated_rows += outcome.migrated_rows;
                 total.deleted_rows += outcome.deleted_rows;
+                total.archived_rows += outcome.archived_rows;
+                total.archived_to.extend(outcome.archived_to);
                 total.actions += outcome.actions;
                 total.failures.extend(outcome.failures);
             }
@@ -2801,6 +2868,37 @@ impl Database {
             worker,
             thread: Some(thread),
         })
+    }
+
+    /// Register an archive an ILM stage wrote as a queryable table.
+    ///
+    /// The rows are in a bucket, so the table is an external table over them
+    /// (`using archive`): the archive a stage produced is read by the same path
+    /// `create archive` uses, which is what makes a remote tier a tier rather
+    /// than a graveyard.
+    pub fn register_archived_rows(
+        &self,
+        _session: &Session,
+        name: &str,
+        location: &str,
+        fields: &[String],
+        columns: &[crate::database::ResultColumn],
+    ) -> SonicResult<()> {
+        let catalog = self.catalog.load_full();
+        let definition = crate::ast::ArchiveDefinition {
+            name: crate::ast::Name::new(name.to_owned(), crate::token::Span::new(0, 0)),
+            collection: crate::ast::Name::new(name.to_owned(), crate::token::Span::new(0, 0)),
+            location: location.to_owned(),
+            filter: None,
+            if_not_exists: true,
+            span: crate::token::Span::new(0, 0),
+        };
+        let declared: Vec<(String, sonic_core::types::datum::DataType)> = fields
+            .iter()
+            .zip(columns)
+            .map(|(field, column)| (field.clone(), column.data_type.clone()))
+            .collect();
+        self.apply(catalog.register_archive(&definition, declared, "ilm")?)
     }
 
     /// Run every pipeline whose schedule is due.
@@ -4110,6 +4208,7 @@ impl Database {
                     on_error,
                     every_micros: definition.every_micros as i64,
                     checkpoint: Default::default(),
+                    source_token: None,
                     last_run_micros: 0,
                     last_rows: 0,
                     last_error: None,
@@ -4178,13 +4277,16 @@ impl Database {
                 }
             }
             Bound::CreateArchive(definition) => {
-                let s3 = self.s3_config().ok_or_else(|| {
-                    SonicError::InvalidArgument(
+                // The store comes from the seam, so an archive written to a
+                // configured bucket and one written to an installed store go
+                // through the same code.
+                if self.archive_store("").is_none() {
+                    return Err(SonicError::InvalidArgument(
                         "an archive needs an object store, and none is configured: configure one \
-                         with `install_s3`"
+                         with `install_s3` or `install_object_store`"
                             .to_owned(),
-                    )
-                })?;
+                    ));
+                }
                 let catalog = self.catalog.load_full();
                 if catalog.collection(&definition.collection).is_none() {
                     return Err(SonicError::InvalidArgument(format!(
@@ -4219,7 +4321,13 @@ impl Database {
                         )));
                     }
                 };
-                let store = sonic_connect::s3::S3ObjectStore::new(s3.for_bucket(&bucket));
+                let store = self
+                    .archive_store(&bucket)
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(
+                            "an archive needs an object store, and none is configured".to_owned(),
+                        )
+                    })?;
                 // The archive records the key range it covers, so a later
                 // reader can tell which part of the collection is in it without
                 // reading every row. The collection's primary key decides it.
@@ -4240,7 +4348,7 @@ impl Database {
                         })
                     });
                 let manifest = crate::archive::write(
-                    &store,
+                    store.as_ref(),
                     &prefix,
                     &definition.collection.value,
                     &fields,
@@ -4788,6 +4896,7 @@ impl Database {
         let connectors = self.connectors();
         let transports = self.transports();
         let s3 = self.s3_config();
+        let object_store = self.installed_store();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -4815,6 +4924,7 @@ impl Database {
             connectors: Some(&connectors),
             transports: Some(&transports),
             s3: s3.as_ref(),
+            object_store: object_store.as_ref(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -6535,6 +6645,7 @@ impl Database {
         let connectors = self.connectors();
         let transports = self.transports();
         let s3 = self.s3_config();
+        let object_store = self.installed_store();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -6558,6 +6669,7 @@ impl Database {
             connectors: Some(&connectors),
             transports: Some(&transports),
             s3: s3.as_ref(),
+            object_store: object_store.as_ref(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -6593,6 +6705,7 @@ impl Database {
         let connectors = self.connectors();
         let transports = self.transports();
         let s3 = self.s3_config();
+        let object_store = self.installed_store();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -6616,6 +6729,7 @@ impl Database {
             connectors: Some(&connectors),
             transports: Some(&transports),
             s3: s3.as_ref(),
+            object_store: object_store.as_ref(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -6642,6 +6756,7 @@ impl Database {
         let connectors = self.connectors();
         let transports = self.transports();
         let s3 = self.s3_config();
+        let object_store = self.installed_store();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -6665,6 +6780,7 @@ impl Database {
             connectors: Some(&connectors),
             transports: Some(&transports),
             s3: s3.as_ref(),
+            object_store: object_store.as_ref(),
         };
         crate::logical::export_snapshot(
             destination,
@@ -8717,12 +8833,21 @@ impl Database {
                         vec![
                             text(&job.display()),
                             text(&job.stream),
-                            text(&format!(
-                                "{} {}s/{}s",
-                                job.window.as_str(),
-                                job.window_micros / 1_000_000,
-                                job.slide_micros / 1_000_000
-                            )),
+                            text(&match job.window {
+                                // A session's gap is its length and it has no
+                                // slide, so reporting one would be a number the
+                                // declaration never had.
+                                crate::streamjob::WindowKind::Session => format!(
+                                    "session {}s",
+                                    job.window_micros / 1_000_000
+                                ),
+                                _ => format!(
+                                    "{} {}s/{}s",
+                                    job.window.as_str(),
+                                    job.window_micros / 1_000_000,
+                                    job.slide_micros / 1_000_000
+                                ),
+                            }),
                             text(&job.sink),
                             Value::U64((job.every_micros / 1_000_000).max(0) as u64),
                             Value::U64(job.cursor),

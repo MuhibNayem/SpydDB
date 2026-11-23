@@ -5337,6 +5337,11 @@ impl Catalog {
     ///
     /// The search is the same one a collection uses, so an unqualified name
     /// finds an external table in `public` before one in another schema.
+    /// Every external table and archive, in key order.
+    pub fn external_tables(&self) -> impl Iterator<Item = &ExternalTableSchema> {
+        self.security.external_tables.values()
+    }
+
     pub fn external_table(&self, name: &Name, path: &[String]) -> Option<&ExternalTableSchema> {
         if let Some(schema) = name.schema_name() {
             return self.external_table_in(schema, &name.value);

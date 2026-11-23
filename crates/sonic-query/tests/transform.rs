@@ -387,3 +387,51 @@ fn a_daily_schedule_means_a_day() {
     assert!(database.run_transforms(now + DAY / 2).unwrap().is_empty());
     assert_eq!(database.run_transforms(now + DAY).unwrap().len(), 1);
 }
+
+#[test]
+fn a_replace_over_a_large_target_removes_the_stale_rows_by_the_engines_own_compare() {
+    // The removal is `where key not in (source keys) | delete`, so neither set
+    // is held in this process. This proves the answer is right at a size where
+    // the old chunked-diff would have read both sets whole.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    run(
+        &database,
+        "create transform sweep from sales | group by region | agg sum(amount) as total \
+         into totals key region mode replace every 60s",
+    );
+    // Two thousand regions, which is more than one `in` chunk and more than the
+    // old 500-key delete batches.
+    let values: Vec<String> = (0..2_000)
+        .map(|index| {
+            format!(
+                "{{ id: {index}, region: \"r{index}\", amount: {index} }}"
+            )
+        })
+        .collect();
+    run(&database, &format!("sales | insert [{}]", values.join(", ")));
+    run(&database, "run transform sweep");
+    assert_eq!(
+        rows(&database, "totals | agg count() as n")[0][0],
+        Value::U64(2_000)
+    );
+    // Half the source goes away, so half the target must.
+    run(&database, "sales | where id >= 1000 | delete");
+    run(&database, "run transform sweep");
+    assert_eq!(
+        rows(&database, "totals | agg count() as n")[0][0],
+        Value::U64(1_000),
+        "only the produced regions remain"
+    );
+    // And the ones that remain are the right ones.
+    assert_eq!(
+        rows(&database, "totals | where region == \"r0\" | agg count() as n")[0][0],
+        Value::U64(1)
+    );
+    assert_eq!(
+        rows(&database, "totals | where region == \"r1999\" | agg count() as n")[0][0],
+        Value::U64(0),
+        "a region the source stopped producing is gone"
+    );
+}

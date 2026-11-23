@@ -274,10 +274,16 @@ pub fn run_transform(
 
 /// The rows of the target that the source no longer produces.
 ///
-/// The target's key values are read, and the ones the source does not carry are
-/// deleted. This is a read and a delete rather than a diff in memory across the
-/// whole table because the key set is what the compare needs, and it is the
-/// only part of the row that has to be held.
+/// The comparison is the engine's own: the target's rows whose key is **not in**
+/// the source's keys are deleted, as one statement. Neither set is held in this
+/// process, which is what makes a `replace` over a large target cost the
+/// engine's memory rather than the caller's — the first version read every key
+/// of the target and every key of the source into two `BTreeSet`s and compared
+/// them.
+///
+/// The source's keys are staged in a scratch collection so the subquery can
+/// read them twice (once per delete) without re-running the source, which is
+/// what a transform over an expensive pipeline needs.
 fn remove_stale(
     database: &Database,
     session: &Session,
@@ -285,58 +291,71 @@ fn remove_stale(
     produced: &[Vec<Value>],
 ) -> SonicResult<u64> {
     let catalog = database.catalog();
-    let key_slot = match catalog.collection_str(&transform.target) {
-        // The key's position is found from the target's schema, and the source
-        // must carry the column by name; `run_transform` checked that.
-        Some(target) => target
-            .live_fields()
-            .position(|field| field.name == transform.key),
-        None => None,
-    };
-    let produced_keys: std::collections::BTreeSet<String> = match key_slot {
-        Some(slot) => produced
-            .iter()
-            .filter_map(|row| row.get(slot).map(value_key))
-            .collect(),
-        None => return Ok(0),
-    };
-    // Read the target's existing keys.
-    let existing = database
-        .execute_as(
-            session,
-            &format!("{} | pick {}", transform.target, transform.key),
-        )?
-        .rows;
-    let stale: Vec<String> = existing
-        .iter()
-        .filter_map(|row| row.first().map(value_key))
-        .filter(|key| !produced_keys.contains(key))
-        .collect();
-    if stale.is_empty() {
+    let Some(target) = catalog.collection_str(&transform.target).cloned() else {
         return Ok(0);
-    }
-    let mut removed = 0u64;
-    for chunk in stale.chunks(500) {
-        let list = chunk
-            .iter()
-            .map(|key| key.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        // `in` takes a list of values, written with brackets.
+    };
+    let Some(slot) = target
+        .live_fields()
+        .position(|field| field.name == transform.key)
+    else {
+        return Ok(0);
+    };
+    // The keys the source produced, staged for the subquery. A scratch
+    // collection rather than a list in the statement, because a source of a
+    // million rows would otherwise be a million-literal command.
+    let scratch = format!("__transform_keys_{}", transform.name);
+    let _ = database.execute_as(session, &format!("drop collection if exists {scratch}"));
+    let key_type = target
+        .field(&transform.key)
+        .map(|field| field.data_type.clone())
+        .unwrap_or(sonic_core::types::datum::DataType::Text);
+    let declaration = type_declaration(&key_type);
+    let result = (|| -> SonicResult<u64> {
+        database.execute_as(
+            session,
+            &format!("create collection {scratch} {{ k: {declaration} primary }}"),
+        )?;
+        // The keys are written one per statement, as a parameter: a statement
+        // holding a thousand literals would be a thousand-argument parse, and
+        // the value's type would have to be spliced into the text.
+        for row in produced {
+            let Some(value) = row.get(slot).cloned() else {
+                continue;
+            };
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            database.execute_with_as(
+                session,
+                &format!("{scratch} | upsert on k [{{ k: $1 }}]"),
+                &[value],
+            )?;
+        }
+        // The rows of the target whose key the source did not produce. One
+        // statement, so the engine decides how to find them.
         let source = format!(
-            "{} | where {} in [{}] | delete",
-            transform.target, transform.key, list
+            "{} | where {} not in ({} | pick k) | delete",
+            transform.target, transform.key, scratch
         );
-        removed += database.execute_as(session, &source)?.affected;
-    }
-    Ok(removed)
+        let removed = database.execute_as(session, &source)?.affected;
+        Ok(removed)
+    })();
+    let _ = database.execute_as(session, &format!("drop collection if exists {scratch}"));
+    result
 }
 
-/// The literal form of a value, as a statement writes it.
-fn value_key(value: &Value) -> String {
-    match value {
-        Value::Text(text) | Value::String(text) => format!("\"{}\"", text.replace('"', "\\\"")),
-        other => other.to_string(),
+/// A field's type, as a collection declares it.
+fn type_declaration(data_type: &sonic_core::types::datum::DataType) -> &'static str {
+    use sonic_core::types::datum::DataType;
+    match data_type {
+        DataType::Bool => "bool",
+        DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64 => "u64",
+        DataType::I8 | DataType::I16 | DataType::I32 | DataType::I64 => "i64",
+        DataType::F32 | DataType::F64 => "f64",
+        DataType::Timestamp => "timestamp",
+        DataType::Date => "date",
+        DataType::Uuid => "uuid",
+        _ => "text",
     }
 }
 

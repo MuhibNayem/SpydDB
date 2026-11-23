@@ -19,7 +19,7 @@ fn configured(test: &str) -> bool {
     if std::env::var("SONICDB_KAFKA_BOOTSTRAP").is_ok() {
         return true;
     }
-    eprintln!("skipping `{test}`: SONICDB_KAFKA_BOOTSTRAP is not set");
+    println!("SKIP `{test}`: SONICDB_KAFKA_BOOTSTRAP is not set");
     false
 }
 
@@ -51,7 +51,7 @@ fn produce(topic: &str, bodies: &[&str]) -> bool {
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("skipping: cannot run the container producer: {error}");
+            println!("SKIP: cannot run the container producer: {error}");
             return false;
         }
     };
@@ -119,7 +119,22 @@ fn the_partitions_of_a_topic_are_what_the_topic_was_created_with() {
     let topic = unique("partitions");
     assert!(create_topic(&topic, 3), "the topic is created");
     let broker = broker().unwrap();
-    let partitions = broker.partitions(&topic).unwrap();
+    // A topic that was just created is not instantly in the metadata: the
+    // controller has to have propagated it to the broker serving the request.
+    // Polling is what a client does; failing on the first read measures the
+    // propagation delay rather than the client.
+    let mut partitions = Vec::new();
+    for _ in 0..100 {
+        match broker.partitions(&topic) {
+            Ok(found) if found.len() == 3 => {
+                partitions = found;
+                break;
+            }
+            Ok(found) => partitions = found,
+            Err(_) => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert_eq!(partitions, vec![0, 1, 2], "the partitions of `{topic}`");
 }
 

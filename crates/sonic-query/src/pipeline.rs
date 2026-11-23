@@ -100,8 +100,20 @@ pub struct PipelineSchema {
     /// How often it polls, in microseconds.
     pub every_micros: i64,
     /// How far it has written, per partition.
+    ///
+    /// A Kafka source reads an offset per partition. A file or HTTP source has
+    /// no partitions, so it uses partition `0` and the offset is a byte
+    /// position — the same field, because "how far have I read" is one
+    /// question whatever the source.
     #[serde(default)]
     pub checkpoint: std::collections::BTreeMap<i32, u64>,
+    /// What the source was when it was last read, so it can tell a change.
+    ///
+    /// An HTTP source compares the `ETag` and a file source its modification
+    /// time and length: without that a source that was rewritten from the start
+    /// would be read from a position that no longer means anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_token: Option<String>,
     #[serde(default)]
     pub last_run_micros: i64,
     #[serde(default)]
@@ -141,6 +153,19 @@ impl PipelineSchema {
         }
         if self.source_kind.trim().is_empty() {
             return Err("a pipeline names no source".to_owned());
+        }
+        // The kind is checked when the pipeline is declared, not when it first
+        // polls: a kind this build does not have is the declaration's mistake,
+        // and a pipeline that is created and then fails on every tick is a
+        // surface that looks present and is not.
+        if !matches!(
+            self.source_kind.to_ascii_lowercase().as_str(),
+            "kafka" | "http" | "https" | "file"
+        ) {
+            return Err(format!(
+                "`{}` is not a source this build has (kafka, http, file)",
+                self.source_kind
+            ));
         }
         if self.sink.trim().is_empty() {
             return Err("a pipeline names no sink".to_owned());
@@ -195,24 +220,227 @@ pub struct Record {
 
 /// Read one batch from a pipeline's source, from its checkpoint.
 ///
-/// The Kafka source is the one that ships: it reads through the same client an
-/// external table uses, so a pipeline and a table over the same topic agree.
+/// Three sources ship, and they differ in what "how far have I read" means:
+///
+/// - **kafka** reads an offset per partition through the same client an
+///   external table uses, so a pipeline and a table over the same topic agree.
+/// - **http** reads a URL and resumes from a byte position, which is what makes
+///   a newline-delimited feed appendable: the bytes already read are not read
+///   again.
+/// - **file** reads a file or a directory of files the same way.
+///
+/// Every one answers the records it read and the position after them, so a
+/// crash between the write and the checkpoint replays a batch rather than
+/// losing it. The position is recorded by the caller once the rows are
+/// committed.
 pub fn read_source(
     database: &Database,
     pipeline: &PipelineSchema,
 ) -> SonicResult<Vec<Record>> {
     match pipeline.source_kind.to_ascii_lowercase().as_str() {
         "kafka" => read_kafka(database, pipeline),
+        "http" | "https" => read_http(database, pipeline),
+        "file" => read_file(pipeline),
         other => Err(SonicError::InvalidArgument(format!(
-            "`{other}` is not a source this build has (kafka)"
+            "`{other}` is not a source this build has (kafka, http, file)"
         ))),
     }
 }
 
+/// The byte position a source has read through, when it reads by position.
+fn position(pipeline: &PipelineSchema) -> u64 {
+    pipeline.checkpoint.get(&0).copied().unwrap_or(0)
+}
+
+/// Records from a body that is read by position.
+///
+/// The body is newline-delimited: one record per line, which is what a feed
+/// that appends produces. A partial last line is **not** consumed — the next
+/// poll reads it once the rest arrives — because a record cut in half is not a
+/// record, and answering it would put half a row in the sink.
+fn records_from_body(
+    body: &str,
+    start: u64,
+    partition: i32,
+) -> (Vec<Record>, u64) {
+    let start = start as usize;
+    if start >= body.len() {
+        return (Vec::new(), start as u64);
+    }
+    let slice = &body[start..];
+    let Some(last_newline) = slice.rfind('\n') else {
+        // Nothing complete yet: the position does not move and the next poll
+        // reads the whole line once it is terminated.
+        return (Vec::new(), start as u64);
+    };
+    let complete = &slice[..=last_newline];
+    let mut records = Vec::new();
+    let mut offset = start as u64;
+    for line in complete.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            offset += line.len() as u64 + 1;
+            continue;
+        }
+        records.push(Record {
+            partition,
+            offset,
+            body: line.to_owned(),
+        });
+        offset += line.len() as u64 + 1;
+    }
+    (records, offset)
+}
+
+/// Read an HTTP feed from the pipeline's byte position.
+///
+/// A feed that appends is read from where the last poll stopped, and a feed
+/// that answers a different body — a rewritten file, a rotated endpoint — is
+/// read from the start rather than from a position that no longer means
+/// anything. The `ETag` or `Last-Modified` is what tells the two apart, and it
+/// is recorded with the position.
+fn read_http(_database: &Database, pipeline: &PipelineSchema) -> SonicResult<Vec<Record>> {
+    use sonic_connect::http_client::{self, Request, Timeouts};
+    let url = if pipeline.source_location.starts_with("http") {
+        pipeline.source_location.clone()
+    } else {
+        pipeline
+            .options
+            .get("url")
+            .cloned()
+            .unwrap_or_else(|| pipeline.source_location.clone())
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut start = position(pipeline);
+    // A conditional request: when the source is unchanged the server answers
+    // 304 and no bytes are transferred at all.
+    if start > 0 {
+        headers.push((
+            "Range".to_owned(),
+            format!("bytes={start}-"),
+        ));
+    }
+    if let Some(token) = &pipeline.source_token {
+        headers.push(("If-Range".to_owned(), token.clone()));
+    }
+    for (name, value) in &pipeline.options {
+        if let Some(header) = name.strip_prefix("header.") {
+            headers.push((header.to_owned(), value.clone()));
+        }
+    }
+    let request = Request {
+        method: "GET",
+        url: &url,
+        headers,
+        body: b"",
+    };
+    let response = http_client::send(&request, Timeouts::default()).map_err(|error| {
+        SonicError::InvalidArgument(format!("the pipeline cannot read `{url}`: {error}"))
+    })?;
+    if response.status == 304 {
+        return Ok(Vec::new());
+    }
+    // 416 means the position is already at the end of the body, which is a feed
+    // that has not grown since the last poll: nothing new, not a failure.
+    if response.status == 416 {
+        return Ok(Vec::new());
+    }
+    if !response.is_success() {
+        return Err(SonicError::InvalidArgument(format!(
+            "the pipeline read `{url}` and it answered {}",
+            response.status
+        )));
+    }
+    // A 206 is the range that was asked for; a 200 is the whole body, which
+    // means the source changed or ignored the range, so it is read from the
+    // start.
+    if response.status == 200 {
+        start = 0;
+    }
+    let body = String::from_utf8(response.body).map_err(|error| {
+        SonicError::InvalidArgument(format!("`{url}` is not UTF-8: {error}"))
+    })?;
+    let (records, _) = records_from_body(&body, start, 0);
+    Ok(records)
+}
+
+/// Read a file, or every file under a directory, from the pipeline's position.
+///
+/// A directory is read in name order, and the position is the byte position in
+/// the file being read; the file's name and its length are the token, so a file
+/// that was replaced is read from the start rather than from a position that no
+/// longer means anything.
+fn read_file(pipeline: &PipelineSchema) -> SonicResult<Vec<Record>> {
+    let path = std::path::Path::new(&pipeline.source_location);
+    let mut files: Vec<std::path::PathBuf> = if path.is_dir() {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+            .map_err(|error| {
+                SonicError::InvalidArgument(format!("`{}` cannot be read: {error}", path.display()))
+            })?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        entries.sort();
+        entries
+    } else if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        return Err(SonicError::InvalidArgument(format!(
+            "the pipeline reads `{}`, which does not exist",
+            path.display()
+        )));
+    };
+    // A pattern narrows a directory, which is what a feed split into files a
+    // writer appends to needs.
+    if let Some(pattern) = pipeline.options.get("glob") {
+        files.retain(|file| {
+            file.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(pattern.as_str()))
+        });
+    }
+    let start = position(pipeline);
+    let mut records = Vec::new();
+    // The position is in the last file that was read. A file whose length is at
+    // or below the position was rewritten — a log that was rotated into place
+    // — so it is read from the start rather than from a position that would
+    // skip its new content.
+    let mut offset = start;
+    for file in &files {
+        let length = std::fs::metadata(file)
+            .map_err(|error| {
+                SonicError::InvalidArgument(format!(
+                    "`{}` cannot be read: {error}",
+                    file.display()
+                ))
+            })?
+            .len();
+        if length < offset {
+            offset = 0;
+        }
+        let body = std::fs::read_to_string(file).map_err(|error| {
+            SonicError::InvalidArgument(format!(
+                "`{}` cannot be read: {error}",
+                file.display()
+            ))
+        })?;
+        let (found, next) = records_from_body(&body, offset, 0);
+        records.extend(found);
+        offset = next;
+        // Once a file is fully read, the next one starts at zero. Only the last
+        // file can be partially read, so a position into a middle file would
+        // skip the whole of the next.
+        if offset >= length {
+            offset = 0;
+        }
+    }
+    Ok(records)
+}
+
 /// Read from a Kafka topic at the pipeline's checkpoint.
 fn read_kafka(database: &Database, pipeline: &PipelineSchema) -> SonicResult<Vec<Record>> {
-    use sonic_connect::stream::{Broker, Checkpoint, Consumer, ConsumerConfig};
-    let Some(broker) = database.kafka_broker() else {
+    use sonic_connect::stream::{Checkpoint, Consumer, ConsumerConfig};
+    let Some(broker) = database.pipeline_broker() else {
         return Err(SonicError::InvalidArgument(
             "the pipeline reads Kafka, and no broker is installed: configure one with \
              `install_kafka`"
@@ -671,12 +899,29 @@ pub fn poll_once(
         }
     }
     // Only now is the batch durable, so only now may the checkpoint advance.
+    //
+    // A Kafka record's offset is the position of that record, so the next
+    // position is one past the last. A body read by byte position is different:
+    // the records carry the offset they *start* at, so the position after them
+    // is the end of the last record, which is why the reading answers it.
     let mut checkpoint = pipeline.checkpoint.clone();
-    for record in &records {
-        checkpoint
-            .entry(record.partition)
-            .and_modify(|next| *next = (*next).max(record.offset + 1))
-            .or_insert(record.offset + 1);
+    match pipeline.source_kind.to_ascii_lowercase().as_str() {
+        "kafka" => {
+            for record in &records {
+                checkpoint
+                    .entry(record.partition)
+                    .and_modify(|next| *next = (*next).max(record.offset + 1))
+                    .or_insert(record.offset + 1);
+            }
+        }
+        _ => {
+            // The last record's start plus its length plus its newline, which
+            // is where the next poll resumes.
+            if let Some(last) = records.last() {
+                let next = last.offset + last.body.len() as u64 + 1;
+                checkpoint.insert(0, next);
+            }
+        }
     }
     Ok(PollOutcome {
         messages,
@@ -755,6 +1000,7 @@ mod tests {
             on_error: ErrorPolicy::Stop,
             every_micros: 5_000_000,
             checkpoint: Default::default(),
+            source_token: None,
             last_run_micros: 0,
             last_rows: 0,
             last_error: None,

@@ -23,7 +23,7 @@ fn configured(test: &str) -> bool {
     if std::env::var("SONICDB_KAFKA_BOOTSTRAP").is_ok() {
         return true;
     }
-    eprintln!("skipping `{test}`: SONICDB_KAFKA_BOOTSTRAP is not set");
+    println!("SKIP `{test}`: SONICDB_KAFKA_BOOTSTRAP is not set");
     false
 }
 
@@ -83,7 +83,7 @@ fn produce(topic: &str, bodies: &[&str]) -> bool {
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("skipping: cannot run the container producer: {error}");
+            println!("SKIP: cannot run the container producer: {error}");
             return false;
         }
     };

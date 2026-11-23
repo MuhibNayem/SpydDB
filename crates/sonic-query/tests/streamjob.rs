@@ -269,13 +269,13 @@ fn a_job_over_a_stream_that_is_not_a_change_stream_is_refused() {
 }
 
 #[test]
-fn a_window_kind_that_is_not_one_of_the_two_is_refused() {
+fn a_window_kind_that_is_not_one_of_the_three_is_refused() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
     let error = database
         .execute(
-            "create stream job bad from stream events_stream window session 1m by ts \
+            "create stream job bad from stream events_stream window calendar 1m by ts \
              agg count() as total into metrics key window_start every 1s",
         )
         .unwrap_err();
@@ -362,4 +362,88 @@ fn a_job_that_aggregates_a_field_computes_the_engines_own_answer() {
     );
     assert_eq!(read[0][1], expected[0][0], "the same average a query gives");
     assert_eq!(read[0][1], Value::F64(20.0));
+}
+
+#[test]
+fn a_session_window_groups_rows_that_arrive_within_the_gap() {
+    // A session is defined by the gaps between rows, not by boundaries on the
+    // clock: two rows a second apart are one session however the clock falls.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    // Two rows close together, then a gap of ten minutes, then two more.
+    event(&database, 1, 10 * 1_000_000, "a", 10);
+    event(&database, 2, 40 * 1_000_000, "a", 20);
+    event(&database, 3, 610 * 1_000_000, "a", 30);
+    event(&database, 4, 640 * 1_000_000, "a", 40);
+    // A watermark far past both sessions, so both close.
+    event(&database, 5, 3_600 * 1_000_000, "a", 50);
+    run(
+        &database,
+        "create stream job sessions from stream events_stream window session 5m by ts \
+         agg count() as total into metrics key window_start every 1s",
+    );
+    run(&database, "run stream job sessions");
+    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    // Two sessions of two rows; the fifth row is its own session, still open.
+    assert_eq!(read.len(), 2, "two closed sessions: {read:?}");
+    let starts: Vec<i64> = read
+        .iter()
+        .map(|row| match row[0] {
+            Value::I64(start) => start,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(starts, vec![10 * 1_000_000, 610 * 1_000_000]);
+    assert_eq!(read[0][1], Value::U64(2), "the first session's two rows");
+    assert_eq!(read[1][1], Value::U64(2), "the second session's two rows");
+}
+
+#[test]
+fn a_session_stays_open_while_rows_keep_arriving() {
+    // A session of many rows lasts as long as the rows do: its end is the last
+    // row, not the first plus the gap.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    // Six rows a minute apart: one session of six, spanning five minutes,
+    // against a two-minute gap.
+    for index in 0..6 {
+        event(
+            &database,
+            index + 1,
+            (index as i64 + 1) * 60 * 1_000_000,
+            "a",
+            10,
+        );
+    }
+    // A watermark ten minutes past the last row closes it.
+    event(&database, 99, 1_200 * 1_000_000, "a", 10);
+    run(
+        &database,
+        "create stream job long_session from stream events_stream window session 2m by ts \
+         agg count() as total into metrics key window_start every 1s",
+    );
+    run(&database, "run stream job long_session");
+    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    assert!(!read.is_empty(), "the long session closed: {read:?}");
+    assert_eq!(
+        read[0][1],
+        Value::U64(6),
+        "all six rows are one session: {read:?}"
+    );
+}
+
+#[test]
+fn a_session_that_named_a_slide_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute(
+            "create stream job bad from stream events_stream window session 5m slide 1m by ts \
+             agg count() as total into metrics key window_start every 1s",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("has no `slide`"), "{error}");
 }

@@ -59,6 +59,14 @@ pub enum WindowKind {
     /// Overlapping windows that start every `slide`: a row joins every window
     /// that contains it, which is what a moving average needs.
     Hopping,
+    /// A window that opens at a row and stays open until `window` passes with
+    /// no row in it.
+    ///
+    /// This is not a boundary computed from the clock: the windows depend on
+    /// where the rows are, which is what makes it the right model for a
+    /// session. `slide` is not used, and a sliding window is refused because a
+    /// session that overlapped itself would have no single start.
+    Session,
 }
 
 impl WindowKind {
@@ -67,6 +75,7 @@ impl WindowKind {
         match self {
             WindowKind::Tumbling => "tumbling",
             WindowKind::Hopping => "hopping",
+            WindowKind::Session => "session",
         }
     }
 
@@ -75,6 +84,7 @@ impl WindowKind {
         match name.to_ascii_lowercase().as_str() {
             "tumbling" | "tumble" => Some(WindowKind::Tumbling),
             "hopping" | "hop" | "sliding" => Some(WindowKind::Hopping),
+            "session" => Some(WindowKind::Session),
             _ => None,
         }
     }
@@ -180,6 +190,11 @@ impl StreamJobSchema {
         if self.window_micros <= 0 {
             return Err("a stream job's window must be a positive duration".to_owned());
         }
+        // A session has no slide: its start is a row rather than a boundary, so
+        // a slide would be a declaration the engine could not honour.
+        if self.window == WindowKind::Session {
+            return self.validate_session();
+        }
         if self.slide_micros <= 0 {
             return Err("a stream job's slide must be a positive duration".to_owned());
         }
@@ -204,6 +219,20 @@ impl StreamJobSchema {
             return Err(
                 "a stream job needs a positive `every <duration>`: without a schedule it would \
                  never run"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The checks a session window needs instead of a slide's.
+    fn validate_session(&self) -> Result<(), String> {
+        // The parser sets the slide to the window when none was written, so a
+        // different value means the declaration named one.
+        if self.slide_micros != self.window_micros {
+            return Err(
+                "a session window has no `slide`: its start is the first row of the session \
+                 rather than a boundary on the clock"
                     .to_owned(),
             );
         }
@@ -236,12 +265,54 @@ impl StreamJobSchema {
         out
     }
 
+    /// The sessions the readings fall into, each a start and the positions
+    /// that joined it.
+    ///
+    /// A session opens at its first row and closes when a row arrives more than
+    /// `window_micros` after the previous one. The start is the first row's
+    /// time, so two sessions with the same first row cannot be confused, and
+    /// the answer is ordered by start — which is the order a consumer reads.
+    pub fn sessions_of(&self, times: &[i64]) -> Vec<(i64, Vec<usize>)> {
+        // The positions sorted by time, which is the order the gaps are
+        // measured in rather than the order the rows happened to arrive.
+        let mut order: Vec<usize> = (0..times.len()).collect();
+        order.sort_by_key(|index| times[*index]);
+        let mut sessions: Vec<(i64, Vec<usize>)> = Vec::new();
+        let mut last_time: Option<i64> = None;
+        for index in order {
+            let time = times[index];
+            match last_time {
+                Some(previous) if time - previous <= self.window_micros => {
+                    if let Some((_, members)) = sessions.last_mut() {
+                        members.push(index);
+                    }
+                }
+                _ => sessions.push((time, vec![index])),
+            }
+            last_time = Some(time);
+        }
+        sessions
+    }
+
     /// Whether a window is closed at `watermark`.
     ///
     /// A window closes once the watermark is past its end plus the allowed
     /// lateness: until then a late row could still join it.
     pub fn is_closed(&self, start: i64, watermark: i64) -> bool {
         start
+            .saturating_add(self.window_micros)
+            .saturating_add(self.allowed_lateness_micros)
+            < watermark
+    }
+
+    /// Whether a session that started at `start` and last saw a row at
+    /// `last_time` has closed at `watermark`.
+    ///
+    /// A session stays open while rows keep arriving within the gap, so its
+    /// end is the **last** row, not the start plus the window: a session of
+    /// fifty rows lasts as long as the rows do.
+    pub fn is_closed_session(&self, last_time: i64, watermark: i64) -> bool {
+        last_time
             .saturating_add(self.window_micros)
             .saturating_add(self.allowed_lateness_micros)
             < watermark
@@ -414,16 +485,38 @@ pub fn run_job(
     // joined it. Positions rather than references, so the buffer can be pruned
     // once the windows are known without borrowing it twice.
     let mut windows: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    for (index, reading) in pending.iter().enumerate() {
-        for start in job.windows_of(reading.time) {
-            windows.entry(start).or_default().push(index);
+    if job.window == WindowKind::Session {
+        // A session is defined by the gaps between rows rather than by
+        // boundaries computed from the clock, so it is grouped from the whole
+        // buffer at once.
+        let times: Vec<i64> = pending.iter().map(|reading| reading.time).collect();
+        for (start, members) in job.sessions_of(&times) {
+            windows.insert(start, members);
+        }
+    } else {
+        for (index, reading) in pending.iter().enumerate() {
+            for start in job.windows_of(reading.time) {
+                windows.entry(start).or_default().push(index);
+            }
         }
     }
     // A window that is still open is not written: a late row would change it,
     // and a dashboard that showed a partial window would be wrong.
     let closed: Vec<(i64, Vec<usize>)> = windows
         .into_iter()
-        .filter(|(start, _)| job.is_closed(*start, watermark))
+        .filter(|(start, members)| match job.window {
+            // A session closes on its **last** row, not its first: rows that
+            // keep arriving within the gap extend it.
+            WindowKind::Session => {
+                let last = members
+                    .iter()
+                    .filter_map(|index| pending.get(*index).map(|reading| reading.time))
+                    .max()
+                    .unwrap_or(*start);
+                job.is_closed_session(last, watermark)
+            }
+            _ => job.is_closed(*start, watermark),
+        })
         .collect();
     if closed.is_empty() {
         return Ok(RunOutcome {
@@ -524,12 +617,18 @@ pub fn run_job(
     // The readings a closed window held leave the buffer: they are in the
     // target now, and keeping them would count them again if a later row
     // reopened a window at the same start.
-    let closed_starts: Vec<i64> = closed.iter().map(|(start, _)| *start).collect();
-    pending.retain(|reading| {
-        !job.windows_of(reading.time)
-            .iter()
-            .any(|start| closed_starts.contains(start))
-    });
+    // A reading leaves the buffer when every window it joined has closed. A
+    // session holds positions rather than times, so the answer is the set of
+    // positions the closed windows held.
+    let closed_positions: std::collections::BTreeSet<usize> =
+        closed.iter().flat_map(|(_, members)| members.iter().copied()).collect();
+    let mut kept = Vec::with_capacity(pending.len());
+    for (index, reading) in pending.into_iter().enumerate() {
+        if !closed_positions.contains(&index) {
+            kept.push(reading);
+        }
+    }
+    let pending = kept;
     Ok(RunOutcome {
         changes: readings.len() as u64,
         windows: windows_written,
@@ -732,7 +831,7 @@ mod tests {
         assert_eq!(WindowKind::parse("tumbling"), Some(WindowKind::Tumbling));
         assert_eq!(WindowKind::parse("hop"), Some(WindowKind::Hopping));
         assert_eq!(WindowKind::parse("sliding"), Some(WindowKind::Hopping));
-        assert_eq!(WindowKind::parse("session"), None);
+        assert_eq!(WindowKind::parse("session"), Some(WindowKind::Session));
     }
 
     #[test]

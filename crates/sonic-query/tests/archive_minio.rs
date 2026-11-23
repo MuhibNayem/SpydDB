@@ -22,7 +22,10 @@ fn configured(test: &str) -> bool {
     if std::env::var("SONICDB_S3_ENDPOINT").is_ok() {
         return true;
     }
-    eprintln!("skipping `{test}`: SONICDB_S3_ENDPOINT is not set");
+    // Printed to **stdout** so it appears in a run's output even when cargo
+    // captures a test's stderr: a run that skipped its S3 tests must not read
+    // as if it proved them.
+    println!("SKIP `{test}`: SONICDB_S3_ENDPOINT is not set");
     false
 }
 

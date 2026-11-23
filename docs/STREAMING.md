@@ -286,8 +286,43 @@ but failing must be visible.
 | `tests/ilm.rs`                | 19    | stage transitions, event-time migration, worker, multi-tenant, resumable batches |
 | `tests/transform.rs`          | 14    | upsert vs replace, enrichment join, isolation   |
 | `tests/archive_minio.rs`      | 10    | archival against real MinIO                     |
-| `tests/pipeline_kafka.rs`     | 9     | pipelines against real Kafka                    |
+| `tests/pipeline_kafka.rs`     | 14    | pipelines against real Kafka                    |
+| `tests/pipeline_memory.rs`    | 8     | pipelines without Docker                        |
+| `tests/pipeline_sources.rs`   | 10    | file and HTTP sources                           |
+| `tests/archive_memory.rs`     | 7     | archives without Docker                         |
 | `tests/streamjob.rs`          | 14    | windows, watermarks, exactly-once in effect     |
 
-The MinIO and Kafka suites skip, saying so, when their environment variables are
-unset, so a checkout without Docker still runs everything else.
+## Running without Docker
+
+The MinIO and Kafka suites skip when their environment variables are unset, and
+they say so on **stdout**: ever uncovered claim names itself, so a run without
+the stack does not read as if it had proved them.
+
+That matters because the counts do not show it. A suite whose tests skip
+reports `test result: ok. N passed; 0 failed` in `0.00s`, which looks exactly
+like a suite that ran. The width of that gap, measured:
+
+| suite                    | needs       | covers                                  |
+|--------------------------|-------------|------------------------------------------|
+| `tests/s3_minio.rs`      | MinIO       | 8 — the S3 client against a real server  |
+| `tests/archive_minio.rs` | MinIO       | 11 — archives over a real bucket         |
+| `tests/ilm_archive_minio.rs` | MinIO   | 4 — the ILM archive stage over a bucket  |
+| `tests/kafka_real.rs`    | Kafka       | 6 — the wire protocol, record batches    |
+| `tests/pipeline_kafka.rs`| Kafka       | 14 — pipelines over real topics          |
+
+43 tests. Everything else — the archive format, the archive table, the ILM
+stage, the pipeline's read-transform-write, the three error policies, the
+sources that need no broker — runs without Docker through an **installed**
+store and broker:
+
+| suite                       | tests | covers                                |
+|-----------------------------|-------|----------------------------------------|
+| `tests/archive_memory.rs`   | 7     | archives and the ILM stage, in memory   |
+| `tests/pipeline_memory.rs`  | 8     | pipelines and all three error policies  |
+| `tests/pipeline_sources.rs` | 10    | file and HTTP sources, resumption       |
+
+The installed store and broker are the **same seam** a deployment uses: an
+archive takes its store from `Database::archive_store`, and a pipeline its broker
+from `Database::pipeline_broker`, so a test exercises the code a deployment does
+rather than a parallel one. What the Docker suites add is the network client
+underneath — the S3 signature and the Kafka wire format — and nothing above it.

@@ -52,6 +52,13 @@ pub enum StageAction {
     Hot,
     /// Rows are rewritten into compressed segments, staying readable.
     Cold,
+    /// Rows are archived to an object store and then removed from the store.
+    ///
+    /// This is the **remote** tier: unlike `cold`, which stays in this
+    /// database, an archived row lives in a bucket and is read from there
+    /// through the archive table `archive` creates. The data is not in the
+    /// store any more, which is what makes the tier worth having.
+    Archive,
     /// Rows older than the stage are removed.
     Delete,
 }
@@ -62,6 +69,7 @@ impl StageAction {
         match self {
             StageAction::Hot => "hot",
             StageAction::Cold => "cold",
+            StageAction::Archive => "archive",
             StageAction::Delete => "delete",
         }
     }
@@ -71,6 +79,7 @@ impl StageAction {
         match name.to_ascii_lowercase().as_str() {
             "hot" => Some(StageAction::Hot),
             "warm" | "cold" => Some(StageAction::Cold),
+            "archive" | "remote" => Some(StageAction::Archive),
             "delete" => Some(StageAction::Delete),
             _ => None,
         }
@@ -173,6 +182,10 @@ pub struct TickOutcome {
     pub migrated_rows: u64,
     /// Rows removed.
     pub deleted_rows: u64,
+    /// Rows written to an object store and removed from this database.
+    pub archived_rows: u64,
+    /// Where each archive went, in the order the stages ran.
+    pub archived_to: Vec<String>,
     /// Stages that were due and ran.
     pub actions: u64,
     /// A stage that could not run, and why.
@@ -182,7 +195,10 @@ pub struct TickOutcome {
 impl TickOutcome {
     /// Whether the tick did anything.
     pub fn is_empty(&self) -> bool {
-        self.migrated_rows == 0 && self.deleted_rows == 0 && self.actions == 0
+        self.migrated_rows == 0
+            && self.deleted_rows == 0
+            && self.archived_rows == 0
+            && self.actions == 0
     }
 }
 
@@ -203,6 +219,14 @@ pub fn age_of(
         Value::I64(micros) => Some(now - micros),
         _ => None,
     }
+}
+
+/// A timestamp as the text a statement writes.
+fn stamp(micros: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(micros)
+        .unwrap_or_else(|| chrono::DateTime::from_timestamp_micros(0).expect("the epoch"))
+        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
 }
 
 /// The cutoff a stage implies: rows with a time at or before it are due.
@@ -300,10 +324,135 @@ pub fn run_policy(
                     )),
                 }
             }
+            StageAction::Archive => {
+                let Some(after) = stage.after_micros else {
+                    continue;
+                };
+                // The rows this stage covers: older than its own age, and newer
+                // than the stage before it, so a row archived by `warm` is not
+                // archived again here. A stage that is the first of its kind
+                // covers everything older than its age.
+                // The rows this stage covers are the ones older than its own
+                // age. A later stage's age is greater, so a row is archived by
+                // exactly one stage: the one whose age it has passed most
+                // recently. No boundary against the previous stage is needed,
+                // because the previous stage's age is smaller — an earlier
+                // stage never sees a row this one should.
+                let to = cutoff(now, after);
+                let selection = format!(
+                    "{} | where {} <= \"{}\"",
+                    collection,
+                    policy.time_field,
+                    stamp(to)
+                );
+                let due = match database.execute_as(session, &selection) {
+                    Ok(due) => due,
+                    Err(error) => {
+                        outcome.failures.push(format!(
+                            "the `{}` stage of `{collection}` could not read its rows: {error}",
+                            stage.name
+                        ));
+                        continue;
+                    }
+                };
+                if due.rows.is_empty() {
+                        continue;
+                }
+                let fields: Vec<String> =
+                    due.columns.iter().map(|column| column.name.clone()).collect();
+                // The bucket comes from the S3 configuration when there is
+                // one, and a store installed directly is used as it is — the
+                // same seam an archive declaration uses, so a test proves the
+                // same code a deployment runs.
+                let bucket = database
+                    .s3_config()
+                    .map(|config| config.bucket)
+                    .unwrap_or_else(|| "archive".to_owned());
+                // The prefix carries the time and a counter, because a test or
+                // a fast schedule can run two ticks within the same
+                // microsecond and the second would overwrite the first's
+                // archive.
+                static NEXT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let prefix = format!(
+                    "ilm/{}/{}-{now}-{sequence}",
+                    policy.collection.trim_matches('/'),
+                    stage.name
+                );
+                let Some(store) = database.archive_store(&bucket) else {
+                    outcome.failures.push(format!(
+                        "the `{}` stage of `{collection}` archives to an object store, and none \
+                         is configured",
+                        stage.name
+                    ));
+                    continue;
+                };
+                if let Err(error) = crate::archive::write(
+                    store.as_ref(),
+                    &prefix,
+                    collection,
+                    &fields,
+                    &due.rows,
+                    None,
+                    None,
+                ) {
+                    outcome.failures.push(format!(
+                        "the `{}` stage of `{collection}` could not archive: {error}",
+                        stage.name
+                    ));
+                    continue;
+                }
+                // Only now are the rows somewhere else, so only now may they be
+                // removed here. The archive is registered as a table, so the
+                // rows are still readable: an archive nobody can query would
+                // not be a tier.
+                // The table name carries the run's time, because every run
+                // writes a different prefix: one name for every archive would
+                // mean the second run's rows were never queryable.
+                let registered = database.register_archived_rows(
+                    session,
+                    &format!(
+                        "{}_{}_{now}_{sequence}",
+                        policy.collection.trim_matches('/'),
+                        stage.name
+                    ),
+                    &format!("s3://{bucket}/{prefix}"),
+                    &fields,
+                    &due.columns,
+                );
+                if let Err(error) = registered {
+                    outcome.failures.push(format!(
+                        "the `{}` stage of `{collection}` archived {} rows and could not \
+                         register the archive table: {error}",
+                        stage.name,
+                        due.rows.len()
+                    ));
+                    continue;
+                }
+                match database.execute_as(session, &format!("{selection} | delete")) {
+                    Ok(result) => {
+                        outcome.archived_rows += result.affected;
+                        outcome.archived_to.push(format!("s3://{bucket}/{prefix}"));
+                        outcome.actions += 1;
+                    }
+                    Err(error) => outcome.failures.push(format!(
+                        "the `{}` stage of `{collection}` archived {} rows and could not remove \
+                         them: {error}",
+                        stage.name,
+                        due.rows.len()
+                    )),
+                }
+            }
             StageAction::Delete => {
                 let Some(after) = stage.after_micros else {
                     continue;
                 };
+                // Deletion is the last thing that happens to a row, so it
+                // removes everything older than its age whatever the earlier
+                // stages did: an archived or cold row is already out of the
+                // local set, and one that is still local because no stage
+                // claimed it is removed here.
                 let at = cutoff(now, after);
                 // A real delete, through the engine, so the rows are removed
                 // versionally, the change log records it, and a consumer sees
