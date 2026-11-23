@@ -1374,6 +1374,25 @@ fn relation_name(name: &ObjectName) -> Result<String, SqlError> {
 /// The schema is part of the answer: `information_schema.columns` is a catalog
 /// relation and a collection called `columns` in `public` is not.
 fn relation_is_catalog(relation: &TableFactor) -> bool {
+    // A driver does not always select from a catalog relation at the top
+    // level: SQLAlchemy's reflection joins `pg_attribute` to a **derived
+    // table** over `pg_constraint` and `pg_index`, so a check that only looked
+    // at the outer `from` sent that query to the pipeline translator, which
+    // answered "derived tables and table functions are not supported". The
+    // question is whether the query reads the catalog at all, wherever the
+    // relation appears.
+    if let TableFactor::Derived { subquery, .. } = relation {
+        let SetExpr::Select(inner) = subquery.body.as_ref() else {
+            return false;
+        };
+        return inner.from.iter().any(|table| {
+            relation_is_catalog(&table.relation)
+                || table
+                    .joins
+                    .iter()
+                    .any(|join| relation_is_catalog(&join.relation))
+        });
+    }
     let TableFactor::Table { name, .. } = relation else {
         return false;
     };
@@ -1481,7 +1500,7 @@ pub fn catalog_rows(
     } else if tables.iter().any(|table| table == "pg_attribute") {
         attribute_rows(&catalog, select, filter.as_deref())
     } else if tables.iter().any(|table| table == "pg_type") {
-        type_rows(&catalog, select)
+        type_rows(&catalog, select, parameters)
     } else if tables.iter().any(|table| table == "pg_namespace")
         && !tables.iter().any(|table| table == "pg_class")
     {
@@ -1965,13 +1984,51 @@ fn information_schema_keys(
 /// view has to apply the filter: answering every table's columns gives a mapper
 /// the wrong width, which is what it was doing.
 fn catalog_filter(select: &Select, column: &str) -> Option<String> {
-    let selection = select.selection.as_ref()?;
-    let mut found = None;
-    walk_selection(selection, column, &mut found);
-    found
+    catalog_filter_set(select, column)?.into_iter().next()
 }
 
-fn walk_selection(expression: &Expr, column: &str, out: &mut Option<String>) {
+/// Every name a catalog query filters `column` to, in the order written.
+///
+/// A driver does not always ask for one name. psycopg reads `pg_type` with
+/// `WHERE typname IN ('hstore', '_hstore', …)`, and a filter that understood
+/// only `=` answered all twenty-five types instead of the two it asked about —
+/// which made SQLAlchemy fail with "found 25 different types named hstore".
+fn catalog_filter_set(select: &Select, column: &str) -> Option<Vec<String>> {
+    let selection = select.selection.as_ref()?;
+    let mut found = Vec::new();
+    walk_selection(selection, column, &mut found);
+    (!found.is_empty()).then_some(found)
+}
+
+/// Whether `side` names the catalog column being filtered.
+fn names_column(side: &Expr, column: &str) -> bool {
+    matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column))
+}
+
+/// A text literal's value, or `None` when the expression is not one.
+fn text_literal(expression: &Expr) -> Option<String> {
+    match expression {
+        Expr::Value(value) => match &value.value {
+            SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) => {
+                Some(text.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The names in `= ANY (ARRAY['a', 'b'])`, which is one way a driver asks for
+/// several at once.
+fn array_names(expression: &Expr) -> Vec<String> {
+    match expression {
+        Expr::Array(array) => array.elem.iter().filter_map(text_literal).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Collect every name a selection filters `column` to.
+fn walk_selection(expression: &Expr, column: &str, out: &mut Vec<String>) {
     match expression {
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinaryOperator::And) {
@@ -1979,48 +2036,57 @@ fn walk_selection(expression: &Expr, column: &str, out: &mut Option<String>) {
                 walk_selection(right, column, out);
                 return;
             }
-            let matches_column = |side: &Expr| matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column));
-            let literal = |side: &Expr| match side {
-                Expr::Value(value) => match &value.value {
-                    SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) => {
-                        Some(text.clone())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let value = if matches_column(left) {
-                literal(right)
-            } else if matches_column(right) {
-                literal(left)
+            // `= ANY (ARRAY['a', 'b'])` and its mirror.
+            if matches!(op, BinaryOperator::Eq) {
+                let names = if names_column(left, column) {
+                    array_names(right)
+                } else if names_column(right, column) {
+                    array_names(left)
+                } else {
+                    Vec::new()
+                };
+                if !names.is_empty() {
+                    out.extend(names);
+                    return;
+                }
+            }
+            // `column = 'a'`. A pattern without a wildcard is the exact name,
+            // which is what `LIKE` written by a driver amounts to as well.
+            let value = if names_column(left, column) {
+                text_literal(right)
+            } else if names_column(right, column) {
+                text_literal(left)
             } else {
                 None
             };
             if let Some(value) = value {
-                // `LIKE` and `=` are the two a driver writes; a pattern without
-                // a wildcard is the exact name either way.
-                *out = Some(value.trim_matches('%').to_owned());
+                out.push(value.trim_matches('%').to_owned());
             }
+        }
+        // `column IN ('a', 'b')`, which is how a driver asks for several types.
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+            ..
+        } => {
+            if !names_column(expr, column) {
+                return;
+            }
+            out.extend(list.iter().filter_map(text_literal));
         }
         // `LIKE` is its own expression, not a binary operator, so a filter a
         // driver writes as `table_name LIKE 'x'` was never seen at all.
         Expr::Like {
             expr, pattern, ..
         } => {
-            let matches_column = matches!(
-                expr.as_ref(),
-                Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column)
-            );
-            if !matches_column {
+            if !names_column(expr, column) {
                 return;
             }
-            if let Expr::Value(value) = pattern.as_ref()
-                && let SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) =
-                    &value.value
-            {
+            if let Some(text) = text_literal(pattern) {
                 // A pattern with no wildcard is the exact name; one with a
                 // leading or trailing wildcard narrows to what it can.
-                *out = Some(text.trim_matches('%').to_owned());
+                out.push(text.trim_matches('%').to_owned());
             }
         }
         Expr::Nested(inner) => walk_selection(inner, column, out),
@@ -2122,12 +2188,122 @@ fn namespace_rows(select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
 /// [`crate::type_catalog`], which is also what the wire protocol tags a column
 /// with, so the identifier a client reads here is the one it will see on a
 /// result column rather than a second table that agrees until it is edited.
-fn type_rows(catalog: &Catalog, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
+/// The type name a `pg_type` filter names through `to_regtype($n)`.
+///
+/// A driver does not always write `typname = 'x'`. psycopg writes
+/// `WHERE t.oid = to_regtype($1)` and binds the name, so the filter is a
+/// function over a parameter rather than a comparison against a literal — and
+/// a reader that only looked at literals answered every type instead of the one
+/// asked about. This resolves the parameter and answers the name it holds.
+///
+/// `$1::regtype` is the older spelling of the same question, and a bare
+/// `'x'::regtype` is the literal form.
+fn regtype_of(selection: Option<&Expr>, parameters: &[Value]) -> Option<String> {
+    let selection = selection?;
+    let mut found = None;
+    walk_regtype(selection, parameters, &mut found);
+    found
+}
+
+fn walk_regtype(expression: &Expr, parameters: &[Value], out: &mut Option<String>) {
+    match expression {
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::And) {
+                walk_regtype(left, parameters, out);
+                walk_regtype(right, parameters, out);
+                return;
+            }
+            if matches!(op, BinaryOperator::Eq) {
+                if let Some(name) = regtype_operand(right, parameters) {
+                    *out = Some(name);
+                } else if let Some(name) = regtype_operand(left, parameters) {
+                    *out = Some(name);
+                }
+            }
+        }
+        Expr::Nested(inner) => walk_regtype(inner, parameters, out),
+        _ => {}
+    }
+}
+
+/// The type name an operand asks `regtype` for, when it asks at all.
+fn regtype_operand(expression: &Expr, parameters: &[Value]) -> Option<String> {
+    match expression {
+        // `to_regtype($1)` and `to_regtype('x')`.
+        Expr::Function(function) => {
+            let name = object_name(&function.name)
+                .to_ascii_lowercase()
+                .trim_start_matches("pg_catalog.")
+                .to_owned();
+            if !matches!(name.as_str(), "to_regtype" | "regtype" | "to_regclass") {
+                return None;
+            }
+            let argument = function_args(&function.args).first().and_then(arg_expr)?;
+            text_operand(argument, parameters)
+        }
+        // `$1::regtype` and `'x'::regtype`.
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let target = data_type.to_string().to_ascii_lowercase();
+            if target != "regtype" && target != "regclass" {
+                return None;
+            }
+            text_operand(expr, parameters)
+        }
+        _ => None,
+    }
+}
+
+/// A literal's text or a bound parameter's text.
+fn text_operand(expression: &Expr, parameters: &[Value]) -> Option<String> {
+    match expression {
+        Expr::Value(value) => match &value.value {
+            SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) => {
+                Some(text.clone())
+            }
+            // `to_regtype($1)`: the parser keeps the placeholder's own text,
+            // which is `$1` for one and `?` for a driver that numbers them
+            // positionally.
+            SqlValue::Placeholder(placeholder) => parameter_text(placeholder, parameters),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of the parameter a placeholder names.
+fn parameter_text(placeholder: &str, parameters: &[Value]) -> Option<String> {
+    let index = placeholder
+        .trim_start_matches(['$', '?', ':'])
+        .parse::<usize>()
+        .ok()?;
+    // `$1` is the first parameter; `?` is the driver's positional form, which
+    // psycopg sends as `$n` after its own rewriting.
+    let value = parameters.get(index.checked_sub(1)?)?;
+    match value {
+        Value::Text(text) | Value::String(text) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+fn type_rows(
+    catalog: &Catalog,
+    select: &Select,
+    parameters: &[Value],
+) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let _ = catalog;
     let columns = catalog_columns_for(select);
-    // A driver asks for one type or for all of them; the filter is the
-    // declaration's own `typname`, not a bound parameter.
-    let filter = catalog_filter(select, "typname");
+    // A driver asks for one type or for all of them, and it asks in one of two
+    // ways. A literal filter names `typname`; psycopg filters by
+    // `t.oid = to_regtype($1)`, where the name is a **bound parameter** — and a
+    // filter that only read literals answered all twenty-five types instead of
+    // the one asked about, which made SQLAlchemy fail with "found 25 different
+    // types named hstore".
+    let mut wanted = catalog_filter_set(select, "typname").unwrap_or_default();
+    if let Some(name) = regtype_of(select.selection.as_ref(), parameters) {
+        wanted.push(name);
+    }
     let mut rows = Vec::new();
     for entry in crate::type_catalog::TYPES {
         // A type with no identifier is one a client cannot be told about: its
@@ -2135,8 +2311,10 @@ fn type_rows(catalog: &Catalog, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Val
         if entry.oid == 0 {
             continue;
         }
-        if let Some(filter) = &filter
-            && !entry.name.eq_ignore_ascii_case(filter)
+        if !wanted.is_empty()
+            && !wanted
+                .iter()
+                .any(|wanted| entry.name.eq_ignore_ascii_case(wanted))
         {
             continue;
         }
@@ -2159,6 +2337,15 @@ fn type_rows(catalog: &Catalog, select: &Select) -> (Vec<SqlColumn>, Vec<Vec<Val
             Value::Text(type_category(entry.name).into()),
         );
         values.insert("typdelim".to_owned(), Value::Text(",".into()));
+        // The names a driver aliases them to. psycopg writes
+        // `typname AS name, typarray AS array_oid, oid::regtype::text AS
+        // regtype, typdelim AS delimiter` and reads the aliases, so a row that
+        // filled only the originals answered nulls and psycopg could not build
+        // its type record from them.
+        values.insert("name".to_owned(), Value::Text(entry.name.into()));
+        values.insert("array_oid".to_owned(), Value::U32(entry.array_oid));
+        values.insert("regtype".to_owned(), Value::Text(entry.name.into()));
+        values.insert("delimiter".to_owned(), Value::Text(",".into()));
         values.insert("typalign".to_owned(), Value::Text("i".into()));
         values.insert("typstorage".to_owned(), Value::Text("p".into()));
         rows.push(project_row(&columns, &values));
