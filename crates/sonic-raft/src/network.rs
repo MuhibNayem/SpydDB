@@ -255,8 +255,8 @@ impl NetworkTransport {
     }
     pub fn attach(&self, mailbox: Mailbox) -> Result<(), String> {
         if mailbox.id != self.id
-            || mailbox.voters.len() != self.peers.len() + 1
-            || self.peers.keys().any(|id| !mailbox.voters.contains(id))
+            || mailbox.voters.read().len() != self.peers.len() + 1
+            || self.peers.keys().any(|id| !mailbox.voters.read().contains(id))
         {
             return Err("transport peers differ from the consensus voters".into());
         }

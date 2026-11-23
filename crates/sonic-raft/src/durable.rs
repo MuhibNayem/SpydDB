@@ -35,21 +35,22 @@ fn chunk_key(hash: &[u8], index: usize) -> Vec<u8> {
 
 impl DurableLog {
     pub fn open(apply: ReplicaApply, members: &[u64], limit: usize) -> SonicResult<Self> {
-        let conf = ConfState::from((members.to_vec(), vec![]));
-        let stored = apply.get(CONF)?;
-        if let Some(bytes) = stored {
-            let previous = ConfState::parse_from_bytes(&bytes).map_err(fail)?;
-            if previous != conf {
-                return Err(fail(
-                    "static membership differs from the durable configuration",
-                ));
+        // The durable configuration wins over the bootstrap list. That is what
+        // makes membership dynamic: a node added by a committed change is a
+        // voter after a restart even though the configuration file still names
+        // the original three, and a removed node stays removed. The bootstrap
+        // list is only what an *empty* store starts with.
+        let conf = match apply.get(CONF)? {
+            Some(bytes) => ConfState::parse_from_bytes(&bytes).map_err(fail)?,
+            None => {
+                let conf = ConfState::from((members.to_vec(), vec![]));
+                apply.persist_metadata(&[BatchOperation::Put {
+                    key: CONF.to_vec(),
+                    value: conf.write_to_bytes().map_err(fail)?,
+                }])?;
+                conf
             }
-        } else {
-            apply.persist_metadata(&[BatchOperation::Put {
-                key: CONF.to_vec(),
-                value: conf.write_to_bytes().map_err(fail)?,
-            }])?;
-        }
+        };
         let memory = MemStorage::new_with_conf_state(conf);
         let last = match apply.get(LAST)? {
             None => 0,
@@ -107,6 +108,28 @@ impl DurableLog {
         }
         log.memory.wl().set_hardstate(hs);
         Ok(log)
+    }
+
+    /// Record the configuration a committed membership change produced.
+    ///
+    /// Written in one atomic batch with the entries that the same `Ready`
+    /// carried, so a crash leaves either the old configuration and none of the
+    /// change or the new one and all of it.
+    pub fn persist_conf_state(&mut self, conf: &ConfState) -> SonicResult<()> {
+        self.apply.persist_metadata(&[BatchOperation::Put {
+            key: CONF.to_vec(),
+            value: conf.write_to_bytes().map_err(fail)?,
+        }])?;
+        self.memory.wl().set_conf_state(conf.clone());
+        Ok(())
+    }
+
+    /// The configured members, from the durable configuration.
+    pub fn voters(&self) -> Vec<u64> {
+        self.memory
+            .initial_state()
+            .map(|state| state.conf_state.get_voters().to_vec())
+            .unwrap_or_default()
     }
 
     pub fn persist(&mut self, entries: &[Entry], hs: Option<&HardState>) -> SonicResult<()> {

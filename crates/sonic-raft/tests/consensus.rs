@@ -538,3 +538,109 @@ fn writes_planned_under_an_older_term_are_rejected_after_re_election() {
     cluster.all_read(b"fresh", b"allowed");
     assert!(engine.get(b"stale").unwrap().is_none());
 }
+
+#[test]
+fn a_membership_change_commits_and_the_durable_configuration_keeps_it() {
+    let mut cluster = Cluster::new();
+    let leader = cluster.leader_excluding(None);
+    let leader_id = leader as u64 + 1;
+    // Remove a follower, not the leader: a leader cannot commit its own removal
+    // without an election in the middle of the change.
+    let removed = (leader + 1) % 3;
+    let removed_id = removed as u64 + 1;
+    let expected: Vec<u64> = (1..=3u64).filter(|id| *id != removed_id).collect();
+    {
+        let node = cluster.nodes[leader].as_ref().unwrap();
+        assert_eq!(node.voters(), vec![1, 2, 3], "the configured membership");
+        node.change_voter(removed_id, false).unwrap();
+    }
+    until("the removal commits", || {
+        cluster.nodes[leader].as_ref().unwrap().voters() == expected
+    });
+
+    // The cluster still commits under the new configuration, and the write
+    // reaches the voters that remain.
+    cluster.engines[leader]
+        .as_ref()
+        .unwrap()
+        .put(b"after-removal", b"kept")
+        .unwrap();
+    until("the write applies on the remaining voters", || {
+        cluster
+            .engines
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != removed)
+            .all(|(_, engine)| {
+                engine.as_ref().unwrap().get(b"after-removal").unwrap().as_deref() == Some(b"kept")
+            })
+    });
+
+    // The durable configuration is what a restart reads, not the bootstrap
+    // list: this node is started with `[1, 2, 3]` again and must still report
+    // the membership the cluster actually agreed on.
+    cluster.network.endpoints.lock().remove(&leader_id);
+    cluster.nodes[leader].take();
+    cluster.engines[leader].take();
+    let mut engine = StorageEngine::open(&config(cluster.dirs[leader].path())).unwrap();
+    let node = Node::start(leader_id_config(leader_id), &mut engine, cluster.network.clone())
+        .unwrap();
+    assert_eq!(
+        node.voters(),
+        expected,
+        "a restart reads the committed membership, not the bootstrap list"
+    );
+    cluster
+        .network
+        .endpoints
+        .lock()
+        .insert(leader_id, node.mailbox());
+    cluster.engines[leader] = Some(engine);
+    cluster.nodes[leader] = Some(node);
+
+    // And the node that was removed can be added back, which is the other
+    // direction of the same decision. A restarted node is not the leader — it
+    // has to win an election again — so the change is issued to whoever leads
+    // now, which is what a client of a real cluster does too.
+    let current = cluster.leader_excluding(None);
+    cluster.nodes[current]
+        .as_ref()
+        .unwrap()
+        .change_voter(removed_id, true)
+        .unwrap();
+    until("the addition commits", || {
+        cluster.nodes[current].as_ref().unwrap().voters() == vec![1, 2, 3]
+    });
+}
+
+/// The configuration a restart is given, which still names all three voters.
+fn leader_id_config(id: u64) -> NodeConfig {
+    let mut config = NodeConfig::new(id, [42; 16], vec![1, 2, 3]);
+    config.tick = Duration::from_millis(20);
+    config.election_ticks = 8;
+    config.request_timeout = Duration::from_millis(700);
+    config
+}
+
+#[test]
+fn a_membership_change_that_would_break_the_cluster_is_refused() {
+    let cluster = Cluster::new();
+    let leader = cluster.leader_excluding(None);
+    let node = cluster.nodes[leader].as_ref().unwrap();
+    assert!(
+        node.change_voter(0, true).is_err(),
+        "zero is not a node identifier"
+    );
+    assert!(
+        node.change_voter(1, true).is_err(),
+        "a node that is already a voter cannot be added again"
+    );
+    assert!(
+        node.change_voter(9, false).is_err(),
+        "a node that is not a voter cannot be removed"
+    );
+    assert!(
+        node.voters() == vec![1, 2, 3],
+        "a refused change leaves the membership alone"
+    );
+}

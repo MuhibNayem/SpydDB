@@ -114,13 +114,16 @@ fn node_config(id: u64) -> NodeConfig {
     config.request_timeout = Duration::from_secs(2);
     config
 }
+/// The cluster identity a peer message carries.
+///
+/// The voter list is *not* part of it. Membership is a raft decision carried in
+/// the log, so a cluster that adds or removes a voter is still the same
+/// cluster: folding the list into the identity would make every membership
+/// change reject every peer that had not seen it yet.
 fn configuration() -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update([51; 16]);
     digest.update(Sha256::digest([]));
-    for id in 1u64..=3 {
-        digest.update(id.to_le_bytes());
-    }
     digest.finalize().into()
 }
 fn heartbeat(from: u64, to: u64) -> Envelope {

@@ -120,12 +120,22 @@ enum Event {
     },
     Campaign,
     Transfer(u64),
+    /// Add or remove a voter. `add` names the answer so a caller learns whether
+    /// the change was accepted, not only whether it was queued.
+    ChangeVoter {
+        target: u64,
+        add: bool,
+        reply: Reply,
+    },
     Stop,
 }
 #[derive(Clone)]
 pub struct Mailbox {
     sender: mpsc::SyncSender<Event>,
-    voters: Arc<HashSet<u64>>,
+    /// The voters, which a committed membership change replaces. A message from
+    /// a node that was removed after the change is refused, and one from a node
+    /// it added is accepted, without restarting anything.
+    voters: Arc<RwLock<HashSet<u64>>>,
     id: u64,
     configuration: [u8; 32],
 }
@@ -144,7 +154,7 @@ impl Mailbox {
         }
         let message = envelope.message;
         if message.to != self.id
-            || !self.voters.contains(&message.from)
+            || !self.voters.read().contains(&message.from)
             || message.compute_size() as usize > MAX_BATCH_PAYLOAD * 2
         {
             return Err(error("invalid consensus peer, destination, or frame size"));
@@ -271,9 +281,6 @@ impl Node {
         let mut fingerprint = Sha256::new();
         fingerprint.update(config.cluster_id);
         fingerprint.update(expected_image);
-        for voter in &config.voters {
-            fingerprint.update(voter.to_le_bytes());
-        }
         let configuration: [u8; 32] = fingerprint.finalize().into();
         let mut binding = config.cluster_id.to_vec();
         binding.extend_from_slice(&config.id.to_le_bytes());
@@ -322,9 +329,14 @@ impl Node {
             next: AtomicU64::new(1),
         });
         engine.attach_replication(&binding, gate.clone())?;
+        // The durable configuration, not the bootstrap list: a node that a
+        // committed change added or removed must read correctly after a restart,
+        // which is the whole point of dynamic membership.
+        let configured = raw.store().voters();
+        let voters = Arc::new(RwLock::new(configured.into_iter().collect::<HashSet<u64>>()));
         let mailbox = Mailbox {
             sender,
-            voters: Arc::new(config.voters.iter().copied().collect()),
+            voters: Arc::clone(&voters),
             id: config.id,
             configuration,
         };
@@ -339,6 +351,8 @@ impl Node {
                     pending: HashMap::new(),
                     reads: Vec::new(),
                     status: status.clone(),
+                    voters,
+                    next_change: 0,
                     timeout: config.request_timeout,
                 };
                 let result = worker.run(receiver, config.tick, &stopped);
@@ -373,10 +387,59 @@ impl Node {
             .try_send(Event::Campaign)
             .map_err(|_| error("consensus mailbox unavailable"))
     }
+    /// The voters this node currently accepts peer messages from.
+    ///
+    /// It is the durable configuration, not the bootstrap list, so a node that
+    /// a committed change added or removed reads correctly without a restart.
+    pub fn voters(&self) -> Vec<u64> {
+        let mut voters: Vec<u64> = self.mailbox.voters.read().iter().copied().collect();
+        voters.sort_unstable();
+        voters
+    }
+
+    /// Add or remove a voter.
+    ///
+    /// The change is proposed through the log, so it is committed by a quorum
+    /// of the *current* configuration and takes effect only once it commits.
+    /// One node at a time: adding and removing together would pass through a
+    /// configuration that cannot elect, which is why the caller is asked to
+    /// issue one change per call.
+    pub fn change_voter(&self, target: u64, add: bool) -> SonicResult<()> {
+        if target == 0 {
+            return Err(error("a voter identifier is not zero"));
+        }
+        if add && self.mailbox.voters.read().contains(&target) {
+            return Err(error("that node is already a voter"));
+        }
+        if !add && !self.mailbox.voters.read().contains(&target) {
+            return Err(error("that node is not a voter"));
+        }
+        // Removing the last voter would leave no quorum to commit the removal
+        // or anything after it.
+        if !add && self.mailbox.voters.read().len() == 1 {
+            return Err(error("the last voter cannot be removed"));
+        }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.mailbox
+            .sender
+            .try_send(Event::ChangeVoter { target, add, reply })
+            .map_err(|_| error("consensus mailbox unavailable"))?;
+        match receiver.recv_timeout(self.gate.timeout) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err((unknown, reason))) => {
+                Err(replication_error(&format!("the membership change: {reason}"), unknown))
+            }
+            Err(_) => Err(replication_error(
+                "the membership change timed out; its outcome is unknown",
+                true,
+            )),
+        }
+    }
+
     /// Request a graceful transfer to a configured voter. Completion is
     /// asynchronous; callers observe the resulting leader/term in status.
     pub fn transfer_leadership(&self, target: u64) -> SonicResult<()> {
-        if !self.mailbox.voters.contains(&target) {
+        if !self.mailbox.voters.read().contains(&target) {
             return Err(error("leadership target is not a voter"));
         }
         self.mailbox
@@ -413,6 +476,11 @@ struct Worker {
     pending: HashMap<Vec<u8>, Pending>,
     reads: Vec<(u64, Vec<u8>)>,
     status: Arc<RwLock<NodeStatus>>,
+    /// The voters, replaced when a membership change commits.
+    voters: Arc<RwLock<HashSet<u64>>>,
+    /// The next context for a membership request, so two changes cannot share
+    /// one and be answered by the first one's reply.
+    next_change: u64,
     timeout: Duration,
 }
 impl Worker {
@@ -434,6 +502,55 @@ impl Worker {
                 Ok(Event::Transfer(target)) => {
                     if self.raw.raft.state == StateRole::Leader {
                         self.raw.transfer_leader(target);
+                    }
+                }
+                Ok(Event::ChangeVoter { target, add, reply }) => {
+                    if self.raw.raft.state != StateRole::Leader {
+                        let _ = reply.send(Err((false, "not leader".to_owned())));
+                    } else if self.pending.len() >= 256 {
+                        let _ = reply.send(Err((
+                            false,
+                            "consensus pending-request limit reached; the change was not                              proposed"
+                                .to_owned(),
+                        )));
+                    } else {
+                        // A change of one voter, which raft accepts as a v2
+                        // change with one step. Adding and removing one at a
+                        // time keeps a cluster at a quorum it can still elect
+                        // from at every step.
+                        let mut single = ConfChangeSingle {
+                            node_id: target,
+                            ..Default::default()
+                        };
+                        single.set_change_type(if add {
+                            ConfChangeType::AddNode
+                        } else {
+                            ConfChangeType::RemoveNode
+                        });
+                        let mut change = ConfChangeV2::default();
+                        change.mut_changes().push(single);
+                        self.next_change = self.next_change.saturating_add(1);
+                        let mut context = b"conf".to_vec();
+                        context.extend_from_slice(&self.next_change.to_be_bytes());
+                        match self.raw.propose_conf_change(context.clone(), change) {
+                            Err(reason) => {
+                                let _ = reply.send(Err((
+                                    false,
+                                    format!("the change was not accepted: {reason}"),
+                                )));
+                            }
+                            Ok(()) => {
+                                self.pending.insert(
+                                    context,
+                                    Pending {
+                                        reply,
+                                        deadline: Instant::now() + self.timeout,
+                                        term: self.raw.raft.term,
+                                        fence: self.raw.raft.raft_log.last_index(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -589,8 +706,27 @@ impl Worker {
             if entry.index <= self.apply.applied_index()? {
                 continue;
             }
+            // A membership change is a committed entry like any other, and it is
+            // applied here: the voter set and the durable configuration are both
+            // replaced, so a restart reads the membership the cluster actually
+            // agreed on rather than the one it bootstrapped with.
+            if matches!(
+                entry.get_entry_type(),
+                EntryType::EntryConfChange | EntryType::EntryConfChangeV2
+            ) {
+                let conf = self.apply_conf_change(&entry)?;
+                self.raw.mut_store().persist_conf_state(&conf)?;
+                *self.voters.write() = conf.get_voters().iter().copied().collect();
+                if let Some(pending) = self.pending.remove(entry.context.as_ref()) {
+                    let _ = pending.reply.send(Ok(entry.term));
+                }
+                // The application index advances over a membership entry too, so
+                // the next entry's index is contiguous.
+                self.apply.apply_committed(entry.index, &[])?;
+                continue;
+            }
             if entry.get_entry_type() != EntryType::EntryNormal {
-                return Err(error("dynamic membership is not enabled"));
+                return Err(error("an unknown consensus entry type"));
             }
             let operations = if entry.data.is_empty() {
                 Vec::new()
@@ -610,6 +746,27 @@ impl Worker {
         }
         Ok(())
     }
+    /// Apply the membership change a committed entry carries.
+    fn apply_conf_change(&mut self, entry: &Entry) -> SonicResult<ConfState> {
+        use protobuf::Message as PbMessage;
+        match entry.get_entry_type() {
+            EntryType::EntryConfChange => {
+                let change =
+                    ConfChange::parse_from_bytes(&entry.data).map_err(|e| error(&e.to_string()))?;
+                self.raw
+                    .apply_conf_change(&change)
+                    .map_err(|e| error(&format!("the membership change was refused: {e}")))
+            }
+            _ => {
+                let change = ConfChangeV2::parse_from_bytes(&entry.data)
+                    .map_err(|e| error(&e.to_string()))?;
+                self.raw
+                    .apply_conf_change(&change)
+                    .map_err(|e| error(&format!("the membership change was refused: {e}")))
+            }
+        }
+    }
+
     fn send(&self, message: RaftMessage) {
         if let Err(e) = self.transport.send(Envelope {
             configuration: self.configuration,
