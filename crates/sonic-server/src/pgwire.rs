@@ -63,6 +63,9 @@ pub(crate) struct PgContext {
     pub(crate) auth_limiter: Arc<parking_lot::Mutex<AuthFailureLimiter>>,
     pub(crate) allowlist: Arc<crate::NetworkAllowlist>,
     pub(crate) identity: crate::Identity,
+    /// The bounded pool every statement runs through, shared with the other
+    /// listeners because they are the same work on the same cores.
+    pub(crate) pool: Arc<sonic_query::pool::StatementPool>,
 }
 
 #[derive(Clone)]
@@ -511,6 +514,8 @@ struct Connection {
     wire: Wire,
     database: Arc<Database>,
     databases: Arc<crate::Databases>,
+    /// The pool a statement waits in before it runs.
+    pool: Arc<sonic_query::pool::StatementPool>,
     session: Session,
     transaction: u8,
     replica_epoch: Option<u64>,
@@ -989,6 +994,7 @@ fn startup_authenticated(
         wire,
         database,
         databases: Arc::clone(&context.databases),
+        pool: Arc::clone(&context.pool),
         session,
         transaction: b'I',
         replica_epoch: None,
@@ -1499,19 +1505,32 @@ impl Connection {
             None => None,
         };
         let trace_started = crate::otlp::now_unix_nanos();
+        let token = CancellationToken::new();
+        let _active = self.register_cancellation(&token);
+        // The pool bounds how many statements run at once, so a statement
+        // that arrives when every worker is busy waits here rather than
+        // asking the engine for another concurrent execution. A cancellation
+        // reaches a waiter, and so does the queue timeout: both leave the
+        // queue rather than being admitted long after they were asked for.
+        let slot = match self.pool.acquire(false, &token) {
+            Ok(slot) => slot,
+            Err(refused) => {
+                return Err(SqlError::new(
+                    "53300",
+                    refused.message(self.pool.waiting(), self.pool.config().queue_timeout),
+                ));
+            }
+        };
         let result = if let Some(transaction) = &self.transaction_handle {
-            let token = CancellationToken::new();
-            let _active = self.register_cancellation(&token);
             transaction
                 .execute(&self.session, source, parameters, Some(&token))
                 .map_err(transaction_error)
         } else {
-            let token = sonic_query::CancellationToken::new();
-            let _active = self.register_cancellation(&token);
             self.database
                 .execute_with_as_cancellable(&self.session, source, parameters, &token)
                 .map_err(engine_error)
         };
+        drop(slot);
         if let Some(otlp) = self.otlp.as_ref() {
             otlp.record_span(
                 "pgwire.query",

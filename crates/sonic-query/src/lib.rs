@@ -43,6 +43,7 @@ mod materialized;
 pub mod ml;
 pub mod parser;
 pub mod partition;
+pub mod pool;
 pub mod pipeline;
 pub mod plan;
 pub mod replication;

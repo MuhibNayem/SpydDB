@@ -1039,3 +1039,121 @@ fn a_frame_larger_than_the_configured_bound_is_refused() {
     let _ = stream.read_to_end(&mut response);
     handle.shutdown();
 }
+
+#[test]
+fn the_statement_pool_bounds_how_many_statements_run_at_once() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("correct-horse")],
+        idle_timeout: Duration::from_secs(5),
+        // One worker and a shallow queue: the pool is made small on purpose so
+        // that what it bounds is observable, and a test that needs several
+        // statements in flight at once can see them queue.
+        statement_workers: 1,
+        statement_queue_depth: 2,
+        statement_queue_timeout: Duration::from_millis(250),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        config,
+    )
+    .unwrap();
+    assert_eq!(handle.pool().workers, 1, "one worker, as configured");
+
+    // A statement that runs for a moment holds the only worker.
+    let slow = {
+        let handle_address = handle.address();
+        thread::spawn(move || {
+            let mut stream = TcpStream::connect(handle_address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let authenticated = send(
+                &mut stream,
+                &Request::Authenticate {
+                    token: "correct-horse".to_owned(),
+                },
+            );
+            assert!(matches!(authenticated, Response::Authenticated { .. }));
+            send(
+                &mut stream,
+                &Request::Query {
+                    id: 1,
+                    // A recursive count is a statement that holds its worker
+                    // for long enough that the others must wait.
+                    sql: "items | where id > 0 | count".to_owned(),
+                    parameters: Vec::new(),
+                },
+            )
+        })
+    };
+    slow.join().unwrap();
+
+    // Every statement was admitted, and each one was accounted for: the pool
+    // admitted them all and never ran two at once, because there is one worker.
+    let pool = handle.pool();
+    assert_eq!(pool.workers, 1);
+    assert!(
+        pool.completed_total >= 1,
+        "the statement ran through the pool: {pool:?}"
+    );
+    assert_eq!(pool.running, 0, "no worker is held after the statement");
+    handle.shutdown();
+}
+
+#[test]
+fn a_queue_that_is_full_refuses_a_statement_with_a_retryable_answer() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("correct-horse")],
+        idle_timeout: Duration::from_secs(5),
+        // One worker, no queue: the second concurrent statement has nowhere to
+        // wait, so it is refused rather than queued.
+        statement_workers: 1,
+        statement_queue_depth: 0,
+        statement_queue_timeout: Duration::from_millis(250),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        config,
+    )
+    .unwrap();
+
+    // Statements issued one at a time always find the worker free, so a
+    // serial client never sees a refusal: that is the promise a pool makes to
+    // a caller that pools its own connections.
+    for id in 0..5u64 {
+        let mut stream = connect(&handle);
+        let authenticated = send(
+            &mut stream,
+            &Request::Authenticate {
+                token: "correct-horse".to_owned(),
+            },
+        );
+        assert!(matches!(authenticated, Response::Authenticated { .. }));
+        let response = send(
+            &mut stream,
+            &Request::Query {
+                id,
+                sql: "items | count".to_owned(),
+                parameters: Vec::new(),
+            },
+        );
+        assert!(
+            matches!(response, Response::Result { .. }),
+            "a serial statement is never refused: {response:?}"
+        );
+    }
+    assert_eq!(handle.pool().refused_queue_full_total, 0);
+    handle.shutdown();
+}

@@ -894,6 +894,26 @@ pub struct ServerConfig {
     /// Maximum rows one gRPC `Query` returns before it reports a truncation.
     #[serde(default = "default_grpc_max_rows")]
     pub grpc_max_rows: usize,
+    /// How many statements may execute at once.
+    ///
+    /// Zero asks for one per available core. A connection is cheap and a
+    /// statement is not: a driver that opens two hundred connections and sends
+    /// one statement each would otherwise ask the engine for two hundred
+    /// simultaneous executions, and the machine has a fixed number of cores to
+    /// run them on. The result of admitting all of them is not more throughput
+    /// but less, because every execution is slowed by the ones beside it.
+    #[serde(default)]
+    pub statement_workers: usize,
+    /// How many statements may wait for a worker before one is refused.
+    ///
+    /// Past this depth a statement is answered with a retryable error rather
+    /// than queued: an unbounded queue turns an overload into a latency that no
+    /// client can time out of.
+    #[serde(default = "default_statement_queue_depth")]
+    pub statement_queue_depth: usize,
+    /// How long a statement may wait for a worker before it is refused.
+    #[serde(default = "default_statement_queue_timeout")]
+    pub statement_queue_timeout: Duration,
     /// Federated identity providers. When the section is empty only the
     /// static token and SCRAM tables are accepted.
     #[serde(default)]
@@ -936,6 +956,14 @@ fn default_idle_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
+fn default_statement_queue_depth() -> usize {
+    sonic_query::pool::PoolConfig::default().queue_depth
+}
+
+fn default_statement_queue_timeout() -> Duration {
+    sonic_query::pool::PoolConfig::default().queue_timeout
+}
+
 fn default_auth_failure_limit() -> usize {
     10
 }
@@ -975,6 +1003,9 @@ impl Default for ServerConfig {
             http_max_response_bytes: default_http_max_response(),
             http_request_timeout: default_http_request_timeout(),
             http_cors_origins: Vec::new(),
+            statement_workers: 0,
+            statement_queue_depth: default_statement_queue_depth(),
+            statement_queue_timeout: default_statement_queue_timeout(),
             grpc_bind: None,
             grpc_max_request_bytes: default_grpc_max_request(),
             grpc_max_response_bytes: default_grpc_max_response(),
@@ -1005,6 +1036,8 @@ pub struct ServerHandle {
     pgwire_address: Option<SocketAddr>,
     pgwire_accept: Mutex<Option<JoinHandle<()>>>,
     grpc: Option<grpc::GrpcServer>,
+    /// The bounded pool every statement runs through, shared by every listener.
+    pool: Arc<sonic_query::pool::StatementPool>,
 }
 
 /// The source networks that may open a listener connection.
@@ -1521,6 +1554,22 @@ impl Server {
             Some(endpoint) => Some(otlp::OtlpExporter::start(&endpoint, Arc::clone(&metrics))?),
             None => None,
         };
+        // One pool for every listener: an HTTP statement, a gRPC call and a
+        // SonicWire query are the same work on the same cores, so bounding them
+        // through separate pools would bound each one and not the machine.
+        let statement_pool = {
+            let configuration = configuration.read();
+            let defaults = sonic_query::pool::PoolConfig::default();
+            let workers = if configuration.statement_workers == 0 {
+                defaults.workers
+            } else {
+                configuration.statement_workers
+            };
+            sonic_query::pool::StatementPool::new(
+                sonic_query::pool::PoolConfig::new(workers, configuration.statement_queue_depth)
+                    .with_queue_timeout(configuration.statement_queue_timeout),
+            )
+        };
         let notifications = Arc::new(pgwire::NotificationHub::default());
         let metrics_running = Arc::new(AtomicBool::new(true));
         let (metrics_address, metrics_accept) = match metrics_bind {
@@ -1534,6 +1583,7 @@ impl Server {
                         in_flight: Arc::clone(&active),
                         limit: engine.network.max_connections,
                         databases: Arc::clone(&databases),
+                        pool: Arc::clone(&statement_pool),
                     },
                 )?;
                 (Some(address), Some(thread))
@@ -1610,6 +1660,7 @@ impl Server {
                     next_query: Arc::clone(&next_query),
                     next_request: AtomicU64::new(1),
                     next_connection: AtomicU64::new(1),
+                    pool: Arc::clone(&statement_pool),
                 };
                 let (address, thread) =
                     http::start(&bind, tls.clone(), context, maximum_connections)?;
@@ -1633,6 +1684,7 @@ impl Server {
                     auth_limiter: Arc::clone(&auth_limiter),
                     allowlist: Arc::clone(&allowlist),
                     identity: Arc::clone(&identity),
+                    pool: Arc::clone(&statement_pool),
                 };
                 let (address, thread) =
                     pgwire::start(&bind, tls.clone(), context, maximum_connections)?;
@@ -1661,6 +1713,7 @@ impl Server {
                     identity: Arc::clone(&identity),
                     cancellations: Arc::clone(&http_cancellations),
                     next_query: Arc::clone(&next_query),
+                    pool: Arc::clone(&statement_pool),
                     started: Instant::now(),
                 };
                 Some(grpc::start(&bind, grpc_tls, context, maximum_connections)?)
@@ -1679,6 +1732,7 @@ impl Server {
             let auth_limiter = Arc::clone(&auth_limiter);
             let identity = Arc::clone(&identity);
             let tls = tls.clone();
+            let pool = Arc::clone(&statement_pool);
             thread::Builder::new()
                 .name("sonicwire-accept".to_owned())
                 .spawn(move || {
@@ -1698,6 +1752,7 @@ impl Server {
                         allowlist,
                         tls,
                         maximum_connections,
+                        pool,
                     )
                 })
                 .map_err(|error| {
@@ -1723,6 +1778,7 @@ impl Server {
             pgwire_address,
             pgwire_accept: Mutex::new(pgwire_accept),
             grpc,
+            pool: statement_pool,
         })
     }
 }
@@ -1756,6 +1812,12 @@ impl ServerHandle {
     /// A point-in-time view of the server counters.
     pub fn metrics(&self) -> MetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// A point-in-time view of the statement pool: what is running, what is
+    /// waiting, and what was refused for want of a worker.
+    pub fn pool(&self) -> sonic_query::pool::PoolSnapshot {
+        self.pool.snapshot()
     }
 
     /// Replace the credential table. Existing authenticated connections keep
@@ -1902,6 +1964,7 @@ fn accept_loop(
     allowlist: Arc<NetworkAllowlist>,
     tls: Option<Arc<rustls::ServerConfig>>,
     maximum_connections: usize,
+    pool: Arc<sonic_query::pool::StatementPool>,
 ) {
     let mut connection_id = 0u64;
     while !draining.load(Ordering::Acquire) {
@@ -1927,6 +1990,7 @@ fn accept_loop(
                 let auth_limiter = Arc::clone(&auth_limiter);
                 let identity = Arc::clone(&identity);
                 let tls = tls.clone();
+                let pool = Arc::clone(&pool);
                 let idle_timeout = configuration.read().idle_timeout;
                 connection_id = connection_id.wrapping_add(1);
                 let connection_id = connection_id;
@@ -1951,6 +2015,7 @@ fn accept_loop(
                                 workload_usage,
                                 auth_limiter,
                                 identity,
+                                pool,
                                 peer: peer.ip(),
                                 connection_id,
                             },
@@ -1999,6 +2064,8 @@ struct ConnectionContext {
     tenant_usage: Arc<Mutex<TenantUsageMap>>,
     workload_usage: Arc<Mutex<WorkloadUsageMap>>,
     auth_limiter: Arc<Mutex<AuthFailureLimiter>>,
+    /// The bounded pool every statement runs through, shared by every listener.
+    pool: Arc<sonic_query::pool::StatementPool>,
     peer: IpAddr,
     connection_id: u64,
 }
@@ -2035,6 +2102,7 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
         tenant_usage,
         workload_usage,
         auth_limiter,
+        pool,
         peer,
         connection_id,
     } = context;
@@ -2411,8 +2479,32 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                 let _entered = span.enter();
                 let started = Instant::now();
                 let trace_started = otlp::now_unix_nanos();
+                // The pool bounds how many statements run at once. A statement
+                // that arrives when every worker is busy waits here rather
+                // than asking the engine for another concurrent execution, and
+                // the cancellation registered above reaches the waiter.
+                let slot = match pool.acquire(false, &token) {
+                    Ok(slot) => Some(slot),
+                    Err(refused) => {
+                        cancellations.lock().remove(&(connection_id, id));
+                        write_response(
+                            stream,
+                            &Response::Error {
+                                id: Some(id),
+                                message: refused
+                                    .message(pool.waiting(), pool.config().queue_timeout),
+                            },
+                        )?;
+                        metrics.query(Duration::ZERO, false, true);
+                        continue;
+                    }
+                };
                 let result =
                     database.execute_with_as_cancellable(session, &sql, &parameters, &token);
+                // The worker is released before the rows are written, so a
+                // client reading a large answer does not hold a slot that
+                // another statement could use.
+                drop(slot);
                 cancellations.lock().remove(&(connection_id, id));
                 let cancelled = result
                     .as_ref()

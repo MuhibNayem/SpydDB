@@ -95,6 +95,9 @@ pub(crate) struct HttpContext {
     pub(crate) next_query: Arc<AtomicU64>,
     pub(crate) next_request: AtomicU64,
     pub(crate) next_connection: AtomicU64,
+    /// The bounded pool every statement runs through, shared with the other
+    /// listeners because they are the same work on the same cores.
+    pub(crate) pool: Arc<sonic_query::pool::StatementPool>,
 }
 
 /// Bind and start the HTTP listener.
@@ -1644,6 +1647,24 @@ fn execute_and_respond(
         None => context.next_query.fetch_add(1, Ordering::Relaxed),
     };
     let token = CancellationToken::new();
+    // The pool bounds how many statements execute at once. A statement that
+    // arrives when every worker is busy waits here, and is refused rather than
+    // admitted late when the wait is longer than the queue allows.
+    let slot = match context.pool.acquire(false, &token) {
+        Ok(slot) => slot,
+        Err(refused) => {
+            return error_response(
+                503,
+                "statements_busy",
+                &refused.message(
+                    context.pool.waiting(),
+                    context.pool.config().queue_timeout,
+                ),
+                Some(request_id),
+                None,
+            );
+        }
+    };
     {
         let mut cancellations = context.cancellations.lock();
         if cancellations.contains_key(&query_id) {
@@ -1671,6 +1692,10 @@ fn execute_and_respond(
     let started = Instant::now();
     let trace_started = crate::otlp::now_unix_nanos();
     let result = run(&token);
+    // The worker is released before the response is written, so the time a
+    // client spends reading its rows does not hold a slot that another
+    // statement could be using.
+    drop(slot);
     let elapsed = started.elapsed();
     let cancelled = matches!(&result, Err(SonicError::Query(QueryError::Cancelled)));
     let failed = result.is_err();
@@ -2433,6 +2458,11 @@ mod tests {
             next_query: Arc::new(AtomicU64::new(1)),
             next_request: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
+            // Four workers, so a test that opens more statements than that
+            // observes the pool rather than a pool wide enough to hide it.
+            pool: sonic_query::pool::StatementPool::new(
+                sonic_query::pool::PoolConfig::new(4, 64),
+            ),
         }
     }
 

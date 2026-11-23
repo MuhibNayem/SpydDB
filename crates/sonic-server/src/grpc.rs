@@ -117,6 +117,8 @@ pub(crate) struct GrpcContext {
     pub(crate) cancellations: QueryCancellations,
     /// The allocator the HTTP listener also uses.
     pub(crate) next_query: Arc<AtomicU64>,
+    /// The bounded pool every statement runs through.
+    pub(crate) pool: Arc<sonic_query::pool::StatementPool>,
     pub(crate) started: Instant,
 }
 
@@ -733,7 +735,16 @@ impl Service {
         let statement = sql.to_owned();
         let worker = Arc::clone(&database);
         let worker_token = token.clone();
+        let pool = Arc::clone(&self.context.pool);
+        // The acquire happens inside the blocking task, because it waits: a
+        // wait on the async runtime's thread would stall every other call.
         let task = tokio::task::spawn_blocking(move || {
+            let _slot = pool.acquire(false, &worker_token).map_err(|refused| {
+                SonicError::InvalidArgument(refused.message(
+                    pool.waiting(),
+                    pool.config().queue_timeout,
+                ))
+            })?;
             worker.execute_with_as_cancellable(&session, &statement, &parameters, &worker_token)
         });
         let elapsed;

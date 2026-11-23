@@ -30,6 +30,11 @@ pub(crate) struct Capacity {
     pub(crate) in_flight: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) limit: usize,
     pub(crate) databases: Arc<crate::Databases>,
+    /// The statement pool, so a probe can see whether the machine is saturated
+    /// by statements rather than by connections. The two are different
+    /// reasons to grow, and a deployment that grew connections because its
+    /// statements were queued would add connections that queue too.
+    pub(crate) pool: Arc<sonic_query::pool::StatementPool>,
 }
 
 impl Capacity {
@@ -44,10 +49,23 @@ impl Capacity {
                 lifecycle.state() == crate::lifecycle::LifecycleState::Suspended
             })
             .count();
+        let pool = self.pool.snapshot();
+        let workers = pool.workers.max(1);
         format!(
-            "in_flight={in_flight}\nlimit={limit}\nutilisation={:.3}\ndatabases={}\nsuspended={suspended}\n",
+            "in_flight={in_flight}\nlimit={limit}\nutilisation={:.3}\ndatabases={}\n\
+             suspended={suspended}\n\
+             statements_running={}\nstatements_waiting={}\nstatement_workers={workers}\n\
+             statement_saturation={:.3}\n\
+             statements_refused_queue_full={}\nstatements_refused_timeout={}\n\
+             statements_refused_cancelled={}\n",
             in_flight as f64 / limit as f64,
             lifecycles.len(),
+            pool.running,
+            pool.waiting,
+            pool.running as f64 / workers as f64,
+            pool.refused_queue_full_total,
+            pool.refused_timeout_total,
+            pool.refused_cancelled_total,
         )
     }
 }
