@@ -28,6 +28,7 @@ mod test_replication;
 
 pub mod balancer;
 pub mod grpc;
+pub mod operator;
 pub mod protocol;
 pub mod scram;
 

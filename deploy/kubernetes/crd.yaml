@@ -1,0 +1,108 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sonicdbclusters.sonicdb.dev
+spec:
+  group: sonicdb.dev
+  names:
+    kind: SonicDbCluster
+    plural: sonicdbclusters
+    shortNames:
+    - sdb
+    singular: sonicdbcluster
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Ready
+      type: string
+    - jsonPath: .status.ready_replicas
+      name: Replicas
+      type: integer
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for SonicDbClusterSpec via `CustomResource`
+        properties:
+          spec:
+            description: |-
+              The resource an operator reconciles.
+
+              `apiVersion: sonicdb.dev/v1`, `kind: SonicDbCluster`.
+            properties:
+              config:
+                additionalProperties: true
+                default: {}
+                description: |-
+                  The engine's own configuration, as JSON, without the fields the operator
+                  owns (the ports and the data directory). It is written to the Secret and
+                  mounted, so it is the file `sonic-server --config` reads.
+                type: object
+              image:
+                description: The container image, such as `sonicdb/server:0.1.0`.
+                type: string
+              replicas:
+                default: 1
+                description: |-
+                  How many pods to run. One is a single server; more than one is a cluster
+                  whose replication the pods configure, not this operator.
+                format: int32
+                type: integer
+              resources:
+                additionalProperties:
+                  additionalProperties:
+                    type: string
+                  type: object
+                default: {}
+                description: The CPU and memory the container asks for and may not exceed.
+                type: object
+              storage:
+                default: 20Gi
+                description: How much storage each replica's volume holds, such as `20Gi`.
+                type: string
+              storageClass:
+                default: ''
+                description: The storage class of that volume. Empty asks the cluster's default.
+                type: string
+              token:
+                description: |-
+                  The token a client authenticates with. It is written to the Secret and
+                  given to the pod through an environment variable, so it is not in the
+                  pod's command line where any process in the namespace could read it.
+                type: string
+            required:
+            - image
+            - token
+            type: object
+          status:
+            description: What the controller last observed, written back on the resource.
+            nullable: true
+            properties:
+              endpoint:
+                default: ''
+                description: The address a client inside the cluster connects to.
+                type: string
+              message:
+                default: ''
+                description: Why the resource cannot be deployed, when it cannot.
+                type: string
+              phase:
+                default: ''
+                description: |-
+                  `Pending` before the objects exist, `Ready` when the StatefulSet reports
+                  every replica ready, and `Invalid` when the resource cannot be deployed.
+                type: string
+              readyReplicas:
+                default: 0
+                description: The replicas the StatefulSet reports ready.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        title: SonicDbCluster
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -93,3 +93,62 @@ Secret and restarting the pod; the server loads them at start.
 - No operator, cloud marketplace listing, or managed control plane.
 - The base does not include an ingress controller, certificate manager, or
   Prometheus scrape proxy.
+
+## The operator
+
+A Helm chart renders objects once, when it is installed. An operator watches a
+resource for as long as it exists: it creates the objects the resource describes,
+replaces one that was deleted, and reports the state it reached back on the
+resource. That is the difference between "the file says three replicas" and "the
+cluster *has* three replicas, and here is why not if it does not".
+
+| file | what it is |
+|------|------------|
+| `crd.yaml` | the `SonicDbCluster` CustomResourceDefinition, generated from the code |
+| `example-cluster.yaml` | one cluster, as a person applies it |
+
+The CRD is generated rather than hand-written, and a test fails if the file and
+the struct drift apart:
+
+    cargo run -p sonic-server --example print-crd > deploy/kubernetes/crd.yaml
+
+### What one resource becomes
+
+One `SonicDbCluster` reconciles into three objects:
+
+| object | what it holds |
+|--------|---------------|
+| `Secret` `<name>-config` | the engine configuration and the client token |
+| `StatefulSet` `<name>` | one pod per replica, each with its own volume |
+| `Service` `<name>` | the SonicWire port, headless so each pod is addressable |
+
+A StatefulSet rather than a Deployment because a database needs a stable identity
+per pod: `bench-0` and `bench-1` are names, not a race for whichever pod starts
+first, and a restart keeps the volume it was given. A headless Service because a
+database pod owns its rows — a Service that balanced across replicas would send a
+client to a pod that does not hold what it asked for.
+
+The operator owns `data_dir`, `bind_address` and `port`, because the volume and
+the Service decide them; a resource that sets one is refused with a message
+naming the field rather than having it silently overridden. The token goes into
+the Secret and is never on the pod's command line.
+
+### Applying it
+
+    kubectl apply -f deploy/kubernetes/crd.yaml
+    kubectl apply -f deploy/kubernetes/example-cluster.yaml
+    kubectl get sdb bench -o wide
+
+### What is tested, and what is not
+
+`plan` is a pure function — a resource in, the objects it should produce out —
+and ten tests call it directly: the objects it produces, the volume claim each
+pod gets, the configuration the Secret holds, the Service's selector, two
+clusters of one namespace not colliding, the shape a resource's CPU and memory
+take, the four refusals, and that the same resource plans the same objects twice
+so a watch does not patch the cluster forever. The shipped example and the
+shipped CRD are both checked against the code.
+
+What is **not** tested here is that a Kubernetes API server accepts the objects:
+that needs a cluster. `reconcile_all` is the thin part — list, plan, apply, write
+the status back — and a watch loop around it is what a deployment runs.

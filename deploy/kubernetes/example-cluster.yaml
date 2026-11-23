@@ -1,0 +1,35 @@
+# One SonicDB cluster, as an operator manages it.
+#
+# Apply this after the CRD and the operator:
+#
+#   kubectl apply -f deploy/kubernetes/crd.yaml
+#   kubectl apply -f deploy/kubernetes/example-cluster.yaml
+#
+# The operator turns it into a Secret holding the engine configuration, a
+# headless Service, and a StatefulSet whose pods each own a volume.
+apiVersion: sonicdb.dev/v1
+kind: SonicDbCluster
+metadata:
+  name: bench
+  namespace: default
+spec:
+  image: sonicdb/server:0.1.0
+  replicas: 3
+  # Any token of at least 16 characters. It is written into the Secret the pod
+  # mounts, never onto the pod's command line.
+  token: change-this-token-before-deploying
+  storage: 20Gi
+  # A class name pins the volume to a device; empty asks the cluster's default.
+  storageClass: ""
+  # The engine's own configuration, without the fields the operator owns: the
+  # data directory and the listener are decided by the volume and the Service.
+  config:
+    max_connections: 256
+    pgwire_bind: "0.0.0.0:5432"
+    metrics_bind: "0.0.0.0:9090"
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 4Gi
