@@ -5507,6 +5507,44 @@ pub fn verify_external(
         }
         return Ok(());
     }
+    // An archive is checked by opening its manifest: a truncated upload and a
+    // complete one look the same until the rows are read, and a declaration
+    // that names an incomplete archive is refused when it is created.
+    if table.using == "archive" {
+        let Some(config) = s3 else {
+            return Err(SonicError::InvalidArgument(format!(
+                "the archive `{}` reads `{}`, and this binary has no object store configured",
+                table.display(),
+                table.location
+            )));
+        };
+        let location = sonic_connect::transport::Location::parse(&table.location)
+            .map_err(connect_error)?;
+        let sonic_connect::transport::Location::Object { bucket, key } = location else {
+            return Err(SonicError::InvalidArgument(format!(
+                "the archive `{}` names `{}`, which is not an s3:// location",
+                table.display(),
+                table.location
+            )));
+        };
+        let store: std::sync::Arc<dyn sonic_connect::store::ObjectStore> = std::sync::Arc::new(
+            sonic_connect::s3::S3ObjectStore::new(config.for_bucket(&bucket)),
+        );
+        let archive = crate::archive::Archive::open(store, &key)?;
+        for (name, _) in &table.columns {
+            if !archive
+                .fields()
+                .iter()
+                .any(|field| field.eq_ignore_ascii_case(name))
+            {
+                return Err(SonicError::InvalidArgument(format!(
+                    "the archive `{}` declares the column `{name}`, which it does not hold",
+                    table.display()
+                )));
+            }
+        }
+        return Ok(());
+    }
     // A kind an installed connector answers is proven readable by that
     // connector, and only by it: the declaration's options are its to read.
     // This is what makes `USING kafka` a working surface when a broker is
@@ -5621,6 +5659,12 @@ fn read_external(
     if table.using == "lake" {
         return read_lake(table, runtime);
     }
+    // An archive is read from the object store it lives in, verified before a
+    // row is answered. Nothing is restored: this is the same read an external
+    // table does, over a bucket instead of a file.
+    if table.using == "archive" {
+        return read_archive(table, runtime);
+    }
     let location = Location::parse(&table.location).map_err(connect_error)?;
     let mut spec = Spec::at(location);
     if let Some(format) = &table.format {
@@ -5694,6 +5738,68 @@ fn read_external(
         }
         // A row an external table answers is charged to the statement the same
         // way a stored one is.
+        runtime.budget.take(row_size(&values))?;
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// Read every row of an archive from its object store.
+///
+/// The archive's manifest names its fields, so the declared columns are matched
+/// by name and the rows are coerced to the types the declaration gave them: an
+/// archive of a collection answers the collection's types, not JSON's.
+fn read_archive(
+    table: &crate::catalog::ExternalTableSchema,
+    runtime: &Runtime<'_>,
+) -> SonicResult<Vec<Row>> {
+    use sonic_connect::store::ObjectStore;
+    let Some(config) = runtime.s3 else {
+        return Err(SonicError::InvalidArgument(format!(
+            "the archive `{}` reads `{}`, and this binary has no object store configured",
+            table.display(),
+            table.location
+        )));
+    };
+    let location = sonic_connect::transport::Location::parse(&table.location)
+        .map_err(connect_error)?;
+    let (bucket, prefix) = match &location {
+        sonic_connect::transport::Location::Object { bucket, key } => (bucket.clone(), key.clone()),
+        other => {
+            return Err(SonicError::InvalidArgument(format!(
+                "the archive `{}` names `{other}`, which is not an s3:// location",
+                table.display()
+            )));
+        }
+    };
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(
+        sonic_connect::s3::S3ObjectStore::new(config.for_bucket(&bucket)),
+    );
+    let archive = crate::archive::Archive::open(store, &prefix)?;
+    let fields = archive.fields().to_vec();
+    // The declared order wins over the archive's, so a query reads the columns
+    // it named.
+    let mut positions = Vec::with_capacity(table.columns.len());
+    for (name, _) in &table.columns {
+        let position = fields
+            .iter()
+            .position(|field| field.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                SonicError::InvalidArgument(format!(
+                    "the archive `{}` declares the column `{name}`, which it does not hold",
+                    table.display()
+                ))
+            })?;
+        positions.push(position);
+    }
+    let rows = archive.rows()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut values = Vec::with_capacity(positions.len());
+        for (slot, position) in positions.iter().enumerate() {
+            let value = row.get(*position).cloned().unwrap_or(Value::Null);
+            values.push(crate::types::coerce(&value, &table.columns[slot].1)?);
+        }
         runtime.budget.take(row_size(&values))?;
         out.push(values);
     }

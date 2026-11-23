@@ -477,6 +477,9 @@ pub struct SecurityCatalog {
     /// Transforms: a pipeline that runs on a schedule and writes a collection.
     #[serde(default)]
     pub transforms: BTreeMap<String, crate::transform::TransformSchema>,
+    /// Ingestion pipelines: a source, a transform and a sink, declared once.
+    #[serde(default)]
+    pub pipelines: BTreeMap<String, crate::pipeline::PipelineSchema>,
 }
 
 impl SecurityCatalog {
@@ -802,7 +805,7 @@ pub struct ExternalTableSchema {
     pub schema: String,
     /// Its name.
     pub name: String,
-    /// What reads it: `file`, `s3`, `http`, `kafka` or `lake`.
+    /// What reads it: `file`, `s3`, `http`, `kafka`, `lake` or `archive`.
     pub using: String,
     /// The location, as the declaration wrote it.
     pub location: String,
@@ -850,10 +853,10 @@ impl ExternalTableSchema {
         }
         if !matches!(
             self.using.as_str(),
-            "file" | "s3" | "http" | "kafka" | "lake" | "csv" | "json" | "parquet"
+            "file" | "s3" | "http" | "kafka" | "lake" | "archive" | "csv" | "json" | "parquet"
         ) {
             return Err(format!(
-                "`{}` is not a connector this build has (file, s3, http, kafka, lake)",
+                "`{}` is not a connector this build has (file, s3, http, kafka, lake, archive)",
                 self.using
             ));
         }
@@ -6257,6 +6260,226 @@ impl Catalog {
             catalog: catalog.clone(),
             operations: vec![catalog.security_entry()?],
         }))
+    }
+
+    /// Create an ingestion pipeline.
+    pub fn create_pipeline(
+        &self,
+        pipeline: crate::pipeline::PipelineSchema,
+        source: &str,
+        span: crate::token::Span,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let name = crate::ast::Name::new(pipeline.name.clone(), span);
+        let schema = self.schema_of(&name, source)?;
+        let key = object_key(&schema, &pipeline.name);
+        if self.security.pipelines.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut pipeline = pipeline;
+        pipeline.schema = schema;
+        pipeline
+            .validate()
+            .map_err(|why| semantic_error(source, span, why))?;
+        // The sink and its key are checked when the pipeline is declared: a
+        // sink that does not exist, or a key that does not address a row, is
+        // the declaration's mistake and not the first poll's.
+        let Some(sink) = self.collection_str(&pipeline.sink) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the pipeline `{}` writes to `{}`, which does not exist",
+                    pipeline.name, pipeline.sink
+                ),
+            ));
+        };
+        let Some(field) = sink.field(&pipeline.key) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the pipeline `{}` keys on `{}`, and `{}` has no such field",
+                    pipeline.name, pipeline.key, pipeline.sink
+                ),
+            ));
+        };
+        if !sink.primary_key.contains(&field.id) {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the pipeline `{}` keys on `{}`, which is not part of the primary key of \
+                     `{}`: a key that does not address a row makes a replay a duplicate",
+                    pipeline.name, pipeline.key, pipeline.sink
+                ),
+            ));
+        }
+        // A dead-letter collection must exist too, so a failure has somewhere
+        // to go when it happens rather than when it is needed.
+        if let crate::pipeline::ErrorPolicy::DeadLetter(collection) = &pipeline.on_error
+            && self.collection_str(collection).is_none()
+        {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the pipeline `{}` dead-letters to `{collection}`, which does not exist",
+                    pipeline.name
+                ),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.pipelines.insert(key, pipeline);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop a pipeline.
+    pub fn drop_pipeline(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.pipelines.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the pipeline `{}` does not exist", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.pipelines.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// A pipeline by name.
+    pub fn pipeline(&self, name: &Name, _path: &[String]) -> Option<&crate::pipeline::PipelineSchema> {
+        match name.schema_name() {
+            Some(schema) => self
+                .security
+                .pipelines
+                .get(&object_key(schema, &name.value)),
+            None => self
+                .security
+                .pipelines
+                .get(&object_key(DEFAULT_SCHEMA, &name.value))
+                .or_else(|| {
+                    self.security
+                        .pipelines
+                        .values()
+                        .find(|pipeline| pipeline.name.eq_ignore_ascii_case(&name.value))
+                }),
+        }
+    }
+
+    /// Every pipeline.
+    pub fn pipelines(&self) -> impl Iterator<Item = &crate::pipeline::PipelineSchema> {
+        self.security.pipelines.values()
+    }
+
+    /// Record the outcome of a pipeline's poll.
+    pub fn mark_pipeline_run(
+        &self,
+        name: &Name,
+        at: i64,
+        checkpoint: &BTreeMap<i32, u64>,
+        rows: u64,
+        error: Option<String>,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let _ = source;
+        let key = match name.schema_name() {
+            Some(schema) => object_key(schema, &name.value),
+            None => {
+                let default = object_key(DEFAULT_SCHEMA, &name.value);
+                match self.security.pipelines.contains_key(&default) {
+                    true => default,
+                    false => match self
+                        .security
+                        .pipelines
+                        .iter()
+                        .find(|(_, pipeline)| {
+                            pipeline.name.eq_ignore_ascii_case(&name.value)
+                        }) {
+                        Some((key, _)) => key.clone(),
+                        None => return Ok(None),
+                    },
+                }
+            }
+        };
+        if !self.security.pipelines.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        if let Some(pipeline) = catalog.security.pipelines.get_mut(&key) {
+            pipeline.last_run_micros = at;
+            pipeline.last_rows = rows;
+            pipeline.last_error = error;
+            if !checkpoint.is_empty() {
+                pipeline.checkpoint = checkpoint.clone();
+            }
+        }
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Register an archive as an external table over itself.
+    ///
+    /// An archive is read by the same path an external table is, so a query
+    /// over it is planned, filtered and authorized exactly as a table's. This
+    /// is the one place the declaration is made, rather than a second read path
+    /// with its own rules.
+    pub fn register_archive(
+        &self,
+        definition: &crate::ast::ArchiveDefinition,
+        columns: Vec<(String, crate::catalog::DataType)>,
+        source: &str,
+    ) -> SonicResult<CatalogChange> {
+        let schema = self.schema_of(&definition.name, source)?;
+        let key = object_key(&schema, &definition.name.value);
+        if self.security.external_tables.contains_key(&key) {
+            return Err(semantic_error(
+                source,
+                definition.name.span,
+                format!(
+                    "the archive `{}` exists already",
+                    definition.name.display()
+                ),
+            ));
+        }
+        let table = ExternalTableSchema {
+            schema: schema.clone(),
+            name: definition.name.value.clone(),
+            using: "archive".to_owned(),
+            location: definition.location.clone(),
+            format: None,
+            compression: None,
+            columns,
+            options: BTreeMap::new(),
+            readable: true,
+        };
+        table
+            .validate()
+            .map_err(|why| semantic_error(source, definition.name.span, why))?;
+        let mut catalog = self.clone();
+        catalog.security.external_tables.insert(key, table);
+        Ok(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        })
     }
 
     /// Create a transform.

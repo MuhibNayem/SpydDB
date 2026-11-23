@@ -73,6 +73,12 @@ pub struct ServerFileConfig {
     /// How often the data streams' lifecycle policies run. Unset disables it.
     #[serde(default)]
     pub lifecycle_interval_secs: Option<u64>,
+    /// How often the ingestion pipelines poll. Unset disables it.
+    #[serde(default)]
+    pub pipeline_interval_secs: Option<u64>,
+    /// How often the transforms run. Unset disables it.
+    #[serde(default)]
+    pub transform_interval_secs: Option<u64>,
     /// Maximum number of simultaneous connections.
     #[serde(default)]
     pub max_connections: Option<usize>,
@@ -227,6 +233,8 @@ impl Default for ServerFileConfig {
             s3: None,
             kafka_bootstrap: None,
             lifecycle_interval_secs: None,
+            pipeline_interval_secs: None,
+            transform_interval_secs: None,
             data_dir: default_data_dir(),
             environment: Environment::default(),
             bind_address: default_bind(),
@@ -584,6 +592,8 @@ impl ServerFileConfig {
             s3: self.s3.clone(),
             kafka_bootstrap: self.kafka_bootstrap.clone(),
             lifecycle_interval_secs: self.lifecycle_interval_secs,
+            pipeline_interval_secs: self.pipeline_interval_secs,
+            transform_interval_secs: self.transform_interval_secs,
             tenant_quotas: self.tenant_quotas.clone(),
             workload_quotas: self.workload_quotas.clone(),
             auth_failure_limit: self

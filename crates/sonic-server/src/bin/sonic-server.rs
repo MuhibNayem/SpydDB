@@ -125,6 +125,14 @@ fn run() -> SonicResult<()> {
         .lifecycle_interval_secs
         .map(|seconds| database.start_lifecycle(Duration::from_secs(seconds)))
         .transpose()?;
+    let _transforms = configuration
+        .transform_interval_secs
+        .map(|seconds| database.start_transforms(Duration::from_secs(seconds)))
+        .transpose()?;
+    let _pipelines = configuration
+        .pipeline_interval_secs
+        .map(|seconds| database.start_pipelines(Duration::from_secs(seconds)))
+        .transpose()?;
     let secure_http = engine.network.tls_enabled;
     let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
     println!("SonicWire listening on {}", server.address());

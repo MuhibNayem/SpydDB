@@ -222,6 +222,16 @@ pub enum StatementKind {
     CreateTransform(TransformDefinition),
     /// `run transform name`.
     RunTransform { name: Name },
+    /// `create archive name from <collection> to <location> where <predicate>`.
+    CreateArchive(ArchiveDefinition),
+    /// `drop archive name [if exists]`.
+    DropArchive { name: Name, if_exists: bool },
+    /// `create pipeline name from <kind> "<location>" options (...) ...`.
+    CreatePipeline(PipelineDefinition),
+    /// `run pipeline name`.
+    RunPipeline { name: Name },
+    /// `drop pipeline name [if exists]`.
+    DropPipeline { name: Name, if_exists: bool },
     /// `drop transform name [if exists]`.
     DropTransform { name: Name, if_exists: bool },
     /// `create role name { grant ... deny ... }`.
@@ -1036,6 +1046,54 @@ pub struct Merge {
     pub not_matched: Option<Vec<(Name, Expression)>>,
     /// The fields that `| returning` asks for. An empty list returns nothing.
     pub returning: Vec<Projection>,
+    pub span: Span,
+}
+
+/// `create pipeline name from <kind> "<location>" ...`.
+///
+/// A pipeline is a source, an optional transform, and a sink, declared once and
+/// run on a schedule. It is what a person writes when rows must keep arriving
+/// without an application polling for them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineDefinition {
+    pub name: Name,
+    /// The connector kind, such as `kafka`.
+    pub source_kind: String,
+    /// The connector's location or name.
+    pub source_location: String,
+    /// The connector's options, such as a topic and a group.
+    pub options: std::collections::BTreeMap<String, String>,
+    /// The transformation, as a pipeline body over the record's fields.
+    pub transform: Option<String>,
+    /// The collection the rows go into.
+    pub sink: Name,
+    /// The sink field that addresses a row.
+    pub key: Name,
+    /// `stop`, `retry`, or `dead letter <collection>`.
+    pub on_error: Option<String>,
+    /// The collection a dead-letter policy writes to.
+    pub dead_letter: Option<Name>,
+    /// How often it polls, in microseconds.
+    pub every_micros: u64,
+    pub if_not_exists: bool,
+    pub span: Span,
+}
+
+/// `create archive name from <collection> to <location> [where <predicate>]`.
+///
+/// An archive is a copy of a collection's rows in an object store, kept there
+/// and queried in place: nothing is restored to read it. It is a table, so a
+/// query over it is an ordinary query and a filter is the engine's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchiveDefinition {
+    pub name: Name,
+    /// The collection whose rows it holds.
+    pub collection: Name,
+    /// The prefix in the object store.
+    pub location: String,
+    /// A predicate that selects the rows to archive, as written.
+    pub filter: Option<String>,
+    pub if_not_exists: bool,
     pub span: Span,
 }
 

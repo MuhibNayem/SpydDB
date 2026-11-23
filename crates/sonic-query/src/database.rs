@@ -610,6 +610,14 @@ pub struct Database {
     /// rather than a whole-object transport, and both are made from the same
     /// configuration.
     s3: RwLock<Option<sonic_connect::s3::S3Config>>,
+    /// The broker handle a pipeline reads with, when one was installed.
+    ///
+    /// Kept beside the connector because a pipeline needs the [`Broker`] trait
+    /// — partitions, subscribe, poll — rather than the connector's
+    /// declaration-shaped interface.
+    ///
+    /// [`Broker`]: sonic_connect::stream::Broker
+    kafka: RwLock<Option<Arc<sonic_connect::kafka_client::KafkaBroker>>>,
 }
 
 impl Database {
@@ -709,6 +717,7 @@ impl Database {
             connectors: RwLock::new(sonic_connect::registry::Connectors::new()),
             transports: RwLock::new(None),
             s3: RwLock::new(None),
+            kafka: RwLock::new(None),
         };
         if !replica_bound {
             database.remove_unfinished_indexes()?;
@@ -760,11 +769,15 @@ impl Database {
     /// readable; the declaration's options name the topic and the group, and
     /// the configuration names the brokers.
     pub fn install_kafka(&self, config: sonic_connect::kafka_client::KafkaConfig) -> sonic_core::SonicResult<()> {
-        let broker = sonic_connect::kafka_client::KafkaBroker::connect(config)
-            .map_err(|error| SonicError::InvalidArgument(error.to_string()))?;
+        let broker = Arc::new(
+            sonic_connect::kafka_client::KafkaBroker::connect(config)
+                .map_err(|error| SonicError::InvalidArgument(error.to_string()))?,
+        );
+        let as_broker: Arc<dyn sonic_connect::stream::Broker> = broker.clone();
         self.install_connector(Arc::new(sonic_connect::kafka_connector::KafkaConnector::new(
-            Arc::new(broker),
+            as_broker,
         )));
+        *self.kafka.write() = Some(broker);
         Ok(())
     }
 
@@ -784,6 +797,11 @@ impl Database {
             sonic_connect::transport::TransportChain::new(transports),
         ));
         *self.s3.write() = Some(config);
+    }
+
+    /// The Kafka broker a pipeline reads through, when one was installed.
+    pub fn kafka_broker(&self) -> Option<Arc<sonic_connect::kafka_client::KafkaBroker>> {
+        self.kafka.read().clone()
     }
 
     /// The S3 configuration, when one was installed.
@@ -2716,6 +2734,48 @@ impl Database {
         Ok(out)
     }
 
+    /// Run every pipeline whose schedule is due.
+    pub fn run_pipelines(&self, now: i64) -> SonicResult<Vec<(String, crate::pipeline::PollOutcome)>> {
+        crate::pipeline::run_due(self, now)
+    }
+
+    /// Start a background worker that polls the pipelines on their schedules.
+    pub fn start_pipelines(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+    ) -> SonicResult<LifecycleHandle> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the pipeline interval must be positive".to_owned(),
+            ));
+        }
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-pipelines".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    if let Err(error) = database.run_pipelines(now_micros()) {
+                        log::error!("the pipeline worker failed: {error}");
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the pipeline worker cannot start: {error}"))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(LifecycleHandle {
+            stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
     /// Run every transform whose schedule is due.
     pub fn run_transforms(&self, now: i64) -> SonicResult<Vec<(String, crate::transform::RunOutcome)>> {
         crate::transform::run_due(self, now)
@@ -3845,6 +3905,199 @@ impl Database {
                     None => Ok(QueryResult::of_message(format!(
                         "data stream {} exists",
                         definition.name.value
+                    ))),
+                }
+            }
+            Bound::CreatePipeline(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let on_error = match definition.on_error.as_deref() {
+                    None => crate::pipeline::ErrorPolicy::Stop,
+                    Some(policy) if policy.eq_ignore_ascii_case("stop") => {
+                        crate::pipeline::ErrorPolicy::Stop
+                    }
+                    Some(policy) if policy.eq_ignore_ascii_case("retry") => {
+                        crate::pipeline::ErrorPolicy::Retry
+                    }
+                    Some(policy) if policy.eq_ignore_ascii_case("dead letter") => {
+                        let collection = definition
+                            .dead_letter
+                            .as_ref()
+                            .map(|name| name.value.clone())
+                            .ok_or_else(|| {
+                                SonicError::InvalidArgument(
+                                    "`dead letter` names no collection".to_owned(),
+                                )
+                            })?;
+                        crate::pipeline::ErrorPolicy::DeadLetter(collection)
+                    }
+                    Some(other) => {
+                        return Err(SonicError::InvalidArgument(format!(
+                            "`{other}` is not an error policy; a pipeline stops, retries, or \
+                             dead-letters"
+                        )));
+                    }
+                };
+                let pipeline = crate::pipeline::PipelineSchema {
+                    schema: String::new(),
+                    name: definition.name.value.clone(),
+                    source_kind: definition.source_kind.clone(),
+                    source_location: definition.source_location.clone(),
+                    options: definition.options.clone(),
+                    transform: definition.transform.clone(),
+                    sink: definition.sink.value.clone(),
+                    key: definition.key.value.clone(),
+                    on_error,
+                    every_micros: definition.every_micros as i64,
+                    checkpoint: Default::default(),
+                    last_run_micros: 0,
+                    last_rows: 0,
+                    last_error: None,
+                    created_micros: now_micros(),
+                };
+                match catalog.create_pipeline(pipeline, source, definition.name.span)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created pipeline {}",
+                            definition.name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "pipeline {} exists",
+                        definition.name.value
+                    ))),
+                }
+            }
+            Bound::RunPipeline { name } => {
+                let catalog = self.catalog.load_full();
+                let pipeline = catalog
+                    .pipeline(name, session.search_path())
+                    .cloned()
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(format!(
+                            "the pipeline `{}` does not exist",
+                            name.value
+                        ))
+                    })?;
+                let outcome = crate::pipeline::poll_once(self, session, &pipeline)?;
+                let _catalog = self.catalog_lock.lock();
+                if let Some(change) = catalog.mark_pipeline_run(
+                    name,
+                    now_micros(),
+                    &outcome.checkpoint,
+                    outcome.rows,
+                    outcome.failure.clone(),
+                    source,
+                )? {
+                    self.apply(change)?;
+                }
+                if let Some(failure) = outcome.failure {
+                    return Err(SonicError::InvalidArgument(failure));
+                }
+                Ok(QueryResult::of_message(format!(
+                    "pipeline {} read {} records and wrote {} rows",
+                    name.value, outcome.messages, outcome.rows
+                )))
+            }
+            Bound::DropPipeline { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_pipeline(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped pipeline {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "pipeline {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateArchive(definition) => {
+                let s3 = self.s3_config().ok_or_else(|| {
+                    SonicError::InvalidArgument(
+                        "an archive needs an object store, and none is configured: configure one \
+                         with `install_s3`"
+                            .to_owned(),
+                    )
+                })?;
+                let catalog = self.catalog.load_full();
+                if catalog.collection(&definition.collection).is_none() {
+                    return Err(SonicError::InvalidArgument(format!(
+                        "the archive `{}` names the collection `{}`, which does not exist",
+                        definition.name.value, definition.collection.value
+                    )));
+                }
+                // The rows to archive: the whole collection, or the subset the
+                // declaration's predicate selects. Read as a query, so a
+                // filter is the engine's own and a row it excludes is never
+                // copied.
+                let source_text = match &definition.filter {
+                    Some(filter) => format!(
+                        "{} | where {}",
+                        definition.collection.value, filter
+                    ),
+                    None => definition.collection.value.clone(),
+                };
+                let read = self.execute_as(session, &source_text)?;
+                let fields: Vec<String> =
+                    read.columns.iter().map(|column| column.name.clone()).collect();
+                let location = sonic_connect::transport::Location::parse(&definition.location)
+                    .map_err(|error| SonicError::InvalidArgument(error.to_string()))?;
+                let (bucket, prefix) = match &location {
+                    sonic_connect::transport::Location::Object { bucket, key } => {
+                        (bucket.clone(), key.clone())
+                    }
+                    other => {
+                        return Err(SonicError::InvalidArgument(format!(
+                            "the archive `{}` names `{other}`, which is not an s3:// location",
+                            definition.name.value
+                        )));
+                    }
+                };
+                let store = sonic_connect::s3::S3ObjectStore::new(s3.for_bucket(&bucket));
+                let manifest = crate::archive::write(
+                    &store,
+                    &prefix,
+                    &definition.collection.value,
+                    &fields,
+                    &read.rows,
+                    None,
+                    None,
+                )?;
+                // The archive is registered as an external table over itself,
+                // so a query is an ordinary query: the planner, the filters and
+                // the security checks are the ones every table gets.
+                debug_assert_eq!(manifest.rows, read.rows.len() as u64);
+                let columns: Vec<(String, sonic_core::types::datum::DataType)> = fields
+                    .iter()
+                    .zip(&read.columns)
+                    .map(|(name, column)| (name.clone(), column.data_type.clone()))
+                    .collect();
+                self.apply(catalog.register_archive(definition, columns, source)?)?;
+                Ok(QueryResult::of_message(format!(
+                    "archived {} rows of {} as {}",
+                    manifest.rows, definition.collection.value, definition.name.value
+                )))
+            }
+            Bound::DropArchive { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_external_table(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped archive {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "archive {} does not exist",
+                        name.value
                     ))),
                 }
             }
@@ -5087,6 +5340,11 @@ impl Database {
             | Bound::CreateTransform(_)
             | Bound::RunTransform { .. }
             | Bound::DropTransform { .. }
+            | Bound::CreateArchive(_)
+            | Bound::DropArchive { .. }
+            | Bound::CreatePipeline(_)
+            | Bound::RunPipeline { .. }
+            | Bound::DropPipeline { .. }
             | Bound::CreateChangeStream(_)
             | Bound::ReadChangeStream { .. }
             | Bound::AckChangeStream { .. }
@@ -8255,6 +8513,56 @@ impl Database {
                     metric("version", u64::from(collection.version)),
                 ]
             }
+            SystemReport::Pipelines => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("source", DataType::Text),
+                    column("sink", DataType::Text),
+                    column("on_error", DataType::Text),
+                    column("every_s", DataType::U64),
+                    column("checkpoint", DataType::Text),
+                    column("last_run", DataType::Timestamp),
+                    column("last_rows", DataType::U64),
+                    column("last_error", DataType::Text),
+                ];
+                let mut pipelines: Vec<&crate::pipeline::PipelineSchema> =
+                    catalog.pipelines().collect();
+                pipelines.sort_by(|left, right| left.name.cmp(&right.name));
+                let rows = pipelines
+                    .into_iter()
+                    .map(|pipeline| {
+                        let checkpoint = pipeline
+                            .checkpoint
+                            .iter()
+                            .map(|(partition, offset)| format!("{partition}:{offset}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        vec![
+                            text(&pipeline.display()),
+                            text(&format!(
+                                "{} {}",
+                                pipeline.source_kind, pipeline.source_location
+                            )),
+                            text(&pipeline.sink),
+                            text(pipeline.on_error.as_str()),
+                            Value::U64((pipeline.every_micros / 1_000_000).max(0) as u64),
+                            text(&checkpoint),
+                            if pipeline.last_run_micros == 0 {
+                                Value::Null
+                            } else {
+                                Value::Timestamp(pipeline.last_run_micros)
+                            },
+                            Value::U64(pipeline.last_rows),
+                            pipeline
+                                .last_error
+                                .as_deref()
+                                .map(text)
+                                .unwrap_or(Value::Null),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
             SystemReport::Transforms => {
                 let columns = [
                     column("name", DataType::Text),
@@ -8759,6 +9067,11 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::CreateTransform(_) => "create_transform",
         StatementKind::RunTransform { .. } => "run_transform",
         StatementKind::DropTransform { .. } => "drop_transform",
+        StatementKind::CreateArchive(_) => "create_archive",
+        StatementKind::DropArchive { .. } => "drop_archive",
+        StatementKind::CreatePipeline(_) => "create_pipeline",
+        StatementKind::RunPipeline { .. } => "run_pipeline",
+        StatementKind::DropPipeline { .. } => "drop_pipeline",
         StatementKind::AlterCollection(_) => "alter_collection",
         StatementKind::DropCollection { .. } => "drop_collection",
         StatementKind::TruncateCollection { .. } => "truncate_collection",

@@ -128,6 +128,22 @@ pub enum Bound {
         name: Name,
         if_exists: bool,
     },
+    /// `create archive …`.
+    CreateArchive(crate::ast::ArchiveDefinition),
+    /// `drop archive …`.
+    DropArchive {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create pipeline …`.
+    CreatePipeline(crate::ast::PipelineDefinition),
+    /// `run pipeline …`.
+    RunPipeline { name: Name },
+    /// `drop pipeline …`.
+    DropPipeline {
+        name: Name,
+        if_exists: bool,
+    },
     DropCollection {
         name: Name,
         if_exists: bool,
@@ -314,6 +330,8 @@ pub enum SystemReport {
     DataStreams,
     /// The transforms, their schedules, and the outcome of their last run.
     Transforms,
+    /// The ingestion pipelines, their sinks, and their checkpoints.
+    Pipelines,
 }
 
 /// What a write returns: expressions over the row it wrote.
@@ -1465,6 +1483,21 @@ impl<'a> Analyzer<'a> {
                 name: name.clone(),
                 if_exists: *if_exists,
             }),
+            StatementKind::CreateArchive(definition) => {
+                Ok(Bound::CreateArchive(definition.clone()))
+            }
+            StatementKind::DropArchive { name, if_exists } => Ok(Bound::DropArchive {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreatePipeline(definition) => {
+                Ok(Bound::CreatePipeline(definition.clone()))
+            }
+            StatementKind::RunPipeline { name } => Ok(Bound::RunPipeline { name: name.clone() }),
+            StatementKind::DropPipeline { name, if_exists } => Ok(Bound::DropPipeline {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::DropExternalTable { name, if_exists } => Ok(Bound::DropExternalTable {
                 name: name.clone(),
                 if_exists: *if_exists,
@@ -2240,6 +2273,7 @@ impl<'a> Analyzer<'a> {
                     SystemReport::DataStreams
                 }
                 [target] if target.value == "transforms" => SystemReport::Transforms,
+                [target] if target.value == "pipelines" => SystemReport::Pipelines,
                 [target] if target.value == "all" => SystemReport::All,
                 [kind, name] if kind.value == "collection" => {
                     let Some(collection) = self.catalog.collection(name) else {
@@ -2257,7 +2291,7 @@ impl<'a> Analyzer<'a> {
                     return Err(self.error(
                         operation.span,
                         "the reports are buffer_pool, wal, storage, collections, collations, \
-                         partitions, catalog, security, indexes, access, change_streams, ilm, all, \
+                         partitions, catalog, security, indexes, access, change_streams, ilm, transforms, pipelines, all, \
                          and collection <name>",
                     ));
                 }

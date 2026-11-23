@@ -7,6 +7,7 @@
 //! runs the plan against the storage engine.
 
 pub mod analyzer;
+pub mod archive;
 pub mod ast;
 mod audit;
 mod cancel;
@@ -40,6 +41,7 @@ mod materialized;
 pub mod ml;
 pub mod parser;
 pub mod partition;
+pub mod pipeline;
 pub mod plan;
 pub mod replication;
 pub mod row;

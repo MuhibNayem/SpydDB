@@ -487,6 +487,13 @@ impl Parser<'_> {
                 let sequence = self.count("a sequence")?;
                 StatementKind::AckChangeStream { name, sequence }
             }
+            _ if self.at_word("run") && self.word_at(1, "pipeline") => {
+                self.advance();
+                self.advance();
+                StatementKind::RunPipeline {
+                    name: self.object_name("a pipeline")?,
+                }
+            }
             _ if self.at_word("run") && self.word_at(1, "transform") => {
                 self.advance();
                 self.advance();
@@ -566,6 +573,8 @@ impl Parser<'_> {
             || (self.word_at(1, "change") && self.word_at(2, "stream"))
             || (self.word_at(1, "data") && self.word_at(2, "stream"))
             || self.word_at(1, "transform")
+            || self.word_at(1, "archive")
+            || self.word_at(1, "pipeline")
             || matches!(
                 self.peek_at(1).kind,
                 TokenKind::Keyword(Keyword::Collection | Keyword::Index)
@@ -941,6 +950,14 @@ impl Parser<'_> {
                 self.advance();
                 Ok(StatementKind::CreateTransform(self.transform_definition()?))
             }
+            _ if self.at_word("archive") => {
+                self.advance();
+                Ok(StatementKind::CreateArchive(self.archive_definition()?))
+            }
+            _ if self.at_word("pipeline") => {
+                self.advance();
+                Ok(StatementKind::CreatePipeline(self.pipeline_definition()?))
+            }
             _ if self.at_word("continuous") => {
                 self.advance();
                 self.expect_keyword(Keyword::Agg)?;
@@ -1018,6 +1035,22 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             return Ok(StatementKind::DropTransform {
                 name: self.object_name("a transform")?,
+                if_exists,
+            });
+        }
+        if self.at_word("archive") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropArchive {
+                name: self.object_name("an archive")?,
+                if_exists,
+            });
+        }
+        if self.at_word("pipeline") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropPipeline {
+                name: self.object_name("a pipeline")?,
                 if_exists,
             });
         }
@@ -1756,6 +1789,159 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RightBrace, "`,` or `}`")?;
         Ok(AlterCollection { name, changes })
+    }
+
+    /// `pipeline name from <kind> "<location>" ... into <collection> ...`.
+    fn pipeline_definition(&mut self) -> SonicResult<crate::ast::PipelineDefinition> {
+        let start = self.peek().span;
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.object_name("the name of the pipeline")?;
+        self.expect_word("from")?;
+        let source_kind = self.word("a source kind")?;
+        let source_location = match self.kind().clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                text
+            }
+            TokenKind::Identifier { name, .. } => {
+                self.advance();
+                name
+            }
+            _ => return self.unexpected("a source location"),
+        };
+        let mut options = std::collections::BTreeMap::new();
+        if self.eat_word("options") {
+            self.expect(&TokenKind::LeftParen, "`(`")?;
+            while !matches!(self.kind(), TokenKind::RightParen) {
+                let key = self.word("an option name")?;
+                if !matches!(self.kind(), TokenKind::Assign | TokenKind::Equal) {
+                    return self.unexpected("`=`");
+                }
+                self.advance();
+                let value = match self.kind().clone() {
+                    TokenKind::String(text) => {
+                        self.advance();
+                        text
+                    }
+                    TokenKind::Identifier { name, .. } => {
+                        self.advance();
+                        name
+                    }
+                    TokenKind::Integer(value) => {
+                        self.advance();
+                        value.to_string()
+                    }
+                    _ => return self.unexpected("an option value"),
+                };
+                options.insert(key, value);
+                if matches!(self.kind(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightParen, "`)`")?;
+        }
+        // The transform is a pipeline body, which `into` ends. It is text so
+        // the catalog stores the declaration rather than a compiled form.
+        let transform = if self.at(&TokenKind::Pipe) {
+            let transform_start = self.peek().span.start;
+            // The body is a chain of operations, which `into` ends. Each is
+            // parsed so a malformed one is the declaration's error, and the
+            // text between the first `|` and the last operation is what the
+            // catalog stores.
+            let mut end = transform_start;
+            while self.eat(&TokenKind::Pipe) {
+                let operation = self.operation()?;
+                end = operation.span.end;
+            }
+            Some(
+                self.source
+                    .get(transform_start..end)
+                    .ok_or_else(|| {
+                        self.error_at(Span::new(transform_start, end), "the transform is out of range")
+                    })?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        self.expect_word("into")?;
+        let sink = self.object_name("a collection")?;
+        self.expect_word("key")?;
+        let key = self.name("the sink key field")?;
+        let mut on_error = None;
+        let mut dead_letter = None;
+        if self.eat_word("on") {
+            self.expect_word("error")?;
+            let policy = self.word("`stop`, `retry` or `dead letter`")?;
+            if policy.eq_ignore_ascii_case("dead") {
+                self.expect_word("letter")?;
+                dead_letter = Some(self.object_name("a dead-letter collection")?);
+                on_error = Some("dead letter".to_owned());
+            } else {
+                on_error = Some(policy);
+            }
+        }
+        self.expect_word("every")?;
+        let interval = self.expression()?;
+        let every_micros = self.interval_micros(&interval)?;
+        Ok(crate::ast::PipelineDefinition {
+            name,
+            source_kind,
+            source_location,
+            options,
+            transform,
+            sink,
+            key,
+            on_error,
+            dead_letter,
+            every_micros,
+            if_not_exists,
+            span: self.since(start),
+        })
+    }
+
+    /// `archive name from <collection> to <location> [where <predicate>]`.
+    fn archive_definition(&mut self) -> SonicResult<crate::ast::ArchiveDefinition> {
+        let start = self.peek().span;
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.object_name("the name of the archive")?;
+        self.expect_word("from")?;
+        let collection = self.object_name("a collection")?;
+        self.expect_word("to")?;
+        let location = match self.kind().clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                text
+            }
+            TokenKind::Identifier { name, .. } => {
+                self.advance();
+                name
+            }
+            _ => return self.unexpected("a location"),
+        };
+        let filter = if self.eat_keyword(Keyword::Where) {
+            let expression = self.expression()?;
+            Some(
+                self.source
+                    .get(expression.span.start..expression.span.end)
+                    .ok_or_else(|| {
+                        self.error_at(expression.span, "the predicate is out of range")
+                    })?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        Ok(crate::ast::ArchiveDefinition {
+            name,
+            collection,
+            location,
+            filter,
+            if_not_exists,
+            span: self.since(start),
+        })
     }
 
     /// `transform name from <pipeline> into <collection> key <field> ...`.
