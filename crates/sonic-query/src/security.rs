@@ -295,13 +295,16 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SonicRe
         | Bound::CreateArchive(_)
         | Bound::DropArchive { .. }
         | Bound::CreatePipeline(_)
-        | Bound::DropPipeline { .. } => {
+        | Bound::DropPipeline { .. }
+        | Bound::CreateStreamJob(_)
+        | Bound::DropStreamJob { .. } => {
             require(catalog, session, "manage", "database", "security")
         }
         Bound::ReadChangeStream { .. }
         | Bound::AckChangeStream { .. }
         | Bound::RunTransform { .. }
-        | Bound::RunPipeline { .. } => {
+        | Bound::RunPipeline { .. }
+        | Bound::RunStreamJob { .. } => {
             require(catalog, session, "system", "system", "change_stream")
         }
         Bound::CreateProcedure {

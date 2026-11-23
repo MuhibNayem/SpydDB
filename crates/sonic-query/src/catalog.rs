@@ -480,6 +480,9 @@ pub struct SecurityCatalog {
     /// Ingestion pipelines: a source, a transform and a sink, declared once.
     #[serde(default)]
     pub pipelines: BTreeMap<String, crate::pipeline::PipelineSchema>,
+    /// Stream jobs: a windowed aggregation over a change stream.
+    #[serde(default)]
+    pub stream_jobs: BTreeMap<String, crate::streamjob::StreamJobSchema>,
 }
 
 impl SecurityCatalog {
@@ -6255,6 +6258,186 @@ impl Catalog {
         let mut catalog = self.clone();
         if let Some(stream) = catalog.security.data_streams.get_mut(&key) {
             stream.last_run_micros = at;
+        }
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Create a stream job.
+    pub fn create_stream_job(
+        &self,
+        job: crate::streamjob::StreamJobSchema,
+        source: &str,
+        span: crate::token::Span,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let name = crate::ast::Name::new(job.name.clone(), span);
+        let schema = self.schema_of(&name, source)?;
+        let key = object_key(&schema, &job.name);
+        if self.security.stream_jobs.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut job = job;
+        job.schema = schema;
+        job.validate()
+            .map_err(|why| semantic_error(source, span, why))?;
+        // The stream it reads must exist, so a job over a stream that was never
+        // declared is refused by the declaration.
+        let stream_name = crate::ast::Name::new(job.stream.clone(), span);
+        if self.change_stream(&stream_name, &[]).is_none() {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the stream job `{}` reads `{}`, which is not a change stream",
+                    job.name, job.stream
+                ),
+            ));
+        }
+        let Some(sink) = self.collection_str(&job.sink) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the stream job `{}` writes to `{}`, which does not exist",
+                    job.name, job.sink
+                ),
+            ));
+        };
+        let Some(field) = sink.field(&job.key) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the stream job `{}` keys on `{}`, and `{}` has no such field",
+                    job.name, job.key, job.sink
+                ),
+            ));
+        };
+        if !sink.primary_key.contains(&field.id) {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the stream job `{}` keys on `{}`, which is not part of the primary key of \
+                     `{}`: a key that does not address a row makes a recomputation a duplicate",
+                    job.name, job.key, job.sink
+                ),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.stream_jobs.insert(key, job);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop a stream job.
+    pub fn drop_stream_job(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.stream_jobs.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the stream job `{}` does not exist", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.stream_jobs.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Every stream job.
+    pub fn stream_jobs(&self) -> impl Iterator<Item = &crate::streamjob::StreamJobSchema> {
+        self.security.stream_jobs.values()
+    }
+
+    /// A stream job by name.
+    pub fn stream_job(
+        &self,
+        name: &Name,
+        _path: &[String],
+    ) -> Option<&crate::streamjob::StreamJobSchema> {
+        match name.schema_name() {
+            Some(schema) => self
+                .security
+                .stream_jobs
+                .get(&object_key(schema, &name.value)),
+            None => self
+                .security
+                .stream_jobs
+                .get(&object_key(DEFAULT_SCHEMA, &name.value))
+                .or_else(|| {
+                    self.security
+                        .stream_jobs
+                        .values()
+                        .find(|job| job.name.eq_ignore_ascii_case(&name.value))
+                }),
+        }
+    }
+
+    /// Record the outcome of a stream job's run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_stream_job_run(
+        &self,
+        name: &Name,
+        at: i64,
+        cursor: u64,
+        watermark: i64,
+        windows: u64,
+        pending: &[crate::streamjob::PendingReading],
+        error: Option<String>,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let _ = source;
+        let key = match name.schema_name() {
+            Some(schema) => object_key(schema, &name.value),
+            None => {
+                let default = object_key(DEFAULT_SCHEMA, &name.value);
+                match self.security.stream_jobs.contains_key(&default) {
+                    true => default,
+                    false => match self
+                        .security
+                        .stream_jobs
+                        .iter()
+                        .find(|(_, job)| job.name.eq_ignore_ascii_case(&name.value))
+                    {
+                        Some((key, _)) => key.clone(),
+                        None => return Ok(None),
+                    },
+                }
+            }
+        };
+        if !self.security.stream_jobs.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        if let Some(job) = catalog.security.stream_jobs.get_mut(&key) {
+            job.last_run_micros = at;
+            job.last_rows = windows;
+            job.last_error = error;
+            if cursor > job.cursor {
+                job.cursor = cursor;
+            }
+            job.watermark = job.watermark.max(watermark);
+            // The open windows' readings outlive the poll that read them, so a
+            // late row joins a window instead of the window's count depending
+            // on how the batch was cut.
+            job.pending = pending.to_vec();
         }
         Ok(Some(CatalogChange {
             catalog: catalog.clone(),

@@ -144,6 +144,15 @@ pub enum Bound {
         name: Name,
         if_exists: bool,
     },
+    /// `create stream job …`.
+    CreateStreamJob(crate::ast::StreamJobDefinition),
+    /// `run stream job …`.
+    RunStreamJob { name: Name },
+    /// `drop stream job …`.
+    DropStreamJob {
+        name: Name,
+        if_exists: bool,
+    },
     DropCollection {
         name: Name,
         if_exists: bool,
@@ -332,6 +341,8 @@ pub enum SystemReport {
     Transforms,
     /// The ingestion pipelines, their sinks, and their checkpoints.
     Pipelines,
+    /// The stream jobs, their windows, and their watermarks.
+    StreamJobs,
 }
 
 /// What a write returns: expressions over the row it wrote.
@@ -1498,6 +1509,16 @@ impl<'a> Analyzer<'a> {
                 name: name.clone(),
                 if_exists: *if_exists,
             }),
+            StatementKind::CreateStreamJob(definition) => {
+                Ok(Bound::CreateStreamJob(definition.clone()))
+            }
+            StatementKind::RunStreamJob { name } => {
+                Ok(Bound::RunStreamJob { name: name.clone() })
+            }
+            StatementKind::DropStreamJob { name, if_exists } => Ok(Bound::DropStreamJob {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::DropExternalTable { name, if_exists } => Ok(Bound::DropExternalTable {
                 name: name.clone(),
                 if_exists: *if_exists,
@@ -2274,6 +2295,9 @@ impl<'a> Analyzer<'a> {
                 }
                 [target] if target.value == "transforms" => SystemReport::Transforms,
                 [target] if target.value == "pipelines" => SystemReport::Pipelines,
+                [target] if target.value == "stream_jobs" || target.value == "jobs" => {
+                    SystemReport::StreamJobs
+                }
                 [target] if target.value == "all" => SystemReport::All,
                 [kind, name] if kind.value == "collection" => {
                     let Some(collection) = self.catalog.collection(name) else {
@@ -2291,7 +2315,7 @@ impl<'a> Analyzer<'a> {
                     return Err(self.error(
                         operation.span,
                         "the reports are buffer_pool, wal, storage, collections, collations, \
-                         partitions, catalog, security, indexes, access, change_streams, ilm, transforms, pipelines, all, \
+                         partitions, catalog, security, indexes, access, change_streams, ilm, transforms, pipelines, stream_jobs, all, \
                          and collection <name>",
                     ));
                 }

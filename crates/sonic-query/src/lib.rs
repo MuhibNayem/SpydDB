@@ -52,6 +52,7 @@ mod simd;
 pub mod sql;
 pub mod store;
 pub mod stream;
+pub mod streamjob;
 mod subquery;
 pub mod token;
 mod transaction;

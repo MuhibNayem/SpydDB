@@ -487,6 +487,14 @@ impl Parser<'_> {
                 let sequence = self.count("a sequence")?;
                 StatementKind::AckChangeStream { name, sequence }
             }
+            _ if self.at_word("run") && self.word_at(1, "stream") && self.word_at(2, "job") => {
+                self.advance();
+                self.advance();
+                self.advance();
+                StatementKind::RunStreamJob {
+                    name: self.object_name("a stream job")?,
+                }
+            }
             _ if self.at_word("run") && self.word_at(1, "pipeline") => {
                 self.advance();
                 self.advance();
@@ -575,6 +583,7 @@ impl Parser<'_> {
             || self.word_at(1, "transform")
             || self.word_at(1, "archive")
             || self.word_at(1, "pipeline")
+            || (self.word_at(1, "stream") && self.word_at(2, "job"))
             || matches!(
                 self.peek_at(1).kind,
                 TokenKind::Keyword(Keyword::Collection | Keyword::Index)
@@ -958,6 +967,11 @@ impl Parser<'_> {
                 self.advance();
                 Ok(StatementKind::CreatePipeline(self.pipeline_definition()?))
             }
+            _ if self.at_word("stream") && self.word_at(1, "job") => {
+                self.advance();
+                self.advance();
+                Ok(StatementKind::CreateStreamJob(self.stream_job_definition()?))
+            }
             _ if self.at_word("continuous") => {
                 self.advance();
                 self.expect_keyword(Keyword::Agg)?;
@@ -1051,6 +1065,15 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             return Ok(StatementKind::DropPipeline {
                 name: self.object_name("a pipeline")?,
+                if_exists,
+            });
+        }
+        if self.at_word("stream") && self.word_at(1, "job") {
+            self.advance();
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropStreamJob {
+                name: self.object_name("a stream job")?,
                 if_exists,
             });
         }
@@ -1789,6 +1812,73 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RightBrace, "`,` or `}`")?;
         Ok(AlterCollection { name, changes })
+    }
+
+    /// `stream job name from stream <s> window ...`.
+    fn stream_job_definition(&mut self) -> SonicResult<crate::ast::StreamJobDefinition> {
+        let start = self.peek().span;
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.object_name("the name of the stream job")?;
+        self.expect_word("from")?;
+        self.expect_word("stream")?;
+        let stream = self.object_name("a change stream")?;
+        // `window` is a keyword, so the word form does not match it.
+        self.expect_keyword(Keyword::Window)?;
+        let window = self.word("`tumbling` or `hopping`")?;
+        let length = self.expression()?;
+        let window_micros = self.interval_micros(&length)?;
+        let slide_micros = if self.eat_word("slide") {
+            let slide = self.expression()?;
+            self.interval_micros(&slide)?
+        } else {
+            window_micros
+        };
+        self.expect_keyword(Keyword::By)?;
+        let time_field = self.name("the timestamp field that places a row in a window")?;
+        // The aggregate is the projection list after `agg`, which `into` ends.
+        self.expect_keyword(Keyword::Agg)?;
+        let aggregate_start = self.peek().span.start;
+        self.projection_list(false)?;
+        let aggregate_end = self.peek().span.start;
+        let aggregates = self
+            .source
+            .get(aggregate_start..aggregate_end)
+            .ok_or_else(|| {
+                self.error_at(
+                    Span::new(aggregate_start, aggregate_end),
+                    "the aggregate is out of range",
+                )
+            })?
+            .trim()
+            .to_owned();
+        self.expect_word("into")?;
+        let sink = self.object_name("a collection")?;
+        self.expect_word("key")?;
+        let key = self.name("the sink key field")?;
+        let mut allowed_lateness_micros = 0u64;
+        if self.eat_word("allowed") {
+            self.expect_word("lateness")?;
+            let lateness = self.expression()?;
+            allowed_lateness_micros = self.interval_micros(&lateness)?;
+        }
+        self.expect_word("every")?;
+        let interval = self.expression()?;
+        let every_micros = self.interval_micros(&interval)?;
+        Ok(crate::ast::StreamJobDefinition {
+            name,
+            stream,
+            window,
+            window_micros,
+            slide_micros,
+            time_field,
+            aggregates,
+            allowed_lateness_micros,
+            sink,
+            key,
+            every_micros,
+            if_not_exists,
+            span: self.since(start),
+        })
     }
 
     /// `pipeline name from <kind> "<location>" ... into <collection> ...`.

@@ -2734,6 +2734,48 @@ impl Database {
         Ok(out)
     }
 
+    /// Run every stream job whose schedule is due.
+    pub fn run_stream_jobs(&self, now: i64) -> SonicResult<Vec<(String, crate::streamjob::RunOutcome)>> {
+        crate::streamjob::run_due(self, now)
+    }
+
+    /// Start a background worker that runs the stream jobs on their schedules.
+    pub fn start_stream_jobs(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+    ) -> SonicResult<LifecycleHandle> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the stream job interval must be positive".to_owned(),
+            ));
+        }
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-stream-jobs".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    if let Err(error) = database.run_stream_jobs(now_micros()) {
+                        log::error!("the stream job worker failed: {error}");
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the stream job worker cannot start: {error}"))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(LifecycleHandle {
+            stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
     /// Run every pipeline whose schedule is due.
     pub fn run_pipelines(&self, now: i64) -> SonicResult<Vec<(String, crate::pipeline::PollOutcome)>> {
         crate::pipeline::run_due(self, now)
@@ -3905,6 +3947,97 @@ impl Database {
                     None => Ok(QueryResult::of_message(format!(
                         "data stream {} exists",
                         definition.name.value
+                    ))),
+                }
+            }
+            Bound::CreateStreamJob(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let Some(window) = crate::streamjob::WindowKind::parse(&definition.window) else {
+                    return Err(SonicError::InvalidArgument(format!(
+                        "`{}` is not a window; a stream job uses `tumbling` or `hopping`",
+                        definition.window
+                    )));
+                };
+                let job = crate::streamjob::StreamJobSchema {
+                    schema: String::new(),
+                    name: definition.name.value.clone(),
+                    stream: definition.stream.value.clone(),
+                    window,
+                    window_micros: definition.window_micros as i64,
+                    slide_micros: definition.slide_micros as i64,
+                    time_field: definition.time_field.value.clone(),
+                    aggregates: format!("agg {}", definition.aggregates),
+                    allowed_lateness_micros: definition.allowed_lateness_micros as i64,
+                    sink: definition.sink.value.clone(),
+                    key: definition.key.value.clone(),
+                    every_micros: definition.every_micros as i64,
+                    cursor: 0,
+                    watermark: 0,
+                    pending: Vec::new(),
+                    last_run_micros: 0,
+                    last_rows: 0,
+                    last_error: None,
+                    created_micros: now_micros(),
+                };
+                match catalog.create_stream_job(job, source, definition.name.span)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created stream job {}",
+                            definition.name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "stream job {} exists",
+                        definition.name.value
+                    ))),
+                }
+            }
+            Bound::RunStreamJob { name } => {
+                let catalog = self.catalog.load_full();
+                let job = catalog
+                    .stream_job(name, session.search_path())
+                    .cloned()
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(format!(
+                            "the stream job `{}` does not exist",
+                            name.value
+                        ))
+                    })?;
+                let outcome = crate::streamjob::run_job(self, session, &job)?;
+                let _catalog = self.catalog_lock.lock();
+                if let Some(change) = catalog.mark_stream_job_run(
+                    name,
+                    now_micros(),
+                    outcome.cursor,
+                    outcome.watermark,
+                    outcome.windows,
+                    &outcome.pending,
+                    outcome.failure.clone(),
+                    source,
+                )? {
+                    self.apply(change)?;
+                }
+                Ok(QueryResult::of_message(format!(
+                    "stream job {} read {} changes and wrote {} windows",
+                    name.value, outcome.changes, outcome.windows
+                )))
+            }
+            Bound::DropStreamJob { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_stream_job(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped stream job {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "stream job {} does not exist",
+                        name.value
                     ))),
                 }
             }
@@ -5345,6 +5478,9 @@ impl Database {
             | Bound::CreatePipeline(_)
             | Bound::RunPipeline { .. }
             | Bound::DropPipeline { .. }
+            | Bound::CreateStreamJob(_)
+            | Bound::RunStreamJob { .. }
+            | Bound::DropStreamJob { .. }
             | Bound::CreateChangeStream(_)
             | Bound::ReadChangeStream { .. }
             | Bound::AckChangeStream { .. }
@@ -8513,6 +8649,57 @@ impl Database {
                     metric("version", u64::from(collection.version)),
                 ]
             }
+            SystemReport::StreamJobs => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("stream", DataType::Text),
+                    column("window", DataType::Text),
+                    column("sink", DataType::Text),
+                    column("every_s", DataType::U64),
+                    column("cursor", DataType::U64),
+                    column("watermark", DataType::Timestamp),
+                    column("last_run", DataType::Timestamp),
+                    column("last_windows", DataType::U64),
+                    column("last_error", DataType::Text),
+                ];
+                let mut jobs: Vec<&crate::streamjob::StreamJobSchema> =
+                    catalog.stream_jobs().collect();
+                jobs.sort_by(|left, right| left.name.cmp(&right.name));
+                let rows = jobs
+                    .into_iter()
+                    .map(|job| {
+                        vec![
+                            text(&job.display()),
+                            text(&job.stream),
+                            text(&format!(
+                                "{} {}s/{}s",
+                                job.window.as_str(),
+                                job.window_micros / 1_000_000,
+                                job.slide_micros / 1_000_000
+                            )),
+                            text(&job.sink),
+                            Value::U64((job.every_micros / 1_000_000).max(0) as u64),
+                            Value::U64(job.cursor),
+                            if job.watermark == 0 {
+                                Value::Null
+                            } else {
+                                Value::Timestamp(job.watermark)
+                            },
+                            if job.last_run_micros == 0 {
+                                Value::Null
+                            } else {
+                                Value::Timestamp(job.last_run_micros)
+                            },
+                            Value::U64(job.last_rows),
+                            job.last_error
+                                .as_deref()
+                                .map(text)
+                                .unwrap_or(Value::Null),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
             SystemReport::Pipelines => {
                 let columns = [
                     column("name", DataType::Text),
@@ -9072,6 +9259,9 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::CreatePipeline(_) => "create_pipeline",
         StatementKind::RunPipeline { .. } => "run_pipeline",
         StatementKind::DropPipeline { .. } => "drop_pipeline",
+        StatementKind::CreateStreamJob(_) => "create_stream_job",
+        StatementKind::RunStreamJob { .. } => "run_stream_job",
+        StatementKind::DropStreamJob { .. } => "drop_stream_job",
         StatementKind::AlterCollection(_) => "alter_collection",
         StatementKind::DropCollection { .. } => "drop_collection",
         StatementKind::TruncateCollection { .. } => "truncate_collection",

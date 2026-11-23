@@ -79,6 +79,9 @@ pub struct ServerFileConfig {
     /// How often the transforms run. Unset disables it.
     #[serde(default)]
     pub transform_interval_secs: Option<u64>,
+    /// How often the stream jobs run. Unset disables it.
+    #[serde(default)]
+    pub stream_job_interval_secs: Option<u64>,
     /// Maximum number of simultaneous connections.
     #[serde(default)]
     pub max_connections: Option<usize>,
@@ -235,6 +238,7 @@ impl Default for ServerFileConfig {
             lifecycle_interval_secs: None,
             pipeline_interval_secs: None,
             transform_interval_secs: None,
+            stream_job_interval_secs: None,
             data_dir: default_data_dir(),
             environment: Environment::default(),
             bind_address: default_bind(),
@@ -594,6 +598,7 @@ impl ServerFileConfig {
             lifecycle_interval_secs: self.lifecycle_interval_secs,
             pipeline_interval_secs: self.pipeline_interval_secs,
             transform_interval_secs: self.transform_interval_secs,
+            stream_job_interval_secs: self.stream_job_interval_secs,
             tenant_quotas: self.tenant_quotas.clone(),
             workload_quotas: self.workload_quotas.clone(),
             auth_failure_limit: self

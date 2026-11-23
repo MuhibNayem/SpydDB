@@ -232,6 +232,13 @@ pub enum StatementKind {
     RunPipeline { name: Name },
     /// `drop pipeline name [if exists]`.
     DropPipeline { name: Name, if_exists: bool },
+    /// `create stream job name from stream <s> window <kind> <len> [slide <len>]
+    /// by <field> agg ... into <sink> key <field> [allowed lateness <d>] every <d>`.
+    CreateStreamJob(StreamJobDefinition),
+    /// `run stream job name`.
+    RunStreamJob { name: Name },
+    /// `drop stream job name [if exists]`.
+    DropStreamJob { name: Name, if_exists: bool },
     /// `drop transform name [if exists]`.
     DropTransform { name: Name, if_exists: bool },
     /// `create role name { grant ... deny ... }`.
@@ -1046,6 +1053,39 @@ pub struct Merge {
     pub not_matched: Option<Vec<(Name, Expression)>>,
     /// The fields that `| returning` asks for. An empty list returns nothing.
     pub returning: Vec<Projection>,
+    pub span: Span,
+}
+
+/// `create stream job name from stream <s> window ...`.
+///
+/// A stream job groups a change stream's rows into windows by their event time
+/// and writes an aggregate per window. The window is declared, because whether
+/// a row belongs to `[10:00, 10:01)` is a question about the row rather than
+/// about when the engine saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamJobDefinition {
+    pub name: Name,
+    /// The change stream it reads.
+    pub stream: Name,
+    /// The window kind: `tumbling` or `hopping`.
+    pub window: String,
+    /// The window's length, in microseconds.
+    pub window_micros: u64,
+    /// How often a window starts, in microseconds.
+    pub slide_micros: u64,
+    /// The timestamp field whose value places a row in a window.
+    pub time_field: Name,
+    /// The aggregate body, as a pipeline `agg` expression list.
+    pub aggregates: String,
+    /// How late a row may arrive, in microseconds.
+    pub allowed_lateness_micros: u64,
+    /// The collection the window rows go into.
+    pub sink: Name,
+    /// The sink field that addresses a window row.
+    pub key: Name,
+    /// How often it runs, in microseconds.
+    pub every_micros: u64,
+    pub if_not_exists: bool,
     pub span: Span,
 }
 

@@ -133,6 +133,10 @@ fn run() -> SonicResult<()> {
         .pipeline_interval_secs
         .map(|seconds| database.start_pipelines(Duration::from_secs(seconds)))
         .transpose()?;
+    let _stream_jobs = configuration
+        .stream_job_interval_secs
+        .map(|seconds| database.start_stream_jobs(Duration::from_secs(seconds)))
+        .transpose()?;
     let secure_http = engine.network.tls_enabled;
     let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
     println!("SonicWire listening on {}", server.address());

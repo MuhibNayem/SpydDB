@@ -410,7 +410,7 @@ fn row_to_json(
 }
 
 /// A value as the JSON a sink writes.
-fn json_value(value: Option<&Value>) -> serde_json::Value {
+pub(crate) fn json_value(value: Option<&Value>) -> serde_json::Value {
     match value {
         None | Some(Value::Null) => serde_json::Value::Null,
         Some(Value::Bool(value)) => serde_json::Value::Bool(*value),
