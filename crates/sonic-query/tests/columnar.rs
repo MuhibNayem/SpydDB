@@ -2104,3 +2104,98 @@ fn a_projection_moves_values_down_and_keeps_every_one_its_own() {
         );
     }
 }
+
+#[test]
+fn a_filtered_or_projected_columnar_join_matches_the_row_operator() {
+    // A join over a *filtered* or *projected* full scan used to fall back to the
+    // row operators, because the columnar join refused anything but a bare
+    // full scan. The predicate is row-local, so the columnar path can apply it
+    // exactly as the row operator does; this test holds both to one answer.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection fleft {
+            id: u64 primary, k: u64, label: text,
+            store column for (id, k, label)
+        }",
+    );
+    run(
+        &database,
+        "create collection fright {
+            id: u64 primary, k: u64, value: i64,
+            store column for (id, k, value)
+        }",
+    );
+    let left = (0..200u64)
+        .map(|index| format!("{{ id: {index}, k: {}, label: \"l{index}\" }}", index % 10))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let right = (0..100u64)
+        .map(|index| format!("{{ id: {index}, k: {}, value: {} }}", index % 7, index * 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&database, &format!("fleft | insert [{left}]"));
+    run(&database, &format!("fright | insert [{right}]"));
+
+    // The same rows in a collection with no column store, which is the row
+    // operator this path replaces. The two must answer one answer.
+    run(
+        &database,
+        "create collection rleft { id: u64 primary, k: u64, label: text }",
+    );
+    run(
+        &database,
+        "create collection rright { id: u64 primary, k: u64, value: i64 }",
+    );
+    run(&database, &format!("rleft | insert [{left}]"));
+    run(&database, &format!("rright | insert [{right}]"));
+
+    // A filtered join on both sides, over each store, compared row for row.
+    let columnar = run(
+        &database,
+        "fleft | where k < 4 | join (fright | where value > 30) as r on fleft.k == r.k \
+         | pick fleft.id as lid, r.id as rid | sort lid, rid",
+    );
+    let row = run(
+        &database,
+        "rleft | where k < 4 | join (rright | where value > 30) as r on rleft.k == r.k \
+         | pick rleft.id as lid, r.id as rid | sort lid, rid",
+    );
+    assert!(!columnar.rows.is_empty(), "the filtered join matches rows");
+    assert_eq!(columnar.rows, row.rows, "a filtered join over both stores");
+
+    // The aggregate over the same join, which is what a person reads.
+    assert_eq!(
+        run(
+            &database,
+            "fleft | where k < 4 | join (fright | where value > 30) as r on fleft.k == r.k \
+             | agg count() as n | pick n"
+        )
+        .rows,
+        run(
+            &database,
+            "rleft | where k < 4 | join (rright | where value > 30) as r on rleft.k == r.k \
+             | agg count() as n | pick n"
+        )
+        .rows,
+        "the count of a filtered join over both stores"
+    );
+
+    // A projection that reads a subset of the columns, over the same join.
+    let projected = run(
+        &database,
+        "fleft | pick id, k | join (fright | pick id, k) as r on fleft.id == r.id \
+         | pick fleft.id as id | sort id",
+    );
+    assert_eq!(
+        projected.rows,
+        run(
+            &database,
+            "rleft | pick id, k | join (rright | pick id, k) as r on rleft.id == r.id \
+             | pick rleft.id as id | sort id"
+        )
+        .rows,
+        "a projected join over both stores"
+    );
+}

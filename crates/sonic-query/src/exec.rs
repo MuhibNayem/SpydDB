@@ -1995,17 +1995,29 @@ fn pointer_live(map: &PointerMap, segment: u64, ordinal: u32) -> bool {
 /// a row store, a filter, a mask, an index, or an unneeded field. The caller
 /// then opens the ordinary row join.
 fn columnar_full_rows(scan: &Scan, runtime: &Runtime<'_>) -> SonicResult<Option<Vec<Row>>> {
-    if !scan.collection.can_scan_segments()
-        || !matches!(scan.access, Access::Full)
-        || scan.filter.is_some()
+    // A join reads every row of a side and decides each pair, so it must not be
+    // narrowed by an access path that skips a row: a probe would answer only the
+    // rows its key names. A projected or filtered *full* scan is still every
+    // row, so it takes the columnar path — the filter is applied per row, which
+    // is exactly what the row operator beside it does.
+    //
+    // Row-level security, masks and audit rules stay on the row operator, which
+    // is the authority for them, and a rolled-up collection keeps the row path
+    // because its rows are not the rows that were stored.
+    if !matches!(scan.access, Access::Full)
         || scan.security_filter.is_some()
         || !scan.masks.is_empty()
         || !scan.audit_rules.is_empty()
         || !scan.collection.downsample.is_empty()
         || scan.hint_index.is_some()
         || scan.materialized.is_some()
-        || scan.needed.iter().any(|needed| !needed)
     {
+        return Ok(None);
+    }
+    if scan.filter.is_some() || scan.needed.iter().any(|needed| !needed) {
+        return columnar_rows(scan, runtime);
+    }
+    if !scan.collection.can_scan_segments() {
         return Ok(None);
     }
     let codec = RowCodec::new(Arc::clone(&scan.collection))
