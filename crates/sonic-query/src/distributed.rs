@@ -356,6 +356,125 @@ fn abort(
     }
 }
 
+/// One participant reached over the wire, on another server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteParticipant {
+    /// The name the decision uses.
+    pub name: String,
+    /// Its SonicWire address, such as `127.0.0.1:5433`.
+    pub address: String,
+    /// The token that authenticates this coordinator to it.
+    pub token: String,
+}
+
+impl RemoteParticipant {
+    /// A participant called `name` at `address`, authenticated by `token`.
+    pub fn new(
+        name: impl Into<String>,
+        address: impl Into<String>,
+        token: impl Into<String>,
+    ) -> RemoteParticipant {
+        RemoteParticipant {
+            name: name.into(),
+            address: address.into(),
+            token: token.into(),
+        }
+    }
+}
+
+/// Commit across participants on **other servers**, over the wire.
+///
+/// The protocol is the one the in-process coordinator uses, carried over
+/// SonicWire instead of a function call: every participant is asked to prepare,
+/// the decision is written to every one, and then every one is told to apply.
+/// It is safe across processes for the same reason it is safe in one: an intent
+/// with no decision is dropped, so a coordinator that stops between the prepare
+/// and the decision changes nothing anywhere.
+///
+/// The coordinator's own participant, if it has one, is applied locally through
+/// [`commit`]; a mixed set is what a deployment with a local database and a
+/// remote one has.
+pub fn commit_remote(
+    participants: &[RemoteParticipant],
+    transaction: u64,
+    intents: Vec<PreparedIntent>,
+) -> SonicResult<()> {
+    use crate::wire_client::WireClient;
+
+    for intent in &intents {
+        if !participants
+            .iter()
+            .any(|one| one.name == intent.participant)
+        {
+            return Err(SonicError::InvalidArgument(format!(
+                "the intent of `{}` has no participant; the participants are {}",
+                intent.participant,
+                participants
+                    .iter()
+                    .map(|one| format!("`{}`", one.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    // Phase one: durable on every participant, or nothing happens.
+    let mut prepared: Vec<&RemoteParticipant> = Vec::new();
+    for intent in &intents {
+        let participant = participants
+            .iter()
+            .find(|one| one.name == intent.participant)
+            .expect("the participants were checked above");
+        match WireClient::prepare(participant, transaction, &intent.encode()) {
+            Ok(()) => prepared.push(participant),
+            Err(error) => {
+                for done in &prepared {
+                    let _ = WireClient::decide_abort(done, transaction, &error.to_string());
+                    // The decision is abort, so the intent is dropped now. A
+                    // participant left holding one would keep a write nobody
+                    // will ever apply until its next recovery, and an operator
+                    // reading the store would see a transaction in limbo.
+                    let _ = WireClient::discard_prepared(done, transaction);
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    // Phase two: the decision. After this every participant will apply.
+    let record = DecisionRecord {
+        transaction,
+        participants: intents
+            .iter()
+            .map(|intent| intent.participant.clone())
+            .collect(),
+        decision: Decision::Commit,
+    };
+    let encoded = record.encode();
+    for participant in &prepared {
+        if let Err(error) = WireClient::decide(participant, transaction, &encoded) {
+            for done in &prepared {
+                let _ = WireClient::decide_abort(done, transaction, &error.to_string());
+            }
+            return Err(error);
+        }
+    }
+
+    // Phase three: apply.
+    let mut failure = None;
+    for participant in &prepared {
+        if let Err(error) = WireClient::apply_prepared(participant, transaction) {
+            failure.get_or_insert(error.to_string());
+        }
+    }
+    match failure {
+        None => Ok(()),
+        Some(error) => Err(SonicError::Internal(format!(
+            "the transaction committed and its decision is durable on every participant, but one \
+             could not apply it yet ({error}); it is applied when it next recovers"
+        ))),
+    }
+}
+
 /// Finish every prepared transaction in `database` according to its decision.
 ///
 /// Called when a database opens. An intent whose transaction has a commit

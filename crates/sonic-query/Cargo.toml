@@ -23,6 +23,10 @@ sonic-core = { path = "../sonic-core" }
 log.workspace = true
 sonic-storage = { path = "../sonic-storage" }
 sonic-connect = { path = "../sonic-connect" }
+# The frame format the coordinator uses to reach a participant on another
+# server. The wire crate is the one the server also uses, so the two ends of a
+# two-phase message cannot disagree about the bytes.
+sonic-wire = { path = "../sonic-wire" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

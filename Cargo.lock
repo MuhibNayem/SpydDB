@@ -4621,6 +4621,7 @@ dependencies = [
  "sonic-core",
  "sonic-raft",
  "sonic-storage",
+ "sonic-wire",
  "sqlparser",
  "tempfile",
  "uuid",

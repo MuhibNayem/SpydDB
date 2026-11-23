@@ -61,6 +61,37 @@ pub enum Request {
     Cancel { id: u64 },
     /// A liveness check that needs no SQL.
     Ping,
+    /// Prepare a participant in a distributed transaction.
+    ///
+    /// `transaction` is the coordinator's identifier, and `intent` is the
+    /// prepared write set, base64-encoded because the frame is JSON. `decision`
+    /// is what the coordinator already decided, or absent on the first prepare.
+    /// A participant answers with [`Response::Prepared`].
+    Prepare {
+        transaction: u64,
+        participant: String,
+        intent: String,
+    },
+    /// Record the coordinator's decision for a distributed transaction.
+    ///
+    /// The participant writes it durably, so a restart reads the answer rather
+    /// than guessing, and answers [`Response::Decided`].
+    Decide {
+        transaction: u64,
+        #[serde(default)]
+        record: String,
+    },
+    /// Apply a prepared intent whose decision is commit.
+    ///
+    /// The participant applies the intent against the snapshot it prepared at,
+    /// so a prepare that became stale is refused rather than overwriting a newer
+    /// value, and answers [`Response::Applied`].
+    ApplyPrepared { transaction: u64 },
+    /// Drop a prepared intent whose decision is abort.
+    ///
+    /// A participant that kept one would hold a write nobody will ever apply,
+    /// which is a transaction in limbo that an operator would see in the store.
+    DiscardPrepared { transaction: u64 },
 }
 
 /// A column description in a query response.
@@ -97,6 +128,12 @@ pub enum Response {
     Cancelled { id: u64, found: bool },
     /// The server is alive.
     Pong,
+    /// The participant holds the intent durably and is ready to commit.
+    Prepared { transaction: u64 },
+    /// The participant recorded the decision.
+    Decided { transaction: u64 },
+    /// The participant applied the intent.
+    Applied { transaction: u64 },
 }
 
 /// Write one frame to `writer`.

@@ -7760,6 +7760,11 @@ impl Database {
         }])
     }
 
+    /// One prepared intent, by its transaction.
+    pub fn prepared_intent(&self, transaction: u64) -> SonicResult<Option<Vec<u8>>> {
+        self.engine.get(&crate::distributed::intent_key(transaction))
+    }
+
     /// The decision a distributed transaction was settled with, if one exists.
     pub fn decision_record(
         &self,

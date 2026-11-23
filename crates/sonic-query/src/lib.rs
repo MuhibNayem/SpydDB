@@ -66,6 +66,7 @@ pub mod types;
 mod vector;
 pub mod vector_index;
 mod versioned;
+mod wire_client;
 mod window;
 pub mod write;
 mod zonemap;

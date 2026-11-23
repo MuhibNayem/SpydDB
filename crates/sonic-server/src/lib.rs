@@ -2412,6 +2412,138 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                 };
                 write_response(stream, &Response::Cancelled { id, found })?;
             }
+            // A distributed transaction's prepare, decide and apply. The
+            // participants are other server processes reached over the same
+            // protocol a client uses, so the coordinator does not need them in
+            // its own address space.
+            Request::Prepare {
+                transaction,
+                participant,
+                intent,
+            } => {
+                use base64::Engine as _;
+                let answer = match base64::engine::general_purpose::STANDARD.decode(&intent) {
+                    Ok(bytes) => match database.decision_record(transaction) {
+                        // A participant that already has the decision answers
+                        // `Prepared` without writing again: a coordinator that
+                        // retries after a lost reply must not write twice.
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => database.write_prepared_intent(transaction, &bytes),
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(SonicError::InvalidArgument(format!(
+                        "the prepared intent is not base64: {error}"
+                    ))),
+                };
+                match answer {
+                    Ok(()) => {
+                        let _ = participant;
+                        write_response(stream, &Response::Prepared { transaction })?
+                    }
+                    Err(error) => write_response(
+                        stream,
+                        &Response::Error {
+                            id: None,
+                            message: bounded_error(&error.to_string()),
+                        },
+                    )?,
+                }
+            }
+            Request::Decide {
+                transaction,
+                record,
+            } => {
+                use base64::Engine as _;
+                // An empty record is what a coordinator sends to ask what the
+                // decision is, which a recovering participant needs.
+                let answer = if record.is_empty() {
+                    match database.decision_record(transaction) {
+                        Ok(Some(record)) => {
+                            write_response(
+                                stream,
+                                &Response::Result {
+                                    id: 0,
+                                    columns: Vec::new(),
+                                    rows: vec![vec![Value::Text(
+                                        match &record.decision {
+                                            sonic_query::distributed::Decision::Commit => "commit",
+                                            sonic_query::distributed::Decision::Abort { .. } => {
+                                                "abort"
+                                            }
+                                        }
+                                        .into(),
+                                    )]],
+                                    affected: 0,
+                                    message: Some("decision".to_owned()),
+                                },
+                            )?;
+                            continue;
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    match base64::engine::general_purpose::STANDARD.decode(&record) {
+                        Ok(bytes) => database.write_decision_record(transaction, &bytes),
+                        Err(error) => Err(SonicError::InvalidArgument(format!(
+                            "the decision record is not base64: {error}"
+                        ))),
+                    }
+                };
+                match answer {
+                    Ok(()) => write_response(stream, &Response::Decided { transaction })?,
+                    Err(error) => write_response(
+                        stream,
+                        &Response::Error {
+                            id: None,
+                            message: bounded_error(&error.to_string()),
+                        },
+                    )?,
+                }
+            }
+            Request::ApplyPrepared { transaction } => {
+                // The intent this server holds, decoded and applied against the
+                // snapshot it prepared at.
+                let answer: sonic_core::SonicResult<()> = (|| {
+                    let Some(bytes) = database.prepared_intent(transaction)? else {
+                        return Ok(());
+                    };
+                    let intent = sonic_query::distributed::PreparedIntent::decode(&bytes)?;
+                    database.apply_prepared_intent(&intent)?;
+                    database.delete_prepared_intent(transaction)?;
+                    let _ = database.delete_decision_record(transaction);
+                    Ok(())
+                })();
+                match answer {
+                    Ok(()) => write_response(stream, &Response::Applied { transaction })?,
+                    Err(error) => write_response(
+                        stream,
+                        &Response::Error {
+                            id: None,
+                            message: bounded_error(&error.to_string()),
+                        },
+                    )?,
+                }
+            }
+            Request::DiscardPrepared { transaction } => {
+                // The transaction aborted: drop the intent and its decision, so
+                // the participant holds neither.
+                let answer: sonic_core::SonicResult<()> = (|| {
+                    database.delete_prepared_intent(transaction)?;
+                    database.delete_decision_record(transaction)?;
+                    Ok(())
+                })();
+                match answer {
+                    Ok(()) => write_response(stream, &Response::Applied { transaction })?,
+                    Err(error) => write_response(
+                        stream,
+                        &Response::Error {
+                            id: None,
+                            message: bounded_error(&error.to_string()),
+                        },
+                    )?,
+                }
+            }
             Request::Query {
                 id,
                 sql,
