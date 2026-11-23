@@ -449,6 +449,16 @@ struct CachedPlan {
 /// The most plans the cache holds.
 const MAX_PLANS: usize = 256;
 
+/// The statistics each collection's cost decision was made with.
+///
+/// The key is the tenant and the collection, because the same collection
+/// identifier names different rows in different tenants. The value is the
+/// collection's segment counter at the time the statistics were gathered and
+/// the statistics themselves: a write allocates a segment and advances the
+/// counter in the same atomic batch as the data, so a counter that still
+/// matches describes the same segments.
+type StatisticsCache = HashMap<(Option<u64>, u32), (u64, Arc<crate::cost::CollectionStatistics>)>;
+
 struct QueryCache {
     entries: HashMap<Vec<u8>, CachedQuery>,
     order: VecDeque<Vec<u8>>,
@@ -562,6 +572,16 @@ pub struct Database {
     /// same contract a `PreparedStatement` carries, so a schema change retires
     /// it rather than serving a plan that names a field that moved.
     plan_cache: Mutex<PlanCache>,
+    /// The statistics each collection's cost decision was made with, keyed by
+    /// collection identifier and versioned by the collection's segment counter.
+    ///
+    /// Gathering a collection's statistics reads one key per segment, and a
+    /// plan is chosen for every statement, so the read happens once per change
+    /// to the collection rather than once per statement. A write allocates a
+    /// new segment and advances the counter in the same batch as the data, so
+    /// the counter is the version: a reader can never see new rows under an old
+    /// count.
+    statistics_cache: Mutex<StatisticsCache>,
     limits: Limits,
     clock: CommitClock,
     data_directory: PathBuf,
@@ -691,6 +711,7 @@ impl Database {
             active: Mutex::new(HashMap::new()),
             next_query: AtomicU64::new(1),
             plan_cache: Mutex::new(PlanCache::default()),
+            statistics_cache: Mutex::new(HashMap::new()),
             query_cache: Mutex::new(QueryCache {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
@@ -5331,6 +5352,13 @@ impl Database {
                 };
                 let plan = crate::subquery::resolve(plan, &runtime)?;
                 let mut lines: Vec<String> = plan.to_string().lines().map(str::to_owned).collect();
+                // The numbers the path was chosen with, so a decision can be
+                // read rather than guessed at. A collection with no segment
+                // statistics contributes no line, which is itself the answer
+                // to "why did this scan?" — there was nothing to decide with.
+                if let Some(statistics) = self.statistics_for(&plan, runtime.tenant) {
+                    lines.extend(crate::cost::explain_estimates(&plan, &statistics));
+                }
                 if *analyze {
                     let started = Instant::now();
                     let rows = collect(&plan, &runtime, max_result_rows)?;
@@ -6392,11 +6420,94 @@ impl Database {
     }
 
     fn optimize(&self, plan: Plan) -> Plan {
+        self.optimize_for(plan, None)
+    }
+
+    /// Optimize a plan with the statistics of `tenant`'s segments.
+    ///
+    /// The tenant is a parameter rather than a field of the planner because the
+    /// same plan shape is the same question in every tenant and the rows are
+    /// not: a multi-tenant statement must weigh its paths against its own
+    /// namespace's segments, and a single-tenant one has none.
+    fn optimize_for(&self, plan: Plan, tenant: Option<u64>) -> Plan {
         if self.access_paths {
-            plan.optimize()
+            let statistics = self.statistics_for(&plan, tenant);
+            plan.optimize_with(statistics.as_ref())
         } else {
             plan.optimize_without_access_paths()
         }
+    }
+
+    /// The statistics that a cost decision over `plan` needs.
+    ///
+    /// `None` when nothing can be gathered — a store that refuses the read, a
+    /// collection with no columnar segments — in which case the planner keeps
+    /// the shape-based choice. A version mismatch between the counter a
+    /// statistics entry was gathered at and the counter now means a write has
+    /// landed, and the entry is replaced.
+    fn statistics_for(&self, plan: &Plan, tenant: Option<u64>) -> Option<crate::cost::Statistics> {
+        let keyring = self.keyring();
+        let mut keys: Vec<u32> = Vec::new();
+        plan.visit_scans(&mut |scan| {
+            if !keys.contains(&scan.collection.id) {
+                keys.push(scan.collection.id);
+            }
+        });
+        if keys.is_empty() {
+            return None;
+        }
+        // The segment counter and the statistics are data keys, so they are
+        // stored in a versioned envelope: reading them through the raw engine
+        // hands `decode_stats` an envelope rather than the statistics, which it
+        // reads as no statistics at all. The same view the executor reads rows
+        // through is the one that answers them.
+        let view = crate::versioned::VersionedStore::latest(&self.engine, &self.clock);
+        let mut out = crate::cost::Statistics::new();
+        for id in keys {
+            let counter = match view.get(&crate::columnar::counter_key(tenant, id)) {
+                Ok(Some(bytes)) => crate::columnar::decode_counter(&bytes).unwrap_or(0),
+                // A collection whose counter cannot be read is left out: the
+                // planner then chooses by shape, which is always correct.
+                _ => continue,
+            };
+            let cached = self
+                .statistics_cache
+                .lock()
+                .get(&(tenant, id))
+                .filter(|(version, _)| *version == counter)
+                .map(|(_, statistics)| statistics.clone());
+            if let Some(statistics) = cached {
+                out.insert(id, statistics);
+                continue;
+            }
+            let Some(collection) = Self::plan_collection_of(plan, id) else {
+                continue;
+            };
+            let codec = RowCodec::new(collection)
+                .with_keyring(keyring.clone())
+                .with_tenant(tenant);
+            let Ok(statistics) = crate::cost::gather(&view, &codec.columnar_layout(), tenant)
+            else {
+                continue;
+            };
+            let statistics = Arc::new(statistics);
+            self.statistics_cache
+                .lock()
+                .insert((tenant, id), (counter, statistics.clone()));
+            out.insert(id, statistics);
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// The collection that a plan scans by identifier, when it scans one.
+    fn plan_collection_of(plan: &Plan, id: u32) -> Option<Arc<CollectionSchema>> {
+        let mut found = None;
+        plan.visit_scans(&mut |scan| {
+            if found.is_none() && scan.collection.id == id {
+                found = Some(scan.collection.clone());
+            }
+        });
+        found
     }
 
     /// Run a write and return both its result and the rows that it wrote.

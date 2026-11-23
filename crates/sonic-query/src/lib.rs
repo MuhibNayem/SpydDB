@@ -17,6 +17,7 @@ pub mod changestream;
 mod catalog_image;
 pub mod collation;
 mod columnar;
+pub mod cost;
 pub mod compile;
 mod jit;
 

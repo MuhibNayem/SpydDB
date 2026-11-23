@@ -753,9 +753,19 @@ impl Plan {
 
     /// Rewrite the plan into the one that runs.
     pub fn optimize(self) -> Plan {
+        self.optimize_with(None)
+    }
+
+    /// Rewrite the plan into the one that runs, choosing an access path with
+    /// the statistics of the collections it reads.
+    ///
+    /// `statistics` is [`crate::cost::Statistics`], gathered once for the
+    /// statement by [`crate::cost::gather_for_plan`]. `None` keeps the
+    /// shape-based choice, which is what a plan optimized in isolation gets.
+    pub fn optimize_with(self, statistics: Option<&crate::cost::Statistics>) -> Plan {
         let plan = decorrelate(self);
         let plan = push_filters(plan);
-        let mut plan = choose_access(plan);
+        let mut plan = choose_access(plan, statistics);
         plan = rank_fulltext_sorts(plan);
         plan = drop_delivered_sorts(plan);
         plan = limit_sorts(plan);
@@ -1869,7 +1879,7 @@ fn has_outer_column(expr: &Expr) -> bool {
     found
 }
 
-fn map_inputs(plan: Plan, rewrite: fn(Plan) -> Plan) -> Plan {
+fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
     match plan {
         Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => plan,
         Plan::Filter { input, condition } => Plan::Filter {
@@ -2326,7 +2336,7 @@ fn intersect_access(scan: &mut Scan) -> Option<Access> {
     Some(Access::Intersect { accesses })
 }
 
-fn choose_access(plan: Plan) -> Plan {
+fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Plan {
     match plan {
         Plan::Scan(mut scan) => {
             if let Some(access) = intersect_access(&mut scan) {
@@ -2383,11 +2393,17 @@ fn choose_access(plan: Plan) -> Plan {
                 let primary: Option<Vec<usize>> =
                     scan.collection.primary_key.iter().map(position).collect();
                 let mut best: Option<((usize, usize, bool), Access)> = None;
+                // Every path the condition permits, for the statistics to
+                // weigh against each other. The shape-based choice below stays
+                // the decision when there are no statistics; this list is what
+                // replaces it when there are.
+                let mut candidates: Vec<Access> = Vec::new();
                 if let Some(key) = primary {
                     let range = range_for(&key, &bounds, &prefixes);
                     let score = range.score();
                     if score != (0, 0) {
                         let point = range.equal.len() == key.len();
+                        candidates.push(Access::Primary(range.clone()));
                         best = Some(((score.0, score.1, point), Access::Primary(range)));
                     }
                 }
@@ -2420,18 +2436,17 @@ fn choose_access(plan: Plan) -> Plan {
                     }
                     let point = index.unique && range.equal.len() == key.len();
                     let candidate = (score.0, score.1, point);
+                    let access = Access::Index {
+                        index: index.clone(),
+                        range,
+                    };
+                    candidates.push(access.clone());
                     // The primary key wins a tie: it reads the row directly.
                     if best
                         .as_ref()
                         .is_none_or(|(current, _)| candidate > *current)
                     {
-                        best = Some((
-                            candidate,
-                            Access::Index {
-                                index: index.clone(),
-                                range,
-                            },
-                        ));
+                        best = Some((candidate, access));
                     }
                 }
                 // A key index over a column store is a list of pointers into
@@ -2460,12 +2475,46 @@ fn choose_access(plan: Plan) -> Plan {
                     (None, Some((_, access))) => scan.access = access,
                     (None, None) => {}
                 }
+                // The shape of the condition named the candidates; the
+                // statistics choose between them. A range a key covers is a
+                // lookup, and a range it barely narrows is a scan: the same
+                // statement shape sits on both sides of that line, so only
+                // arithmetic over the stored bounds can tell them apart.
+                //
+                // `stats.rows` of zero is a collection with no segment
+                // statistics at all — a row store, or an empty one — and there
+                // is nothing to decide with: every path would measure as free
+                // and the shape-based choice would be discarded for the wrong
+                // reason. The comparison therefore requires statistics that
+                // were actually read.
+                if let Some(stats) = statistics.and_then(|stats| {
+                    stats.get(&scan.collection.id).map(|one| one.as_ref())
+                }) && stats.rows > 0
+                {
+                    // A full-text index is not compared here: its cost is a
+                    // property of the query's terms, which no segment bound
+                    // describes, and its own choice above already prefers it
+                    // unless a unique point lookup wins.
+                    if !matches!(scan.access, Access::FullText { .. }) {
+                        let mut cheapest = scan.access.clone();
+                        let mut cheapest_work =
+                            crate::cost::cost_of(&cheapest, &scan, stats).work;
+                        for candidate in candidates.iter().chain(std::iter::once(&Access::Full)) {
+                            let work = crate::cost::cost_of(candidate, &scan, stats).work;
+                            if work < cheapest_work {
+                                cheapest = candidate.clone();
+                                cheapest_work = work;
+                            }
+                        }
+                        scan.access = cheapest;
+                    }
+                }
             } else if let Some(access) = fulltext {
                 scan.access = access;
             }
             Plan::Scan(scan)
         }
-        other => map_inputs(other, choose_access),
+        other => map_inputs(other, |plan| choose_access(plan, statistics)),
     }
 }
 
