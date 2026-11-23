@@ -12,16 +12,60 @@ pub enum StorageTier {
     Cold,
 }
 
+/// A row's own timestamp field and the age that makes it eligible.
+///
+/// A fixed-size name rather than a `String` so that a policy stays `Copy`: it is
+/// passed by value through several layers, and a heap allocation in it would
+/// make every one of them a clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventTimeCutoff {
+    name: [u8; 64],
+    length: u8,
+    /// The cutoff in microseconds since the epoch.
+    pub at: i64,
+}
+
+impl EventTimeCutoff {
+    /// A cutoff on the field `name`.
+    pub fn new(name: &str, at: i64) -> EventTimeCutoff {
+        let mut bytes = [0u8; 64];
+        // A field name longer than this is not one a collection can have: the
+        // catalog refuses one over 63 bytes.
+        let taken = name.len().min(63);
+        bytes[..taken].copy_from_slice(&name.as_bytes()[..taken]);
+        EventTimeCutoff {
+            name: bytes,
+            length: taken as u8,
+            at,
+        }
+    }
+
+    /// The field name.
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..self.length as usize]).unwrap_or("")
+    }
+}
+
 /// A bounded pass over one collection/tenant. A cutoff applies to the newest
 /// committed row version, never to an arbitrary user timestamp field.
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationPolicy {
+
     pub target: StorageTier,
     /// Only versions committed at or before this UTC microsecond timestamp.
     /// `None` requests a manual migration regardless of age.
     pub older_than_micros: Option<i64>,
     /// Maximum primary-key entries examined in one call, in 1..=256.
     pub batch_rows: usize,
+    /// A row's own timestamp field and the age that makes it eligible.
+    ///
+    /// The cutoff above is the *commit* time, which is the right question for
+    /// an age policy and the wrong one for a lifecycle stage: a backfilled row
+    /// carrying last year's event time committed a second ago. When a policy
+    /// names a field here, a row is eligible only when that field is at or
+    /// before the cutoff — which is the event time a data stream's stage is
+    /// written in.
+    pub event_time: Option<EventTimeCutoff>,
 }
 
 /// Resume state for one collection, tenant, and target. Reset it to start a
@@ -205,6 +249,41 @@ impl Database {
                 let Some(value) = view.get(&key)? else {
                     continue;
                 };
+                // A lifecycle stage is about the row's own event time, which is
+                // a different question from when it was written. The row is
+                // decoded to answer it, because the field is inside the row.
+                if let Some(cutoff) = &policy.event_time {
+                    let field = cutoff.name();
+                    let at = cutoff.at;
+                    let is_cold = crate::columnar::decode_pointer(&value).is_some();
+                    if is_cold == (policy.target == StorageTier::Cold) {
+                        continue;
+                    }
+                    let row = codec.decode_stored(&view, &key, &value, None)?;
+                    // The row's columns are the codec's live fields, in scan
+                    // order, so a field id finds the slot.
+                    let event = collection
+                        .field(field)
+                        .and_then(|schema| {
+                            codec
+                                .fields
+                                .iter()
+                                .position(|(id, _)| *id == schema.id)
+                        })
+                        .and_then(|slot| row.get(slot))
+                        .and_then(|value| match value {
+                            sonic_core::types::datum::Value::Timestamp(micros) => Some(*micros),
+                            sonic_core::types::datum::Value::I64(micros) => Some(*micros),
+                            _ => None,
+                        });
+                    match event {
+                        // A row whose time is missing or not a timestamp is
+                        // not eligible: a stage never removes data it cannot
+                        // age.
+                        Some(event) if event <= at => {}
+                        _ => continue,
+                    }
+                }
                 let is_cold = crate::columnar::decode_pointer(&value).is_some();
                 if is_cold == (policy.target == StorageTier::Cold) {
                     continue;
@@ -465,6 +544,7 @@ impl Database {
                     let policy = MigrationPolicy {
                         target: StorageTier::Cold,
                         older_than_micros: Some(cutoff),
+            event_time: None,
                         batch_rows,
                     };
                     drop(metadata_guard);
@@ -547,6 +627,7 @@ mod tests {
                 MigrationPolicy {
                     target: StorageTier::Cold,
                     older_than_micros: None,
+            event_time: None,
                     batch_rows: 256,
                 },
                 &mut MigrationCursor::default(),
@@ -580,6 +661,7 @@ mod tests {
         let policy = MigrationPolicy {
             target: StorageTier::Cold,
             older_than_micros: None,
+            event_time: None,
             batch_rows: 1,
         };
         let backup = db.backup_lock.write();

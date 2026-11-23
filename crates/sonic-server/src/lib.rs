@@ -823,6 +823,9 @@ pub struct ServerConfig {
     /// `None` means no topic is reachable, with the same refusal rule.
     #[serde(default)]
     pub kafka_bootstrap: Option<String>,
+    /// How often the data streams' lifecycle policies run. Unset disables it.
+    #[serde(default)]
+    pub lifecycle_interval_secs: Option<u64>,
     /// Optional OTLP/HTTP collector base address, for example
     /// `http://127.0.0.1:4318`.
     #[serde(default)]
@@ -937,6 +940,7 @@ impl Default for ServerConfig {
         ServerConfig {
             s3: None,
             kafka_bootstrap: None,
+            lifecycle_interval_secs: None,
             idle_suspend_millis: 0,
             idle_sweep_millis: crate::config::default_sweep_millis_public(),
             suspend_default_database: false,

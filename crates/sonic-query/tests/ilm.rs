@@ -1,0 +1,382 @@
+//! Data streams and index lifecycle management.
+//!
+//! The tests drive the policy with an explicit clock rather than waiting for
+//! time to pass, so what they check is the policy's arithmetic and its effect
+//! on real rows: a row moves to cold storage at the age it was said to, is
+//! deleted at the age it was said to, and nothing happens before that.
+
+use std::path::Path;
+
+use sonic_core::config::SonicConfig;
+use sonic_core::types::datum::Value;
+use sonic_query::Database;
+use tempfile::TempDir;
+
+fn open(directory: &Path) -> Database {
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.to_path_buf();
+    Database::open(&config).unwrap()
+}
+
+fn run(database: &Database, source: &str) -> sonic_query::QueryResult {
+    database
+        .execute(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn rows(database: &Database, source: &str) -> Vec<Vec<Value>> {
+    run(database, source).rows
+}
+
+/// The microseconds a `create data stream` stage's duration means.
+const DAY: i64 = 86_400 * 1_000_000;
+
+fn setup(database: &Database) {
+    run(
+        database,
+        "create collection events { id: u64 primary, ts: timestamp, payload: text }",
+    );
+}
+
+/// The RFC 3339 text of a time `days` before `now`.
+fn stamp(now: i64, days: i64) -> String {
+    let at = now - days * DAY;
+    chrono::DateTime::from_timestamp_micros(at)
+        .unwrap_or_else(|| chrono::DateTime::from_timestamp_micros(0).expect("the epoch"))
+        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
+}
+
+/// Insert a row whose event time is `days` before `now`.
+fn insert_at(database: &Database, id: u64, now: i64, days: i64) {
+    let ts = stamp(now, days);
+    run(
+        database,
+        &format!("events | insert [{{ id: {id}, ts: \"{ts}\", payload: \"p{id}\" }}]"),
+    );
+}
+
+#[test]
+fn a_data_stream_ages_rows_through_cold_and_into_deletion() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    // A row 20 days old has passed both stages; one 3 days old has passed
+    // neither; one 10 days old has passed the first.
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 20);
+    insert_at(&database, 2, now, 10);
+    insert_at(&database, 3, now, 3);
+
+    run(
+        &database,
+        "create data stream events_life on events by ts stages \
+         { hot, warm after 7d, delete after 14d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    let (_, tick) = outcome
+        .iter()
+        .find(|(name, _)| name.contains("events_life"))
+        .unwrap_or_else(|| panic!("no outcome for the stream: {outcome:?}"));
+    // The 20-day row is past the delete stage, the 10-day row is due for cold.
+    assert_eq!(tick.deleted_rows, 1, "only the row past the delete stage: {tick:?}");
+    // The rows that remain are the 10-day and 3-day ones.
+    let remaining = rows(&database, "events | sort id | pick id");
+    assert_eq!(remaining.len(), 2, "{remaining:?}");
+    assert_eq!(remaining[0][0], Value::U64(2));
+    assert_eq!(remaining[1][0], Value::U64(3));
+}
+
+#[test]
+fn a_stage_that_is_not_due_does_nothing() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 1);
+    insert_at(&database, 2, now, 2);
+    run(
+        &database,
+        "create data stream young on events by ts stages \
+         { hot, warm after 7d, delete after 30d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    let (_, tick) = &outcome[0];
+    assert_eq!(tick.deleted_rows, 0, "nothing is old enough: {tick:?}");
+    assert_eq!(tick.migrated_rows, 0, "nothing is old enough to migrate: {tick:?}");
+    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(2));
+}
+
+#[test]
+fn a_row_with_a_null_time_is_never_deleted() {
+    // Deleting a row because its time is missing would remove data the policy
+    // never described.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    run(
+        &database,
+        "events | insert [{ id: 1, ts: null, payload: \"no time\" }]",
+    );
+    insert_at(&database, 2, now, 100);
+    run(
+        &database,
+        "create data stream with_null on events by ts stages \
+         { hot, delete after 7d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    assert_eq!(outcome[0].1.deleted_rows, 1, "only the row with a time");
+    let remaining = rows(&database, "events | pick id");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0][0], Value::U64(1), "the null-time row survives");
+}
+
+#[test]
+fn a_deletion_is_a_real_change_so_a_change_stream_sees_it() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 100);
+    run(
+        &database,
+        "create data stream observed on events by ts stages { hot, delete after 7d }",
+    );
+    run(&database, "create change stream watching");
+    database.run_lifecycle(now).unwrap();
+    // The deletion went through the engine, so it is in the log like any other
+    // write: an archive consumer sees the row the policy removed.
+    let changes = rows(&database, "read change stream watching");
+    assert!(
+        changes.iter().any(|row| row[2] == Value::Text("delete".into())),
+        "the lifecycle deletion is a change: {changes:?}"
+    );
+}
+
+#[test]
+fn a_policy_over_a_field_that_is_not_a_timestamp_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute(
+            "create data stream bad on events by payload stages { hot, delete after 7d }",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("not a timestamp"), "{error}");
+}
+
+#[test]
+fn a_policy_over_a_field_the_collection_lacks_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute("create data stream bad on events by absent stages { hot, delete after 7d }")
+        .unwrap_err();
+    assert!(error.to_string().contains("absent"), "{error}");
+}
+
+#[test]
+fn a_policy_that_does_not_begin_hot_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute("create data stream bad on events by ts stages { warm after 7d }")
+        .unwrap_err();
+    assert!(error.to_string().contains("begins at `hot`"), "{error}");
+}
+
+#[test]
+fn a_policy_whose_stages_go_backwards_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute(
+            "create data stream bad on events by ts stages \
+             { hot, delete after 30d, warm after 7d }",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("later than the one before"), "{error}");
+}
+
+#[test]
+fn a_stage_name_that_is_not_one_of_the_four_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let error = database
+        .execute("create data stream bad on events by ts stages { hot, freeze after 7d }")
+        .unwrap_err();
+    assert!(error.to_string().contains("is not a stage"), "{error}");
+}
+
+#[test]
+fn a_data_stream_survives_a_reopen_and_reports_when_it_ran() {
+    let directory = TempDir::new().unwrap();
+    let now = 1_700_000_000_000_000i64;
+    {
+        let database = open(directory.path());
+        setup(&database);
+        insert_at(&database, 1, now, 100);
+        run(
+            &database,
+            "create data stream durable on events by ts stages { hot, delete after 7d }",
+        );
+        database.run_lifecycle(now).unwrap();
+    }
+    let database = open(directory.path());
+    let report = rows(&database, "system | stats ilm");
+    assert_eq!(report.len(), 1, "the stream survived: {report:?}");
+    // The report names the stream by its qualified name, which is what a
+    // caller writes when it ack or drops it.
+    assert_eq!(
+        report[0][0],
+        Value::Text("public.durable".into()),
+        "{report:?}"
+    );
+    assert_eq!(report[0][1], Value::Text("events".into()));
+    assert_eq!(report[0][2], Value::Text("ts".into()));
+    // The last run is recorded, which is what says the policy is fresh.
+    assert!(matches!(report[0][4], Value::Timestamp(_)), "{report:?}");
+}
+
+#[test]
+fn dropping_a_data_stream_keeps_the_collection_and_its_rows() {
+    // The stream is the policy, not the data: dropping it stops the aging and
+    // removes nothing.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 100);
+    run(
+        &database,
+        "create data stream short_lived on events by ts stages { hot, delete after 7d }",
+    );
+    run(&database, "drop data stream short_lived");
+    assert!(database.run_lifecycle(now).unwrap().is_empty());
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(1),
+        "the row is still there"
+    );
+    // And the name is free again.
+    run(
+        &database,
+        "create data stream short_lived on events by ts stages { hot, delete after 7d }",
+    );
+}
+
+#[test]
+fn dropping_a_data_stream_twice_with_if_exists_says_it_was_gone() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    run(
+        &database,
+        "create data stream gone on events by ts stages { hot, delete after 7d }",
+    );
+    run(&database, "drop data stream gone");
+    let result = run(&database, "drop data stream if exists gone");
+    assert!(result.message.unwrap_or_default().contains("does not exist"));
+}
+
+#[test]
+fn the_lifecycle_worker_runs_on_its_own_and_stops_promptly() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let directory = TempDir::new().unwrap();
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.path().to_path_buf();
+    let database = Arc::new(Database::open(&config).unwrap());
+    setup(&database);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros() as i64)
+        .unwrap();
+    insert_at(&database, 1, now, 100);
+    run(
+        &database,
+        "create data stream ticking on events by ts stages { hot, delete after 7d }",
+    );
+    let handle = database.start_lifecycle(Duration::from_millis(20)).unwrap();
+    // The worker uses the real clock, and the row is old relative to it, so it
+    // is deleted without the test calling anything.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut deleted = false;
+    while Instant::now() < deadline {
+        if rows(&database, "events | agg count() as n")[0][0] == Value::U64(0) {
+            deleted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(deleted, "the worker deleted the old row");
+    // Dropping the handle stops and joins the thread: a test that leaves it
+    // running would pass and then interfere with the next one.
+    let started = Instant::now();
+    drop(handle);
+    assert!(started.elapsed() < Duration::from_secs(5), "the worker stopped");
+}
+
+#[test]
+fn two_streams_over_one_collection_each_age_it_once() {
+    // A second policy over the same collection is a mistake, but it must not
+    // double-delete: the work is idempotent.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 100);
+    insert_at(&database, 2, now, 100);
+    run(
+        &database,
+        "create data stream one on events by ts stages { hot, delete after 7d }",
+    );
+    run(
+        &database,
+        "create data stream two on events by ts stages { hot, delete after 7d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    let deleted: u64 = outcome.iter().map(|(_, tick)| tick.deleted_rows).sum();
+    // Both rows are deleted exactly once between the two streams.
+    assert_eq!(deleted, 2, "{outcome:?}");
+    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(0));
+}
+
+#[test]
+fn the_warm_stage_moves_a_row_by_its_own_event_time() {
+    // A backfilled row carries last year's event time and committed a moment
+    // ago. A stage written in event time must move it, which a policy using the
+    // commit time would not.
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    insert_at(&database, 1, now, 30);
+    insert_at(&database, 2, now, 1);
+    run(
+        &database,
+        "create data stream warmed on events by ts stages \
+         { hot, warm after 7d, delete after 365d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    let (_, tick) = &outcome[0];
+    assert_eq!(
+        tick.migrated_rows, 1,
+        "only the 30-day row is past the warm stage: {tick:?}"
+    );
+    // The row is still readable, which is the point of a cold tier.
+    let read = rows(&database, "events | sort id | pick id");
+    assert_eq!(read.len(), 2, "cold rows are still rows: {read:?}");
+    assert_eq!(read[0][0], Value::U64(1));
+    // And the warm stage is idempotent: running it again moves nothing, because
+    // the row is already cold.
+    let again = database.run_lifecycle(now).unwrap();
+    assert_eq!(again[0].1.migrated_rows, 0, "nothing is hot any more");
+}

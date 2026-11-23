@@ -463,6 +463,20 @@ pub struct SecurityCatalog {
     pub triggers: BTreeMap<String, TriggerSchema>,
     #[serde(default)]
     pub sequences: BTreeMap<String, u64>,
+    /// Named change streams, keyed by schema and name.
+    ///
+    /// A change stream is a durable cursor over the logical change log: the
+    /// cursor is here, so a consumer that stops resumes where it stopped rather
+    /// than replaying the collection. It is not a replication slot — a slot is
+    /// a replica's position, and this is an application's.
+    #[serde(default)]
+    pub change_streams: BTreeMap<String, ChangeStreamSchema>,
+    /// Data streams: a collection and the lifecycle that ages its rows.
+    #[serde(default)]
+    pub data_streams: BTreeMap<String, DataStreamSchema>,
+    /// Transforms: a pipeline that runs on a schedule and writes a collection.
+    #[serde(default)]
+    pub transforms: BTreeMap<String, crate::transform::TransformSchema>,
 }
 
 impl SecurityCatalog {
@@ -857,6 +871,142 @@ impl ExternalTableSchema {
                 ));
             }
             seen.push(name);
+        }
+        Ok(())
+    }
+}
+
+/// A collection plus the lifecycle policy that ages its rows.
+///
+/// The collection is the storage and the stream is the policy, which is why a
+/// data stream has no rows of its own: dropping the policy leaves the data, and
+/// dropping the collection leaves a policy that reports it has nothing to
+/// manage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataStreamSchema {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    pub name: String,
+    /// The collection whose rows it ages.
+    pub collection: String,
+    /// The timestamp field whose age decides a stage.
+    pub time_field: String,
+    /// The stages, in due order.
+    pub stages: Vec<crate::ilm::Stage>,
+    /// When the last tick ran, in microseconds, so a report can say how fresh
+    /// the policy's view is.
+    #[serde(default)]
+    pub last_run_micros: i64,
+    #[serde(default)]
+    pub created_micros: i64,
+}
+
+impl DataStreamSchema {
+    /// The name as a query writes it.
+    pub fn display(&self) -> String {
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
+    }
+
+    /// The policy it describes.
+    pub fn policy(&self) -> crate::ilm::LifecyclePolicy {
+        crate::ilm::LifecyclePolicy {
+            collection: self.collection.clone(),
+            time_field: self.time_field.clone(),
+            stages: self.stages.clone(),
+        }
+    }
+}
+
+/// A named, durable cursor over the database's change log.
+///
+/// The declaration says which changes it carries; `cursor` says how far its
+/// consumer has read. Both are catalog state, so a restart of the process or of
+/// the consumer resumes rather than replays, and the position is transactional
+/// with the writes that produced it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeStreamSchema {
+    /// The schema that holds it.
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    pub name: String,
+    /// The collection it carries, or `None` for every collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    /// The change kinds it accepts, empty meaning all of them.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    /// The predicate over a change, when the declaration filters further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    /// The sequence the consumer has read through.
+    ///
+    /// `0` means nothing has been read, so the stream starts at the oldest
+    /// change the log still keeps.
+    #[serde(default)]
+    pub cursor: u64,
+    /// When the stream was created, in microseconds since the epoch.
+    #[serde(default)]
+    pub created_micros: i64,
+}
+
+impl ChangeStreamSchema {
+    /// The name as a query writes it.
+    pub fn display(&self) -> String {
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
+    }
+
+    /// Whether the stream carries a change.
+    ///
+    /// This is the declaration's own filter, applied to the change's kind and
+    /// collection. A predicate over the rows is evaluated when the change is
+    /// read, because it needs the fields' types and the expression evaluator.
+    pub fn accepts(&self, change: &crate::logical::Change) -> bool {
+        if let Some(collection) = &self.collection
+            && !collection.eq_ignore_ascii_case(&change.collection)
+        {
+            return false;
+        }
+        if !self.kinds.is_empty()
+            && !self
+                .kinds
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case(change.kind.as_str()))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Why the declaration cannot be honoured, if it cannot.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("a change stream has no name".to_owned());
+        }
+        for kind in &self.kinds {
+            if !matches!(kind.to_ascii_lowercase().as_str(), "insert" | "update" | "delete") {
+                return Err(format!(
+                    "`{kind}` is not a change kind (insert, update or delete)"
+                ));
+            }
+        }
+        if self.kinds.len() > 3 {
+            return Err("a change stream names the same kind twice".to_owned());
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for kind in &self.kinds {
+            let lowered = kind.to_ascii_lowercase();
+            if seen.contains(&lowered) {
+                return Err(format!("the change kind `{kind}` appears twice"));
+            }
+            seen.push(lowered);
         }
         Ok(())
     }
@@ -5828,6 +5978,512 @@ impl Catalog {
             catalog: catalog.clone(),
             operations: vec![catalog.security_entry()?],
         })
+    }
+
+    /// Create a named change stream.
+    ///
+    /// The declaration is checked here: the collection it names must exist and
+    /// the kinds must be ones the log records. The cursor starts at the log's
+    /// current position, which is what makes a new stream tail the database
+    /// rather than replay its history — a consumer that wants the history asks
+    /// for it explicitly with `from beginning`.
+    pub fn create_change_stream(
+        &self,
+        definition: &crate::ast::ChangeStreamDefinition,
+        source: &str,
+        start: u64,
+    ) -> SonicResult<CatalogChange> {
+        let schema = self.schema_of(&definition.name, source)?;
+        let key = object_key(&schema, &definition.name.value);
+        if self.security.change_streams.contains_key(&key) {
+            return Err(semantic_error(
+                source,
+                definition.name.span,
+                format!(
+                    "the change stream `{}` exists already",
+                    definition.name.display()
+                ),
+            ));
+        }
+        let collection = match &definition.collection {
+            Some(name) => {
+                let collection = self
+                    .collection_in(&schema, &name.value)
+                    .or_else(|| self.collection(name))
+                    .ok_or_else(|| {
+                        semantic_error(
+                            source,
+                            name.span,
+                            format!("the collection `{}` does not exist", name.value),
+                        )
+                    })?;
+                Some(collection.name.clone())
+            }
+            None => None,
+        };
+        let stream = ChangeStreamSchema {
+            schema: schema.clone(),
+            name: definition.name.value.clone(),
+            collection,
+            kinds: definition.kinds.clone(),
+            filter: definition.filter.clone(),
+            cursor: start,
+            created_micros: crate::now_micros(),
+        };
+        stream
+            .validate()
+            .map_err(|why| semantic_error(source, definition.name.span, why))?;
+        let mut catalog = self.clone();
+        catalog.security.change_streams.insert(key, stream);
+        Ok(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        })
+    }
+
+    /// The catalog with a stream's cursor advanced.
+    ///
+    /// The cursor is catalog state, so a consumer's position is committed with
+    /// the same atomic write that records the acknowledgment: a crash either
+    /// keeps the old cursor or the new one, never a position between them.
+    pub fn ack_change_stream(
+        &self,
+        name: &Name,
+        sequence: u64,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        let Some(stream) = self.security.change_streams.get(&key) else {
+            return Ok(None);
+        };
+        if sequence < stream.cursor {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "the change stream `{}` has read through {}, and {sequence} is behind it",
+                    name.display(),
+                    stream.cursor
+                ),
+            ));
+        }
+        if sequence == stream.cursor {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        let stream = catalog
+            .security
+            .change_streams
+            .get_mut(&key)
+            .expect("the stream was just read");
+        stream.cursor = sequence;
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Create a data stream: a collection and its lifecycle.
+    pub fn create_data_stream(
+        &self,
+        definition: &crate::ast::DataStreamDefinition,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(&definition.name, source)?;
+        let key = object_key(&schema, &definition.name.value);
+        if self.security.data_streams.contains_key(&key) {
+            if definition.if_not_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                definition.name.span,
+                format!(
+                    "the data stream `{}` exists already",
+                    definition.name.display()
+                ),
+            ));
+        }
+        let collection = self
+            .collection_in(&schema, &definition.collection.value)
+            .or_else(|| self.collection(&definition.collection))
+            .ok_or_else(|| {
+                semantic_error(
+                    source,
+                    definition.collection.span,
+                    format!(
+                        "the collection `{}` does not exist",
+                        definition.collection.value
+                    ),
+                )
+            })?;
+        // The time field must be a timestamp of the collection, checked here so
+        // a policy over the wrong column is refused by the statement that wrote
+        // it rather than by a tick that silently finds nothing.
+        let Some(field) = collection.field(&definition.time_field.value) else {
+            return Err(semantic_error(
+                source,
+                definition.time_field.span,
+                format!(
+                    "the collection `{}` has no field `{}`",
+                    collection.name, definition.time_field.value
+                ),
+            ));
+        };
+        if !matches!(
+            field.data_type,
+            sonic_core::types::datum::DataType::Timestamp
+        ) {
+            return Err(semantic_error(
+                source,
+                definition.time_field.span,
+                format!(
+                    "the field `{}` of `{}` is not a timestamp, so a row's age is not defined",
+                    definition.time_field.value, collection.name
+                ),
+            ));
+        }
+        let mut stages = Vec::with_capacity(definition.stages.len());
+        for stage in &definition.stages {
+            let Some(action) = crate::ilm::StageAction::parse(&stage.name.value) else {
+                return Err(semantic_error(
+                    source,
+                    stage.name.span,
+                    format!(
+                        "`{}` is not a stage; a data stream has `hot`, `warm`, `cold` and \
+                         `delete`",
+                        stage.name.value
+                    ),
+                ));
+            };
+            stages.push(crate::ilm::Stage {
+                name: stage.name.value.clone(),
+                action,
+                after_micros: stage.after.map(|micros| micros as i64),
+            });
+        }
+        let stream = DataStreamSchema {
+            schema: schema.clone(),
+            name: definition.name.value.clone(),
+            collection: collection.name.clone(),
+            time_field: definition.time_field.value.clone(),
+            stages,
+            last_run_micros: 0,
+            created_micros: crate::now_micros(),
+        };
+        stream
+            .policy()
+            .validate()
+            .map_err(|why| semantic_error(source, definition.name.span, why))?;
+        let mut catalog = self.clone();
+        catalog.security.data_streams.insert(key, stream);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop a data stream. The collection and its rows are left alone: the
+    /// stream is the policy, not the data.
+    pub fn drop_data_stream(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.data_streams.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the data stream `{}` does not exist", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.data_streams.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// A data stream by name.
+    pub fn data_stream(&self, name: &Name, _path: &[String]) -> Option<&DataStreamSchema> {
+        match name.schema_name() {
+            Some(schema) => self.data_stream_in(schema, &name.value),
+            None => self
+                .data_stream_in(DEFAULT_SCHEMA, &name.value)
+                .or_else(|| {
+                    self.security
+                        .data_streams
+                        .values()
+                        .find(|stream| stream.name.eq_ignore_ascii_case(&name.value))
+                }),
+        }
+    }
+
+    /// A data stream by schema and name.
+    pub fn data_stream_in(&self, schema: &str, name: &str) -> Option<&DataStreamSchema> {
+        self.security.data_streams.get(&object_key(schema, name))
+    }
+
+    /// Every data stream.
+    pub fn data_streams(&self) -> impl Iterator<Item = &DataStreamSchema> {
+        self.security.data_streams.values()
+    }
+
+    /// Record that a data stream's policy ran, so a report says how fresh it is.
+    pub fn mark_data_stream_run(
+        &self,
+        name: &Name,
+        at: i64,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.data_streams.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        if let Some(stream) = catalog.security.data_streams.get_mut(&key) {
+            stream.last_run_micros = at;
+        }
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Create a transform.
+    pub fn create_transform(
+        &self,
+        transform: crate::transform::TransformSchema,
+        source: &str,
+        span: crate::token::Span,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let name = crate::ast::Name::new(transform.name.clone(), span);
+        let schema = self.schema_of(&name, source)?;
+        let key = object_key(&schema, &transform.name);
+        if self.security.transforms.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut transform = transform;
+        transform.schema = schema;
+        transform
+            .validate()
+            .map_err(|why| semantic_error(source, span, why))?;
+        // The key must address a row of the target: a key outside its primary
+        // key makes a rerun a duplicate rather than an update, which is the
+        // property the whole transform rests on. Checked here, so the mistake
+        // is the declaration's rather than the first run's.
+        let Some(target) = self.collection_str(&transform.target) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the transform `{}` writes to `{}`, which does not exist",
+                    transform.name, transform.target
+                ),
+            ));
+        };
+        let Some(field) = target.field(&transform.key) else {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the transform `{}` keys on `{}`, and `{}` has no such field",
+                    transform.name, transform.key, transform.target
+                ),
+            ));
+        };
+        if !target.primary_key.contains(&field.id) {
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "the transform `{}` keys on `{}`, which is not part of the primary key of \
+                     `{}`: a key that does not address a row makes a rerun a duplicate rather \
+                     than an update",
+                    transform.name, transform.key, transform.target
+                ),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.transforms.insert(key, transform);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop a transform.
+    pub fn drop_transform(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.transforms.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the transform `{}` does not exist", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.transforms.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// A transform by name.
+    pub fn transform(&self, name: &Name, _path: &[String]) -> Option<&crate::transform::TransformSchema> {
+        match name.schema_name() {
+            Some(schema) => self.transform_in(schema, &name.value),
+            None => self
+                .transform_in(DEFAULT_SCHEMA, &name.value)
+                .or_else(|| {
+                    self.security
+                        .transforms
+                        .values()
+                        .find(|transform| transform.name.eq_ignore_ascii_case(&name.value))
+                }),
+        }
+    }
+
+    /// A transform by schema and name.
+    pub fn transform_in(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Option<&crate::transform::TransformSchema> {
+        self.security.transforms.get(&object_key(schema, name))
+    }
+
+    /// Every transform.
+    pub fn transforms(&self) -> impl Iterator<Item = &crate::transform::TransformSchema> {
+        self.security.transforms.values()
+    }
+
+    /// Record the outcome of a transform's run.
+    ///
+    /// This is called by the scheduler, which already knows the transform, so it
+    /// resolves the key the same way the lookup does rather than re-deriving a
+    /// schema: a failed run must be reportable even when the statement that
+    /// caused it was about something else.
+    pub fn mark_transform_run(
+        &self,
+        name: &Name,
+        at: i64,
+        rows: u64,
+        error: Option<String>,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let _ = source;
+        let key = match name.schema_name() {
+            Some(schema) => object_key(schema, &name.value),
+            None => {
+                let default = object_key(DEFAULT_SCHEMA, &name.value);
+                match self.security.transforms.contains_key(&default) {
+                    true => default,
+                    false => match self
+                        .security
+                        .transforms
+                        .iter()
+                        .find(|(_, transform)| {
+                            transform.name.eq_ignore_ascii_case(&name.value)
+                        }) {
+                        Some((key, _)) => key.clone(),
+                        None => return Ok(None),
+                    },
+                }
+            }
+        };
+        if !self.security.transforms.contains_key(&key) {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        if let Some(transform) = catalog.security.transforms.get_mut(&key) {
+            transform.last_run_micros = at;
+            transform.last_rows = rows;
+            transform.last_error = error;
+        }
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Drop a change stream. `None` means it did not exist and the statement
+    /// said `if exists`.
+    pub fn drop_change_stream(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SonicResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        if !self.security.change_streams.contains_key(&key) {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the change stream `{}` does not exist", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.change_streams.remove(&key);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// A change stream by name.
+    ///
+    /// A qualified name looks in its own schema; an unqualified one is looked
+    /// for in the default schema and then under its plain name, which is the
+    /// same rule a collection follows. The search path's `$user` placeholder is
+    /// not a schema and is never looked up as one.
+    pub fn change_stream(&self, name: &Name, _path: &[String]) -> Option<&ChangeStreamSchema> {
+        match name.schema_name() {
+            Some(schema) => self.change_stream_in(schema, &name.value),
+            None => self
+                .change_stream_in(DEFAULT_SCHEMA, &name.value)
+                .or_else(|| {
+                    self.security
+                        .change_streams
+                        .values()
+                        .find(|stream| stream.name.eq_ignore_ascii_case(&name.value))
+                }),
+        }
+    }
+
+    /// A change stream by schema and name.
+    pub fn change_stream_in(&self, schema: &str, name: &str) -> Option<&ChangeStreamSchema> {
+        self.security
+            .change_streams
+            .get(&object_key(schema, name))
+    }
+
+    /// Every change stream.
+    pub fn change_streams(&self) -> impl Iterator<Item = &ChangeStreamSchema> {
+        self.security.change_streams.values()
     }
 
     /// Create a table whose rows are read from outside the database.

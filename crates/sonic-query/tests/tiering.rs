@@ -20,6 +20,7 @@ fn run(db: &Database, sql: &str) -> sonic_query::QueryResult {
 
 fn policy(target: StorageTier, rows: usize) -> MigrationPolicy {
     MigrationPolicy {
+        event_time: None,
         target,
         older_than_micros: None,
         batch_rows: rows,

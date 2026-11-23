@@ -467,6 +467,33 @@ impl Parser<'_> {
                 self.advance();
                 StatementKind::Maintain
             }
+            _ if self.at_word("read") && self.word_at(1, "change") => {
+                self.advance();
+                self.advance();
+                self.expect_word("stream")?;
+                let name = self.object_name("a change stream")?;
+                let limit = if self.eat_word("limit") {
+                    Some(self.count("a limit")?)
+                } else {
+                    None
+                };
+                StatementKind::ReadChangeStream { name, limit }
+            }
+            _ if self.at_word("ack") && self.word_at(1, "change") => {
+                self.advance();
+                self.advance();
+                self.expect_word("stream")?;
+                let name = self.object_name("a change stream")?;
+                let sequence = self.count("a sequence")?;
+                StatementKind::AckChangeStream { name, sequence }
+            }
+            _ if self.at_word("run") && self.word_at(1, "transform") => {
+                self.advance();
+                self.advance();
+                StatementKind::RunTransform {
+                    name: self.object_name("a transform")?,
+                }
+            }
             _ if self.at_word("refresh") && self.word_at(1, "materialized") => {
                 self.advance();
                 self.advance();
@@ -536,6 +563,9 @@ impl Parser<'_> {
             || self.word_at(1, "sequence")
             || self.word_at(1, "schema")
             || self.word_at(1, "materialized")
+            || (self.word_at(1, "change") && self.word_at(2, "stream"))
+            || (self.word_at(1, "data") && self.word_at(2, "stream"))
+            || self.word_at(1, "transform")
             || matches!(
                 self.peek_at(1).kind,
                 TokenKind::Keyword(Keyword::Collection | Keyword::Index)
@@ -897,6 +927,20 @@ impl Parser<'_> {
                     incremental,
                 })
             }
+            _ if self.at_word("change") && self.word_at(1, "stream") => {
+                self.advance();
+                self.advance();
+                Ok(StatementKind::CreateChangeStream(self.change_stream()?))
+            }
+            _ if self.at_word("data") && self.word_at(1, "stream") => {
+                self.advance();
+                self.advance();
+                Ok(StatementKind::CreateDataStream(self.data_stream()?))
+            }
+            _ if self.at_word("transform") => {
+                self.advance();
+                Ok(StatementKind::CreateTransform(self.transform_definition()?))
+            }
             _ if self.at_word("continuous") => {
                 self.advance();
                 self.expect_keyword(Keyword::Agg)?;
@@ -948,6 +992,32 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             return Ok(StatementKind::DropExternalTable {
                 name: self.object_name("an external table")?,
+                if_exists,
+            });
+        }
+        if self.at_word("change") && self.word_at(1, "stream") {
+            self.advance();
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropChangeStream {
+                name: self.object_name("a change stream")?,
+                if_exists,
+            });
+        }
+        if self.at_word("data") && self.word_at(1, "stream") {
+            self.advance();
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropDataStream {
+                name: self.object_name("a data stream")?,
+                if_exists,
+            });
+        }
+        if self.at_word("transform") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropTransform {
+                name: self.object_name("a transform")?,
                 if_exists,
             });
         }
@@ -1686,6 +1756,181 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RightBrace, "`,` or `}`")?;
         Ok(AlterCollection { name, changes })
+    }
+
+    /// `transform name from <pipeline> into <collection> key <field> ...`.
+    fn transform_definition(&mut self) -> SonicResult<crate::ast::TransformDefinition> {
+        let start = self.peek().span;
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.object_name("the name of the transform")?;
+        self.expect_word("from")?;
+        // The source is a pipeline, which the next keyword ends.
+        let source_start = self.peek().span.start;
+        let query = self.query()?;
+        let source = self
+            .source
+            .get(source_start..query.span.end)
+            .ok_or_else(|| self.error_at(query.span, "the transform source is out of range"))?
+            .to_owned();
+        self.expect_word("into")?;
+        let target = self.object_name("a collection")?;
+        self.expect_word("key")?;
+        let key = self.name("the target key field")?;
+        self.expect_word("mode")?;
+        let mode = self.word("`upsert` or `replace`")?;
+        self.expect_word("every")?;
+        let interval = self.expression()?;
+        let every_micros = self.interval_micros(&interval)?;
+        Ok(crate::ast::TransformDefinition {
+            name,
+            source,
+            target,
+            key,
+            mode,
+            every_micros,
+            if_not_exists,
+            span: self.since(start),
+        })
+    }
+
+    /// `data stream name on collection by <field> stages { hot, warm after 7d }`.
+    fn data_stream(&mut self) -> SonicResult<crate::ast::DataStreamDefinition> {
+        let start = self.peek().span;
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.object_name("the name of the data stream")?;
+        self.expect_keyword(Keyword::On)?;
+        let collection = self.object_name("a collection")?;
+        // The field whose age the stages measure. Named explicitly because the
+        // engine's commit time answers a different question: a backfilled row
+        // is old when it arrives.
+        self.expect_keyword(Keyword::By)?;
+        let time_field = self.name("the timestamp field whose age the stages measure")?;
+        self.expect_word("stages")?;
+        self.expect(&TokenKind::LeftBrace, "`{`")?;
+        let mut stages = Vec::new();
+        while !matches!(self.kind(), TokenKind::RightBrace) {
+            let stage_name = self.stage_name()?;
+            let after = if self.eat_word("after") {
+                let interval = self.expression()?;
+                Some(self.interval_micros(&interval)?)
+            } else {
+                None
+            };
+            stages.push(crate::ast::DataStreamStage {
+                name: stage_name,
+                after,
+            });
+            if matches!(self.kind(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightBrace, "`}`")?;
+        Ok(crate::ast::DataStreamDefinition {
+            name,
+            collection,
+            time_field,
+            stages,
+            if_not_exists,
+            span: self.since(start),
+        })
+    }
+
+    /// A stage name, which may be a reserved word: `delete` is one, and is the
+    /// name of the last stage.
+    fn stage_name(&mut self) -> SonicResult<Name> {
+        let span = self.peek().span;
+        let value = match self.kind().clone() {
+            TokenKind::Identifier { name, .. } => {
+                self.advance();
+                name
+            }
+            TokenKind::Keyword(keyword) => {
+                self.advance();
+                format!("{keyword:?}").to_lowercase()
+            }
+            _ => return self.unexpected("a stage name"),
+        };
+        Ok(Name::new(value, span))
+    }
+
+    /// A duration literal, as microseconds.
+    ///
+    /// The lexer gives a duration in nanoseconds; an age is compared against a
+    /// timestamp, which is microseconds, so the conversion happens here once.
+    fn interval_micros(&mut self, expression: &Expression) -> SonicResult<u64> {
+        match &expression.kind {
+            ExpressionKind::Literal(Literal::Duration(nanoseconds)) => Ok(nanoseconds / 1_000),
+            _ => Err(self.error_at(
+                expression.span,
+                "expected a duration such as `7d` or `12h`",
+            )),
+        }
+    }
+
+    /// A non-negative integer, as a statement's own count.
+    fn count(&mut self, what: &str) -> SonicResult<u64> {
+        let span = self.peek().span;
+        match self.kind().clone() {
+            TokenKind::Integer(value) => {
+                self.advance();
+                Ok(value)
+            }
+            TokenKind::Number(text) => {
+                self.advance();
+                text.replace('_', "").parse::<u64>().map_err(|_| {
+                    self.error_at(span, format!("expected {what}, found `{text}`"))
+                })
+            }
+            _ => self.unexpected(what),
+        }
+    }
+
+    /// `change stream name on collection [kinds (insert, ...)] [where ...]`.
+    fn change_stream(&mut self) -> SonicResult<crate::ast::ChangeStreamDefinition> {
+        let start = self.peek().span;
+        let name = self.object_name("the name of the change stream")?;
+        let collection = if self.eat_keyword(Keyword::On) {
+            Some(self.object_name("a collection")?)
+        } else {
+            None
+        };
+        let mut kinds = Vec::new();
+        if self.eat_word("kinds") {
+            self.expect(&TokenKind::LeftParen, "`(`")?;
+            while !matches!(self.kind(), TokenKind::RightParen) {
+                kinds.push(self.word("a change kind")?);
+                if matches!(self.kind(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightParen, "`)`")?;
+        }
+        // The predicate is kept as the text the declaration wrote, so the
+        // catalog stores the declaration rather than a compiled form of it.
+        let filter = if self.eat_keyword(Keyword::Where) {
+            let expression = self.expression()?;
+            let text = self
+                .source
+                .get(expression.span.start..expression.span.end)
+                .ok_or_else(|| {
+                    self.error_at(expression.span, "the predicate is out of range")
+                })?
+                .to_owned();
+            Some(text)
+        } else {
+            None
+        };
+        Ok(crate::ast::ChangeStreamDefinition {
+            name,
+            collection,
+            kinds,
+            filter,
+            span: self.since(start),
+        })
     }
 
     fn continuous_aggregate(&mut self) -> SonicResult<ContinuousAggregate> {

@@ -477,6 +477,7 @@ fn cluster_maintenance_is_leader_fenced_and_preserves_query_state() {
     );
     run(db, "maintenance | insert { id: 1, value: 10 }");
     let policy = sonic_query::MigrationPolicy {
+        event_time: None,
         target: sonic_query::StorageTier::Cold,
         older_than_micros: None,
         batch_rows: 16,

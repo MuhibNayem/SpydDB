@@ -121,6 +121,10 @@ fn run() -> SonicResult<()> {
         .materialized_refresh_interval_secs
         .map(|seconds| database.start_materialized_refresh(Duration::from_secs(seconds)))
         .transpose()?;
+    let _lifecycle = configuration
+        .lifecycle_interval_secs
+        .map(|seconds| database.start_lifecycle(Duration::from_secs(seconds)))
+        .transpose()?;
     let secure_http = engine.network.tls_enabled;
     let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
     println!("SonicWire listening on {}", server.address());

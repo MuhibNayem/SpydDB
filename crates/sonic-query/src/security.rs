@@ -282,6 +282,23 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SonicRe
         Bound::DropMaterializedView { .. } => {
             require(catalog, session, "manage", "database", "security")
         }
+        // A change stream carries the rows of a collection, including the ones
+        // a session may not read. Declaring one and reading one are therefore
+        // a management privilege, and acknowledging one is a write to the
+        // catalog for the same reason.
+        Bound::CreateChangeStream(_)
+        | Bound::DropChangeStream { .. }
+        | Bound::CreateDataStream(_)
+        | Bound::DropDataStream { .. }
+        | Bound::CreateTransform(_)
+        | Bound::DropTransform { .. } => {
+            require(catalog, session, "manage", "database", "security")
+        }
+        Bound::ReadChangeStream { .. }
+        | Bound::AckChangeStream { .. }
+        | Bound::RunTransform { .. } => {
+            require(catalog, session, "system", "system", "change_stream")
+        }
         Bound::CreateProcedure {
             plan,
             for_source,

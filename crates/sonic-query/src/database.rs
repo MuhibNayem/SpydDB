@@ -57,7 +57,8 @@ use crate::write::{BeforeRows, Sequence, WriteCounters, Writer};
 #[path = "tiering.rs"]
 mod tiering;
 pub use tiering::{
-    MigrationBatch, MigrationCursor, MigrationPolicy, StorageTier, StorageTieringHandle,
+    EventTimeCutoff, MigrationBatch, MigrationCursor, MigrationPolicy, StorageTier,
+    StorageTieringHandle,
 };
 
 #[path = "replica_state.rs"]
@@ -366,6 +367,23 @@ pub struct MaterializedRefreshHandle {
 }
 
 impl Drop for MaterializedRefreshHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A background lifecycle worker. Dropping it stops and joins its thread.
+pub struct LifecycleHandle {
+    stop: SharedArc<AtomicBool>,
+    worker: std::thread::Thread,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LifecycleHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.worker.unpark();
@@ -2654,6 +2672,129 @@ impl Database {
         }
     }
 
+    /// Run one pass of every data stream's lifecycle policy.
+    ///
+    /// This is what the background worker calls and what a test calls directly,
+    /// so the policy is exercised without a clock. It answers what each stream
+    /// did, which `system | stats ilm` reports.
+    pub fn run_lifecycle(&self, now: i64) -> SonicResult<Vec<(String, crate::ilm::TickOutcome)>> {
+        let catalog = self.catalog.load_full();
+        let mut streams: Vec<crate::catalog::DataStreamSchema> =
+            catalog.data_streams().cloned().collect();
+        streams.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut out = Vec::with_capacity(streams.len());
+        for stream in streams {
+            let stream_span = crate::token::Span::new(0, 0);
+            let session = match self.multi_tenant {
+                // A multi-tenant database runs the policy per namespace, so a
+                // tenant's rows are only ever aged by the tenant that owns them.
+                true => continue,
+                false => Session::system(),
+            };
+            let policy = stream.policy();
+            let outcome = crate::ilm::run_policy(
+                self,
+                &session,
+                &stream.collection,
+                &policy,
+                now,
+            )?;
+            // Record the run, so a report says how fresh the policy is. The
+            // catalog is read fresh here because recording one stream's run
+            // changes it, and a copy taken before the loop would write the
+            // previous stream's state back.
+            let catalog = self.catalog.load_full();
+            if let Some(change) = catalog.mark_data_stream_run(
+                &crate::ast::Name::new(stream.name.clone(), stream_span),
+                now,
+                "lifecycle",
+            )? {
+                self.apply(change)?;
+            }
+            out.push((stream.display(), outcome));
+        }
+        Ok(out)
+    }
+
+    /// Run every transform whose schedule is due.
+    pub fn run_transforms(&self, now: i64) -> SonicResult<Vec<(String, crate::transform::RunOutcome)>> {
+        crate::transform::run_due(self, now)
+    }
+
+    /// Start a background worker that runs the transforms on their schedules.
+    pub fn start_transforms(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+    ) -> SonicResult<LifecycleHandle> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the transform interval must be positive".to_owned(),
+            ));
+        }
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-transforms".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    if let Err(error) = database.run_transforms(now_micros()) {
+                        log::error!("the transform worker failed: {error}");
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the transform worker cannot start: {error}"))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(LifecycleHandle {
+            stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
+    /// Start a background worker that runs every data stream's lifecycle.
+    pub fn start_lifecycle(
+        self: &SharedArc<Self>,
+        interval: std::time::Duration,
+    ) -> SonicResult<LifecycleHandle> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the lifecycle interval must be positive".to_owned(),
+            ));
+        }
+        let database = SharedArc::clone(self);
+        let stop = SharedArc::new(AtomicBool::new(false));
+        let thread_stop = SharedArc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-lifecycle".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    if let Err(error) = database.run_lifecycle(now_micros()) {
+                        log::error!("the lifecycle worker failed: {error}");
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the lifecycle worker cannot start: {error}"))
+            })?;
+        let worker = thread.thread().clone();
+        Ok(LifecycleHandle {
+            stop,
+            worker,
+            thread: Some(thread),
+        })
+    }
+
     /// Start a background collector that keeps a time-based retention window.
     ///
     /// One checkpoint is written at start and at every interval. Collection
@@ -3596,6 +3737,227 @@ impl Database {
                     }
                     None => Ok(QueryResult::of_message(format!(
                         "external table {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateChangeStream(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                // A new stream tails the database: its cursor is the log's
+                // current position, so a consumer sees what happens next rather
+                // than the collection's history. Reading history is what a
+                // snapshot is for, and mixing the two would make a consumer
+                // apply changes its target has already seen.
+                let start = self
+                    .logical_status()
+                    .map(|status| status.last_sequence)
+                    .unwrap_or(0);
+                self.apply(catalog.create_change_stream(definition, source, start)?)?;
+                Ok(QueryResult::of_message(format!(
+                    "created change stream {}",
+                    definition.name.value
+                )))
+            }
+            Bound::ReadChangeStream { name, limit } => {
+                let catalog = self.catalog.load_full();
+                let stream = catalog
+                    .change_stream(name, session.search_path())
+                    .cloned()
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(format!(
+                            "the change stream `{}` does not exist",
+                            name.value
+                        ))
+                    })?;
+                crate::logical::require_replication_privilege(session)?;
+                let log = self.open_logical_stream()?;
+                let status = log.status();
+                crate::changestream::check_retention(&stream, status.first_sequence)?;
+                let filter = crate::changestream::Filter::compile(&stream)?;
+                let wanted = limit.unwrap_or(1_000).min(10_000) as usize;
+                // Read past changes until the limit is met; a stream narrowed
+                // to one collection skips most of the log's records, so a
+                // single batch would often answer nothing.
+                let mut rows = Vec::new();
+                let mut cursor = stream.cursor;
+                let mut scanned = 0usize;
+                while rows.len() < wanted && scanned < wanted.saturating_mul(64).max(1_024) {
+                    let batch = log.read_after(cursor, 512)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for change in batch {
+                        cursor = change.sequence;
+                        scanned += 1;
+                        if !stream.accepts(&change) {
+                            continue;
+                        }
+                        let schema = catalog.collection_str(&change.collection).cloned();
+                        if let Some(filter) = &filter
+                            && !filter.accepts(&change, schema.as_deref())
+                        {
+                            continue;
+                        }
+                        rows.push(crate::changestream::row(&change, schema.as_deref()));
+                        if rows.len() >= wanted {
+                            break;
+                        }
+                    }
+                }
+                let columns = crate::changestream::columns();
+                Ok(QueryResult {
+                    columns,
+                    rows,
+                    affected: 0,
+                    // The cursor the caller acks when it has applied the rows.
+                    message: Some(format!("CHANGE STREAM {cursor}")),
+                })
+            }
+            Bound::AckChangeStream { name, sequence } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.ack_change_stream(name, *sequence, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "change stream {} at {sequence}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "change stream {} at {sequence}",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::CreateDataStream(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.create_data_stream(definition, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created data stream {}",
+                            definition.name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "data stream {} exists",
+                        definition.name.value
+                    ))),
+                }
+            }
+            Bound::CreateTransform(definition) => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                let Some(mode) = crate::transform::WriteMode::parse(&definition.mode) else {
+                    return Err(SonicError::InvalidArgument(format!(
+                        "`{}` is not a write mode; a transform writes `upsert` or `replace`",
+                        definition.mode
+                    )));
+                };
+                let transform = crate::transform::TransformSchema {
+                    schema: String::new(),
+                    name: definition.name.value.clone(),
+                    source: definition.source.clone(),
+                    target: definition.target.value.clone(),
+                    key: definition.key.value.clone(),
+                    mode,
+                    every_micros: definition.every_micros as i64,
+                    last_run_micros: 0,
+                    last_rows: 0,
+                    last_error: None,
+                    created_micros: now_micros(),
+                };
+                match catalog.create_transform(transform, source, definition.name.span)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "created transform {}",
+                            definition.name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "transform {} exists",
+                        definition.name.value
+                    ))),
+                }
+            }
+            Bound::RunTransform { name } => {
+                let catalog = self.catalog.load_full();
+                let transform = catalog
+                    .transform(name, session.search_path())
+                    .cloned()
+                    .ok_or_else(|| {
+                        SonicError::InvalidArgument(format!(
+                            "the transform `{}` does not exist",
+                            name.value
+                        ))
+                    })?;
+                let outcome = crate::transform::run_transform(self, session, &transform)?;
+                let _catalog = self.catalog_lock.lock();
+                if let Some(change) = catalog.mark_transform_run(
+                    name,
+                    now_micros(),
+                    outcome.rows,
+                    None,
+                    source,
+                )? {
+                    self.apply(change)?;
+                }
+                Ok(QueryResult::of_message(format!(
+                    "transform {} wrote {} rows and removed {}",
+                    name.value, outcome.rows, outcome.removed
+                )))
+            }
+            Bound::DropTransform { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_transform(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped transform {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "transform {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropDataStream { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_data_stream(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped data stream {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "data stream {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropChangeStream { name, if_exists } => {
+                let _catalog = self.catalog_lock.lock();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_change_stream(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped change stream {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "change stream {} does not exist",
                         name.value
                     ))),
                 }
@@ -4720,6 +5082,15 @@ impl Database {
             | Bound::CreateView { .. }
             | Bound::CreateExternalTable(_)
             | Bound::DropExternalTable { .. }
+            | Bound::CreateDataStream(_)
+            | Bound::DropDataStream { .. }
+            | Bound::CreateTransform(_)
+            | Bound::RunTransform { .. }
+            | Bound::DropTransform { .. }
+            | Bound::CreateChangeStream(_)
+            | Bound::ReadChangeStream { .. }
+            | Bound::AckChangeStream { .. }
+            | Bound::DropChangeStream { .. }
             | Bound::DropView { .. }
             | Bound::CreateFunction { .. }
             | Bound::DropFunction { .. }
@@ -6607,7 +6978,7 @@ impl Database {
     }
 
     /// Store a change of the catalog, then install it.
-    fn apply(&self, change: CatalogChange) -> SonicResult<()> {
+    pub(crate) fn apply(&self, change: CatalogChange) -> SonicResult<()> {
         let catalog = change.catalog;
         VersionedStore::latest(&self.engine, &self.clock).commit_with_extra(
             &change.operations,
@@ -7884,6 +8255,127 @@ impl Database {
                     metric("version", u64::from(collection.version)),
                 ]
             }
+            SystemReport::Transforms => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("source", DataType::Text),
+                    column("target", DataType::Text),
+                    column("mode", DataType::Text),
+                    column("every_s", DataType::U64),
+                    column("last_run", DataType::Timestamp),
+                    column("last_rows", DataType::U64),
+                    column("last_error", DataType::Text),
+                ];
+                let mut transforms: Vec<&crate::transform::TransformSchema> =
+                    catalog.transforms().collect();
+                transforms.sort_by(|left, right| left.name.cmp(&right.name));
+                let rows = transforms
+                    .into_iter()
+                    .map(|transform| {
+                        vec![
+                            text(&transform.display()),
+                            text(&transform.source),
+                            text(&transform.target),
+                            text(transform.mode.as_str()),
+                            Value::U64((transform.every_micros / 1_000_000).max(0) as u64),
+                            if transform.last_run_micros == 0 {
+                                Value::Null
+                            } else {
+                                Value::Timestamp(transform.last_run_micros)
+                            },
+                            Value::U64(transform.last_rows),
+                            transform
+                                .last_error
+                                .as_deref()
+                                .map(text)
+                                .unwrap_or(Value::Null),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
+            SystemReport::DataStreams => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("collection", DataType::Text),
+                    column("time_field", DataType::Text),
+                    column("stages", DataType::Text),
+                    column("last_run", DataType::Timestamp),
+                ];
+                let mut streams: Vec<&crate::catalog::DataStreamSchema> =
+                    catalog.data_streams().collect();
+                streams.sort_by(|left, right| left.name.cmp(&right.name));
+                let rows = streams
+                    .into_iter()
+                    .map(|stream| {
+                        vec![
+                            text(&stream.display()),
+                            text(&stream.collection),
+                            text(&stream.time_field),
+                            text(
+                                &stream
+                                    .stages
+                                    .iter()
+                                    .map(|stage| {
+                                        match stage.after_micros {
+                                            Some(after) => format!(
+                                                "{} after {}s",
+                                                stage.name,
+                                                after / 1_000_000
+                                            ),
+                                            None => stage.name.clone(),
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                            if stream.last_run_micros == 0 {
+                                Value::Null
+                            } else {
+                                Value::Timestamp(stream.last_run_micros)
+                            },
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
+            SystemReport::ChangeStreams => {
+                let columns = [
+                    column("name", DataType::Text),
+                    column("collection", DataType::Text),
+                    column("kinds", DataType::Text),
+                    column("cursor", DataType::U64),
+                    column("lag", DataType::U64),
+                ];
+                let log = self.open_logical_stream().ok();
+                let last = log
+                    .as_ref()
+                    .map(|log| log.status().last_sequence)
+                    .unwrap_or(0);
+                let mut streams: Vec<&crate::catalog::ChangeStreamSchema> =
+                    catalog.change_streams().collect();
+                streams.sort_by(|left, right| left.name.cmp(&right.name));
+                let rows = streams
+                    .into_iter()
+                    .map(|stream| {
+                        vec![
+                            text(&stream.display()),
+                            text(stream.collection.as_deref().unwrap_or("*")),
+                            text(&if stream.kinds.is_empty() {
+                                "insert, update, delete".to_owned()
+                            } else {
+                                stream.kinds.join(", ")
+                            }),
+                            Value::U64(stream.cursor),
+                            // How many committed changes this consumer has not
+                            // read yet, which is the number that says whether
+                            // it is keeping up.
+                            Value::U64(last.saturating_sub(stream.cursor)),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult::of_rows(&columns, rows));
+            }
             SystemReport::Queries => {
                 let active = self.active.lock();
                 let mut queries: Vec<(&u64, &Active)> = active.iter().collect();
@@ -8258,6 +8750,15 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::CreateCollection(_) => "create_collection",
         StatementKind::CreateExternalTable(_) => "create_external_table",
         StatementKind::DropExternalTable { .. } => "drop_external_table",
+        StatementKind::CreateChangeStream(_) => "create_change_stream",
+        StatementKind::ReadChangeStream { .. } => "read_change_stream",
+        StatementKind::AckChangeStream { .. } => "ack_change_stream",
+        StatementKind::DropChangeStream { .. } => "drop_change_stream",
+        StatementKind::CreateDataStream(_) => "create_data_stream",
+        StatementKind::DropDataStream { .. } => "drop_data_stream",
+        StatementKind::CreateTransform(_) => "create_transform",
+        StatementKind::RunTransform { .. } => "run_transform",
+        StatementKind::DropTransform { .. } => "drop_transform",
         StatementKind::AlterCollection(_) => "alter_collection",
         StatementKind::DropCollection { .. } => "drop_collection",
         StatementKind::TruncateCollection { .. } => "truncate_collection",

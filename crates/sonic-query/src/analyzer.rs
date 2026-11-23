@@ -95,6 +95,39 @@ pub enum Bound {
         name: Name,
         if_exists: bool,
     },
+    /// `create change stream …`.
+    CreateChangeStream(crate::ast::ChangeStreamDefinition),
+    /// `read change stream …`.
+    ReadChangeStream {
+        name: Name,
+        limit: Option<u64>,
+    },
+    /// `ack change stream …`.
+    AckChangeStream {
+        name: Name,
+        sequence: u64,
+    },
+    /// `drop change stream …`.
+    DropChangeStream {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create data stream …`.
+    CreateDataStream(crate::ast::DataStreamDefinition),
+    /// `drop data stream …`.
+    DropDataStream {
+        name: Name,
+        if_exists: bool,
+    },
+    /// `create transform …`.
+    CreateTransform(crate::ast::TransformDefinition),
+    /// `run transform …`.
+    RunTransform { name: Name },
+    /// `drop transform …`.
+    DropTransform {
+        name: Name,
+        if_exists: bool,
+    },
     DropCollection {
         name: Name,
         if_exists: bool,
@@ -275,6 +308,12 @@ pub enum SystemReport {
     Access,
     All,
     Queries,
+    /// The change streams and how far each has read.
+    ChangeStreams,
+    /// The data streams, their stages, and when each last ran.
+    DataStreams,
+    /// The transforms, their schedules, and the outcome of their last run.
+    Transforms,
 }
 
 /// What a write returns: expressions over the row it wrote.
@@ -1381,6 +1420,51 @@ impl<'a> Analyzer<'a> {
             StatementKind::CreateExternalTable(definition) => {
                 Ok(Bound::CreateExternalTable(definition.clone()))
             }
+            StatementKind::CreateChangeStream(definition) => {
+                // The declared predicate is analyzed against the change's own
+                // columns, so a stream that names a field the change does not
+                // carry is refused when it is created rather than when its
+                // consumer first reads.
+                if let Some(filter) = &definition.filter {
+                    let parsed = crate::parser::parse_expression(filter).map_err(|error| {
+                        self.error(definition.name.span, error.to_string())
+                    })?;
+                    self.change_predicate(&parsed, definition.name.span)?;
+                }
+                Ok(Bound::CreateChangeStream(definition.clone()))
+            }
+            StatementKind::ReadChangeStream { name, limit } => Ok(Bound::ReadChangeStream {
+                name: name.clone(),
+                limit: *limit,
+            }),
+            StatementKind::AckChangeStream { name, sequence } => Ok(Bound::AckChangeStream {
+                name: name.clone(),
+                sequence: *sequence,
+            }),
+            StatementKind::DropChangeStream { name, if_exists } => Ok(Bound::DropChangeStream {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateDataStream(definition) => {
+                Ok(Bound::CreateDataStream(definition.clone()))
+            }
+            StatementKind::DropDataStream { name, if_exists } => Ok(Bound::DropDataStream {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::CreateTransform(definition) => {
+                // The source is analyzed now, so a transform over a pipeline
+                // that does not compile is refused by the declaration rather
+                // than by its first scheduled run.
+                let plan = self.materialized_source_plan(&definition.name, &definition.source)?;
+                let _ = plan;
+                Ok(Bound::CreateTransform(definition.clone()))
+            }
+            StatementKind::RunTransform { name } => Ok(Bound::RunTransform { name: name.clone() }),
+            StatementKind::DropTransform { name, if_exists } => Ok(Bound::DropTransform {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::DropExternalTable { name, if_exists } => Ok(Bound::DropExternalTable {
                 name: name.clone(),
                 if_exists: *if_exists,
@@ -1538,6 +1622,53 @@ impl<'a> Analyzer<'a> {
 
     /// Analyze `create continuous agg name from source { | ... | refresh
     /// every <interval> }`.
+    /// Check a change stream's predicate against the columns a change has.
+    ///
+    /// A change is not a row: its columns are `kind`, `collection`, `sequence`,
+    /// `time`, `tenant`, `before` and `after`, and a predicate may only name
+    /// those. Checking here is what refuses a typo when the stream is created
+    /// rather than when its consumer reads.
+    fn change_predicate(
+        &mut self,
+        predicate: &Expression,
+        span: Span,
+    ) -> SonicResult<()> {
+        const COLUMNS: [&str; 7] = [
+            "kind",
+            "collection",
+            "sequence",
+            "time",
+            "tenant",
+            "before",
+            "after",
+        ];
+        let mut unknown: Option<String> = None;
+        // Every field a predicate names, wherever it appears, so a typo nested
+        // inside an `and` is caught too.
+        let mut stack = vec![predicate.clone()];
+        while let Some(expression) = stack.pop() {
+            if let ExpressionKind::Field(parts) = &expression.kind
+                && let Some(first) = parts.first()
+            {
+                let name = first.value.to_ascii_lowercase();
+                if !COLUMNS.contains(&name.as_str()) && unknown.is_none() {
+                    unknown = Some(first.value.clone());
+                }
+            }
+            stack.extend(expression.children().into_iter().cloned());
+        }
+        match unknown {
+            Some(name) => Err(self.error(
+                span,
+                format!(
+                    "a change has no field `{name}`; a change stream filters on `kind`, \
+                     `collection`, `sequence`, `time`, `tenant`, `before` and `after`"
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn create_continuous_aggregate(
         &mut self,
         aggregate: &crate::ast::ContinuousAggregate,
@@ -2104,6 +2235,11 @@ impl<'a> Analyzer<'a> {
                 [target] if target.value == "security" => SystemReport::Security,
                 [target] if target.value == "indexes" => SystemReport::Indexes,
                 [target] if target.value == "access" => SystemReport::Access,
+                [target] if target.value == "change_streams" => SystemReport::ChangeStreams,
+                [target] if target.value == "ilm" || target.value == "data_streams" => {
+                    SystemReport::DataStreams
+                }
+                [target] if target.value == "transforms" => SystemReport::Transforms,
                 [target] if target.value == "all" => SystemReport::All,
                 [kind, name] if kind.value == "collection" => {
                     let Some(collection) = self.catalog.collection(name) else {
@@ -2121,8 +2257,8 @@ impl<'a> Analyzer<'a> {
                     return Err(self.error(
                         operation.span,
                         "the reports are buffer_pool, wal, storage, collections, collations, \
-                         partitions, catalog, security, indexes, access, all, and collection \
-                         <name>",
+                         partitions, catalog, security, indexes, access, change_streams, ilm, all, \
+                         and collection <name>",
                     ));
                 }
             },

@@ -205,6 +205,25 @@ pub enum StatementKind {
     Merge(Box<Merge>),
     /// `create continuous agg name from source { | ... }`.
     CreateContinuousAggregate(ContinuousAggregate),
+    /// `create change stream name on collection [where predicate]`.
+    CreateChangeStream(ChangeStreamDefinition),
+    /// `read change stream name [limit n]`.
+    ReadChangeStream { name: Name, limit: Option<u64> },
+    /// `ack change stream name sequence`.
+    AckChangeStream { name: Name, sequence: u64 },
+    /// `drop change stream name [if exists]`.
+    DropChangeStream { name: Name, if_exists: bool },
+    /// `create data stream name on collection stages { ... }`.
+    CreateDataStream(DataStreamDefinition),
+    /// `drop data stream name [if exists]`.
+    DropDataStream { name: Name, if_exists: bool },
+    /// `create transform name from <pipeline> into <collection> key <field>
+    /// mode <upsert|replace> every <duration>`.
+    CreateTransform(TransformDefinition),
+    /// `run transform name`.
+    RunTransform { name: Name },
+    /// `drop transform name [if exists]`.
+    DropTransform { name: Name, if_exists: bool },
     /// `create role name { grant ... deny ... }`.
     CreateRole(RoleDefinition),
     /// `create policy name { when ... then ... }`.
@@ -1020,6 +1039,83 @@ pub struct Merge {
     pub span: Span,
 }
 
+/// `create transform name from <pipeline> into <collection> ...`.
+///
+/// A transform is a pipeline that runs on a schedule and writes its result into
+/// a collection. The target is a collection rather than a view because the
+/// caller names its key: that is what makes a rerun an update and not a
+/// duplicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformDefinition {
+    pub name: Name,
+    /// The pipeline that produces the rows, as written.
+    pub source: String,
+    /// The collection the rows are written to.
+    pub target: Name,
+    /// The target field that addresses a row.
+    pub key: Name,
+    /// `upsert` or `replace`.
+    pub mode: String,
+    /// How often it runs, in microseconds.
+    pub every_micros: u64,
+    pub if_not_exists: bool,
+    pub span: Span,
+}
+
+/// `create data stream name on collection stages { hot, warm after 7d, ... }`.
+///
+/// A data stream is a collection plus the policy that says how its rows age:
+/// when they move to compressed storage and when they are removed. The
+/// collection is the storage; the stream is the lifecycle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataStreamDefinition {
+    pub name: Name,
+    /// The collection it manages.
+    pub collection: Name,
+    /// The timestamp field whose age decides a stage.
+    pub time_field: Name,
+    /// The stages, in the order the declaration wrote them.
+    pub stages: Vec<DataStreamStage>,
+    /// Whether an existing stream of the same name is left alone.
+    pub if_not_exists: bool,
+    pub span: Span,
+}
+
+/// One stage of a data stream's policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataStreamStage {
+    /// `hot`, `warm`, `cold` or `delete`.
+    pub name: Name,
+    /// How old a row must be, when the stage names an age.
+    pub after: Option<u64>,
+}
+
+/// `create change stream name on collection [where predicate]`.
+///
+/// A change stream is a named, durable cursor over the database's logical
+/// change log, narrowed to one collection and, when it says, to the changes a
+/// predicate accepts. It is the interface a CDC consumer reads: the cursor is
+/// in the catalog, so a consumer that stops resumes where it stopped rather
+/// than replaying the collection's history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeStreamDefinition {
+    pub name: Name,
+    /// The collection whose changes it carries, or every collection when the
+    /// declaration names none.
+    pub collection: Option<Name>,
+    /// The kinds it accepts: `insert`, `update`, `delete`, or a subset.
+    pub kinds: Vec<String>,
+    /// A predicate over the change, as the declaration wrote it.
+    ///
+    /// The columns bound are the change's own: `kind`, `collection`,
+    /// `sequence`, `time`, and `before`/`after` as their fields' names. The
+    /// text is kept rather than the parsed expression because the catalog
+    /// stores the declaration, and re-analyzing it at read time is what keeps a
+    /// stored stream consistent with the schema it was declared against.
+    pub filter: Option<String>,
+    pub span: Span,
+}
+
 /// `create continuous agg name from source { | ... }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousAggregate {
@@ -1115,6 +1211,81 @@ pub enum Retention {
 }
 
 impl Expression {
+    /// The expressions directly inside this one, for walking. A subquery is a
+    /// query of its own and is not entered.
+    pub fn children(&self) -> Vec<&Expression> {
+        let mut children: Vec<&Expression> = Vec::new();
+        match &self.kind {
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Parameter(_)
+            | ExpressionKind::Field(_)
+            | ExpressionKind::Exists(_)
+            | ExpressionKind::Subquery(_) => {}
+            ExpressionKind::Unary { operand, .. }
+            | ExpressionKind::IsNull { operand, .. }
+            | ExpressionKind::Cast { operand, .. }
+            | ExpressionKind::Collate { operand, .. } => children.push(operand),
+            ExpressionKind::And(operands)
+            | ExpressionKind::Or(operands)
+            | ExpressionKind::Array(operands) => children.extend(operands.iter()),
+            ExpressionKind::Binary { left, right, .. } => {
+                children.push(left);
+                children.push(right);
+            }
+            ExpressionKind::InList { operand, list, .. } => {
+                children.push(operand);
+                children.extend(list.iter());
+            }
+            ExpressionKind::InExpression { operand, set, .. } => {
+                children.push(operand);
+                children.push(set);
+            }
+            ExpressionKind::Between {
+                operand,
+                low,
+                high,
+                ..
+            } => {
+                children.push(operand);
+                children.push(low);
+                children.push(high);
+            }
+            ExpressionKind::Like {
+                operand, pattern, ..
+            } => {
+                children.push(operand);
+                children.push(pattern);
+            }
+            ExpressionKind::Call { arguments, .. } => children.extend(arguments.iter()),
+            ExpressionKind::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                if let Some(operand) = operand {
+                    children.push(operand);
+                }
+                for (when, then) in branches {
+                    children.push(when);
+                    children.push(then);
+                }
+                if let Some(otherwise) = otherwise {
+                    children.push(otherwise);
+                }
+            }
+            ExpressionKind::Object(entries) => {
+                for (_, value) in entries {
+                    children.push(value);
+                }
+            }
+            ExpressionKind::Index { operand, index } => {
+                children.push(operand);
+                children.push(index);
+            }
+        }
+        children
+    }
+
     /// The expressions directly inside this one, for rewriting. A subquery
     /// is a query of its own and is not entered.
     pub fn children_mut(&mut self) -> Vec<&mut Expression> {

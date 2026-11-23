@@ -70,6 +70,9 @@ pub struct ServerFileConfig {
     /// The Kafka cluster that `USING kafka` declarations read.
     #[serde(default)]
     pub kafka_bootstrap: Option<String>,
+    /// How often the data streams' lifecycle policies run. Unset disables it.
+    #[serde(default)]
+    pub lifecycle_interval_secs: Option<u64>,
     /// Maximum number of simultaneous connections.
     #[serde(default)]
     pub max_connections: Option<usize>,
@@ -223,6 +226,7 @@ impl Default for ServerFileConfig {
         ServerFileConfig {
             s3: None,
             kafka_bootstrap: None,
+            lifecycle_interval_secs: None,
             data_dir: default_data_dir(),
             environment: Environment::default(),
             bind_address: default_bind(),
@@ -579,6 +583,7 @@ impl ServerFileConfig {
             otlp_endpoint: self.otlp_endpoint.clone(),
             s3: self.s3.clone(),
             kafka_bootstrap: self.kafka_bootstrap.clone(),
+            lifecycle_interval_secs: self.lifecycle_interval_secs,
             tenant_quotas: self.tenant_quotas.clone(),
             workload_quotas: self.workload_quotas.clone(),
             auth_failure_limit: self

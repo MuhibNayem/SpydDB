@@ -11,6 +11,7 @@ pub mod ast;
 mod audit;
 mod cancel;
 pub mod catalog;
+pub mod changestream;
 mod catalog_image;
 pub mod collation;
 mod columnar;
@@ -23,6 +24,7 @@ pub mod diagnostic;
 mod encryption;
 mod exclusion;
 pub mod exec;
+pub mod ilm;
 pub mod expr;
 mod failpoints;
 mod foreign;
@@ -52,6 +54,7 @@ mod subquery;
 pub mod token;
 mod transaction;
 pub mod type_catalog;
+pub mod transform;
 pub mod types;
 mod vector;
 pub mod vector_index;
@@ -67,7 +70,8 @@ pub(crate) fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 pub use database::{
-    Database, Limits, MigrationBatch, MigrationCursor, MigrationPolicy, PreparedStatement,
+    Database, EventTimeCutoff, Limits, MigrationBatch, MigrationCursor, MigrationPolicy,
+    PreparedStatement,
     QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StorageTier, StorageTieringHandle,
     VersionGcHandle, WalArchiveHandle,
 };
