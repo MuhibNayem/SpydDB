@@ -50,6 +50,13 @@ fn run(database: &Database, source: &str) -> QueryResult {
         .unwrap_or_else(|error| panic!("{error}\nin: {source}"))
 }
 
+/// Run `source` with bound parameters.
+fn run_with_parameters(database: &Database, source: &str, parameters: &[Value]) -> QueryResult {
+    database
+        .execute_with(source, parameters)
+        .unwrap_or_else(|error| panic!("{error}\nin: {source}"))
+}
+
 fn error(database: &Database, source: &str) -> String {
     database
         .execute(source)
@@ -6893,5 +6900,84 @@ fn model_indexes_resolve_partitioned_rows_and_survive_delete() {
     assert_eq!(
         run(&database, "model_parts | count").rows[0][0],
         Value::U64(1)
+    );
+}
+
+#[test]
+fn a_schemaless_collection_keeps_the_fields_it_does_not_declare() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection docs { id: u64 primary, title: text, schemaless }",
+    );
+    // The declared fields are typed columns; the ones the declaration never
+    // names go into the document rather than being refused, which is the whole
+    // difference between a schemaless collection and a typed one.
+    run(
+        &database,
+        r#"docs | insert [
+            { id: 1, title: "one", author: "ada", year: 1843 },
+            { id: 2, title: "two" }
+        ]"#,
+    );
+    let rows = run(&database, "docs | sort id | pick id, title").rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::U64(1), text("one")],
+            vec![Value::U64(2), text("two")],
+        ]
+    );
+
+    // The undeclared values are readable through the document, with the same
+    // `json_get` a JSON column uses.
+    let authors = run(
+        &database,
+        r#"docs | sort id | pick json_text(document, "author") as author"#,
+    )
+    .rows;
+    assert_eq!(authors[0], vec![text("ada")]);
+    assert_eq!(authors[1], vec![Value::Null], "a row without one is null");
+    let year = run(
+        &database,
+        r#"docs | where id == 1 | pick json_get(document, "year")"#,
+    )
+    .rows;
+    assert_eq!(year, vec![vec![Value::Json(serde_json::json!(1843))]]);
+
+    // A typed collection still refuses a field it does not declare: there is
+    // nowhere to put it, and silently dropping it would be worse than saying so.
+    run(
+        &database,
+        "create collection typed_docs { id: u64 primary, title: text }",
+    );
+    let refused = database.execute(r#"typed_docs | insert { id: 1, author: "ada" }"#);
+    assert!(refused.is_err(), "a typed collection refuses an unknown field");
+    assert!(
+        refused.unwrap_err().to_string().contains("author"),
+        "the refusal names the field"
+    );
+
+    // A bound document takes the same path, so the wire protocol's row insert
+    // is schemaless too.
+    run(
+        &database,
+        "create collection bound_docs { id: u64 primary, title: text, schemaless }",
+    );
+    let document = Value::Json(serde_json::json!([
+        { "id": 1, "title": "one", "author": "ada" },
+        { "id": 2, "title": "two", "author": "grace" }
+    ]));
+    run_with_parameters(&database, "bound_docs | insert $1", &[document]);
+    let authors = run(
+        &database,
+        r#"bound_docs | sort id | pick json_text(document, "author") as author"#,
+    )
+    .rows;
+    assert_eq!(
+        authors,
+        vec![vec![text("ada")], vec![text("grace")]],
+        "a bound row keeps its undeclared fields too"
     );
 }

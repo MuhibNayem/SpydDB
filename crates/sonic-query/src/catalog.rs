@@ -92,6 +92,12 @@ pub const MAX_KEY_FIELDS: usize = 16;
 /// Name of the field that a collection without a primary key receives.
 pub const IMPLICIT_KEY: &str = "_id";
 
+/// The field a schemaless collection keeps its undeclared values in.
+///
+/// It is added when the collection is created, so a query reads it like any
+/// other field and an index may be built over an expression on it.
+pub const DOCUMENT_FIELD: &str = "document";
+
 /// The schema that every database holds, and the one that an unqualified name
 /// resolves in.
 pub const DEFAULT_SCHEMA: &str = "public";
@@ -1315,6 +1321,7 @@ impl ViewSchema {
             exclusion_constraints: Vec::new(),
             downsample: Vec::new(),
             time_series: None,
+            schemaless: false,
         }
     }
 
@@ -1546,6 +1553,9 @@ struct CollectionHeader {
     /// The time-series declaration, when the collection has one.
     #[serde(default)]
     time_series: Option<TimeSeriesSchema>,
+    /// Whether undeclared fields are kept in the document field.
+    #[serde(default)]
+    schemaless: bool,
 }
 
 /// A collection: its fields, its primary key, and its indexes.
@@ -1583,6 +1593,15 @@ pub struct CollectionSchema {
     /// The time-series declaration, when this is a dedicated time-series
     /// collection.
     pub time_series: Option<TimeSeriesSchema>,
+    /// Whether a field the collection does not declare is kept rather than
+    /// refused.
+    ///
+    /// A schemaless collection holds one extra field, [`DOCUMENT_FIELD`], whose
+    /// type is `json`. An insert that names a field the collection does not
+    /// declare puts that field, and every other undeclared one, into the
+    /// document; the declared fields are written as they are, so a schemaless
+    /// collection is still a typed table for the fields it declares.
+    pub schemaless: bool,
 }
 
 impl FieldTypes for CollectionSchema {
@@ -1722,6 +1741,7 @@ impl CollectionSchema {
             exclusion_constraints: Vec::new(),
             downsample: Vec::new(),
             time_series: None,
+            schemaless: false,
         };
 
         let mut indexes = Vec::new();
@@ -1734,8 +1754,12 @@ impl CollectionSchema {
         let mut exclusions = Vec::new();
         let mut downsample = Vec::new();
         let mut time_series = None;
+        let mut schemaless = false;
         for item in &definition.items {
             match item {
+                CollectionItem::Schemaless(_) => {
+                    schemaless = true;
+                }
                 CollectionItem::Field(field) => {
                     let (field_schema, primary, unique) =
                         field_from_definition(catalog, field, source)?;
@@ -1900,6 +1924,33 @@ impl CollectionSchema {
                 ));
             }
             schema.partition_by = Some(field.id);
+        }
+        if schemaless {
+            if schema.live_fields().count() >= MAX_FIELDS {
+                return Err(semantic_error(
+                    source,
+                    definition.name.span,
+                    format!("a collection may have at most {MAX_FIELDS} fields"),
+                ));
+            }
+            if schema.field(DOCUMENT_FIELD).is_none() {
+                let id = schema.allocate_field_id();
+                schema.fields.push(FieldSchema {
+                    id,
+                    name: DOCUMENT_FIELD.to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                    default: None,
+                    auto_increment: false,
+                    layout: Layout::Row,
+                    dropped: false,
+                    missing: None,
+                    encrypted: false,
+                    checks: Vec::new(),
+                    collation: crate::collation::Collation::Binary,
+                });
+            }
+            schema.schemaless = true;
         }
         schema.settle_primary_key(source, definition.name.span)?;
         if let Some(name) = partition_name {
@@ -2911,6 +2962,7 @@ impl CollectionSchema {
             exclusion_constraints: self.exclusion_constraints.clone(),
             downsample: self.downsample.clone(),
             time_series: self.time_series.clone(),
+            schemaless: self.schemaless,
         }
     }
 
@@ -4462,6 +4514,7 @@ impl Catalog {
                 exclusion_constraints: collection.exclusion_constraints,
                 downsample: collection.downsample,
                 time_series: collection.time_series,
+                schemaless: collection.schemaless,
             };
             validate_loaded(&schema).map_err(|what| {
                 corrupt(format!("collection `{}`: {what}", schema.qualified_name()))

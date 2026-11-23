@@ -1447,6 +1447,14 @@ impl Parser<'_> {
             self.expect(&TokenKind::RightParen, "`)`")?;
             return Ok(CollectionItem::TimeSeries { field, bucket });
         }
+        if self.item_word("schemaless") {
+            self.advance();
+            return Ok(CollectionItem::Schemaless(self.since(start)));
+        }
+        if self.item_word("document") {
+            self.advance();
+            return Ok(CollectionItem::Schemaless(self.since(start)));
+        }
         if self.item_word("downsample") {
             self.advance();
             self.expect(&TokenKind::LeftBrace, "`{`")?;

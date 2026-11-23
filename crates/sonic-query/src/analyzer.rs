@@ -4833,12 +4833,20 @@ impl<'a> Analyzer<'a> {
             let mut values: Vec<Option<Expr>> = vec![None; fields.len()];
             match &row.kind {
                 ExpressionKind::Object(entries) => {
+                    // A schemaless collection keeps the fields it does not
+                    // declare in its document field, so a row literal that
+                    // names one is collected rather than refused. The extra
+                    // values have to be constants: the document is built where
+                    // the row is analyzed, and an expression over the row
+                    // would need a JSON constructor the language does not have.
+                    let mut extra = serde_json::Map::new();
                     for (name, value) in entries {
-                        let position = fields
+                        let Some(position) = fields
                             .iter()
                             .position(|field| field.name == name.value)
-                            .ok_or_else(|| {
-                                self.error(
+                        else {
+                            if !collection.schemaless {
+                                return Err(self.error(
                                     name.span,
                                     format!(
                                         "`{}` has no field `{}`{}",
@@ -4849,14 +4857,50 @@ impl<'a> Analyzer<'a> {
                                             fields.iter().map(|field| field.name.as_str())
                                         )
                                     ),
-                                )
-                            })?;
+                                ));
+                            }
+                            let typed = self.expression(value, &[])?;
+                            let constant = match typed.expr {
+                                Expr::Literal(value) => value,
+                                _ => {
+                                    return Err(self.error(
+                                        value.span,
+                                        format!(
+                                            "`{}` is not a field of `{}`, so its value goes into                                              the document and has to be a constant; bind the row                                              as a parameter to write a computed one",
+                                            name.value, collection.name
+                                        ),
+                                    ));
+                                }
+                            };
+                            extra.insert(name.value.clone(), crate::types::to_json(&constant));
+                            continue;
+                        };
                         let typed = self.expression(value, &[])?;
                         values[position] = Some(self.assignable(
                             typed,
                             &fields[position].data_type,
                             value.span,
                         )?);
+                    }
+                    if !extra.is_empty() {
+                        let position = fields
+                            .iter()
+                            .position(|field| {
+                                field.name == crate::catalog::DOCUMENT_FIELD
+                            })
+                            .ok_or_else(|| {
+                                self.error(
+                                    row.span,
+                                    format!(
+                                        "`{}` is schemaless but has no `{}` field",
+                                        collection.name,
+                                        crate::catalog::DOCUMENT_FIELD
+                                    ),
+                                )
+                            })?;
+                        values[position] = Some(Expr::Literal(Value::Json(
+                            serde_json::Value::Object(extra),
+                        )));
                     }
                 }
                 ExpressionKind::Parameter(parameter) => {

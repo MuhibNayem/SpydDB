@@ -654,12 +654,40 @@ impl<'a, 'b> Writer<'a, 'b> {
                         };
                         let mut row = vec![Value::Null; codec.fields.len()];
                         let mut provided = vec![false; codec.fields.len()];
+                        // A schemaless collection keeps the fields it does not
+                        // declare in its document field, so a document with
+                        // fields the collection never named is a row rather
+                        // than a refusal. A typed collection still refuses an
+                        // unknown name, because there is nowhere to put it.
+                        let mut extra = serde_json::Map::new();
                         for (name, value) in entries {
-                            let field = codec.collection.field(&name).ok_or_else(|| {
-                                refuse(format!("`{}` has no field `{name}`", codec.collection.name))
-                            })?;
+                            let Some(field) = codec.collection.field(&name) else {
+                                if codec.collection.schemaless {
+                                    extra.insert(name, value);
+                                    continue;
+                                }
+                                return Err(refuse(format!(
+                                    "`{}` has no field `{name}`",
+                                    codec.collection.name
+                                )));
+                            };
                             let position = codec.position(field.id);
                             row[position] = from_json(value);
+                            provided[position] = true;
+                        }
+                        if !extra.is_empty() {
+                            let document = codec
+                                .collection
+                                .field(crate::catalog::DOCUMENT_FIELD)
+                                .ok_or_else(|| {
+                                    refuse(format!(
+                                        "`{}` is schemaless but has no `{}` field",
+                                        codec.collection.name,
+                                        crate::catalog::DOCUMENT_FIELD
+                                    ))
+                                })?;
+                            let position = codec.position(document.id);
+                            row[position] = Value::Json(serde_json::Value::Object(extra));
                             provided[position] = true;
                         }
                         rows.push((row, provided));

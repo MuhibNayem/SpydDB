@@ -799,6 +799,9 @@ pub enum CollectionItem {
         field: Name,
         bucket: Expression,
     },
+    /// `schemaless`: a field the collection does not declare is kept in a JSON
+    /// document rather than refused.
+    Schemaless(Span),
 }
 
 /// Where a group of fields is stored.
