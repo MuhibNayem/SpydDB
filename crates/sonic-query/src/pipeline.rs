@@ -437,6 +437,160 @@ pub(crate) fn json_value(value: Option<&Value>) -> serde_json::Value {
     }
 }
 
+/// The field of a dead-letter collection that holds the record.
+///
+/// The collection was checked when the pipeline was declared to have a `text`
+/// or `json` field, so this answers the first such field; the fallback is the
+/// name the check looked for, which a collection that predates the check may
+/// still use.
+fn dead_letter_column(catalog: &crate::catalog::Catalog, collection: &str) -> String {
+    catalog
+        .collection_str(collection)
+        .and_then(|dead| {
+            dead.live_fields()
+                .find(|field| {
+                    matches!(
+                        field.data_type,
+                        sonic_core::types::datum::DataType::Text
+                            | sonic_core::types::datum::DataType::String { .. }
+                            | sonic_core::types::datum::DataType::Json
+                    )
+                })
+                .map(|field| field.name.clone())
+        })
+        .unwrap_or_else(|| "body".to_owned())
+}
+
+/// The field a dead-letter collection keys on, when it has one.
+///
+/// A dead-letter row is addressed by the field the collection's primary key
+/// names, so a replay of the same batch overwrites the same row. A collection
+/// with a composite key, or none, uses the text column alone.
+fn dead_letter_key(catalog: &crate::catalog::Catalog, collection: &str) -> Option<String> {
+    let dead = catalog.collection_str(collection)?;
+    if dead.primary_key.len() != 1 {
+        return None;
+    }
+    dead.live_fields()
+        .find(|field| dead.primary_key.contains(&field.id))
+        .map(|field| field.name.clone())
+}
+
+/// Answer a batch that could not be fully processed, as the declaration says.
+///
+/// This is the one place the three policies differ, and they differ in whether
+/// the checkpoint advances:
+///
+/// | policy      | checkpoint | what a caller sees                              |
+/// |-------------|------------|-------------------------------------------------|
+/// | `stop`      | unchanged  | the failure; the next poll reads the same batch   |
+/// | `retry`     | unchanged  | the failure; the next poll reads the same batch   |
+/// | `dead letter`| advanced  | the records in the dead-letter collection         |
+///
+/// `stop` and `retry` move the cursor the same way — not at all — and differ in
+/// what they mean: `stop` is a pipeline a person must fix before it runs again,
+/// `retry` is one that expects the condition to clear. Both report the failure
+/// and both leave the batch to be read again, because a pipeline that skipped a
+/// record it could not read would have lost it silently.
+fn apply_error_policy(
+    database: &Database,
+    session: &Session,
+    pipeline: &PipelineSchema,
+    records: &[Record],
+    messages: u64,
+    error: SonicError,
+) -> SonicResult<PollOutcome> {
+    let reason = error.to_string();
+    match &pipeline.on_error {
+        ErrorPolicy::Stop | ErrorPolicy::Retry => Ok(PollOutcome {
+            messages,
+            // The failure is reported and the checkpoint does not move: the
+            // batch is read again, which is what `retry` asks for and what
+            // `stop` leaves to whoever fixes the pipeline.
+            committed: false,
+            failure: Some(reason),
+            ..PollOutcome::default()
+        }),
+        ErrorPolicy::DeadLetter(collection) => {
+            // Every record in the batch, because the failure may be one of them
+            // and the others cannot be told apart without applying the
+            // transform to each — which is what just failed. Writing the whole
+            // batch is the honest answer: nothing is lost, and a person can see
+            // exactly which records were involved.
+            // The collection's text field is what holds the record. It is
+            // named here rather than assumed because the declaration only
+            // checked that *a* text field exists, not what it is called.
+            let catalog = database.catalog();
+            let column = dead_letter_column(&catalog, collection);
+            // A dead-letter collection has a primary key like any other, so the
+            // statement fills every field it needs. The record's own partition
+            // and offset name the row, which makes a replay of the same batch
+            // overwrite the same dead-letter row rather than adding a second.
+            let key = dead_letter_key(&catalog, collection);
+            let mut dead_lettered = 0u64;
+            let mut write_failure = None;
+            for record in records {
+                let cells = match &key {
+                    Some(key) if key != &column => format!(
+                        "{column}: $1, {key}: $2"
+                    ),
+                    _ => format!("{column}: $1"),
+                };
+                let values: Vec<Value> = match &key {
+                    Some(key) if key != &column => vec![
+                        Value::Text(record.body.as_str().into()),
+                        Value::U64(record.offset),
+                    ],
+                    _ => vec![Value::Text(record.body.as_str().into())],
+                };
+                let statement = format!("{collection} | insert [{{ {cells} }}]");
+                match database.execute_with_as(session, &statement, &values) {
+                    Ok(_) => dead_lettered += 1,
+                    Err(failure) => {
+                        // The dead-letter collection itself failing is a
+                        // different problem, and it must not advance the
+                        // checkpoint: the records would be lost twice over.
+                        write_failure = Some(format!(
+                            "the record at offset {} could not be dead-lettered to `{collection}`: \
+                             {failure}",
+                            record.offset
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(failure) = write_failure {
+                return Ok(PollOutcome {
+                    messages,
+                    dead_lettered,
+                    committed: false,
+                    failure: Some(failure),
+                    ..PollOutcome::default()
+                });
+            }
+            // The records are somewhere a person can read them, so the
+            // checkpoint may advance past them.
+            let mut checkpoint = pipeline.checkpoint.clone();
+            for record in records {
+                checkpoint
+                    .entry(record.partition)
+                    .and_modify(|next| *next = (*next).max(record.offset + 1))
+                    .or_insert(record.offset + 1);
+            }
+            Ok(PollOutcome {
+                messages,
+                rows: 0,
+                dead_lettered,
+                checkpoint,
+                committed: true,
+                failure: Some(format!(
+                    "{dead_lettered} record(s) were written to `{collection}`: {reason}"
+                )),
+            })
+        }
+    }
+}
+
 /// Poll a pipeline once: read, transform, write, and only then commit.
 pub fn poll_once(
     database: &Database,
@@ -459,14 +613,27 @@ pub fn poll_once(
     let transformed = match transform(database, session, pipeline, &records) {
         Ok(transformed) => transformed,
         Err(error) => {
-            // The policy decides: `retry` leaves the checkpoint where it is, so
-            // the same batch is read again; the others report.
-            return Ok(PollOutcome {
+            // The declaration's policy decides what a record that cannot be
+            // processed means, and the three answers are different:
+            //
+            // - `retry` leaves the checkpoint where it is, so the same batch is
+            //   read again on the next poll. The failure is reported so an
+            //   operator sees it, and the cursor does not move, so nothing is
+            //   skipped.
+            // - `dead letter` writes the records the transform could not carry
+            //   into the declared collection and advances past them, so one bad
+            //   producer does not stop the good ones and nothing is lost.
+            // - `stop` reports the failure and does not advance, which is the
+            //   default because a pipeline that skips a record it cannot read
+            //   has silently lost data.
+            return apply_error_policy(
+                database,
+                session,
+                pipeline,
+                &records,
                 messages,
-                committed: false,
-                failure: Some(error.to_string()),
-                ..PollOutcome::default()
-            });
+                error,
+            );
         }
     };
     // The sink is written as an upsert on the declared key, which is what makes
@@ -486,16 +653,20 @@ pub fn poll_once(
         match database.execute_with_as(session, &statement, &[body]) {
             Ok(result) => rows += result.affected,
             Err(error) => {
-                return Ok(PollOutcome {
+                // A record the sink refuses is the same situation as one the
+                // transform refuses: the policy decides, and `dead letter` puts
+                // the record where a person can look at it.
+                return apply_error_policy(
+                    database,
+                    session,
+                    pipeline,
+                    &records,
                     messages,
-                    rows,
-                    committed: false,
-                    failure: Some(format!(
+                    SonicError::InvalidArgument(format!(
                         "the record at offset {} could not be written: {error}",
                         record.offset
                     )),
-                    ..PollOutcome::default()
-                });
+                );
             }
         }
     }

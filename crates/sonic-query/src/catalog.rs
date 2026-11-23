@@ -6497,19 +6497,40 @@ impl Catalog {
                 ),
             ));
         }
-        // A dead-letter collection must exist too, so a failure has somewhere
-        // to go when it happens rather than when it is needed.
-        if let crate::pipeline::ErrorPolicy::DeadLetter(collection) = &pipeline.on_error
-            && self.collection_str(collection).is_none()
-        {
-            return Err(semantic_error(
-                source,
-                span,
-                format!(
-                    "the pipeline `{}` dead-letters to `{collection}`, which does not exist",
-                    pipeline.name
-                ),
-            ));
+        // A dead-letter collection must exist **and** have a text field to hold
+        // the record, so a failure has somewhere to go when it happens rather
+        // than when it is needed. The field is named rather than assumed: a
+        // collection that cannot hold the record is a dead-letter that loses it.
+        if let crate::pipeline::ErrorPolicy::DeadLetter(collection) = &pipeline.on_error {
+            let Some(dead) = self.collection_str(collection) else {
+                return Err(semantic_error(
+                    source,
+                    span,
+                    format!(
+                        "the pipeline `{}` dead-letters to `{collection}`, which does not exist",
+                        pipeline.name
+                    ),
+                ));
+            };
+            let holds_text = dead.live_fields().any(|field| {
+                matches!(
+                    field.data_type,
+                    sonic_core::types::datum::DataType::Text
+                        | sonic_core::types::datum::DataType::String { .. }
+                        | sonic_core::types::datum::DataType::Json
+                )
+            });
+            if !holds_text {
+                return Err(semantic_error(
+                    source,
+                    span,
+                    format!(
+                        "the pipeline `{}` dead-letters to `{collection}`, which has no `text` or \
+                         `json` field to hold the record",
+                        pipeline.name
+                    ),
+                ));
+            }
         }
         let mut catalog = self.clone();
         catalog.security.pipelines.insert(key, pipeline);

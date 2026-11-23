@@ -380,3 +380,116 @@ fn the_warm_stage_moves_a_row_by_its_own_event_time() {
     let again = database.run_lifecycle(now).unwrap();
     assert_eq!(again[0].1.migrated_rows, 0, "nothing is hot any more");
 }
+
+#[test]
+fn a_multi_tenant_lifecycle_ages_each_namespace_with_its_own_session() {
+    // A tenant's rows are only ever aged by a statement run as that tenant. The
+    // policy is per collection and the data is per namespace, so the tick runs
+    // once per tenant — and this test exists because the first version silently
+    // skipped every stream in a multi-tenant store.
+    use std::sync::Arc;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.path().to_path_buf();
+    config.security.multi_tenant_enabled = true;
+    let database = Arc::new(Database::open(&config).unwrap());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    // One row 100 days old in each of two tenants.
+    for tenant in [1u64, 2u64] {
+        let session = sonic_query::security::Session::system().with_tenant(tenant);
+        for id in [1u64, 2] {
+            let ts = stamp(now, 100);
+            database
+                .execute_as(
+                    &session,
+                    &format!(
+                        "events | insert [{{ id: {id}, ts: \"{ts}\", payload: \"t{tenant}\" }}]"
+                    ),
+                )
+                .unwrap();
+        }
+    }
+    run(
+        &database,
+        "create data stream multi on events by ts stages { hot, delete after 7d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    assert_eq!(outcome.len(), 1, "the stream ran: {outcome:?}");
+    // Four rows, two in each namespace, all old enough to be deleted.
+    assert_eq!(
+        outcome[0].1.deleted_rows, 4,
+        "every tenant's rows were aged: {outcome:?}"
+    );
+    // Each tenant's namespace is empty; a tenant cannot see another's rows.
+    for tenant in [1u64, 2u64] {
+        let session = sonic_query::security::Session::system().with_tenant(tenant);
+        let remaining = database
+            .execute_as(&session, "events | agg count() as n")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            remaining[0][0],
+            Value::U64(0),
+            "tenant {tenant}'s rows are gone"
+        );
+    }
+}
+
+#[test]
+fn a_multi_tenant_lifecycle_leaves_rows_that_are_not_old_enough() {
+    // The per-tenant loop must apply the same age rule in every namespace: the
+    // one that deletes nothing anywhere.
+    use std::sync::Arc;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.path().to_path_buf();
+    config.security.multi_tenant_enabled = true;
+    let database = Arc::new(Database::open(&config).unwrap());
+    setup(&database);
+    let now = 1_700_000_000_000_000i64;
+    for tenant in [3u64, 4u64] {
+        let session = sonic_query::security::Session::system().with_tenant(tenant);
+        let ts = stamp(now, 1);
+        database
+            .execute_as(
+                &session,
+                &format!("events | insert [{{ id: 1, ts: \"{ts}\", payload: \"young\" }}]"),
+            )
+            .unwrap();
+    }
+    run(
+        &database,
+        "create data stream young_multi on events by ts stages { hot, delete after 30d }",
+    );
+    let outcome = database.run_lifecycle(now).unwrap();
+    assert_eq!(outcome[0].1.deleted_rows, 0, "nothing is old enough: {outcome:?}");
+    for tenant in [3u64, 4u64] {
+        let session = sonic_query::security::Session::system().with_tenant(tenant);
+        let remaining = database
+            .execute_as(&session, "events | agg count() as n")
+            .unwrap()
+            .rows;
+        assert_eq!(remaining[0][0], Value::U64(1), "tenant {tenant} keeps its row");
+    }
+}
+
+#[test]
+fn a_multi_tenant_lifecycle_does_nothing_when_no_namespace_holds_data() {
+    // An empty multi-tenant store has nothing to age, which is not a failure:
+    // the rows arrive when a tenant writes, and the next tick ages them.
+    let directory = TempDir::new().unwrap();
+    let mut config = SonicConfig::default();
+    config.storage.data_dir = directory.path().to_path_buf();
+    config.security.multi_tenant_enabled = true;
+    let database = Database::open(&config).unwrap();
+    setup(&database);
+    run(
+        &database,
+        "create data stream empty_multi on events by ts stages { hot, delete after 7d }",
+    );
+    let outcome = database.run_lifecycle(1_700_000_000_000_000).unwrap();
+    assert!(outcome.is_empty(), "nothing to report: {outcome:?}");
+}

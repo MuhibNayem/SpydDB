@@ -95,6 +95,18 @@ for a year. `MigrationPolicy` now carries an `EventTimeCutoff`, applied to each
 candidate row after it is decoded, and the boundary is tested: a 30-day-old
 backfilled row migrates, a one-day-old one does not.
 
+### Multi-tenant stores
+
+A tenant's rows are only ever aged by a statement run **as that tenant**: the
+policy is per collection and the data is per namespace, so a tick runs every
+policy once per tenant that holds data. The session is the whole of the
+isolation, which is why the enumeration is in the scheduler rather than in the
+policy engine — a policy that could pick a namespace would be a policy that
+could reach one it was not invoked for.
+
+An empty multi-tenant store has nothing to age, which is not a failure: the rows
+arrive when a tenant writes and the next tick ages them.
+
 ### What it does not do
 
 The `warm` stage rewrites to compressed segments; there is no separate remote
@@ -168,9 +180,24 @@ holding a brace or a quote cannot change it.
 
 | policy                   | what happens on a bad record                        |
 |--------------------------|-----------------------------------------------------|
-| `on error stop` (default)| the run reports the failure and the cursor stays     |
-| `on error retry`         | the batch is re-read on the next tick               |
-| `on error dead letter C` | the record's text goes to `C`, the cursor advances  |
+| policy                   | cursor    | what happens                                              |
+|--------------------------|-----------|-----------------------------------------------------------|
+| `on error stop` (default)| unchanged | the failure is reported and the batch is left for a person |
+| `on error retry`         | unchanged | the failure is reported and the batch is read again        |
+| `on error dead letter C` | advanced  | the batch's records go to `C` and the pipeline moves on    |
+
+`stop` and `retry` move the cursor the same way and differ in what they mean:
+`stop` is a pipeline a person must fix, `retry` is one that expects the
+condition to clear. Neither skips the record, because a pipeline that skipped a
+record it could not read would have lost it silently.
+
+A dead-letter policy writes **the whole batch**, not one record: the failure may
+be in any of them, and telling them apart means applying the transform that just
+failed. The records are addressed by the dead-letter collection's key, so a
+replay of the same batch overwrites the same rows rather than adding a second
+copy. The declaration checks that the collection has a `text` or `json` field to
+hold the record — a dead letter with nowhere to put it looks like the record was
+kept.
 
 ## P7-14 — Stream jobs
 

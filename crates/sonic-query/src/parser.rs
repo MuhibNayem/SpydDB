@@ -1962,7 +1962,8 @@ impl Parser<'_> {
         let key = self.name("the sink key field")?;
         let mut on_error = None;
         let mut dead_letter = None;
-        if self.eat_word("on") {
+        // `on` is a keyword, so the word form does not match it.
+        if self.eat_keyword(Keyword::On) {
             self.expect_word("error")?;
             let policy = self.word("`stop`, `retry` or `dead letter`")?;
             if policy.eq_ignore_ascii_case("dead") {

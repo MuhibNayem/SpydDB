@@ -2700,23 +2700,44 @@ impl Database {
         let mut streams: Vec<crate::catalog::DataStreamSchema> =
             catalog.data_streams().cloned().collect();
         streams.sort_by(|left, right| left.name.cmp(&right.name));
+        // A tenant's rows are only ever aged by a statement run as that tenant:
+        // the policy is per collection and the data is per namespace, so a
+        // multi-tenant database runs every policy once per tenant that holds
+        // data. A single-tenant store runs it once with the system session.
+        //
+        // Enumerating here rather than inside the policy engine is what keeps
+        // the lifecycle from reaching a namespace it was not invoked for: the
+        // session is the whole of the isolation.
+        let sessions: Vec<Option<u64>> = self.tenants()?;
         let mut out = Vec::with_capacity(streams.len());
         for stream in streams {
             let stream_span = crate::token::Span::new(0, 0);
-            let session = match self.multi_tenant {
-                // A multi-tenant database runs the policy per namespace, so a
-                // tenant's rows are only ever aged by the tenant that owns them.
-                true => continue,
-                false => Session::system(),
-            };
             let policy = stream.policy();
-            let outcome = crate::ilm::run_policy(
-                self,
-                &session,
-                &stream.collection,
-                &policy,
-                now,
-            )?;
+            let mut total = crate::ilm::TickOutcome::default();
+            let mut ran = false;
+            for tenant in &sessions {
+                let session = match tenant {
+                    Some(tenant) => Session::system().with_tenant(*tenant),
+                    None => Session::system(),
+                };
+                let outcome = crate::ilm::run_policy(
+                    self,
+                    &session,
+                    &stream.collection,
+                    &policy,
+                    now,
+                )?;
+                ran = true;
+                total.migrated_rows += outcome.migrated_rows;
+                total.deleted_rows += outcome.deleted_rows;
+                total.actions += outcome.actions;
+                total.failures.extend(outcome.failures);
+            }
+            if !ran {
+                // A multi-tenant store with no namespace yet has nothing to age,
+                // which is not a failure: the rows arrive when a tenant writes.
+                continue;
+            }
             // Record the run, so a report says how fresh the policy is. The
             // catalog is read fresh here because recording one stream's run
             // changes it, and a copy taken before the loop would write the
@@ -2729,7 +2750,7 @@ impl Database {
             )? {
                 self.apply(change)?;
             }
-            out.push((stream.display(), outcome));
+            out.push((stream.display(), total));
         }
         Ok(out)
     }
