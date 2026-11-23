@@ -192,7 +192,7 @@ fn mtls_cluster_commits_fails_over_and_catches_up_restarted_transport() {
             )
             .unwrap(),
         );
-        let node = Node::start(node_config(i as u64 + 1), &mut stores[i], network.clone()).unwrap();
+        let node = Node::start(node_config(i as u64 + 1), &stores[i], network.clone()).unwrap();
         network.attach(node.mailbox()).unwrap();
         networks.push(network);
         nodes.push(node);
@@ -238,7 +238,7 @@ fn mtls_cluster_commits_fails_over_and_catches_up_restarted_transport() {
     stores.insert(old, engine(&dirs[old]));
     let node = Node::start(
         node_config(old as u64 + 1),
-        &mut stores[old],
+        &stores[old],
         network.clone(),
     )
     .unwrap();
@@ -265,7 +265,7 @@ struct Endpoint {
 }
 fn endpoint(certificates: &Certificates, customize: impl FnOnce(&mut NetworkConfig)) -> Endpoint {
     let dir = TempDir::new().unwrap();
-    let mut store = engine(&dir);
+    let store = engine(&dir);
     let mut config = NetworkConfig::new(
         1,
         "127.0.0.1:0".parse().unwrap(),
@@ -276,7 +276,7 @@ fn endpoint(certificates: &Certificates, customize: impl FnOnce(&mut NetworkConf
     );
     customize(&mut config);
     let network = Arc::new(NetworkTransport::bind(config, certificates.identity(0)).unwrap());
-    let node = Node::start(node_config(1), &mut store, network.clone()).unwrap();
+    let node = Node::start(node_config(1), &store, network.clone()).unwrap();
     network.attach(node.mailbox()).unwrap();
     Endpoint {
         _dir: dir,
@@ -404,7 +404,7 @@ fn outgoing_tls_requires_server_pin_and_hostname_even_with_a_trusted_ca() {
     let receiver = endpoint(&certificates, |_| {});
     for bad_pin in [true, false] {
         let dir = TempDir::new().unwrap();
-        let mut store = engine(&dir);
+        let store = engine(&dir);
         let mut remote = certificates.peer(0, receiver.network.local_addr());
         if bad_pin {
             remote.certificate_pin = certificate_pin(certificates.nodes[3].cert.der());
@@ -417,7 +417,7 @@ fn outgoing_tls_requires_server_pin_and_hostname_even_with_a_trusted_ca() {
             vec![remote, certificates.peer(2, "127.0.0.1:9".parse().unwrap())],
         );
         let network = Arc::new(NetworkTransport::bind(config, certificates.identity(1)).unwrap());
-        let mut node = Node::start(node_config(2), &mut store, network.clone()).unwrap();
+        let mut node = Node::start(node_config(2), &store, network.clone()).unwrap();
         network.attach(node.mailbox()).unwrap();
         let before = receiver.network.stats().delivered;
         network.send(heartbeat(2, 1)).unwrap();

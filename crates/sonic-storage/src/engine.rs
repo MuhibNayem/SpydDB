@@ -1430,7 +1430,7 @@ impl StorageEngine {
     /// The binding is node-local and survives restart; opening the store
     /// without its consensus service never falls back to standalone writes.
     pub fn attach_replication(
-        &mut self,
+        &self,
         binding: &[u8],
         replication: Arc<dyn crate::replication::StorageReplication>,
     ) -> SonicResult<()> {

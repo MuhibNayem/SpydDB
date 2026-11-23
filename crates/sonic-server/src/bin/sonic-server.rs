@@ -137,6 +137,23 @@ fn run() -> SonicResult<()> {
         .stream_job_interval_secs
         .map(|seconds| database.start_stream_jobs(Duration::from_secs(seconds)))
         .transpose()?;
+    // Replication, when this node says it is one of a cluster. It is started
+    // before the listener so that every write from the first client is
+    // committed through the cluster rather than written locally and replicated
+    // afterwards, which is the difference between a replica and a copy.
+    let _replication = match &configuration.raft {
+        Some(files) => {
+            let node = files.start(&database)?;
+            println!(
+                "replication node {} of cluster {} on {}",
+                files.id,
+                files.cluster_id,
+                files.peer_bind
+            );
+            Some(node)
+        }
+        None => None,
+    };
     let secure_http = engine.network.tls_enabled;
     let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
     println!("SonicWire listening on {}", server.address());

@@ -256,7 +256,7 @@ pub struct Node {
 impl Node {
     pub fn start(
         mut config: NodeConfig,
-        engine: &mut StorageEngine,
+        engine: &StorageEngine,
         transport: Arc<dyn Transport>,
     ) -> SonicResult<Self> {
         config.voters.sort_unstable();

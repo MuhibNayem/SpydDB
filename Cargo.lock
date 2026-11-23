@@ -3932,6 +3932,7 @@ dependencies = [
  "sonic-connect",
  "sonic-core",
  "sonic-query",
+ "sonic-raft",
  "sonic-storage",
  "sonic-wire",
  "tempfile",

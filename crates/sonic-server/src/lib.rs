@@ -2883,7 +2883,9 @@ pub(crate) fn load_tls_with_alpn(
     Ok(Some(Arc::new(configuration)))
 }
 
-fn read_certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+pub(crate) fn read_certificates(
+    path: &Path,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     rustls::pki_types::CertificateDer::pem_file_iter(path)
         .map_err(|error| {
             SonicError::Config(sonic_core::error::ConfigError::Invalid(format!(
@@ -2898,7 +2900,9 @@ fn read_certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDe
         })
 }
 
-fn read_private_key(path: &Path) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+pub(crate) fn read_private_key(
+    path: &Path,
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
     rustls::pki_types::PrivateKeyDer::from_pem_file(path).map_err(|error| {
         SonicError::Config(sonic_core::error::ConfigError::Invalid(format!(
             "the TLS private key is not valid PEM: {error}"

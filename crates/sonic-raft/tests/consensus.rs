@@ -86,10 +86,10 @@ impl Cluster {
                 .collect(),
         };
         for index in 0..3 {
-            let mut engine = StorageEngine::open(&config(cluster.dirs[index].path())).unwrap();
+            let engine = StorageEngine::open(&config(cluster.dirs[index].path())).unwrap();
             let node = Node::start(
                 node_config(index as u64 + 1),
-                &mut engine,
+                &engine,
                 cluster.network.clone(),
             )
             .unwrap();
@@ -153,11 +153,11 @@ impl Cluster {
             engine.take();
         }
         for index in 0..3 {
-            let mut engine = StorageEngine::open(&config(self.dirs[index].path())).unwrap();
+            let engine = StorageEngine::open(&config(self.dirs[index].path())).unwrap();
             assert!(engine.put(b"must-not-be-standalone", b"x").is_err());
             let node = Node::start(
                 node_config(index as u64 + 1),
-                &mut engine,
+                &engine,
                 self.network.clone(),
             )
             .unwrap();
@@ -296,19 +296,19 @@ fn a_minority_never_acknowledges_or_applies_a_new_write() {
 #[test]
 fn bootstrap_and_persisted_configuration_mismatches_are_refused() {
     let dir = TempDir::new().unwrap();
-    let mut engine = StorageEngine::open(&config(dir.path())).unwrap();
+    let engine = StorageEngine::open(&config(dir.path())).unwrap();
     engine.put(b"preexisting", b"different").unwrap();
     let network = Arc::new(Network::default());
-    assert!(Node::start(node_config(1), &mut engine, network.clone()).is_err());
+    assert!(Node::start(node_config(1), &engine, network.clone()).is_err());
     let digest = sonic_raft::state_digest(&engine).unwrap();
     let mut settings = node_config(1);
     settings.bootstrap_digest = Some(digest);
-    let node = Node::start(settings.clone(), &mut engine, network.clone()).unwrap();
+    let node = Node::start(settings.clone(), &engine, network.clone()).unwrap();
     drop(node);
     drop(engine);
-    let mut engine = StorageEngine::open(&config(dir.path())).unwrap();
+    let engine = StorageEngine::open(&config(dir.path())).unwrap();
     settings.cluster_id = [43; 16];
-    assert!(Node::start(settings, &mut engine, network.clone()).is_err());
+    assert!(Node::start(settings, &engine, network.clone()).is_err());
     assert!(engine.put(b"still-fenced", b"x").is_err());
 }
 
@@ -343,11 +343,11 @@ fn replay_verifies_log_chunk_hashes_and_never_skips_corruption() {
         }])
         .unwrap();
     drop(apply);
-    let mut engine = cluster.engines[leader].take().unwrap();
+    let engine = cluster.engines[leader].take().unwrap();
     assert!(
         Node::start(
             node_config(leader as u64 + 1),
-            &mut engine,
+            &engine,
             cluster.network.clone()
         )
         .is_err()
@@ -405,9 +405,9 @@ fn committed_batches_recover_across_process_death_at_apply_boundaries() {
         let mut nodes = Vec::new();
         let mut engines = Vec::new();
         for (index, path) in paths.lines().enumerate() {
-            let mut engine = StorageEngine::open(&config(std::path::Path::new(path))).unwrap();
+            let engine = StorageEngine::open(&config(std::path::Path::new(path))).unwrap();
             let node =
-                Node::start(node_config(index as u64 + 1), &mut engine, network.clone()).unwrap();
+                Node::start(node_config(index as u64 + 1), &engine, network.clone()).unwrap();
             network
                 .endpoints
                 .lock()
@@ -464,11 +464,11 @@ fn consensus_log_and_applied_data_share_storage_encryption() {
     let data = root.path().join("data");
     let mut configuration = config(&data);
     configuration.storage.encryption_key_path = Some(key);
-    let mut engine = StorageEngine::open(&configuration).unwrap();
+    let engine = StorageEngine::open(&configuration).unwrap();
     let mut settings = node_config(1);
     settings.voters = vec![1];
     let network = Arc::new(Network::default());
-    let node = Node::start(settings.clone(), &mut engine, network.clone()).unwrap();
+    let node = Node::start(settings.clone(), &engine, network.clone()).unwrap();
     node.campaign().unwrap();
     until("encrypted singleton leadership", || {
         node.status().is_leader && engine.replication_read_barrier().is_ok()
@@ -494,8 +494,8 @@ fn consensus_log_and_applied_data_share_storage_encryption() {
             }
         }
     }
-    let mut engine = StorageEngine::open(&configuration).unwrap();
-    let node = Node::start(settings, &mut engine, network).unwrap();
+    let engine = StorageEngine::open(&configuration).unwrap();
+    let node = Node::start(settings, &engine, network).unwrap();
     node.campaign().unwrap();
     until("reopened singleton", || {
         node.status().is_leader && engine.replication_read_barrier().is_ok()
@@ -582,8 +582,8 @@ fn a_membership_change_commits_and_the_durable_configuration_keeps_it() {
     cluster.network.endpoints.lock().remove(&leader_id);
     cluster.nodes[leader].take();
     cluster.engines[leader].take();
-    let mut engine = StorageEngine::open(&config(cluster.dirs[leader].path())).unwrap();
-    let node = Node::start(leader_id_config(leader_id), &mut engine, cluster.network.clone())
+    let engine = StorageEngine::open(&config(cluster.dirs[leader].path())).unwrap();
+    let node = Node::start(leader_id_config(leader_id), &engine, cluster.network.clone())
         .unwrap();
     assert_eq!(
         node.voters(),

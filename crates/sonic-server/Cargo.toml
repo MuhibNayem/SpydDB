@@ -11,6 +11,7 @@ rust-version.workspace = true
 sonic-core = { path = "../sonic-core" }
 sonic-query = { path = "../sonic-query" }
 sonic-wire = { path = "../sonic-wire" }
+sonic-raft = { path = "../sonic-raft" }
 sonic-connect = { path = "../sonic-connect" }
 serde.workspace = true
 serde_json.workspace = true
