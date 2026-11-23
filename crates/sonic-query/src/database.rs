@@ -585,6 +585,13 @@ pub struct Database {
     /// A chain, so a deployment adds one in front of the local one and every
     /// other location still resolves.
     transports: RwLock<Option<Arc<sonic_connect::transport::TransportChain>>>,
+    /// The S3 credentials and endpoint, when a deployment configured them.
+    ///
+    /// Kept apart from the transport chain because a lake table needs an
+    /// [`ObjectStore`](sonic_connect::ObjectStore) — listing, ranged reads —
+    /// rather than a whole-object transport, and both are made from the same
+    /// configuration.
+    s3: RwLock<Option<sonic_connect::s3::S3Config>>,
 }
 
 impl Database {
@@ -683,6 +690,7 @@ impl Database {
             parallelism: execution_parallelism(config.execution.max_parallelism),
             connectors: RwLock::new(sonic_connect::registry::Connectors::new()),
             transports: RwLock::new(None),
+            s3: RwLock::new(None),
         };
         if !replica_bound {
             database.remove_unfinished_indexes()?;
@@ -726,6 +734,43 @@ impl Database {
         *self.transports.write() = Some(Arc::new(
             sonic_connect::transport::TransportChain::new(transports),
         ));
+    }
+
+    /// Configure the Kafka cluster that `USING kafka` declarations read.
+    ///
+    /// This installs the connector, so one call makes a Kafka external table
+    /// readable; the declaration's options name the topic and the group, and
+    /// the configuration names the brokers.
+    pub fn install_kafka(&self, config: sonic_connect::kafka_client::KafkaConfig) -> sonic_core::SonicResult<()> {
+        let broker = sonic_connect::kafka_client::KafkaBroker::connect(config)
+            .map_err(|error| SonicError::InvalidArgument(error.to_string()))?;
+        self.install_connector(Arc::new(sonic_connect::kafka_connector::KafkaConnector::new(
+            Arc::new(broker),
+        )));
+        Ok(())
+    }
+
+    /// Configure the S3 store that `s3://` locations read through.
+    ///
+    /// This installs both what a lake table needs — an object store with
+    /// listing and ranged reads — and the transport an external table uses, so
+    /// one call makes `USING s3` and `USING lake` over a bucket work.
+    pub fn install_s3(&self, config: sonic_connect::s3::S3Config) {
+        // The bucket first, the local filesystem last: an `s3://` location is
+        // answered by the S3 client, and a `file://` one still resolves.
+        let transports: Vec<Arc<dyn sonic_connect::Transport>> = vec![
+            Arc::new(sonic_connect::s3::S3Transport::new(config.clone())),
+            Arc::new(sonic_connect::transport::LocalTransport::new(0)),
+        ];
+        *self.transports.write() = Some(Arc::new(
+            sonic_connect::transport::TransportChain::new(transports),
+        ));
+        *self.s3.write() = Some(config);
+    }
+
+    /// The S3 configuration, when one was installed.
+    pub fn s3_config(&self) -> Option<sonic_connect::s3::S3Config> {
+        self.s3.read().clone()
     }
 
     /// The transports a location is read through.
@@ -1402,6 +1447,7 @@ impl Database {
         }
         let connectors = self.connectors();
         let transports = self.transports();
+        let s3 = self.s3_config();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -1427,6 +1473,7 @@ impl Database {
             parallelism: self.parallelism,
             connectors: Some(&connectors),
             transports: Some(&transports),
+            s3: s3.as_ref(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -3515,11 +3562,13 @@ impl Database {
             Bound::CreateExternalTable(definition) => {
                 let _catalog = self.catalog_lock.lock();
                 let catalog = self.catalog.load_full();
+                let s3 = self.s3_config();
                 match catalog.create_external_table(
                     definition,
                     source,
                     &self.connectors(),
                     &self.transports(),
+                    s3.as_ref(),
                 )? {
                     Some(change) => {
                         self.apply(change)?;
@@ -3944,6 +3993,7 @@ impl Database {
         }
         let connectors = self.connectors();
         let transports = self.transports();
+        let s3 = self.s3_config();
         let runtime = Runtime {
             engine: store,
             context: Context {
@@ -3970,6 +4020,7 @@ impl Database {
             parallelism: self.parallelism,
             connectors: Some(&connectors),
             transports: Some(&transports),
+            s3: s3.as_ref(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -5672,6 +5723,7 @@ impl Database {
         let view = VersionedStore::latest(&self.engine, &self.clock);
         let connectors = self.connectors();
         let transports = self.transports();
+        let s3 = self.s3_config();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5694,6 +5746,7 @@ impl Database {
             parallelism: self.parallelism,
             connectors: Some(&connectors),
             transports: Some(&transports),
+            s3: s3.as_ref(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -5728,6 +5781,7 @@ impl Database {
         let view = VersionedStore::latest(&self.engine, &self.clock);
         let connectors = self.connectors();
         let transports = self.transports();
+        let s3 = self.s3_config();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5750,6 +5804,7 @@ impl Database {
             parallelism: self.parallelism,
             connectors: Some(&connectors),
             transports: Some(&transports),
+            s3: s3.as_ref(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -5775,6 +5830,7 @@ impl Database {
         let view = VersionedStore::latest(&self.engine, &self.clock);
         let connectors = self.connectors();
         let transports = self.transports();
+        let s3 = self.s3_config();
         let runtime = Runtime {
             engine: &view,
             context: Context {
@@ -5797,6 +5853,7 @@ impl Database {
             parallelism: self.parallelism,
             connectors: Some(&connectors),
             transports: Some(&transports),
+            s3: s3.as_ref(),
         };
         crate::logical::export_snapshot(
             destination,

@@ -2295,6 +2295,7 @@ fn a_join_that_holds_many_pending_rows_is_stopped_by_the_memory_budget() {
         parallelism: 1,
         connectors: None,
         transports: None,
+        s3: None,
     };
 
     let error = sonic_query::exec::collect(&joined, &runtime, 1_000_000).unwrap_err();

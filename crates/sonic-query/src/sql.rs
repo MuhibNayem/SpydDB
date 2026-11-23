@@ -172,8 +172,23 @@ pub fn translate(
     database
         .synchronize_replication()
         .map_err(|error| SqlError::new("57P03", error.to_string()))?;
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .map_err(|error| SqlError::new("42601", format!("syntax error: {error}")))?;
+    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        Ok(statements) => statements,
+        Err(postgres_error) => {
+            // Not PostgreSQL. This database has its own language — the pipeline
+            // syntax a query is written in — and a client over the wire may use
+            // it, so it is tried before the statement is refused. A statement
+            // that neither grammar accepts reports the pipeline parser's error,
+            // because that is the one written for this database.
+            return match crate::parser::parse_statement(sql) {
+                Ok(_) => Ok(vec![Command::Sonic(sql.trim().trim_end_matches(';').to_owned())]),
+                Err(_) => Err(SqlError::new(
+                    "42601",
+                    format!("syntax error: {postgres_error}"),
+                )),
+            };
+        }
+    };
     let catalog = database.catalog();
     let mut commands = Vec::with_capacity(statements.len());
     let mut search_session = session.clone();

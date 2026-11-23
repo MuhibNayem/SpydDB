@@ -5841,6 +5841,7 @@ impl Catalog {
         source: &str,
         connectors: &sonic_connect::Connectors,
         transports: &std::sync::Arc<sonic_connect::transport::TransportChain>,
+        s3: Option<&sonic_connect::s3::S3Config>,
     ) -> SonicResult<Option<CatalogChange>> {
         let name = &definition.name;
         let schema_name = self.schema_of(name, source)?;
@@ -5907,7 +5908,7 @@ impl Catalog {
         // The declaration is proven readable before it is stored: a location
         // that does not resolve or a format that cannot be parsed is refused
         // now, rather than by the first person who queries the table.
-        crate::exec::verify_external(&table, connectors, transports)
+        crate::exec::verify_external(&table, connectors, transports, s3)
             .map_err(|error| semantic_error(source, name.span, error.to_string()))?;
         let mut catalog = self.clone();
         catalog.security.external_tables.insert(key, table);

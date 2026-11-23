@@ -1,0 +1,38 @@
+services:
+  minio:
+    image: pgsty/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: sonicdb
+      MINIO_ROOT_PASSWORD: sonicdb-secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # A single-node KRaft Kafka with a configuration of our own.
+  #
+  # The image writes its own server.properties on start, and its template
+  # always advertises a controller listener at localhost:9093, which Kafka
+  # refuses to start with once a host is published. Building from a file that
+  # advertises only the broker listener is what makes it start.
+  kafka:
+    build:
+      context: ./kafka
+    hostname: kafka
+    environment:
+      CLUSTER_ID: sonicdb-test-cluster
+      # Only the broker listener is advertised, and the address is the one this
+      # host publishes. The controller stays unadvertised: nothing outside
+      # reaches it, and Kafka refuses to start with a meta-address in it.
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+    ports:
+      - "9092:9092"

@@ -812,6 +812,17 @@ pub struct ServerConfig {
     /// Optional loopback address for `/healthz`, `/readyz`, and `/metrics`.
     #[serde(default)]
     pub metrics_bind: Option<String>,
+    /// The S3-compatible store that `s3://` locations read through.
+    ///
+    /// `None` means no bucket is reachable, and a declaration that names one is
+    /// refused when it is created rather than failing on every query.
+    #[serde(default)]
+    pub s3: Option<ServerS3Config>,
+    /// The Kafka cluster that `USING kafka` declarations read.
+    ///
+    /// `None` means no topic is reachable, with the same refusal rule.
+    #[serde(default)]
+    pub kafka_bootstrap: Option<String>,
     /// Optional OTLP/HTTP collector base address, for example
     /// `http://127.0.0.1:4318`.
     #[serde(default)]
@@ -924,6 +935,8 @@ fn default_auth_failure_window() -> Duration {
 impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
+            s3: None,
+            kafka_bootstrap: None,
             idle_suspend_millis: 0,
             idle_sweep_millis: crate::config::default_sweep_millis_public(),
             suspend_default_database: false,
@@ -1344,6 +1357,42 @@ fn engine_with_data_dir(config: &SonicConfig, data_dir: PathBuf) -> SonicConfig 
     config
 }
 
+/// An S3-compatible store, as the configuration file names one.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ServerS3Config {
+    /// The endpoint, such as `http://127.0.0.1:9000`.
+    pub endpoint: String,
+    /// The bucket.
+    pub bucket: String,
+    /// The access key.
+    pub access_key: String,
+    /// The secret key.
+    pub secret_key: String,
+    /// The region the signature names. Defaults to `us-east-1`, which is what
+    /// MinIO accepts.
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_owned()
+}
+
+impl ServerS3Config {
+    /// The connector configuration it describes.
+    pub fn connector(&self) -> sonic_connect::s3::S3Config {
+        sonic_connect::s3::S3Config::new(
+            self.endpoint.clone(),
+            self.bucket.clone(),
+            sonic_connect::sigv4::Credentials::new(
+                self.access_key.clone(),
+                self.secret_key.clone(),
+            ),
+        )
+        .with_region(self.region.clone())
+    }
+}
+
 /// Bind and start a SonicWire server.
 pub struct Server;
 
@@ -1475,6 +1524,39 @@ impl Server {
             }
             None => (None, None),
         };
+        // The connectors a declaration of `s3://` or `USING kafka` needs. A
+        // configuration that names neither leaves every database without one,
+        // so a declaration of those kinds is refused when it is created.
+        {
+            let configuration = configuration.read();
+            let s3 = configuration.s3.clone();
+            let kafka = configuration.kafka_bootstrap.clone();
+            let connections: Vec<Arc<Database>> =
+                databases.entries.read().values().cloned().collect();
+            drop(configuration);
+            for database in connections {
+                if let Some(s3) = &s3 {
+                    database.install_s3(s3.connector());
+                }
+                if let Some(bootstrap) = &kafka {
+                    // A broker that cannot be reached is reported and the
+                    // server still starts: a cluster that is down is a reason
+                    // to refuse a declaration, not a reason to refuse to serve
+                    // the databases that do not need it.
+                    match sonic_connect::kafka_client::KafkaBroker::connect(
+                        sonic_connect::kafka_client::KafkaConfig::new(bootstrap.clone()),
+                    ) {
+                        Ok(broker) => database.install_connector(Arc::new(
+                            sonic_connect::kafka_connector::KafkaConnector::new(Arc::new(broker)),
+                        )),
+                        Err(error) => tracing::warn!(
+                            "the Kafka cluster at {bootstrap} is not reachable, so `USING kafka` \
+                             declarations will be refused: {error}"
+                        ),
+                    }
+                }
+            }
+        }
         let tenant_usage = Arc::new(Mutex::new(TenantUsageMap::default()));
         let workload_usage = Arc::new(Mutex::new(WorkloadUsageMap::default()));
         let auth_limiter = {

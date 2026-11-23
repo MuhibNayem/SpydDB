@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 sonic-core = { path = "../sonic-core" }
 sonic-query = { path = "../sonic-query" }
+sonic-connect = { path = "../sonic-connect" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

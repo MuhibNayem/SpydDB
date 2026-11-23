@@ -389,6 +389,9 @@ pub struct Runtime<'a> {
     /// The transports a location is read through. `None` means the local one,
     /// which is what a runtime built without a database has.
     pub transports: Option<&'a std::sync::Arc<sonic_connect::transport::TransportChain>>,
+    /// The S3 store a lake table reads its snapshot from, when a deployment
+    /// configured one. `None` means a lake table must name a local directory.
+    pub s3: Option<&'a sonic_connect::s3::S3Config>,
 }
 
 /// The sentinel of a budget with no deadline.
@@ -460,6 +463,7 @@ impl<'a> Runtime<'a> {
             parallelism: self.parallelism,
             connectors: self.connectors,
             transports: self.transports,
+            s3: self.s3,
         }
     }
 
@@ -489,6 +493,7 @@ impl<'a> Runtime<'a> {
             parallelism: self.parallelism,
             connectors: self.connectors,
             transports: self.transports,
+            s3: self.s3,
         }
     }
 }
@@ -4658,6 +4663,7 @@ impl<'a> WorkerRuntime<'a> {
             // there are no connectors or transports for it to consult.
             connectors: None,
             transports: None,
+            s3: None,
         }
     }
 }
@@ -5464,6 +5470,7 @@ pub fn verify_external(
     table: &crate::catalog::ExternalTableSchema,
     connectors: &sonic_connect::Connectors,
     transports: &std::sync::Arc<sonic_connect::transport::TransportChain>,
+    s3: Option<&sonic_connect::s3::S3Config>,
 ) -> SonicResult<()> {
     use sonic_connect::registry::{BuiltinReader, Registry, Spec};
     use sonic_connect::transport::Location;
@@ -5483,6 +5490,21 @@ pub fn verify_external(
             )));
         };
         sonic_connect::lake::LakeFormat::parse(lake).map_err(connect_error)?;
+        // A lake table over a bucket needs an S3 store, and the check happens
+        // now rather than on the first query: a declaration that names a bucket
+        // this binary cannot reach is a mistake the statement that wrote it is
+        // the right place to report.
+        let location = sonic_connect::transport::Location::parse(&table.location)
+            .map_err(connect_error)?;
+        if matches!(location, sonic_connect::transport::Location::Object { .. }) && s3.is_none() {
+            return Err(SonicError::InvalidArgument(format!(
+                "the lake table `{}` reads `{}`, and this binary has no S3 store \
+                 configured: configure one with `install_s3`, or point the declaration \
+                 at a local directory",
+                table.display(),
+                table.location
+            )));
+        }
         return Ok(());
     }
     // A kind an installed connector answers is proven readable by that
@@ -5691,7 +5713,6 @@ fn read_lake(
 ) -> SonicResult<Vec<Row>> {
     use sonic_connect::lake::LakeFormat;
     use sonic_connect::registry::Spec;
-    use sonic_connect::store::ObjectStore;
     use sonic_connect::transport::Location;
 
     let lake_format = table
@@ -5706,23 +5727,48 @@ fn read_lake(
             ))
         })?;
     let lake_format = LakeFormat::parse(lake_format).map_err(connect_error)?;
-    // The prefix is the table directory, relative to the store's root.
+    // A lake table is a directory of files plus a log. The store says where the
+    // directory is: a bucket through the S3 client when one is configured, and a
+    // path on this host otherwise, so a lake on a mounted volume and a lake in
+    // MinIO are read by the same code.
     let location = Location::parse(&table.location).map_err(connect_error)?;
-    let store_root = match &location {
-        Location::File(path) => path.clone(),
+    let spec = Spec::at(Location::Body(std::sync::Arc::new(Vec::new())));
+    let lake = match &location {
+        Location::File(path) => {
+            let store = LocalObjectStore::new(path.clone(), table.display());
+            sonic_connect::lake::read(&store, lake_format, "", &spec).map_err(connect_error)?
+        }
+        Location::Object { bucket, key } => {
+            // The declaration names the bucket and the prefix; the credentials
+            // and the endpoint come from the store a deployment installed.
+            let config = runtime
+                .s3
+                .ok_or_else(|| {
+                    SonicError::InvalidArgument(format!(
+                        "the lake table `{}` reads `s3://{bucket}/{key}`, and this binary has no \
+                         S3 store configured: configure one with `install_s3`, or point the \
+                         declaration at a local directory",
+                        table.display()
+                    ))
+                })?
+                .for_bucket(bucket);
+            let store = sonic_connect::s3::S3ObjectStore::new(config);
+            let prefix = if key.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", key.trim_end_matches('/'))
+            };
+            sonic_connect::lake::read(&store, lake_format, &prefix, &spec)
+                .map_err(connect_error)?
+        }
         other => {
             return Err(SonicError::InvalidArgument(format!(
-                "the lake table `{}` names `{other}`, and this build reads a lake table from \
-                 a local directory",
+                "the lake table `{}` names `{other}`, which is neither a directory nor an \
+                 s3:// bucket",
                 table.display()
             )));
         }
     };
-    let store = LocalObjectStore::new(store_root, table.display());
-    // A data file's own format is taken from its extension: `format` on the
-    // declaration names the lake format, not the file format.
-    let spec = Spec::at(Location::Body(std::sync::Arc::new(Vec::new())));
-    let lake = sonic_connect::lake::read(&store, lake_format, "", &spec).map_err(connect_error)?;
     let mut positions = Vec::with_capacity(table.columns.len());
     for (name, _) in &table.columns {
         let position = lake.schema.position(name).ok_or_else(|| {
@@ -5743,8 +5789,6 @@ fn read_lake(
         runtime.budget.take(row_size(&values))?;
         out.push(values);
     }
-    // The store is dropped with the rows; keeping it would hold every file.
-    let _ = ObjectStore::bucket(&store);
     Ok(out)
 }
 

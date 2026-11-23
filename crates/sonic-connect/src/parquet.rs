@@ -721,7 +721,7 @@ fn decompress(payload: &[u8], codec: i32) -> ConnectResult<Vec<u8>> {
 /// Two forms exist: the raw block that Parquet pages use, and the framed form.
 /// The raw form is a varint uncompressed length followed by literal and copy
 /// tags.
-fn snappy_decompress(input: &[u8]) -> ConnectResult<Vec<u8>> {
+pub(crate) fn snappy_decompress(input: &[u8]) -> ConnectResult<Vec<u8>> {
     let mut at = 0usize;
     let mut length = 0u32;
     let mut shift = 0;

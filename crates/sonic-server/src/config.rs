@@ -64,6 +64,12 @@ pub struct ServerFileConfig {
     /// Optional OTLP/HTTP collector base address.
     #[serde(default)]
     pub otlp_endpoint: Option<String>,
+    /// The S3-compatible store that `s3://` locations read through.
+    #[serde(default)]
+    pub s3: Option<crate::ServerS3Config>,
+    /// The Kafka cluster that `USING kafka` declarations read.
+    #[serde(default)]
+    pub kafka_bootstrap: Option<String>,
     /// Maximum number of simultaneous connections.
     #[serde(default)]
     pub max_connections: Option<usize>,
@@ -215,6 +221,8 @@ fn default_wal_interval() -> u64 {
 impl Default for ServerFileConfig {
     fn default() -> Self {
         ServerFileConfig {
+            s3: None,
+            kafka_bootstrap: None,
             data_dir: default_data_dir(),
             environment: Environment::default(),
             bind_address: default_bind(),
@@ -569,6 +577,8 @@ impl ServerFileConfig {
             port: self.port,
             metrics_bind: self.metrics_bind.clone(),
             otlp_endpoint: self.otlp_endpoint.clone(),
+            s3: self.s3.clone(),
+            kafka_bootstrap: self.kafka_bootstrap.clone(),
             tenant_quotas: self.tenant_quotas.clone(),
             workload_quotas: self.workload_quotas.clone(),
             auth_failure_limit: self
