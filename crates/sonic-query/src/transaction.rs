@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLockReadGuard};
-use sonic_core::SonicResult;
+use sonic_core::{SonicError, SonicResult};
 use sonic_core::error::QueryError;
 use sonic_core::types::datum::Value;
 use sonic_storage::{BatchOperation, ScanBatch};
@@ -140,6 +140,26 @@ impl<'a> Overlay<'a> {
 
     pub(crate) fn has_writes(&self) -> bool {
         !self.state.lock().writes.is_empty()
+    }
+
+    /// The commit sequence the transaction read at.
+    pub(crate) fn snapshot_sequence(&self) -> u64 {
+        self.snapshot
+    }
+
+    /// Take the write set and the read set, as the operations a commit would
+    /// write and the keys it would conflict-check against.
+    pub(crate) fn into_writes(self) -> (Vec<BatchOperation>, Vec<Vec<u8>>) {
+        let state = self.state.into_inner();
+        let operations: Vec<BatchOperation> = state
+            .writes
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some(value) => BatchOperation::Put { key, value },
+                None => BatchOperation::Delete { key },
+            })
+            .collect();
+        (operations, state.reads.into_iter().collect())
     }
 
     fn read_view(&self) -> VersionedStore<'a> {
@@ -673,6 +693,42 @@ impl<'a> Transaction<'a> {
             self.graph.done = true;
         }
         database.finish_replica(&replica, result)
+    }
+
+    /// Turn the write set into a prepared intent, and abandon the transaction.
+    ///
+    /// Nothing is applied: a distributed commit writes the intent durably,
+    /// records a decision, and only then applies every participant's intent. A
+    /// transaction that changed the catalog is refused, because a schema change
+    /// across two databases cannot be undone by a delete.
+    pub fn into_prepared(
+        mut self,
+        participant: &str,
+    ) -> SonicResult<crate::distributed::PreparedIntent> {
+        if self.failed {
+            return Err(QueryError::SerializationConflict(
+                "the transaction is aborted; roll it back and start again".to_owned(),
+            )
+            .into());
+        }
+        self.check_replica_epoch()?;
+        if self.catalog_changed {
+            return Err(SonicError::InvalidArgument(
+                "a distributed transaction cannot change a schema; a schema change across two \
+                 databases cannot be undone by a delete"
+                    .to_owned(),
+            ));
+        }
+        let snapshot = self.overlay.snapshot_sequence();
+        let (operations, reads) = self.overlay.into_writes();
+        self.graph.done = true;
+        self.database.abort_transaction(self.graph.id);
+        Ok(crate::distributed::PreparedIntent {
+            participant: participant.to_owned(),
+            operations,
+            reads,
+            snapshot,
+        })
     }
 
     /// Discard the transaction.

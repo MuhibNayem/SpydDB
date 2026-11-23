@@ -768,6 +768,32 @@ impl Database {
             database.remove_unfinished_indexes()?;
             database.recover_pending_reclaim();
             database.recover_materialized_builds();
+            // Finish every distributed transaction a previous run left
+            // prepared: one whose decision was commit is applied, and one with
+            // no decision is dropped, because a commit decision is written only
+            // after every prepare succeeded and so an intent without one can
+            // never have been reported to a client as committed.
+            match crate::distributed::recover(&database) {
+                Ok(recovered) if recovered.failed.is_empty() => {
+                    if recovered.committed > 0 || recovered.aborted > 0 {
+                        log::info!(
+                            "finished {} committed and dropped {} undecided distributed \
+                             transaction(s)",
+                            recovered.committed,
+                            recovered.aborted
+                        );
+                    }
+                }
+                Ok(recovered) => {
+                    for (transaction, participant, error) in &recovered.failed {
+                        log::warn!(
+                            "the distributed transaction {transaction} could not be applied to \
+                             `{participant}`: {error}; it is retried when the database next opens"
+                        );
+                    }
+                }
+                Err(error) => log::warn!("the prepared transactions could not be read: {error}"),
+            }
             if !config.storage.read_only {
                 database.ensure_baseline_catalog_image()?;
             }
@@ -7695,6 +7721,99 @@ impl Database {
     /// Remove a transaction that rolled back or was dropped.
     pub(crate) fn abort_transaction(&self, id: u64) {
         self.serialization.abort(id);
+    }
+
+    // ------------------------------------------------ two-phase commit
+
+    /// Write one prepared intent of a distributed transaction.
+    ///
+    /// The intent is a plain durable write in its own namespace, so it is not
+    /// versioned, not visible to a reader, and not part of the serialization
+    /// graph. It is the durable record that says "this participant is ready to
+    /// write these rows, if the coordinator decides to commit".
+    pub fn write_prepared_intent(&self, transaction: u64, intent: &[u8]) -> SonicResult<()> {
+        self.engine.write_batch(&[BatchOperation::Put {
+            key: crate::distributed::intent_key(transaction),
+            value: intent.to_vec(),
+        }])
+    }
+
+    /// Forget a prepared intent, after it was applied or abandoned.
+    pub fn delete_prepared_intent(&self, transaction: u64) -> SonicResult<()> {
+        self.engine.write_batch(&[BatchOperation::Delete {
+            key: crate::distributed::intent_key(transaction),
+        }])
+    }
+
+    /// Write the coordinator's decision for a distributed transaction.
+    pub fn write_decision_record(&self, transaction: u64, record: &[u8]) -> SonicResult<()> {
+        self.engine.write_batch(&[BatchOperation::Put {
+            key: crate::distributed::decision_key(transaction),
+            value: record.to_vec(),
+        }])
+    }
+
+    /// Forget a decision record, after the transaction it settled is finished.
+    pub fn delete_decision_record(&self, transaction: u64) -> SonicResult<()> {
+        self.engine.write_batch(&[BatchOperation::Delete {
+            key: crate::distributed::decision_key(transaction),
+        }])
+    }
+
+    /// The decision a distributed transaction was settled with, if one exists.
+    pub fn decision_record(
+        &self,
+        transaction: u64,
+    ) -> SonicResult<Option<crate::distributed::DecisionRecord>> {
+        let Some(bytes) = self.engine.get(&crate::distributed::decision_key(transaction))? else {
+            return Ok(None);
+        };
+        crate::distributed::DecisionRecord::decode(&bytes).map(Some)
+    }
+
+    /// Every prepared intent in this database, with its transaction.
+    pub fn prepared_intents(&self) -> SonicResult<Vec<(u64, Vec<u8>)>> {
+        let prefix = crate::distributed::intent_prefix();
+        let end = crate::catalog::prefix_end(&prefix);
+        let mut out = Vec::new();
+        let mut next = Some(prefix);
+        while let Some(start) = next {
+            let batch = self.engine.scan_batch(&start, end.as_deref(), 64)?;
+            next = batch.resume;
+            for (key, value) in batch.entries {
+                // The transaction is the last eight bytes of the key.
+                let Some(at) = key.len().checked_sub(8) else {
+                    continue;
+                };
+                let transaction =
+                    u64::from_be_bytes(key[at..].try_into().expect("eight bytes"));
+                out.push((transaction, value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Apply a prepared intent, conflict-checked against the snapshot it read.
+    ///
+    /// The writes go through the same versioned commit an ordinary transaction
+    /// uses, so a row another transaction changed after this one prepared is
+    /// refused rather than overwritten: a prepare that became stale is a
+    /// conflict, not a licence to write over the newer value.
+    pub fn apply_prepared_intent(
+        &self,
+        intent: &crate::distributed::PreparedIntent,
+    ) -> SonicResult<()> {
+        if intent.operations.is_empty() {
+            return Ok(());
+        }
+        let view = crate::versioned::VersionedStore::latest(&self.engine, &self.clock);
+        view.commit_with_extra(
+            &intent.operations,
+            Some(intent.snapshot),
+            &intent.reads,
+            |_| Ok(Vec::new()),
+        )?;
+        Ok(())
     }
 
     /// Store a change of the catalog, then install it.

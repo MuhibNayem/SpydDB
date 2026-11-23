@@ -24,6 +24,7 @@ mod jit;
 mod columnar_aggregate;
 pub mod database;
 pub mod diagnostic;
+pub mod distributed;
 mod encryption;
 mod exclusion;
 pub mod exec;
