@@ -1460,3 +1460,57 @@ fn a_deleted_value_does_not_remain_in_the_data_file() {
         "the deleted value is still in the data file"
     );
 }
+
+#[test]
+fn the_log_can_live_on_a_volume_of_its_own() {
+    // A deployment with two devices puts the log on the one that is written
+    // sequentially and the pages on the other. `wal_dir` is what says so, and
+    // this proves the engine honours it: the segments are written under the
+    // configured directory and nowhere under the data directory.
+    let data = TempDir::new().unwrap();
+    let log = TempDir::new().unwrap();
+    let mut configuration = config(data.path());
+    configuration.wal.wal_dir = Some(log.path().to_path_buf());
+    let mut engine = StorageEngine::open(&configuration).unwrap();
+    engine.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    let read = engine.get(b"key").unwrap();
+    engine.close().unwrap();
+    // The lock is released when the engine is dropped, not when it is closed:
+    // a closed handle still holds the file it locked.
+    drop(engine);
+    assert_eq!(read.as_deref(), Some(b"value".as_slice()));
+
+    // The log's segments are on the volume it was given.
+    let segments: Vec<PathBuf> = std::fs::read_dir(log.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect();
+    assert!(
+        !segments.is_empty(),
+        "the log's segments are in the directory it was given"
+    );
+    // And none of them is under the data directory.
+    let stray: Vec<PathBuf> = std::fs::read_dir(data.path().join("wal"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        stray.is_empty(),
+        "the data directory holds log segments: {stray:?}"
+    );
+
+    // A reopen through the same configuration reads what was written, which is
+    // what makes the separation a deployment rather than a copy.
+    let engine = StorageEngine::open(&configuration).unwrap();
+    assert_eq!(
+        engine.get(b"key").unwrap().as_deref(),
+        Some(b"value".as_slice()),
+        "a store with its log elsewhere reopens"
+    );
+}

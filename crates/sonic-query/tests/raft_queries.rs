@@ -481,6 +481,7 @@ fn cluster_maintenance_is_leader_fenced_and_preserves_query_state() {
         target: sonic_query::StorageTier::Cold,
         older_than_micros: None,
         batch_rows: 16,
+        keep_above_reads: None,
     };
     assert!(
         cluster.databases[follower]

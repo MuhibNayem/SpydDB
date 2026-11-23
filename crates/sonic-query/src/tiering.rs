@@ -66,6 +66,18 @@ pub struct MigrationPolicy {
     /// before the cutoff — which is the event time a data stream's stage is
     /// written in.
     pub event_time: Option<EventTimeCutoff>,
+    /// Do not demote a collection that has been read at least this often.
+    ///
+    /// Age alone cannot tell a table that was written once and is read every
+    /// day from one nobody reads at all: both are equally old, and demoting the
+    /// first turns every read into a walk over segments. When this is set, a
+    /// policy that targets [`StorageTier::Cold`] leaves a collection the
+    /// database has served this many statements for where it is.
+    ///
+    /// The count comes from [`Database::collection_reads`] and is per process,
+    /// so it is a *recent* read rate rather than an all-time one — which is the
+    /// question a demotion is asking.
+    pub keep_above_reads: Option<u64>,
 }
 
 /// Resume state for one collection, tenant, and target. Reset it to start a
@@ -194,6 +206,21 @@ impl Database {
             else {
                 return Ok(busy());
             };
+            // An access-frequency policy: a collection the database is serving
+            // reads for keeps its tier, because demoting it would turn every one
+            // of those reads into a walk over segments. This is checked before
+            // any lock is taken, so it costs one mutex and no work.
+            if let Some(threshold) = policy.keep_above_reads
+                && policy.target == StorageTier::Cold
+            {
+                let reads = self.collection_reads(collection.id);
+                if reads >= threshold {
+                    return Ok(MigrationBatch {
+                        finished: true,
+                        ..MigrationBatch::default()
+                    });
+                }
+            }
             let binding = (collection.id, tenant, policy.target);
             if cursor.binding.is_some_and(|old| old != binding) {
                 return Err(SonicError::InvalidArgument(
@@ -544,8 +571,12 @@ impl Database {
                     let policy = MigrationPolicy {
                         target: StorageTier::Cold,
                         older_than_micros: Some(cutoff),
-            event_time: None,
+                        event_time: None,
                         batch_rows,
+                        // The background worker demotes by age alone: it has no
+                        // read rate to weigh, and an operator who wants one
+                        // calls `migrate_storage` with it.
+                        keep_above_reads: None,
                     };
                     drop(metadata_guard);
                     match database.migrate_storage(
@@ -627,8 +658,9 @@ mod tests {
                 MigrationPolicy {
                     target: StorageTier::Cold,
                     older_than_micros: None,
-            event_time: None,
+                    event_time: None,
                     batch_rows: 256,
+                    keep_above_reads: None,
                 },
                 &mut MigrationCursor::default(),
             )
@@ -663,6 +695,7 @@ mod tests {
             older_than_micros: None,
             event_time: None,
             batch_rows: 1,
+            keep_above_reads: None,
         };
         let backup = db.backup_lock.write();
         assert!(

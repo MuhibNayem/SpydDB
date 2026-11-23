@@ -312,6 +312,10 @@ pub fn run_policy(
                         &policy.time_field,
                         at,
                     )),
+                    // A lifecycle stage is a declaration about data the
+                    // application has stopped needing, so it is not gated by
+                    // how often the collection is read.
+                    keep_above_reads: None,
                 };
                 match database.migrate_storage(None, collection, policy, cursor) {
                     Ok(batch) => {

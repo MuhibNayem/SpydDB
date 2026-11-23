@@ -582,6 +582,14 @@ pub struct Database {
     /// the counter is the version: a reader can never see new rows under an old
     /// count.
     statistics_cache: Mutex<StatisticsCache>,
+    /// How many statements have read each collection.
+    ///
+    /// A tiering policy that migrates by *age* alone cannot tell a table that
+    /// is written once and read forever from one that is never read at all.
+    /// This is the count that lets it: a statement that scans a collection
+    /// adds one, and a policy may refuse to demote a collection that is read
+    /// often or promote one that has become hot again.
+    collection_reads: Mutex<HashMap<u32, u64>>,
     limits: Limits,
     clock: CommitClock,
     data_directory: PathBuf,
@@ -712,6 +720,7 @@ impl Database {
             next_query: AtomicU64::new(1),
             plan_cache: Mutex::new(PlanCache::default()),
             statistics_cache: Mutex::new(HashMap::new()),
+            collection_reads: Mutex::new(HashMap::new()),
             query_cache: Mutex::new(QueryCache {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
@@ -1249,6 +1258,44 @@ impl Database {
         self.query_cache.lock().hits
     }
 
+    /// How many statements have read `collection`.
+    ///
+    /// A tiering policy that demotes by age alone cannot tell a table that was
+    /// written once and read every day from one nobody reads. This is the count
+    /// that lets it: every read-only statement adds one to each collection it
+    /// scans, once per statement rather than once per scan, so a self-join does
+    /// not count a collection twice for one query.
+    pub fn collection_reads(&self, collection: u32) -> u64 {
+        self.collection_reads
+            .lock()
+            .get(&collection)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Every collection's read count, for an operator that reports them.
+    pub fn read_counts(&self) -> HashMap<u32, u64> {
+        self.collection_reads.lock().clone()
+    }
+
+    /// Add one read to each collection `plan` scans, once each.
+    fn count_reads(&self, plan: &Plan) {
+        let mut seen: Vec<u32> = Vec::new();
+        plan.visit_scans(&mut |scan| {
+            if !seen.contains(&scan.collection.id) {
+                seen.push(scan.collection.id);
+            }
+        });
+        if seen.is_empty() {
+            return;
+        }
+        let mut counts = self.collection_reads.lock();
+        for id in seen {
+            let entry = counts.entry(id).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
     /// The key under which a plan for `source` is cached.
     ///
     /// A plan embeds the row policies and masks compiled from the session, so it
@@ -1601,6 +1648,7 @@ impl Database {
         let runtime = subqueries.statement_runtime();
         let plan = self.optimize(query);
         let plan = crate::subquery::resolve(plan, &runtime)?;
+        self.count_reads(&plan);
         let columns = plan
             .columns()
             .iter()
@@ -4978,6 +5026,11 @@ impl Database {
             Bound::Query(plan) => {
                 let plan = self.optimize(plan.clone());
                 let plan = crate::subquery::resolve(plan, &runtime)?;
+                // Counted here as well as on the streaming path: a statement
+                // that is answered in one piece is still a read, and an access
+                // policy that only saw streamed statements would demote exactly
+                // the collection that is read most.
+                self.count_reads(&plan);
                 let rows = collect(&plan, &runtime, max_result_rows)?;
                 Ok(QueryResult::of_rows(plan.columns(), rows))
             }

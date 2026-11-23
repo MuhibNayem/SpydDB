@@ -24,6 +24,7 @@ fn policy(target: StorageTier, rows: usize) -> MigrationPolicy {
         target,
         older_than_micros: None,
         batch_rows: rows,
+        keep_above_reads: None,
     }
 }
 
@@ -591,4 +592,98 @@ fn partitioned_tiering_preserves_routing_and_read_only_stores_refuse_migration()
         db.start_storage_tiering(Duration::from_secs(1), Duration::ZERO, 1)
             .is_err()
     );
+}
+
+#[test]
+fn an_access_frequency_policy_keeps_a_collection_that_is_read_often() {
+    // Age alone cannot tell a table written once and read every day from one
+    // nobody reads: both are equally old. A policy that demotes by age would
+    // turn every one of those reads into a walk over segments, so a collection
+    // the database is serving reads for keeps its tier.
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&config(dir.path())).unwrap();
+    dataset(&db);
+
+    // A collection nobody has read is demoted, as before.
+    let unread_policy = MigrationPolicy {
+        target: StorageTier::Cold,
+        older_than_micros: None,
+        batch_rows: 2,
+        event_time: None,
+        keep_above_reads: Some(1),
+    };
+    let mut cursor = MigrationCursor::default();
+    let mut moved = 0;
+    for _ in 0..100 {
+        let batch = db
+            .migrate_storage(None, "events", unread_policy, &mut cursor)
+            .unwrap();
+        assert!(!batch.busy);
+        moved += batch.moved;
+        if batch.finished {
+            break;
+        }
+    }
+    assert_eq!(moved, 4, "a collection with no reads is demoted");
+
+    // A collection that has been read is not, even though it is as old.
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&config(dir.path())).unwrap();
+    dataset(&db);
+    // Three statements that each read the collection. They are written
+    // differently on purpose: an identical statement is answered from the
+    // result cache, and a cached answer never touched a row, so counting it as
+    // a read would report demand for a collection nobody scanned.
+    run(&db, "events | agg count() as n");
+    run(&db, "events | agg count() as n, sum(value) as total");
+    run(&db, "events | where value > 0 | agg count() as n");
+    assert_eq!(
+        db.collection_reads(0),
+        0,
+        "the read count is per collection identifier, not a global"
+    );
+    let catalog = db.catalog();
+    let id = catalog.collection_str("events").unwrap().id;
+    drop(catalog);
+    assert_eq!(db.collection_reads(id), 3, "three statements read it");
+
+    let mut cursor = MigrationCursor::default();
+    let batch = db
+        .migrate_storage(None, "events", unread_policy, &mut cursor)
+        .unwrap();
+    assert!(!batch.busy);
+    assert_eq!(batch.moved, 0, "a collection read often is not demoted");
+    assert!(batch.finished, "the policy answered without doing work");
+    // The rows are still where they were, which is what makes the answer true
+    // rather than a claim about a plan.
+    assert_eq!(
+        run(&db, "events | sort id | pick id").rows,
+        vec![
+            vec![Value::U64(1)],
+            vec![Value::U64(2)],
+            vec![Value::U64(3)],
+            vec![Value::U64(4)],
+        ]
+    );
+
+    // A different threshold admits the demotion, so the gate is the threshold
+    // and not the collection being somehow exempt. The threshold is read from
+    // the count rather than written as a constant, because the check above is
+    // itself a read.
+    let reads = db.collection_reads(id);
+    assert!(reads >= 3, "the statements above are reads: {reads}");
+    let lenient = MigrationPolicy {
+        keep_above_reads: Some(reads + 1),
+        ..unread_policy
+    };
+    let mut cursor = MigrationCursor::default();
+    let mut moved = 0;
+    for _ in 0..100 {
+        let batch = db.migrate_storage(None, "events", lenient, &mut cursor).unwrap();
+        moved += batch.moved;
+        if batch.finished {
+            break;
+        }
+    }
+    assert_eq!(moved, 4, "a threshold above the read count admits it");
 }
