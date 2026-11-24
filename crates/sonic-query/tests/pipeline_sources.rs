@@ -12,6 +12,16 @@ use sonic_core::types::datum::Value;
 use sonic_query::Database;
 use tempfile::TempDir;
 
+/// A filesystem path written as the body of a SQL string literal.
+///
+/// The lexer reads a backslash as the start of an escape, so a Windows path —
+/// `C:\Users\name` — would be parsed as a `\U` escape and rejected before the
+/// statement reached the planner. Doubling the backslashes is what makes the
+/// literal mean the path on every platform.
+fn sql_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
 fn open(directory: &Path) -> Database {
     let mut config = SonicConfig::default();
     config.storage.data_dir = directory.to_path_buf();
@@ -50,7 +60,7 @@ fn a_file_source_reads_its_lines_into_the_sink() {
         &database,
         &format!(
             "create pipeline from_file from file \"{}\" into events key id every 1s",
-            feed.display()
+            sql_path(&feed)
         ),
     );
     run(&database, "run pipeline from_file");
@@ -73,7 +83,7 @@ fn a_second_poll_reads_only_the_lines_that_were_appended() {
         &database,
         &format!(
             "create pipeline appending from file \"{}\" into events key id every 1s",
-            feed.display()
+            sql_path(&feed)
         ),
     );
     run(&database, "run pipeline appending");
@@ -101,7 +111,7 @@ fn a_half_written_line_is_not_answered_until_it_is_terminated() {
         &database,
         &format!(
             "create pipeline partial from file \"{}\" into events key id every 1s",
-            feed.display()
+            sql_path(&feed)
         ),
     );
     run(&database, "run pipeline partial");
@@ -135,7 +145,7 @@ fn a_file_that_was_rewritten_is_read_from_the_start() {
         &database,
         &format!(
             "create pipeline rotated from file \"{}\" into events key id every 1s",
-            feed.display()
+            sql_path(&feed)
         ),
     );
     run(&database, "run pipeline rotated");
@@ -163,7 +173,7 @@ fn a_directory_source_reads_every_file_in_name_order() {
         &database,
         &format!(
             "create pipeline split from file \"{}\" into events key id every 1s",
-            feed.display()
+            sql_path(&feed)
         ),
     );
     run(&database, "run pipeline split");
@@ -194,7 +204,7 @@ fn a_file_that_does_not_exist_reports_its_failure_rather_than_hanging() {
         &database,
         &format!(
             "create pipeline absent from file \"{}\" into events key id every 1s",
-            absent.display()
+            sql_path(&absent)
         ),
     );
     let outcome = database.run_pipelines(1_700_000_000_000_000).unwrap();
@@ -219,7 +229,7 @@ fn a_file_source_survives_a_reopen_with_its_position() {
             &database,
             &format!(
                 "create pipeline durable from file \"{}\" into events key id every 1s",
-                feed.display()
+                sql_path(&feed)
             ),
         );
         run(&database, "run pipeline durable");

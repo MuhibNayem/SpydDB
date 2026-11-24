@@ -793,8 +793,11 @@ mod tests {
         drop(buffer);
 
         // The checkpoint was being copied when the power went away, and the
-        // copy of page 3 was torn.
+        // copy of page 3 was torn. The mapping has to go before the file is
+        // rewritten: Windows refuses to write a file with a live mapped
+        // section.
         region.write_pages(&[page(3, b"key")]).unwrap();
+        drop(region);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[3 * PAGE_SIZE + 100] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();

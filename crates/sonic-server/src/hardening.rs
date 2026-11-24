@@ -6,7 +6,11 @@
 //! gain privileges through `execve`, capabilities are dropped, and dangerous
 //! process-control syscalls are denied by a seccomp filter.
 
-use sonic_core::{SonicError, SonicResult};
+// `SonicError` is only constructed by the Linux hardening path; the other
+// platforms return `Ok(())` without touching it.
+#[cfg(target_os = "linux")]
+use sonic_core::SonicError;
+use sonic_core::SonicResult;
 
 /// Apply process-wide hardening before the store is opened.
 ///

@@ -250,8 +250,21 @@ impl Native {
     /// not model.
     pub(crate) fn compile(instructions: &[Instruction], constants: &[Value]) -> Option<Native> {
         let lowered = lower(instructions, constants)?;
+        let mut flags = settings::builder();
+        flags.set("is_pic", "false").ok()?;
+        let isa = cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()?;
+        // The calling convention has to be the one the host actually uses.
+        // Hardcoding `SystemV` compiled a body whose arguments arrive in the
+        // wrong registers on Windows, which calls in `Win64` — the generated
+        // function then read its row and null buffers out of `rcx`/`rdx`, which
+        // on that platform hold something else entirely, and faulted. Asking
+        // the ISA answers `Win64` there and `SystemV` on SysV targets, so the
+        // body matches whoever calls it.
         let signature = {
-            let mut signature = Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+            let mut signature = Signature::new(isa.default_call_conv());
             signature.params.push(AbiParam::new(I64));
             signature.params.push(AbiParam::new(I64));
             // The tag and the number. A boolean program leaves the second zero.
@@ -259,12 +272,6 @@ impl Native {
             signature.returns.push(AbiParam::new(I64));
             signature
         };
-        let mut flags = settings::builder();
-        flags.set("is_pic", "false").ok()?;
-        let isa = cranelift_native::builder()
-            .ok()?
-            .finish(settings::Flags::new(flags))
-            .ok()?;
         let frontend = isa.frontend_config();
         let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -651,9 +651,30 @@ fn a_production_store_refuses_to_start_when_its_staging_area_is_readable_by_othe
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
+    // POSIX mode bits are what leak a staging area to the group or to other
+    // users. A Windows file is guarded by an ACL and has no such bits, so the
+    // mode rule must not misfire there — the assertion is that the store is
+    // never refused *for this reason*, whatever else it may object to.
+    let outcome = StorageEngine::open(&configuration);
+    #[cfg(unix)]
     assert!(
-        StorageEngine::open(&configuration).is_err(),
+        matches!(
+            outcome,
+            Err(sonic_core::SonicError::Security(
+                sonic_core::error::SecurityError::InsecurePermissions(_)
+            ))
+        ),
         "a production store started with a staging area that other users can read"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        !matches!(
+            outcome,
+            Err(sonic_core::SonicError::Security(
+                sonic_core::error::SecurityError::InsecurePermissions(_)
+            ))
+        ),
+        "a staging area with no POSIX mode bits was refused as insecure"
     );
 }
 
@@ -680,9 +701,26 @@ fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    let outcome = StorageEngine::open(&configuration);
+    #[cfg(unix)]
     assert!(
-        StorageEngine::open(&configuration).is_err(),
+        matches!(
+            outcome,
+            Err(sonic_core::SonicError::Security(
+                sonic_core::error::SecurityError::InsecurePermissions(_)
+            ))
+        ),
         "a production store started with a directory that other users can enter"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        !matches!(
+            outcome,
+            Err(sonic_core::SonicError::Security(
+                sonic_core::error::SecurityError::InsecurePermissions(_)
+            ))
+        ),
+        "a directory with no POSIX mode bits was refused as insecure"
     );
 }
 
@@ -699,20 +737,25 @@ fn a_production_store_refuses_to_start_when_its_directory_is_reachable_by_others
 /// set.
 fn tear_pages(directory: &Path, page_ids: &[u64]) {
     let store = directory.join("data.db");
-    let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
+    {
+        let region = sonic_storage::mmap::MmapRegion::open(&store).unwrap();
 
-    let mut staged = Vec::new();
-    for candidate in 0..16 {
-        if let Ok(page) = region.read_page(candidate) {
-            staged.push(page);
+        let mut staged = Vec::new();
+        for candidate in 0..16 {
+            if let Ok(page) = region.read_page(candidate) {
+                staged.push(page);
+            }
         }
-    }
 
-    let buffer =
-        sonic_storage::double_write::DoubleWriteBuffer::open(&directory.join("doublewrite.db"))
-            .unwrap();
-    buffer.stage(&staged).unwrap();
-    buffer.commit().unwrap();
+        let buffer =
+            sonic_storage::double_write::DoubleWriteBuffer::open(&directory.join("doublewrite.db"))
+                .unwrap();
+        buffer.stage(&staged).unwrap();
+        buffer.commit().unwrap();
+        // Both mappings end here. Windows refuses to write a file that still has
+        // a mapped section, so the tear below can only happen after the region
+        // and the staging buffer are gone.
+    }
 
     let mut bytes = std::fs::read(&store).unwrap();
     for page_id in page_ids {

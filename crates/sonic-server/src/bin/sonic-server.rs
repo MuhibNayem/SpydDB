@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use signal_hook::consts::{SIGINT, SIGTERM};
+#[cfg(not(windows))]
 use signal_hook::iterator::Signals;
 use sonic_core::SonicResult;
 use sonic_query::Database;
@@ -169,16 +170,43 @@ fn run() -> SonicResult<()> {
     if let Some(metrics) = server.metrics_address() {
         println!("health and metrics on http://{metrics}");
     }
+    wait_for_shutdown()?;
+    server.drain();
+    let started = std::time::Instant::now();
+    while server.active_requests() > 0 && started.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.shutdown();
+    Ok(())
+}
+
+/// Block until the operating system asks this process to stop.
+///
+/// Unix takes `signal_hook`'s blocking iterator. Windows has no `iterator`
+/// module at all — `signal-hook` compiles it out, so importing it fails to
+/// build — and the same request is instead recorded in an atomic flag by the
+/// handler and polled here. Both paths drain the server identically; only the
+/// wait differs.
+#[cfg(not(windows))]
+fn wait_for_shutdown() -> SonicResult<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     if let Some(signal) = signals.forever().next() {
         println!("received signal {signal}; draining");
-        server.drain();
-        let started = std::time::Instant::now();
-        while server.active_requests() > 0 && started.elapsed() < Duration::from_secs(30) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        server.shutdown();
     }
+    Ok(())
+}
+
+/// Block until the operating system asks this process to stop.
+#[cfg(windows)]
+fn wait_for_shutdown() -> SonicResult<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let requested = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, Arc::clone(&requested))?;
+    signal_hook::flag::register(SIGTERM, Arc::clone(&requested))?;
+    while !requested.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("received stop request; draining");
     Ok(())
 }
 

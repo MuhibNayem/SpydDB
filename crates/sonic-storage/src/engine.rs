@@ -2427,12 +2427,48 @@ fn filesystem_free_bytes(directory: &Path) -> SonicResult<Option<u64>> {
     Ok(Some((stats.f_bavail as u64).saturating_mul(block)))
 }
 
+/// The free space of the volume that holds `directory`, in bytes.
+///
+/// Windows answers the same question through `GetDiskFreeSpaceExW`. Reporting
+/// "unknown" here, as an earlier build did, silently disabled the reserve on
+/// the platform where an operator is most likely to set one: `ensure_serviceable`
+/// only refuses a write when the free space is *known* to be below the reserve,
+/// so an unknown answer is an unenforced one.
+#[cfg(windows)]
+fn filesystem_free_bytes(directory: &Path) -> SonicResult<Option<u64>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // The API wants a null terminated UTF-16 path. Lossily widening is correct
+    // here: a path that cannot be represented is one the API cannot open either,
+    // and it answers with an error rather than a wrong number.
+    let mut wide: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    // SAFETY: `wide` is a null terminated UTF-16 buffer that outlives the call,
+    // and the two out-parameters are valid for writes. The call only reads the
+    // path and writes the two counters.
+    let mut available: u64 = 0;
+    let called = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut available,
+        )
+    };
+    if called == 0 {
+        return Ok(None);
+    }
+    Ok(Some(available))
+}
+
 /// A filesystem whose free space this build cannot ask about.
 ///
-/// A platform without `statvfs` reports an unknown free space rather than a
-/// number that it cannot justify. The reserve is then not enforced, which is
-/// the same rule that a filesystem that cannot be measured follows on Unix.
-#[cfg(not(unix))]
+/// A platform without either `statvfs` or `GetDiskFreeSpaceExW` reports an
+/// unknown free space rather than a number that it cannot justify. The reserve
+/// is then not enforced, which is what a filesystem that cannot be measured
+/// allows.
+#[cfg(not(any(unix, windows)))]
 fn filesystem_free_bytes(_directory: &Path) -> SonicResult<Option<u64>> {
     Ok(None)
 }

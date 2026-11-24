@@ -272,6 +272,10 @@ impl MmapRegion {
     /// Grow the file and rebuild the mapping so that it covers the new bytes.
     pub fn grow(&self, new_len: usize) -> SonicResult<()> {
         let new_len = new_len.max(PAGE_SIZE);
+        // Resizing a file that still has a live mapped section is refused on
+        // Windows, so the map is released first. The write lock keeps readers
+        // out for the whole sequence, and `remap` installs the new length.
+        self.unmap();
         {
             let file = self.file.lock();
             file.set_len(new_len as u64)?;
@@ -287,12 +291,31 @@ impl MmapRegion {
     /// never referenced by the metadata page.
     pub fn truncate(&self, new_len: usize) -> SonicResult<()> {
         let new_len = new_len.max(PAGE_SIZE);
+        // The mapping has to be released *before* the file is resized. Windows
+        // refuses to change the length of a file that has a live mapped
+        // section, so a platform-neutral implementation cannot keep the map and
+        // call `set_len` behind it. Every reader is excluded by the write lock,
+        // and `remap` below installs a mapping of the new length.
+        self.unmap();
         {
             let file = self.file.lock();
             file.set_len(new_len as u64)?;
             file.sync_all()?;
         }
         self.remap(new_len)
+    }
+
+    /// Drop the current mapping, if there is one.
+    ///
+    /// The write lock is taken for the duration, so no reader can hold a
+    /// reference into the mapping this releases.
+    fn unmap(&self) {
+        let mut inner = self.inner.write();
+        if let Some(previous) = inner.map.take() {
+            crate::security::unlock_memory(previous.as_ptr(), previous.len());
+            // Dropping the `Mmap` closes the mapping before `set_len` runs.
+            drop(previous);
+        }
     }
 
     fn remap(&self, new_len: usize) -> SonicResult<()> {

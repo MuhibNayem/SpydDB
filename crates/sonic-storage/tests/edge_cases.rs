@@ -907,6 +907,9 @@ fn a_page_that_does_not_carry_the_page_magic_is_rejected() {
     page.insert(0, b"written", b"value").unwrap();
     region.write_pages(&[page]).unwrap();
 
+    // The mapping has to go before the file is rewritten: Windows refuses to
+    // write a file that still has a mapped section.
+    drop(region);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[44] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
@@ -928,6 +931,7 @@ fn a_page_whose_checksum_does_not_match_its_contents_is_rejected() {
     page.insert(0, b"written", b"value").unwrap();
     region.write_pages(&[page]).unwrap();
 
+    drop(region);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[100] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
@@ -953,6 +957,7 @@ fn a_page_that_claims_the_wrong_identifier_is_rejected() {
 
     // Move the page into the second slot without touching its header, so the
     // page is intact but claims the identifier of the first slot.
+    drop(region);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.copy_within(0..PAGE_SIZE, PAGE_SIZE);
     std::fs::write(&path, &bytes).unwrap();
