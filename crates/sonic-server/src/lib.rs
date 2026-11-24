@@ -1248,6 +1248,19 @@ impl Databases {
             .and_then(|lifecycles| lifecycles.read().get(name).cloned())
     }
 
+    /// Stop tracking `name`, releasing the lifecycle's reference.
+    ///
+    /// Dropping a database has to do this before it removes the directory. The
+    /// lifecycle holds its own `Arc<Database>`, so a registry that removed only
+    /// its own entry left the store open: on Unix the directory could still be
+    /// unlinked, which hid the leak, and on Windows the removal failed with
+    /// access denied because a mapped file was still open.
+    fn forget_lifecycle(&self, name: &str) {
+        if let Some(lifecycles) = self.lifecycles.as_ref() {
+            lifecycles.write().remove(name);
+        }
+    }
+
     /// The lifecycle of every database, for an operator's status page.
     pub fn lifecycles(&self) -> Vec<Arc<crate::lifecycle::Lifecycle>> {
         self.lifecycles
@@ -1388,6 +1401,9 @@ impl Databases {
             .remove(name)
             .expect("the database was checked and is registered");
         drop(database);
+        // The lifecycle holds a reference of its own, so it has to let go
+        // before the store can close and its directory can be removed.
+        self.forget_lifecycle(name);
         let directory = factory.root.join(name);
         std::fs::remove_dir_all(&directory)
             .map_err(|error| format!("the database directory cannot be removed: {error}"))
