@@ -91,32 +91,38 @@ pub const NUMBER: i64 = 4;
 
 /// The signature of a generated body.
 ///
-/// The answers are a tag and a number. `tag` is a tri-state for a boolean
-/// program and [`NUMBER`] for one that answers a number, in which case `number`
-/// holds it. Two registers rather than one byte is what lets a program rooted at
-/// an arithmetic expression be compiled at all: it used to fall back to the
-/// interpreter because the calling convention could only express a truth value.
+/// The body returns the tag in the single integer return register — a tri-state
+/// for a boolean program, or [`NUMBER`] when it answered a number — and writes
+/// that number through `out` when the tag is [`NUMBER`].
 ///
-/// Both halves are `i64`, and the return is a `#[repr(C)]` pair of them rather
-/// than a struct of `u8` and `i64`. A nine-byte struct is not returned in
-/// registers on Windows: `Win64` classifies it as `MEMORY` and has the caller
-/// pass a hidden pointer, so a body that returned two registers left the caller
-/// reading the tag from an address it never wrote. Two eight-byte integers are
-/// returned in registers by both `SystemV` and `Win64`, which is what makes one
-/// signature correct on every platform.
+/// One return value and one out-pointer, rather than two return values, because
+/// the two conventions do not agree on more than one. Cranelift returns
+/// `WindowsFastcall` integers in `rax` and puts any second value on the stack;
+/// `SystemV` returns the first two in `rax` and `rdx`. A body compiled to return
+/// two values therefore has a different ABI per platform, and a caller declared
+/// with `extern "C"` reads whichever the platform actually does. The previous
+/// declaration asked for two values in registers and got garbage in the second
+/// on Windows — the tag was fine, the number was a stray pointer, and every
+/// natively compiled predicate fell back or answered wrongly.
 ///
-/// A `#[repr(C)]` pair rather than a tuple, because a Rust tuple is not
-/// FFI-safe.
-#[repr(C)]
+/// A single integer return plus an out-pointer has one meaning under both
+/// conventions, and it is the shape Cranelift documents for anything that does
+/// not fit its single-register return.
+pub type NativePredicate =
+    unsafe extern "C" fn(row: *const i64, nulls: *const u8, out: *mut i64) -> i64;
+
+/// What one evaluation answered.
+///
+/// A Rust struct rather than an FFI type: the body returns the tag and writes
+/// the number through a pointer, so this is assembled by `eval_row` from the
+/// two and never crosses the ABI itself.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeAnswer {
     /// The tri-state, or [`NUMBER`].
     pub tag: i64,
-    /// The number a [`NUMBER`] answer carries, otherwise zero.
+    /// The number a [`NUMBER`] answer carries, otherwise meaningless.
     pub number: i64,
 }
-
-pub type NativePredicate = unsafe extern "C" fn(row: *const i64, nulls: *const u8) -> NativeAnswer;
 
 /// One node of the expression the backend emits.
 ///
@@ -247,13 +253,23 @@ impl std::fmt::Debug for Native {
 thread_local! {
     /// The buffers one thread reuses for every native evaluation.
     static SCRATCH: std::cell::RefCell<Scratch> =
-        const { std::cell::RefCell::new(Scratch { values: Vec::new(), nulls: Vec::new() }) };
+        const {
+            std::cell::RefCell::new(Scratch {
+                values: Vec::new(),
+                nulls: Vec::new(),
+                answer: 0,
+            })
+        };
 }
 
 /// The buffers of one thread's native evaluations.
 struct Scratch {
     values: Vec<i64>,
     nulls: Vec<u8>,
+    /// Where a `NUMBER` answer's value is written. One word per thread, reused
+    /// for every row, so the out-pointer never changes and nothing allocates in
+    /// the hot loop.
+    answer: i64,
 }
 
 impl Native {
@@ -278,8 +294,9 @@ impl Native {
             let mut signature = Signature::new(isa.default_call_conv());
             signature.params.push(AbiParam::new(I64));
             signature.params.push(AbiParam::new(I64));
-            // The tag and the number. A boolean program leaves the second zero.
-            signature.returns.push(AbiParam::new(I64));
+            // The address the number is written to, used only for `NUMBER`.
+            signature.params.push(AbiParam::new(I64));
+            // The tag alone. A number answer travels through the out-pointer.
             signature.returns.push(AbiParam::new(I64));
             signature
         };
@@ -304,6 +321,7 @@ impl Native {
             builder.seal_block(entry);
             let row = builder.block_params(entry)[0];
             let nulls = builder.block_params(entry)[1];
+            let out = builder.block_params(entry)[2];
             let mut registers: Vec<Register> = Vec::with_capacity(lowered.nodes.len());
             // The overflow flag of each node, or none when it cannot overflow.
             let mut overflow: Vec<Option<Register>> = Vec::with_capacity(lowered.nodes.len());
@@ -341,7 +359,12 @@ impl Native {
                     (builder.ins().select(any, fallback, tag), number)
                 }
             };
-            builder.ins().return_(&[tag, number]);
+            // The number is stored through the out-pointer the caller supplies,
+            // so the return register carries the tag alone. Storing
+            // unconditionally is safe: the caller always passes a live address,
+            // and the value is simply not read unless the tag says `NUMBER`.
+            builder.ins().store(mem_flags(), number, out, 0);
+            builder.ins().return_(&[tag]);
             builder.finalize(frontend);
         }
         module.define_function(id, &mut context).ok()?;
@@ -397,9 +420,18 @@ impl Native {
             }
             // A row of a type the body does not model is the caller's to answer,
             // so it is reported rather than guessed.
-            let Scratch { values, nulls } = &mut *scratch;
-            self.gather_into(row, values, nulls)
-                .map(|()| unsafe { (self.function)(values.as_ptr(), nulls.as_ptr()) })
+            let Scratch {
+                values,
+                nulls,
+                answer,
+            } = &mut *scratch;
+            self.gather_into(row, values, nulls).map(|()| unsafe {
+                let tag = (self.function)(values.as_ptr(), nulls.as_ptr(), answer);
+                NativeAnswer {
+                    tag,
+                    number: *answer,
+                }
+            })
         })
     }
 }
