@@ -528,6 +528,17 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream, buffer_bytes: usize) -> io::Re
             Ok(0) => return Ok(total),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // `WouldBlock` is not the end of the direction: it means the socket
+            // is not ready yet. A socket reaches this proxy in that state
+            // without anyone asking for it — on Windows `connect_timeout`
+            // performs a non-blocking connect, and if the socket comes back
+            // non-blocking then every read until data arrives answers
+            // `WouldBlock`. Returning here closed the direction, and the client
+            // saw an answer cut short instead of the one being prepared.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
             Err(error) => return Err(error),
         };
         to.write_all(&buffer[..read])?;
@@ -659,5 +670,117 @@ mod tests {
         zero.backends[0].weight = 0;
         let error = zero.validate().unwrap_err();
         assert!(error.to_string().contains("weight of zero"), "{error}");
+    }
+
+    /// A socket that is momentarily not ready must not be treated as finished.
+    ///
+    /// `copy` returns on `Ok(0)`, which means the peer closed. Any other error
+    /// it returns ends the direction just the same, because the caller shuts the
+    /// other half down afterwards. `WouldBlock` is not an error in that sense —
+    /// it means "ask again" — and a socket can be non-blocking for reasons the
+    /// proxy does not control: on Windows `connect_timeout` performs a
+    /// non-blocking connect, and Wine does not always put the socket back.
+    #[test]
+    fn a_momentarily_unready_socket_is_not_mistaken_for_a_closed_one() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(b"late").unwrap();
+            // Hold the connection open so the reader sees WouldBlock, not EOF.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(socket);
+        });
+
+        let mut from = TcpStream::connect(address).unwrap();
+        from.set_nonblocking(true).unwrap();
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_address = sink_listener.local_addr().unwrap();
+        let sink = std::thread::spawn(move || {
+            let (socket, _) = sink_listener.accept().unwrap();
+            let mut read = socket;
+            let mut bytes = Vec::new();
+            read.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut to = TcpStream::connect(sink_address).unwrap();
+
+        let copied = copy(&mut from, &mut to, 64);
+        assert!(
+            copied.is_ok(),
+            "a not-yet-ready socket ended the direction: {copied:?}"
+        );
+        assert_eq!(copied.unwrap(), 4, "the four bytes that did arrive");
+        drop(to);
+        assert_eq!(sink.join().unwrap(), b"late");
+        peer.join().unwrap();
+    }
+
+    /// `join` is the whole of the proxy: a byte written to one side has to
+    /// arrive at the other, and closing one direction has to close it and not
+    /// the connection. Every integration test of the balancer crosses this
+    /// function, but none of them ran on Windows, so a platform where the
+    /// half-close behaves differently had no test that would say so.
+    #[test]
+    fn bytes_cross_the_proxy_and_a_half_close_is_forwarded() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        // An "upstream" that answers every line it is given with a line.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let echo = std::thread::spawn(move || {
+            let (mut socket, _) = upstream_listener.accept().unwrap();
+            let mut read = socket.try_clone().unwrap();
+            let mut line = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                match read.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) if byte[0] == b'\n' => {
+                        socket.write_all(&line).unwrap();
+                        socket.write_all(b"\n").unwrap();
+                        line.clear();
+                    }
+                    Ok(_) => line.push(byte[0]),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // A "client" side that the proxy joins to.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let proxy = std::thread::spawn(move || {
+            let (client, _) = proxy_listener.accept().unwrap();
+            // `connect_timeout`, not `connect`: it is what `serve` uses, and on
+            // Windows it drives the socket through a non-blocking connect and
+            // back. If that transition left the socket unusable for the copy
+            // loops, a test that used plain `connect` would never see it.
+            let upstream =
+                TcpStream::connect_timeout(&upstream_address, Duration::from_secs(5)).unwrap();
+            join(client, upstream, 4096).unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(b"hello\n").unwrap();
+        let mut answer = [0u8; 6];
+        client.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"hello\n", "the answer did not cross the proxy");
+
+        // Shutting the write half down ends the upstream's read loop, which
+        // ends the proxy: without the half-close being forwarded this hangs.
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+        echo.join().unwrap();
+        proxy.join().unwrap();
     }
 }

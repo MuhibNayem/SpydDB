@@ -60,6 +60,13 @@ printf '== checking %s\n' "$TARGET"
 cargo check --workspace --target "$TARGET"
 
 printf '== building every test binary for %s\n' "$TARGET"
+# Cargo emits no artifact message for a build that is already fresh, so asking
+# it which binaries it produced is unreliable exactly when the tree is warm.
+# Removing the executables first makes the directory the authority: every one
+# that exists afterwards was linked by this run. Without this, a binary left by
+# an earlier build of a source file that has since changed is also present, and
+# running it would report a result for code that is no longer in the tree.
+rm -f "target/$TARGET/debug/deps/"*.exe
 cargo test --workspace --no-run --target "$TARGET"
 
 if [ "$RUN_TESTS" -eq 0 ]; then
@@ -102,8 +109,8 @@ cd "$2"
 passed_total=0
 failed_total=0
 failed_names=""
-for binary in target/'"$TARGET"'/debug/deps/*.exe; do
-    case "$(basename "$binary")" in build_script*) continue;; esac
+for binary in "target/$4/debug/deps/"*.exe; do
+    [ -x "$binary" ] || continue
     listed=$("$3" "$binary" --list 2>/dev/null | grep -c ": test" || true)
     [ "${listed:-0}" -eq 0 ] && continue
     output=$("$3" "$binary" --test-threads=1 2>/dev/null | tail -3 || true)
@@ -123,4 +130,4 @@ if [ -n "$failed_names" ]; then
     printf "FAILING:%s\n" "$failed_names"
     exit 1
 fi
-' -- "$WINEDIR" "$REPO_ROOT" "$WINE"
+' -- "$WINEDIR" "$REPO_ROOT" "$WINE" "$TARGET"
