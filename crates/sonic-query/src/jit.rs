@@ -73,17 +73,21 @@ use crate::collation::Collation;
 use crate::compile::Instruction;
 use crate::expr::{Arithmetic, ArithmeticOp, CompareOp};
 
+// The tags are `i64` because they travel in the first return register as a
+// full machine word. A narrower type would make the returned struct nine bytes,
+// which `Win64` returns in memory rather than in registers.
+
 /// A tri-state result.
-pub const FALSE: u8 = 0;
-pub const TRUE: u8 = 1;
-pub const NULL: u8 = 2;
+pub const FALSE: i64 = 0;
+pub const TRUE: i64 = 1;
+pub const NULL: i64 = 2;
 /// The body could not answer: an operand is of a type it does not model, or an
 /// arithmetic overflowed. The caller must use the interpreter, which owns both
 /// of those answers.
-pub const FALLBACK: u8 = 3;
+pub const FALLBACK: i64 = 3;
 /// The body answered a number rather than a truth value; the value travels in
 /// the second return register.
-pub const NUMBER: u8 = 4;
+pub const NUMBER: i64 = 4;
 
 /// The signature of a generated body.
 ///
@@ -93,14 +97,21 @@ pub const NUMBER: u8 = 4;
 /// an arithmetic expression be compiled at all: it used to fall back to the
 /// interpreter because the calling convention could only express a truth value.
 ///
+/// Both halves are `i64`, and the return is a `#[repr(C)]` pair of them rather
+/// than a struct of `u8` and `i64`. A nine-byte struct is not returned in
+/// registers on Windows: `Win64` classifies it as `MEMORY` and has the caller
+/// pass a hidden pointer, so a body that returned two registers left the caller
+/// reading the tag from an address it never wrote. Two eight-byte integers are
+/// returned in registers by both `SystemV` and `Win64`, which is what makes one
+/// signature correct on every platform.
+///
 /// A `#[repr(C)]` pair rather than a tuple, because a Rust tuple is not
-/// FFI-safe; the two integers travel in the two return registers the platform
-/// ABI already uses for a small struct.
+/// FFI-safe.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeAnswer {
     /// The tri-state, or [`NUMBER`].
-    pub tag: u8,
+    pub tag: i64,
     /// The number a [`NUMBER`] answer carries, otherwise zero.
     pub number: i64,
 }
@@ -309,7 +320,7 @@ impl Native {
             // back to it.
             let (tag, number) = if lowered.root_is_number {
                 let is_null = null_bytes_any(&mut builder, nulls, &lowered.root_guards);
-                let number_tag = builder.ins().iconst(I64, i64::from(NUMBER));
+                let number_tag = builder.ins().iconst(I64, NUMBER);
                 let null = null_value(&mut builder);
                 (builder.ins().select(is_null, null, number_tag), result)
             } else {
@@ -326,7 +337,7 @@ impl Native {
             let (tag, number) = match any {
                 None => (tag, number),
                 Some(any) => {
-                    let fallback = builder.ins().iconst(I64, i64::from(FALLBACK));
+                    let fallback = builder.ins().iconst(I64, FALLBACK);
                     (builder.ins().select(any, fallback, tag), number)
                 }
             };
@@ -516,11 +527,11 @@ fn emit_node(
             let value = registers[*operand];
             let is_false = builder
                 .ins()
-                .icmp_imm_s(IntCC::Equal, value, i64::from(FALSE));
+                .icmp_imm_s(IntCC::Equal, value, FALSE);
             let inverted = builder.ins().uextend(I64, is_false);
             let is_null = builder
                 .ins()
-                .icmp_imm_s(IntCC::Equal, value, i64::from(NULL));
+                .icmp_imm_s(IntCC::Equal, value, NULL);
             let null = null_value(builder);
             builder.ins().select(is_null, null, inverted)
         }
@@ -614,7 +625,7 @@ fn emit_node(
 
 /// A register that holds the null tri-state.
 fn null_value(builder: &mut FunctionBuilder<'_>) -> Register {
-    builder.ins().iconst(I64, i64::from(NULL))
+    builder.ins().iconst(I64, NULL)
 }
 
 /// The three-valued `and` or `or` of two tri-states.
@@ -632,20 +643,20 @@ fn three_valued(
     let neutral = if conjunction { TRUE } else { FALSE };
     let left_decisive = builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, left, i64::from(decisive));
+        .icmp_imm_s(IntCC::Equal, left, decisive);
     let right_decisive = builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, right, i64::from(decisive));
+        .icmp_imm_s(IntCC::Equal, right, decisive);
     let any_decisive = builder.ins().bor(left_decisive, right_decisive);
     let left_neutral = builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, left, i64::from(neutral));
+        .icmp_imm_s(IntCC::Equal, left, neutral);
     let right_neutral = builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, right, i64::from(neutral));
+        .icmp_imm_s(IntCC::Equal, right, neutral);
     let both_neutral = builder.ins().band(left_neutral, right_neutral);
-    let decisive_value = builder.ins().iconst(I64, i64::from(decisive));
-    let neutral_value = builder.ins().iconst(I64, i64::from(neutral));
+    let decisive_value = builder.ins().iconst(I64, decisive);
+    let neutral_value = builder.ins().iconst(I64, neutral);
     let null = null_value(builder);
     let result = builder.ins().select(both_neutral, neutral_value, null);
     builder.ins().select(any_decisive, decisive_value, result)

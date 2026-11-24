@@ -97,12 +97,16 @@ mount --bind "$1/share/wine" /usr/share/wine
 
 export WINEPREFIX="$HOME/.wpfx-crosscheck"
 export WINEDEBUG=-all
-# user32.dll imports zlib1.dll, and prefix creation fails without it.
-if [ -f "$1/lib/x86_64-linux-gnu/wine/x86_64-windows/zlib1.dll" ] &&
-   [ ! -f "$WINEPREFIX/drive_c/windows/system32/zlib1.dll" ]; then
+# user32.dll imports zlib1.dll, which the Wine packages ship separately
+# (`libz-mingw-w64`). A prefix without it fails to create, and once one exists
+# the failure moves: anything that loads the shell DLLs — the CLI, and every
+# test that spawns it — reports a module-not-found that looks like a test
+# failure. Copying it in is what makes the run describe the code rather than
+# the environment.
+if [ -f "$1/lib/x86_64-linux-gnu/wine/x86_64-windows/zlib1.dll" ]; then
     mkdir -p "$WINEPREFIX/drive_c/windows/system32"
-    cp "$1/lib/x86_64-linux-gnu/wine/x86_64-windows/zlib1.dll" \
-       "$WINEPREFIX/drive_c/windows/system32/"
+    cp -n "$1/lib/x86_64-linux-gnu/wine/x86_64-windows/zlib1.dll" \
+        "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
 fi
 
 cd "$2"
