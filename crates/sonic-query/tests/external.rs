@@ -186,7 +186,7 @@ fn a_declaration_that_cannot_be_honoured_is_refused_when_it_is_created() {
     let error = database
         .execute(&format!(
             "create external table gone (id u64) using file \"{}\" format \"csv\"",
-            missing.display()
+            literal(&missing)
         ))
         .unwrap_err();
     assert!(error.to_string().contains("does not exist"), "{error}");
