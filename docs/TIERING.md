@@ -116,10 +116,22 @@ history spills. Encoding and versioning require additional temporary memory. The
 applies. Oversized rows remain readable in their previous tier and increment
 `MigrationBatch::oversized`; they do not block subsequent rows.
 
-These are compressed layout tiers within the same store. The existing base
-backup and WAL archive provide the separate cold archive capability. This does
-not implement live S3 object reads, separate disk volumes, or access-frequency
-policies. Those must not be inferred from age-based migration.
+These are compressed layout tiers within the same store. The base backup and WAL
+archive provide the cold archive, and an archive or a lake table can live in an
+object bucket: `s3://` reads and writes through a real SigV4 client, proved
+against MinIO (`tests/archive_minio.rs`, 11 tests).
+
+The three gaps this document used to name are closed:
+
+- **Live S3 object reads.** An archive is readable in place from a bucket, and
+  survives a reopen and the dropping of its source collection.
+- **Separate disk volumes.** `wal.wal_dir` puts the log on its own volume, and
+  `the_log_can_live_on_a_volume_of_its_own` requires the segments to be there and
+  none to be left under the data directory.
+- **Access-frequency policies.** `MigrationPolicy::keep_above_reads` leaves a
+  collection the database is serving reads for at its tier, gated on
+  `Database::collection_reads`. Age alone cannot tell a table written once and
+  read every day from one nobody reads; both are equally old.
 
 ## Verification
 

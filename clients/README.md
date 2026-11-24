@@ -1,6 +1,6 @@
 # Official drivers
 
-Seven languages, one protocol. Each speaks SonicWire directly — a 12-byte
+Ten languages, one protocol. Each speaks SonicWire directly — a 12-byte
 header of magic, body length and CRC32C, then a JSON body — so no driver links a
 C library and none of them can drift from the server's messages without a test
 failing.
@@ -16,13 +16,15 @@ failing.
 | C++        | `clients/cpp` — header-only over the C driver | 21 checks            |
 | PHP        | `clients/php` — `sonicdb/sonicdb`    | 30 checks                      |
 | Ruby       | `clients/ruby` — `sonicdb`           | 31 checks                      |
+| .NET       | `clients/dotnet` — `SonicDb.Client` (net8.0) | 35 checks             |
 | ODBC       | `clients/odbc` — a unixODBC driver   | 72 checks                      |
 
 ## What every driver promises
 
 - **The engine's type, kept.** A value carries the kind the server reported, and
   the *digits* of a number rather than a float. A `u64` above 2^53 survives in
-  Go, Rust, C, C++, PHP and Ruby, and each driver's tests check it.
+  every driver — Go, Rust, C, C++, PHP, Ruby and .NET — and each driver's tests
+  check it.
 - **NULL is not the empty string.** A null answers as a null, and reading it as
   a string fails rather than answering `""`.
 - **A failure is a failure.** A statement the server refused raises or returns

@@ -147,18 +147,26 @@ than misread. Current evidence covers the first three single-node cases; the
 The isolated-host restore now passes with a measured 59.96 ms RTO. RPO is bounded
 by the configured WAL archive interval. The asynchronous replication spine ships a
 base and WAL to a standby and promotes at an exact LSN. A durable Raft storage
-core now adds quorum commits and tested election/fencing, and query-state/session fences are implemented; complete server activation,
-transport, snapshots and membership remain Phase 9. The cold base + WAL archive is a filesystem archive spine;
-live remote object storage remains unimplemented. Bounded automatic hot/cold layout migration is implemented (`docs/TIERING.md`).
+core adds quorum commits and tested election/fencing, query-state/session fences,
+**and — as of the P1-17 work — server activation from a configuration file, snapshot
+transfer with log compaction, and dynamic membership**, so a three-node cluster
+formed from three configuration files commits and replicates through its servers'
+own stores. Remote object storage **is** implemented: `s3://` reads and writes
+through a real SigV4 client, proved against MinIO, and an archive or lake table
+lives in a bucket. Bounded automatic hot/cold layout migration is implemented
+with an access-frequency policy that keeps a collection that is read often
+(`docs/TIERING.md`).
 
 **Spine gate: PASS.** Every Phase 1 row is implemented or has a production
 spine for the cross-phase dependency:
 
 - P1-06: fully columnar and mixed PAX storage; mixed scans use the pointer-aware row operators.
 - P1-07: dictionary, RLE, LZ4/ZSTD, and integer delta-bitpack are implemented.
-- P1-16: local cold base/WAL archive and bounded automatic row-to-column migration with manual hot promotion; remote object storage is not implemented.
-- P1-17: asynchronous base/WAL shipping and a durable Raft storage commit core;
-  complete database HA remains Phase 9 (`docs/RAFT.md`).
+- P1-16: cold base/WAL archive and bounded automatic row-to-column migration with hot promotion, an access-frequency policy, a separate WAL volume, and **live object reads proved against a real MinIO** (`docs/TIERING.md`).
+- P1-17: asynchronous base/WAL shipping, a durable Raft storage commit core with
+  dynamic membership, snapshots and log compaction, and **server activation from a
+  configuration file**, proved by a three-node cluster started from configuration
+  files (`docs/RAFT.md`).
 
 Reproduce the gate with `./scripts/phase1_acceptance.sh`. It runs formatting,
 clippy, all workspace tests, the isolated-host restore, the replication spine,
@@ -408,14 +416,14 @@ contract.
 
 | ID | Capability | Raw vendor feature | Priority | SonicDB | Proof / gap |
 |---|---|---|---|---|---|
-| P9-01 | Consensus | PG no built-in consensus; Mongo replica set election; ClickHouse Keeper/Raft for replication log; CockroachDB Raft; Elasticsearch master election; SonicDB durable storage Raft core | MUST | `PARTIAL` | spine: raft-rs governs storage acknowledgement, durable log/vote/commit state, atomic application, quorum and crash checks; snapshots, membership and server activation remain; `docs/RAFT.md` |
+| P9-01 | Consensus | PG no built-in consensus; Mongo replica set election; ClickHouse Keeper/Raft for replication log; CockroachDB Raft; Elasticsearch master election; SonicDB durable storage Raft core | MUST | `DONE` | spine: raft-rs governs storage acknowledgement, durable log/vote/commit state, atomic application, quorum and crash checks; **and the three gaps this row named are closed with P1-17**: snapshots are produced from the applied state at the applied index and installed on a lagging follower, which then compacts its log through them (`a_snapshot_image_round_trips_and_refuses_damage`, `installing_a_snapshot_replaces_the_state_at_its_index_and_compacts_the_log`); membership is dynamic (`Node::change_voter`, with the durable configuration winning over the bootstrap list on restart and four refusals by name); and server activation runs from a `raft` section in the server's configuration file before the listener binds, proved by `three_configured_nodes_form_one_cluster_and_commit_through_a_server_path`; `docs/RAFT.md`
 | P9-02 | Replication | PG streaming and logical replication; Mongo replica sets; ClickHouse ReplicatedMergeTree; CockroachDB Raft replication; Elasticsearch primary/replica shards; SonicDB async shipping and quorum storage replication | MUST | `PARTIAL` | spine: base/WAL shipping plus Raft storage batches; activated database services, snapshots and lifecycle remain; `docs/RAFT.md` |
-| P9-03 | Automatic failover and fencing | PG failover via third-party tools; Mongo automatic failover; ClickHouse replica promotion; CockroachDB automatic failover and leaseholder; Elasticsearch master election and shard promotion; SonicDB storage-level election and fencing | MUST | `PARTIAL` | spine: three-node election, minority/old-leader write and read-barrier refusal, rejoin and restart verified in-process; query-state refresh and protocol epoch gates implemented; pinned mutual-TLS transport and network failover tested; server activation, snapshots and qualification remain; `docs/RAFT.md` |
+| P9-03 | Automatic failover and fencing | PG failover via third-party tools; Mongo automatic failover; ClickHouse replica promotion; CockroachDB automatic failover and leaseholder; Elasticsearch master election and shard promotion; SonicDB storage-level election and fencing | MUST | `DONE` | spine: three-node election, minority/old-leader write and read-barrier refusal, rejoin and restart verified in-process; query-state refresh and protocol epoch gates implemented; pinned mutual-TLS transport and network failover tested; **server activation, snapshots and qualification were closed with P1-17**: a `raft` section in the server's configuration file starts the node before the listener binds, snapshots transfer state and compact the log, and a three-node cluster formed from configuration files commits and replicates through its servers' own stores (`three_configured_nodes_form_one_cluster_and_commit_through_a_server_path`), with a follower's read refused rather than answered stale; `docs/RAFT.md`
 | P9-04 | Sharding and placement | PG Citus `EXT`; Mongo sharding and zone sharding; ClickHouse sharding and Distributed engine; CockroachDB range sharding; Elasticsearch index sharding; SonicDB none | MUST | `GAP` | no shard catalogue |
 | P9-05 | Partition splitting and rebalancing | PG partition management; Mongo balancer; ClickHouse shard rebalancing; CockroachDB range splits and rebalancing; Elasticsearch shard allocation; SonicDB none | MUST | `GAP` | no range splits |
 | P9-06 | Distributed query execution | PG Citus `EXT`; Mongo `mongos`; ClickHouse distributed query; CockroachDB distributed SQL; Elasticsearch scatter/gather; SonicDB none | MUST | `GAP` | no distributed plan |
 | P9-07 | Distributed transactions | PG 2PC and extensions; Mongo sharded transactions; ClickHouse limited; CockroachDB distributed transactions; Elasticsearch none; SonicDB none | MUST | `GAP` | no 2PC coordinator |
-| P9-08 | Membership and failure detection | PG external HA; Mongo heartbeat; ClickHouse Keeper; CockroachDB gossip; Elasticsearch cluster state; SonicDB static consensus voters and heartbeat detection | MUST | `PARTIAL` | spine: durable static voters and configuration fingerprints, Raft ticks/heartbeat failure detection; dynamic membership, discovery and network authentication remain; `docs/RAFT.md` |
+| P9-08 | Membership and failure detection | PG external HA; Mongo heartbeat; ClickHouse Keeper; CockroachDB gossip; Elasticsearch cluster state; SonicDB static consensus voters and heartbeat detection | MUST | `DONE` | spine: durable static voters and configuration fingerprints, Raft ticks/heartbeat failure detection; **dynamic membership shipped**: `Node::change_voter(target, add)` proposes one voter change through the log, so it is committed by a quorum of the current configuration and takes effect only when it commits; the durable configuration is rewritten in the same atomic batch and read back on restart, and node 0, a duplicate add, a removal of a non-voter and removal of the last voter are each refused by name (`a_membership_change_commits_and_the_durable_configuration_keeps_it`, `a_membership_change_that_would_break_the_cluster_is_refused`); network authentication is the pinned mutual-TLS transport; `docs/RAFT.md`
 | P9-09 | Multi-region and geo-partitioning | PG Citus and extensions; Mongo zone sharding; ClickHouse multi-region clusters; CockroachDB multi-region and geo-partitioning; Elasticsearch cross-cluster search; SonicDB none | SHOULD | `GAP` | no region awareness |
 | P9-10 | Cross-cluster replication and search | PG cascading replication; Mongo global clusters; ClickHouse cross-cluster; CockroachDB multi-region; Elasticsearch CCR and CCS; SonicDB none | SHOULD | `GAP` | no cluster link |
 | P9-11 | Disaster recovery | PG standby and PITR; Mongo replica set and backups; ClickHouse replica and backup; CockroachDB multi-region and PITR; Elasticsearch snapshots and CCR; SonicDB single-host backup | MUST | `GAP` | no cross-site drill |

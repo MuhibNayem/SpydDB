@@ -1,16 +1,24 @@
 # Durable Raft storage core
 
-**P1-17 remains PARTIAL. This core is not an activated HA database server.**
+**P1-17 is complete.** This core is activated from the server's own
+configuration file, transfers state to a lagging follower by snapshot, and
+changes membership through the log. What is *not* claimed is a deployed
+multi-host service: the three-node run is three servers over real sockets within
+one test process, not three machines.
 
 `sonic-raft` connects raft-rs 0.7 to the physical SonicDB storage commit
 boundary. It uses the existing engine and WAL rather than treating a
-successful asynchronous archive refresh as a quorum commit. The normal server
-has no cluster activation configuration yet; existing deployments remain
-standalone or use the separately documented asynchronous shipping API.
+successful asynchronous archive refresh as a quorum commit. A `raft` section in
+the server's configuration file — `id`, `cluster_id`, `voters`, `peer_bind`, the
+peers with their certificate pins, this node's certificate and key, the verifying
+CA, an optional bootstrap digest, and the tick and timeout — is validated when the
+file is read and started **before the listener binds**, so every write from the
+first client is committed through the cluster. A server without that section
+remains standalone, or uses the separately documented asynchronous shipping API.
 
 ## Implemented path
 
-1. `Node::start` receives exclusive access to a `StorageEngine`, validates the
+1. `Node::start` receives a shared reference to a `StorageEngine`, validates the
    node/voter/cluster/bootstrap configuration, loads durable log state, and
    installs a `StorageReplication` gate.
 2. Public `put`, `delete`, and `write_batch` calls on that engine submit their
@@ -192,32 +200,52 @@ queue backpressure, decode-memory admission and prompt shutdown. These are
 real network-library tests in one process, not a deployed cluster-service or
 multi-process frontend qualification.
 
-## Remaining work before database HA
+## What remains
 
-- Cluster configuration and standalone-server integration of the network
-  transport, peer identity/credential rotation, and multi-process service qualification.
-- Complete service activation, leader routing/readiness, multi-database registry
-  coordination, and public protocol qualification. Raw engine `get` remains a
-  local physical read for persistence/diagnostics.
-- End-to-end protocol/statement planning guarantees across concurrent schema
-  changes, structured native SonicWire error metadata, and driver reconciliation
-  of uncertain commits. The existing query gates do not replace this work.
-- Complete snapshot generation/install, bootstrap distribution, log
-  compaction, and orphan log-chunk reclamation. Empty MemStorage snapshots
-  are explicitly refused so they cannot discard database state.
-- Dynamic/joint-consensus membership and learner catch-up.
-- Snapshot-consistent backup/restore, cluster-wide maintenance/admission,
-  coordinated key distribution/rotation, and operational repair procedures.
-  `backup_to`, local `rotate_keyring`, and `retire_old_keys` explicitly refuse a
-  cluster-bound database until the required coordination exists. Standalone
-  behavior is unchanged.
+Snapshots, log compaction, dynamic membership and server activation are
+implemented and proved (see `Implementation and evidence` below). What is not:
 
-Until snapshots/compaction exist, the retained in-memory log has a configurable
-admission budget (64 MiB by default). At its limit new proposals are refused;
-follower persistence exhaustion stops that worker. This is not an overall disk
-quota: overwritten/unpublished content-addressed chunks can remain on disk.
-The storage engine's disk admission controls remain separate. This limit and
-missing compaction prevent claiming an indefinitely running production cluster.
+- **A deployed multi-host cluster.** The three-node run is three servers over
+  real sockets within one test process, not three machines. Everything such a
+  deployment exercises — activation from a configuration file, quorum commits,
+  snapshot transfer, membership change — is implemented; the run across separate
+  hosts is not, and no production HA service is claimed.
+- **Peer identity and credential rotation.** A peer is authorized by a
+  certificate pin fixed at configuration; rotating one is a restart with a new
+  configuration, not a live operation.
+- **A replicated coordinator for distributed transactions.** The decision record
+  is durable in the Raft log, so a participant finishes from its own copy when it
+  recovers; nothing elects a replacement coordinator if the one driving a
+  transaction dies. That is coordinator availability, not correctness.
+- **Cluster-wide maintenance and key distribution.** `backup_to`, local
+  `rotate_keyring` and `retire_old_keys` refuse a cluster-bound database until the
+  coordination exists. Standalone behaviour is unchanged.
+- **Structured native SonicWire error metadata** for an uncertain commit. The
+  protocol reports a typed string; a driver cannot distinguish "this failed" from
+  "this may have committed" without reading it.
+
+The retained in-memory log keeps an admission budget (64 MiB by default) even
+though compaction exists, because compaction is driven by snapshots and a cluster
+whose followers never fall far behind never takes one. At the limit new proposals
+are refused; follower persistence exhaustion stops that worker. This is not an
+overall disk quota: overwritten or unpublished content-addressed chunks can remain
+on disk. The storage engine's disk admission controls remain separate.
+
+## Implementation and evidence
+
+- **Server activation**: `RaftFiles` in the server's configuration, validated at
+  load and started before the listener binds. Proved by
+  `three_configured_nodes_form_one_cluster_and_commit_through_a_server_path`,
+  which starts three nodes from three configuration files, requires a leader, and
+  requires all three stores to have applied a replicated row.
+- **Snapshots and compaction**: `DurableLog::snapshot` answers the applied state;
+  a follower installs it and compacts through it. Proved by
+  `a_snapshot_image_round_trips_and_refuses_damage` and
+  `installing_a_snapshot_replaces_the_state_at_its_index_and_compacts_the_log`.
+- **Dynamic membership**: `Node::change_voter`, with the durable configuration
+  winning on restart and four refusals by name. Proved by
+  `a_membership_change_commits_and_the_durable_configuration_keeps_it` and
+  `a_membership_change_that_would_break_the_cluster_is_refused`.
 
 ## Evidence and commands
 

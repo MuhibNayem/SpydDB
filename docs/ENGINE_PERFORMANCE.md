@@ -173,8 +173,16 @@ ascending index is refused rather than silently mis-served.
 
 ### What is not done
 
-- Only a full scan is split. A parallel hash join, parallel aggregate, and a
-  parallel index scan are not implemented and are not claimed.
+- A full scan, a primary-key range, a filter, an index range, a sort/top-k, a
+  distinct, a grouped aggregate and a count are each split; the measured factors
+  are in P3-06 of the feature matrix. A **point lookup is sequential on purpose**
+  — it is a range with the whole key fixed, splitting it broke strict
+  serialisability, and it costs 0.272 ms on one thread. An ordered/top-k access
+  stays sequential because it reads the first entries in index order and stops.
+- **Join probes and the aggregate fold are also split** (1.5x and 1.10x measured
+  respectively), so the earlier "a parallel hash join is not implemented"
+  statement is no longer true. What remains unsplit is building a right-side
+  hash table, which is a sequential pass no split of the probe touches.
 - The scan is split by key range, not by a work-stealing queue, so an
   extremely uneven split makes one worker finish later than the others. The
   sampling bounds how uneven the ranges can be.

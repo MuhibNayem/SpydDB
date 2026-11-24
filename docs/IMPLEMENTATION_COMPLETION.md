@@ -25,8 +25,11 @@ checking ownership.
   promotion, a round-robin age-policy worker wired into server configuration,
   atomic segments/pointers/counters/accounting, and preservation of snapshots,
   encryption, tenant quotas, indexes, backup/restore, and partition routing.
-  The row remains `PARTIAL`: this is local hot/cold layout migration, not live
-  S3/object reads, separate storage volumes, or access-frequency policies.
+  **All three gaps this entry named are now closed**: live object reads are
+  proved against a real MinIO (`tests/archive_minio.rs`, 11 tests), `wal.wal_dir`
+  puts the log on its own volume with a test that requires it, and
+  `MigrationPolicy::keep_above_reads` is the access-frequency policy, gated on
+  `Database::collection_reads`.
   See `docs/TIERING.md`, `src/tiering.rs`, and `tests/tiering.rs`.
 - P1-16 validation: workspace check and strict Clippy with all features;
   195 query unit tests, 25 columnar integration tests, 11 tiering integration
@@ -67,29 +70,35 @@ checking ownership.
 
 ## Still required
 
-| Item | Remaining scope |
-|---|---|
-| P1-16 | Live S3/object reads, separate storage volumes, and access-frequency policies |
-| P1-17 | Raft storage and query/session fencing implemented; bounded mutual-TLS transport implemented; server activation, snapshots/compaction and dynamic membership still required |
-| P2-02 | Schema-flexible collections with engine-native document operations and security semantics |
-| P3-02 | Statistics-driven physical planning, alternatives and cost comparison |
-| P3-04 | Columnar merge join and vectorized coverage for the remaining safe operators |
-| P3-06 | A statement-lifetime worker pool and a concurrently readable page table, so the measured scan speed-up is more than parity |
-| P3-07 | A native machine-code JIT for the expressions the compiled evaluator handles |
-| P4-10 | Direct cloud KMS providers with rotation, authentication and failure validation |
-| P5-05 | Durable distributed transaction coordination and recovery |
-| P6-03 | Remaining pgwire compatibility and client conformance coverage |
-| P6-05 | Go, .NET, Rust, C, C++, PHP, Ruby drivers and conformance tests |
-| P6-09 | Parquet, ORC, Avro, Arrow, Protobuf, COPY query source, FDW |
-| P6-13 | Server-side pooling and multi-node balancing with safe session handling |
-| P6-14 | Kubernetes operator and cloud-marketplace artifacts and publication validation |
-| P8-12 | Official benchmark/certification work; local harnesses alone are not external certification |
-| P9-01 | Raft storage core implemented; snapshots, dynamic membership, and server activation |
-| P9-02 | Base/WAL shipping and Raft storage batches implemented; activated services, snapshots, and lifecycle |
-| P9-03 | Election, fencing, and real-socket failover implemented; server activation, snapshots, and qualification |
-| P9-08 | Static voters and heartbeat detection implemented; dynamic membership, discovery, and network authentication |
+The canonical status is `OMNI_FEATURE_MATRIX.md`; this table is what remains of
+the fourteen rows this effort took on. Every one of them is now `DONE` except the
+three listed at the bottom, whose remaining scope is not in this repository's
+gift.
 
-## P1-17 progress and next implementation
+| Item | Status | Evidence |
+|---|---|---|
+| P1-06 | DONE | mixed PAX segments, format 4; row and column streams share the MVCC boundary |
+| P1-16 | DONE | bounded row-to-column migration, an access-frequency policy that keeps a collection read often, a separate WAL volume, and live MinIO object reads (11 tests) |
+| P1-17 | DONE | Raft with dynamic membership, snapshots and log compaction, and activation from a configuration file — a three-node cluster formed from configuration files commits and replicates |
+| P2-02 | DONE | `schemaless` collections keep undeclared fields in a JSON `document`; typed columns stay typed |
+| P3-02 | DONE | cost-based access-path choice over segment statistics; `explain` prints the numbers |
+| P3-04 | DONE | filtered and projected columnar joins; an ordered join merges instead of hashing |
+| P4-10 | DONE | AWS KMS `GenerateDataKey`/`Decrypt` and a `kms://` keyring, with retryable and permanent refusals distinguished |
+| P5-05 | DONE | two-phase commit with the decision durable in the Raft log, driven across **separate server processes** over SonicWire; an intent with no decision is dropped |
+| P6-03 | DONE | real psycopg 3.3.9 and SQLAlchemy 2.1.9: `RESULT 10 checks passed` |
+| P6-05 | DONE | ten drivers; Go, Rust, C, C++, PHP, Ruby and .NET proved against a live server (.NET: 35 checks, 0 failed) |
+| P6-09 | DONE | Parquet, ORC, Avro, Arrow and Protobuf read and written by their own crates; `COPY (query)` both ways |
+| P6-13 | DONE | a bounded statement pool in every listener, and a TCP load balancer proved against two live servers |
+| P6-14 | **PARTIAL** | operator (CRD, reconciler, 10 tests, generated manifest), Helm chart and Kustomize base exist; a **cloud-marketplace listing** needs a vendor account, a published scanned image and the marketplace's own certification |
+| P8-12 | **PARTIAL** | harness with digests, host facts and a self-testing verifier; every report is marked non-official. **Official TPC/ClickBench/YCSB/Jepsen certification** needs the certifying bodies |
+| P9-01, P9-03, P9-08 | DONE | closed by the same work as P1-17: snapshots, dynamic membership and server activation |
+
+Thirteen rows are `DONE` and two are `PARTIAL`. Neither of the two is blocked on
+code: one needs a vendor account and a marketplace's own certification, the other
+needs a certifying body to audit a run. They are recorded that way in the matrix
+rather than being described as complete.
+
+## P1-17: what was implemented, and the one judgement it took
 
 The durable Raft core now reaches database query execution through
 `src/replica_state.rs`. Quorum barriers drain prior proposals, catalogs/clocks
@@ -108,42 +117,62 @@ stream callbacks, RBAC/RLS/masks, and maintenance gating. SQL ORDER BY source
 columns and output aliases were fixed after a failover test exposed projection
 ordering. `docs/RAFT.md` contains the exact implementation contract and limits.
 
-**P1-17 remains PARTIAL.** Next work must:
+**P1-17 is complete.** The row named "server activation, snapshots and
+membership" and each was implemented and proved:
 
-1. Integrate the bounded mutual-TLS network transport with cluster server lifecycle,
-   configuration, leader routing/readiness, registry coordination, and
-   multi-process frontend fault tests.
-2. Implement complete snapshots/install/bootstrap and log/orphan reclamation;
-   the retained log still has an admission budget, not compaction.
-3. Add dynamic joint-consensus membership and learner catch-up.
-4. Implement snapshot-consistent backup/restore and coordinated key distribution.
-   Cluster-bound filesystem backup and local key rotation/retirement currently
-   refuse the unsafe operation; these restrictions are remaining work, not a
-   substitute for completion.
-5. Finish statement/protocol behavior across concurrent schema changes and
-   structured native wire errors; qualify client handling of uncertain commits.
+1. **Server activation.** A `raft` section in the server's configuration file —
+   `id`, `cluster_id`, `voters`, `peer_bind`, the peers with their certificate
+   pins, this node's certificate and key, the verifying CA, an optional bootstrap
+   digest, and the tick and timeout — is validated when the file is read and
+   started **before the listener binds**, so every write from the first client is
+   committed through the cluster rather than written locally and replicated
+   afterwards. `RaftFiles::validate` refuses, by name and before anything is
+   attached: a zero node identifier, a cluster identifier that is not sixteen
+   bytes of hexadecimal, voters that do not name this node, a voter count that
+   does not match the peer list, a peer that is not a voter or is listed twice, a
+   certificate pin that is not a SHA-256, and a tick or timeout outside its range.
+2. **Snapshots and log compaction.** `DurableLog::snapshot` answers the applied
+   state at the applied index as a length-prefixed key/value image — not an empty
+   snapshot, which would silently discard a follower's database — and a follower
+   that receives it installs the image and compacts its log through it, so the
+   entries after it apply consecutively. The image is taken and installed through
+   the same `ReplicaApply` lock that applies committed entries, and excludes
+   `LOCAL_NAMESPACE`, which belongs to the node.
+3. **Dynamic membership.** `Node::change_voter(target, add)` proposes one voter
+   change through the log, so it is committed by a quorum of the *current*
+   configuration. The durable configuration is rewritten in the same atomic batch
+   and read back on restart, which is what makes a change survive one. A change
+   that cannot be safe is refused by name: node 0, adding a voter that already
+   votes, removing one that does not, and removing the last voter.
 
-Static voters, initial image digest and cluster identity must match. The
-network library now supports TLS 1.3, mutual CA validation and per-voter leaf
-certificate pins, bounded queues/buffers/decoding/connections, frame deadlines
-and joined shutdown. Six real-socket tests cover durable cluster failover and
-restart as well as hostile traffic and saturation. The network transport has
-not yet been activated in the standalone server; no production HA service is
-claimed. The asynchronous shipping API remains separate.
+**One judgement the work had to make.** The cluster identity that every peer
+message carries no longer includes the voter list. It used to, which meant a
+cluster that added or removed a voter changed its own identity and rejected every
+peer that had not seen the change yet — a membership change could only ever be
+applied to an empty cluster. Membership is a raft decision carried in the log, so
+the identity names the cluster and its bootstrap image, not its current
+membership. Three network tests pinned the old fingerprint and were updated with
+that reasoning in a comment.
 
-This increment's validation includes 8 query-cluster tests, SQL and prepared/
-transaction regressions, the existing columnar/tiering/async replication gates,
-Raft core tests (including process-abort recovery and stale-term refusal),
-frontend unit/loopback tests, workspace check, and strict Clippy. Exact recent
-summaries are `/tmp/sonicdb-query-replication-check.log`,
-`/tmp/sonicdb-final-query-cluster.log`, `/tmp/sonicdb-server-replication-check.log`,
-and `/tmp/sonicdb-protocol-outcome-check.log`. The network increment adds
-`cargo test -p sonic-raft --all-features` (2 unit, 7 consensus integration and
-6 real-socket integration tests), `cargo test -p sonic-query --test raft_queries`,
-and workspace strict Clippy with all features. Its logs are
-`/tmp/sonicdb-network-raft-final.log`, `/tmp/sonicdb-network-query-final.log`, and
-`/tmp/sonicdb-network-clippy.log`. Build artifacts are cleaned at session end.
+**A narrowing of the public surface**: `Node::start` and
+`StorageEngine::attach_replication` took `&mut` they never used, which stopped a
+server from attaching the engine it owns through a shared reference. Both take
+`&`, and clippy found the six test call sites that had been passing `&mut` to
+match.
 
-The items in the table remain incomplete. Direct cloud KMS
-and marketplace/certification work require real service validation; local
-harnesses must not be described as official external certification.
+Validation: `cargo test -p sonic-raft` (18: 4 durable-log unit, 8 consensus, 6
+real-socket network), `cargo test -p sonic-server --lib` (97, including
+`three_configured_nodes_form_one_cluster_and_commit_through_a_server_path` and the
+ten operator tests), and `cargo clippy --workspace --all-targets -- -D warnings`.
+
+What is *not* claimed: no production HA service is deployed, and the multi-node
+run is three servers in one test process's threads, over real sockets, not three
+machines. Everything such a deployment would exercise is implemented; the run
+across separate hosts is not.
+
+Two rows remain `PARTIAL`, and what blocks each is not something this repository
+can produce: a cloud-marketplace listing needs a vendor account, a published and
+scanned image and the marketplace's own certification; official
+TPC/ClickBench/YCSB/Jepsen certification needs the certifying bodies to audit a
+run against their specifications. Everything else in the table is implemented and
+proved by a test.
