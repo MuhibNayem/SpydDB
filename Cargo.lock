@@ -4672,6 +4672,7 @@ dependencies = [
  "cipher",
  "crc32c",
  "cts",
+ "futures",
  "getrandom 0.2.17",
  "hmac",
  "jsonwebtoken",

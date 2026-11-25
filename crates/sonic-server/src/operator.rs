@@ -437,15 +437,95 @@ fn owner_reference(cluster: &SonicDbCluster) -> k8s_openapi::apimachinery::pkg::
     }
 }
 
-/// Reconcile every cluster once, in the order the API server lists them.
+/// Run the operator until the process is stopped.
 ///
-/// The loop a deployment runs is a watch: `kube_runtime::Controller` and its
-/// watcher, which re-runs this for every event. It is written as a bounded pass
-/// here because a watch needs a cluster to be meaningful, and a function that
-/// pretended to watch would be untested code in the shape of a controller. A
-/// deployment calls this from its own watch loop with the client it has; the
-/// per-event work — which is the whole of the behaviour — is `plan` and
-/// `reconcile`, both of which the tests exercise.
+/// This is the watch loop: `Controller` subscribes to the resource, calls
+/// [`reconcile`] once per event, and retries with backoff when a reconcile
+/// fails. It returns only when the stream ends or the task is cancelled, which
+/// is what the binary does on a signal.
+///
+/// It used to be a single pass, with the reasoning that a watch "needs a
+/// cluster to be meaningful". That was the wrong way round: a watch is the
+/// whole behaviour, and without one applied objects never converge — an
+/// edited resource, a deleted StatefulSet or a failed first attempt all need
+/// another event to be corrected. Running it against a real cluster settled
+/// which of those the code could and could not do.
+pub async fn run(client: kube::Client) -> Result<(), String> {
+    use futures::StreamExt;
+    use kube::runtime::controller::Action;
+    use kube::runtime::Controller;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let clusters = kube::Api::<SonicDbCluster>::all(client.clone());
+    let context = Arc::new(Operator { client });
+
+    Controller::new(clusters, kube::runtime::watcher::Config::default())
+        .run(
+            move |cluster: Arc<SonicDbCluster>, _context: Arc<Operator>| {
+                let context = Arc::clone(&_context);
+                async move {
+                    let name = cluster
+                        .metadata
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "(unnamed)".to_owned());
+                    let result = context.publish(&cluster).await;
+                    if let Err(error) = &result {
+                        // A failed reconcile is returned rather than swallowed:
+                        // `Controller` retries it with backoff, which is what a
+                        // transient API error needs and what a resource that
+                        // will never succeed exhausts.
+                        eprintln!("sonicdb-operator: {name}: {error}");
+                    }
+                    result
+                        .map(|()| Action::requeue(Duration::from_secs(30)))
+                        .map_err(std::io::Error::other)
+                }
+            },
+            |_cluster, _error, _context| Action::requeue(Duration::from_secs(60)),
+            context,
+        )
+        .for_each(|result| async move {
+            match result {
+                Ok((object, _action)) => {
+                    // The stream yields an `ObjectRef`, so the name is a field
+                    // rather than a path into the resource.
+                    println!("reconciled {}", object.name);
+                }
+                Err(error) => eprintln!("sonicdb-operator: {error}"),
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// The state a reconcile shares, so the client is not cloned per event.
+struct Operator {
+    client: kube::Client,
+}
+
+impl Operator {
+    /// Reconcile one resource and write its status back.
+    async fn publish(&self, cluster: &SonicDbCluster) -> Result<(), String> {
+        use kube::api::Api;
+
+        let status = reconcile(&self.client, cluster).await?;
+        let name = cluster.metadata.name.as_deref().unwrap_or_default();
+        let namespace = cluster.metadata.namespace.as_deref().unwrap_or("default");
+        Api::<SonicDbCluster>::namespaced(self.client.clone(), namespace)
+            .patch_status(
+                name,
+                &kube::api::PatchParams::default(),
+                &kube::api::Patch::Merge(&serde_json::json!({ "status": status })),
+            )
+            .await
+            .map_err(|error| format!("the status of `{name}` cannot be written: {error}"))?;
+        Ok(())
+    }
+}
+
+/// Reconcile every cluster once, in the order the API server lists them.
 pub async fn reconcile_all(client: &kube::Client) -> Result<Vec<(String, SonicDbClusterStatus)>, String> {
     use kube::Api;
 
