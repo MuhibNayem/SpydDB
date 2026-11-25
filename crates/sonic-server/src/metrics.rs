@@ -379,11 +379,206 @@ impl Metrics {
     }
 }
 
+/// The balancer's cluster state, as a Prometheus exposition.
+///
+/// A balancer sits in front of several servers, so its own counters are not a
+/// cluster view by themselves: what a reader needs is one series per backend,
+/// which is what this writes. Every series carries the backend's name as a
+/// label, so a query can ask which replica is unhealthy rather than only
+/// whether some replica is.
+///
+/// This is deliberately separate from the server's own exposition: a server
+/// knows its process, a balancer knows the cluster, and a deployment that runs
+/// both scrapes two endpoints.
+pub fn balancer_exposition(state: &crate::balancer::BalancerState) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# HELP sonic_balancer_clients_total Clients accepted by the balancer.\n\
+         # TYPE sonic_balancer_clients_total counter\n\
+         sonic_balancer_clients_total {}",
+        state.accepted
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sonic_balancer_failed_connections_total Clients no backend could serve.\n\
+         # TYPE sonic_balancer_failed_connections_total counter\n\
+         sonic_balancer_failed_connections_total {}",
+        state.failed_connections
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sonic_backend_healthy Whether the last health check reached the backend.\n\
+         # TYPE sonic_backend_healthy gauge"
+    );
+    for backend in &state.backends {
+        let _ = writeln!(
+            out,
+            "sonic_backend_healthy{{backend=\"{}\",address=\"{}\"}} {}",
+            escape_label(&backend.name),
+            escape_label(&backend.address),
+            u8::from(backend.healthy)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP sonic_backend_connections Connections the balancer holds to a backend.\n\
+         # TYPE sonic_backend_connections gauge"
+    );
+    for backend in &state.backends {
+        let _ = writeln!(
+            out,
+            "sonic_backend_connections{{backend=\"{}\"}} {}",
+            escape_label(&backend.name),
+            backend.connections
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP sonic_backend_clients_total Clients a backend was chosen for.\n\
+         # TYPE sonic_backend_clients_total counter"
+    );
+    for backend in &state.backends {
+        let _ = writeln!(
+            out,
+            "sonic_backend_clients_total{{backend=\"{}\"}} {}",
+            escape_label(&backend.name),
+            backend.chosen
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP sonic_backend_health_failures_total Health checks that failed.\n\
+         # TYPE sonic_backend_health_failures_total counter"
+    );
+    for backend in &state.backends {
+        let _ = writeln!(
+            out,
+            "sonic_backend_health_failures_total{{backend=\"{}\"}} {}",
+            escape_label(&backend.name),
+            backend.health_failures
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP sonic_backend_weight Configured weight of a backend.\n\
+         # TYPE sonic_backend_weight gauge"
+    );
+    for backend in &state.backends {
+        let _ = writeln!(
+            out,
+            "sonic_backend_weight{{backend=\"{}\"}} {}",
+            escape_label(&backend.name),
+            backend.weight
+        );
+    }
+    out
+}
+
+/// A label value with the three characters Prometheus requires escaped.
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 fn format_seconds(micros: u64) -> String {
     let seconds = micros as f64 / 1_000_000.0;
     if seconds.fract() == 0.0 {
         format!("{seconds:.0}")
     } else {
         format!("{seconds:.3}")
+    }
+}
+
+#[cfg(test)]
+mod balancer_tests {
+    use super::*;
+    use crate::balancer::{BackendState, BalancerState};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn state() -> BalancerState {
+        BalancerState {
+            address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5433),
+            backends: vec![
+                BackendState {
+                    name: "one".to_owned(),
+                    address: "10.0.0.1:5433".to_owned(),
+                    weight: 2,
+                    healthy: true,
+                    connections: 3,
+                    chosen: 11,
+                    health_failures: 0,
+                },
+                BackendState {
+                    name: "two".to_owned(),
+                    address: "10.0.0.2:5433".to_owned(),
+                    weight: 1,
+                    healthy: false,
+                    connections: 0,
+                    chosen: 4,
+                    health_failures: 7,
+                },
+            ],
+            accepted: 15,
+            failed_connections: 2,
+        }
+    }
+
+    #[test]
+    fn every_backend_is_a_series_with_its_name() {
+        let text = balancer_exposition(&state());
+        // A reader has to be able to ask about one backend, not only the set.
+        assert!(text.contains("sonic_backend_healthy{backend=\"one\",address=\"10.0.0.1:5433\"} 1"));
+        assert!(text.contains("sonic_backend_healthy{backend=\"two\",address=\"10.0.0.2:5433\"} 0"));
+        assert!(text.contains("sonic_backend_connections{backend=\"one\"} 3"));
+        assert!(text.contains("sonic_backend_clients_total{backend=\"two\"} 4"));
+        assert!(text.contains("sonic_backend_health_failures_total{backend=\"two\"} 7"));
+        assert!(text.contains("sonic_backend_weight{backend=\"one\"} 2"));
+        assert!(text.contains("sonic_balancer_clients_total 15"));
+        assert!(text.contains("sonic_balancer_failed_connections_total 2"));
+    }
+
+    #[test]
+    fn every_series_has_a_type_line() {
+        let text = balancer_exposition(&state());
+        for name in [
+            "sonic_balancer_clients_total",
+            "sonic_balancer_failed_connections_total",
+            "sonic_backend_healthy",
+            "sonic_backend_connections",
+            "sonic_backend_clients_total",
+            "sonic_backend_health_failures_total",
+            "sonic_backend_weight",
+        ] {
+            assert!(
+                text.contains(&format!("# TYPE {name} ")),
+                "{name} has no TYPE line:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_value_cannot_break_the_exposition() {
+        // A backend name comes from configuration, so it is not trusted to be
+        // free of the characters that would end a label or a line.
+        let mut state = state();
+        state.backends[0].name = "wei\"rd\\name".to_owned();
+        let text = balancer_exposition(&state);
+        // A raw literal would express these backslashes verbatim; the
+        // exposition holds one escaped quote and one doubled backslash, so the
+        // expectation is written the same way the output is.
+        let expected = "sonic_backend_connections{backend=\"wei\\\"rd\\\\name\"} 3";
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn a_balancer_with_no_backends_still_names_its_own_counters() {
+        let mut state = state();
+        state.backends.clear();
+        let text = balancer_exposition(&state);
+        assert!(text.contains("sonic_balancer_clients_total 15"));
+        assert!(!text.contains("sonic_backend_connections{"));
     }
 }

@@ -91,6 +91,12 @@ pub struct BalancerConfig {
     pub health_interval: Duration,
     /// The longest one copied buffer is, which bounds its memory.
     pub buffer_bytes: usize,
+    /// Where `/metrics` is served, when it should be.
+    ///
+    /// A separate listener, because the proxy port carries SonicWire and a
+    /// scraper speaking HTTP to it would be a malformed frame. `None` disables
+    /// the endpoint.
+    pub metrics_listen: Option<String>,
 }
 
 impl BalancerConfig {
@@ -102,6 +108,7 @@ impl BalancerConfig {
             connect_timeout: Duration::from_secs(5),
             health_interval: Duration::from_secs(2),
             buffer_bytes: 64 * 1024,
+            metrics_listen: None,
         }
     }
 
@@ -219,18 +226,26 @@ impl Backend {
 /// A running balancer. Dropping it stops the listener and every check.
 pub struct BalancerHandle {
     address: SocketAddr,
+    /// Where `/metrics` is served, when it is.
+    metrics_address: Option<SocketAddr>,
     backends: Arc<Vec<Arc<Backend>>>,
     stopped: Arc<AtomicBool>,
     accepted: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     accept: Option<std::thread::JoinHandle<()>>,
     health: Option<std::thread::JoinHandle<()>>,
+    metrics: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BalancerHandle {
     /// Where the balancer listens.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Where `/metrics` is served, when the configuration asked for it.
+    pub fn metrics_address(&self) -> Option<SocketAddr> {
+        self.metrics_address
     }
 
     /// What it holds now.
@@ -269,6 +284,9 @@ impl BalancerHandle {
             let _ = thread.join();
         }
         if let Some(thread) = self.health.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.metrics.take() {
             let _ = thread.join();
         }
     }
@@ -357,15 +375,116 @@ pub fn start(config: BalancerConfig) -> SonicResult<BalancerHandle> {
                 })?,
         )
     };
+    // The metrics listener is its own thread, so a scraper that stalls cannot
+    // delay a client. It is bound before the handle is returned, so a caller
+    // that starts a balancer with a metrics address knows the port is open.
+    let metrics = match &config.metrics_listen {
+        None => None,
+        Some(listen) => {
+            let listener = TcpListener::bind(listen).map_err(|error| {
+                SonicError::InvalidArgument(format!(
+                    "the balancer metrics cannot bind `{listen}`: {error}"
+                ))
+            })?;
+            listener.set_nonblocking(true).map_err(SonicError::Io)?;
+            let metrics_address = listener.local_addr().map_err(SonicError::Io)?;
+            let backends = Arc::clone(&backends);
+            let stopped = Arc::clone(&stopped);
+            let accepted = Arc::clone(&accepted);
+            let failed = Arc::clone(&failed);
+            let thread = std::thread::Builder::new()
+                .name("sonicdb-balancer-metrics".to_owned())
+                .spawn(move || {
+                    metrics_loop(listener, backends, stopped, accepted, failed, address);
+                })
+                .map_err(|error| {
+                    SonicError::Internal(format!(
+                        "the balancer metrics thread cannot start: {error}"
+                    ))
+                })?;
+            Some((metrics_address, thread))
+        }
+    };
+    let metrics_address = metrics.as_ref().map(|(address, _)| *address);
+    let metrics_thread = metrics.map(|(_, thread)| thread);
     Ok(BalancerHandle {
         address,
+        metrics_address,
         backends,
         stopped,
         accepted,
         failed,
         accept: Some(accept),
         health,
+        metrics: metrics_thread,
     })
+}
+
+/// Answer `/metrics` from the balancer's own counters.
+///
+/// A minimal HTTP/1.1 responder rather than a web framework: one route, one
+/// method, and a body that is generated per request so a scrape sees the state
+/// at the moment it asked rather than at the moment the thread started.
+fn metrics_loop(
+    listener: TcpListener,
+    backends: Arc<Vec<Arc<Backend>>>,
+    stopped: Arc<AtomicBool>,
+    accepted: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    address: SocketAddr,
+) {
+    use std::io::{Read, Write};
+
+    while !stopped.load(Ordering::Acquire) {
+        let (mut stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => break,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        // Read the request head; the route is the first line's path.
+        let mut request = [0u8; 2048];
+        let read = stream.read(&mut request).unwrap_or(0);
+        let head = String::from_utf8_lossy(&request[..read]);
+        let path = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let (status, content_type, body) = match path {
+            "/metrics" => {
+                let state = BalancerState {
+                    address,
+                    backends: backends
+                        .iter()
+                        .map(|backend| BackendState {
+                            name: backend.config.name.clone(),
+                            address: backend.config.address.clone(),
+                            weight: backend.config.weight,
+                            healthy: backend.healthy.load(Ordering::Acquire),
+                            connections: backend.connections.load(Ordering::Relaxed),
+                            chosen: backend.chosen.load(Ordering::Relaxed),
+                            health_failures: backend.health_failures.load(Ordering::Relaxed),
+                        })
+                        .collect(),
+                    accepted: accepted.load(Ordering::Relaxed),
+                    failed_connections: failed.load(Ordering::Relaxed),
+                };
+                ("200 OK", "text/plain; version=0.0.4", crate::metrics::balancer_exposition(&state))
+            }
+            "/healthz" => ("200 OK", "text/plain", "ok\n".to_owned()),
+            _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
 }
 
 /// One health check: a TCP connect, which is the question a byte proxy can ask.

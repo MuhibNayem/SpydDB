@@ -5,7 +5,7 @@
 //! the answer comes back through the proxy unchanged. Nothing is mocked — the
 //! frames are the real protocol and the sockets are real.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -319,4 +319,77 @@ fn every_byte_of_a_large_answer_crosses_the_proxy() {
         body.len(),
         "the whole body crossed the proxy"
     );
+}
+
+#[test]
+fn the_metrics_endpoint_reports_every_backend() {
+    // The point of the endpoint is that an operator can ask which replica is
+    // unhealthy, so the assertion is on a per-backend series rather than on a
+    // total that a single-server deployment would produce anyway.
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let (_one, one) = start_server(first.path(), "one", "shared");
+    let (_two, two) = start_server(second.path(), "two", "shared");
+    let balancer = sonic_server::balancer::start(BalancerConfig {
+        metrics_listen: Some("127.0.0.1:0".to_owned()),
+        ..BalancerConfig::new(
+            "127.0.0.1:0",
+            vec![
+                BackendConfig::new("one", format!("127.0.0.1:{one}")),
+                BackendConfig::new("two", format!("127.0.0.1:{two}")),
+            ],
+        )
+    })
+    .unwrap();
+    let metrics = balancer.metrics_address().expect("a metrics address");
+
+    // Drive one client through the proxy so the counters are not all zero.
+    let address = balancer.address();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let authenticated = send(
+        &mut stream,
+        &Request::Authenticate {
+            token: "shared".to_owned(),
+        },
+    );
+    assert!(
+        matches!(authenticated, Response::Authenticated { .. }),
+        "{authenticated:?}"
+    );
+
+    let mut http = TcpStream::connect(metrics).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    http.write_all(b"GET /metrics HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    http.read_to_string(&mut body).unwrap();
+
+    assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
+    assert!(
+        body.contains("sonic_backend_healthy{backend=\"one\""),
+        "one's health is not reported:\n{body}"
+    );
+    assert!(
+        body.contains("sonic_backend_healthy{backend=\"two\""),
+        "two's health is not reported:\n{body}"
+    );
+    assert!(
+        body.contains("sonic_balancer_clients_total 1"),
+        "the accepted count is not reported:\n{body}"
+    );
+    assert!(
+        body.contains("# TYPE sonic_backend_connections gauge"),
+        "the series has no type:\n{body}"
+    );
+
+    // An unknown route is not a 200, so a scrape of a typo does not silently
+    // look healthy.
+    let mut http = TcpStream::connect(metrics).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    http.write_all(b"GET /nope HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    http.read_to_string(&mut body).unwrap();
+    assert!(body.starts_with("HTTP/1.1 404"), "{body}");
 }
