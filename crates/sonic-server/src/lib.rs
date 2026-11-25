@@ -946,6 +946,30 @@ pub struct ReplicaRole {
     /// Reported in the refusal so a client is told where to go rather than only
     /// that it failed.
     pub primary: String,
+    /// The base backup the primary ships to, when this replica should follow.
+    ///
+    /// Without these three paths the server routes as a replica but never
+    /// advances — it answers from the store it opened, which is a snapshot.
+    /// Naming them is what turns the routing into a follower, so they are
+    /// separate from `primary` rather than implied by it: a replica can exist
+    /// to be read while it is being promoted, and a follower can exist without a
+    /// client-facing primary address.
+    #[serde(default)]
+    pub follow: Option<ReplicaFollow>,
+}
+
+/// Where a replica finds the primary's stream and rebuilds as it catches up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaFollow {
+    /// The directory holding the shipped base backup (`base/backup.json`).
+    pub base: PathBuf,
+    /// The directory holding the shipped WAL archive.
+    pub archive: PathBuf,
+    /// Where a catch-up rebuilds. Must be outside both.
+    pub scratch: PathBuf,
+    /// How often the archive is checked, in milliseconds.
+    #[serde(default = "crate::default_follow_interval_millis")]
+    pub interval_millis: u64,
 }
 
 impl ReplicaRole {
@@ -955,6 +979,75 @@ impl ReplicaRole {
             primary: Some(self.primary.clone()),
         }
     }
+}
+
+/// Wire a follower to a server's registry, keeping it alive for as long as the
+/// server runs.
+///
+/// The follower replaces the store it was given, and this publishes each result
+/// under the registry's default name so every listener answers from the newest
+/// database the replica has reached. Without it the routing would read a store
+/// that never advances.
+pub fn follow_registry(
+    databases: Arc<Databases>,
+    follower: sonic_query::ReplicaFollower,
+    name: &str,
+) -> FollowRegistry {
+    FollowRegistry {
+        follower: Some(follower),
+        databases,
+        name: name.to_owned(),
+    }
+}
+
+/// A follower bound to a registry, published into it as it catches up.
+///
+/// Kept as a named type rather than a tuple so the connection between the two
+/// is visible where the server builds them, and dropped together so the follower
+/// stops when the server does.
+pub struct FollowRegistry {
+    follower: Option<sonic_query::ReplicaFollower>,
+    databases: Arc<Databases>,
+    name: String,
+}
+
+impl FollowRegistry {
+    /// Publish the follower's current database once.
+    ///
+    /// The follower already publishes on each catch-up; this does the first
+    /// publish so a server that is *behind* when it starts still serves the
+    /// newest it has rather than the store it opened.
+    pub fn publish_now(&self) -> bool {
+        let Some(follower) = self.follower.as_ref() else {
+            return false;
+        };
+        self.databases
+            .replace(&self.name, follower.database())
+    }
+
+    /// The database the registry currently hands out.
+    pub fn database(&self) -> Option<Arc<Database>> {
+        self.databases.get(&self.name)
+    }
+
+    /// Stop following.
+    pub fn shutdown(mut self) {
+        if let Some(follower) = self.follower.take() {
+            follower.shutdown();
+        }
+    }
+}
+
+impl Drop for FollowRegistry {
+    fn drop(&mut self) {
+        if let Some(follower) = self.follower.take() {
+            follower.shutdown();
+        }
+    }
+}
+
+fn default_follow_interval_millis() -> u64 {
+    1000
 }
 
 fn default_http_max_body() -> usize {
@@ -1057,6 +1150,13 @@ impl Default for ServerConfig {
 /// The listening server. Keeping the handle is what keeps the listener alive.
 pub struct ServerHandle {
     address: SocketAddr,
+    /// The registry of databases the listeners answer from. A follower
+    /// publishes into it as it catches up.
+    databases: Arc<Databases>,
+    /// The follower this server started from its configuration, if any.
+    ///
+    /// Held so it stops when the server does; it publishes into `databases`.
+    follower: Option<sonic_query::ReplicaFollower>,
     configuration: Arc<RwLock<ServerConfig>>,
     draining: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
@@ -1248,6 +1348,23 @@ impl Databases {
             .get(&self.default_name)
             .cloned()
             .expect("the default database is in the registry")
+    }
+
+    /// Replace the database called `name` with one that has caught up.
+    ///
+    /// A follower rebuilds the store at a new sequence and hands the result
+    /// here, so every listener answers from the newest it has. A name the
+    /// registry does not hold is refused rather than inserted: a follower that
+    /// renamed its database would create a second one instead of replacing it.
+    pub fn replace(&self, name: &str, database: Arc<Database>) -> bool {
+        let mut entries = self.entries.write();
+        match entries.get_mut(name) {
+            Some(entry) => {
+                *entry = database;
+                true
+            }
+            None => false,
+        }
     }
 
     /// The database called `name`.
@@ -1533,6 +1650,34 @@ impl Server {
         databases.enable_lifecycle(lifecycle_config.clone());
         let database = databases.default_database();
         let databases = Arc::new(databases);
+        // A replica that was told where the primary's stream is follows it.
+        // This belongs here rather than in a binary: a deployment is described
+        // by its configuration, and a server that routes reads to a store only
+        // its own binary remembered to advance is a replica in name.
+        let follower = match configuration
+            .replica
+            .as_ref()
+            .and_then(|replica| replica.follow.clone())
+        {
+            Some(follow) => {
+                let default_name = databases.default_name().to_owned();
+                let registry = Arc::clone(&databases);
+                let publish_name = default_name.clone();
+                let publisher: sonic_query::replication::Publish = Arc::new(move |fresh| {
+                    registry.replace(&publish_name, fresh);
+                });
+                Some(sonic_query::ReplicaFollower::start_with_publisher(
+                    Arc::clone(&database),
+                    follow.base,
+                    follow.archive,
+                    follow.scratch,
+                    engine.clone(),
+                    std::time::Duration::from_millis(follow.interval_millis),
+                    Some(publisher),
+                )?)
+            }
+            None => None,
+        };
         if configuration.tokens.is_empty()
             && configuration.scram.is_empty()
             && !configuration.identity.has_provider()
@@ -1787,13 +1932,14 @@ impl Server {
             let identity = Arc::clone(&identity);
             let tls = tls.clone();
             let pool = Arc::clone(&statement_pool);
+            let accept_databases = Arc::clone(&databases);
             thread::Builder::new()
                 .name("sonicwire-accept".to_owned())
                 .spawn(move || {
                     accept_loop(
                         listener,
                         identity,
-                        database,
+                        accept_databases,
                         configuration,
                         draining,
                         active,
@@ -1815,6 +1961,8 @@ impl Server {
         };
         Ok(ServerHandle {
             address,
+            databases: Arc::clone(&databases),
+            follower,
             configuration,
             draining,
             active,
@@ -1841,6 +1989,24 @@ impl ServerHandle {
     /// The address the server is listening on.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The registry of databases this server hands out.
+    ///
+    /// A follower needs it: every catch-up rebuilds the store and has to
+    /// publish the result, or the listener keeps answering from the database it
+    /// started with.
+    pub fn databases(&self) -> Arc<Databases> {
+        Arc::clone(&self.databases)
+    }
+
+    /// The sequence the replica has caught up to, when this server follows a
+    /// primary.
+    ///
+    /// `None` is a server that does not follow. A number is what an operator
+    /// watches to see whether a replica is keeping up.
+    pub fn followed_lsn(&self) -> Option<u64> {
+        self.follower.as_ref().map(|follower| follower.applied_lsn())
     }
 
     /// The address of the health and metrics endpoint, if configured.
@@ -2005,7 +2171,7 @@ impl Drop for ServerHandle {
 fn accept_loop(
     listener: TcpListener,
     identity: Identity,
-    database: Arc<Database>,
+    databases: Arc<Databases>,
     configuration: Arc<RwLock<ServerConfig>>,
     draining: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
@@ -2032,7 +2198,11 @@ fn accept_loop(
                     drop(stream);
                     continue;
                 }
-                let database = Arc::clone(&database);
+                // Resolved per connection rather than captured: a follower
+                // replaces the default database as it catches up, and a
+                // listener holding the handle from start-up would answer from
+                // the store it opened for as long as it ran.
+                let database = databases.default_database();
                 let configuration = Arc::clone(&configuration);
                 let draining = Arc::clone(&draining);
                 let active = Arc::clone(&active);

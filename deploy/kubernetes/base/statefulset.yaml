@@ -41,8 +41,6 @@ spec:
               containerPort: 5432
             - name: http
               containerPort: 8080
-            - name: metrics
-              containerPort: 9090
           readinessProbe:
             httpGet:
               path: /v1/health

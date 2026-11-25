@@ -216,6 +216,15 @@ pub struct ReplicaFollower {
     current: Arc<Mutex<Arc<Database>>>,
 }
 
+/// Told about every database a follower catches up to.
+///
+/// A follower replaces the store behind the handle it holds, but a server hands
+/// that database out from a registry of its own. Without a publisher the
+/// registry keeps answering from the database the server opened, so the replica
+/// routes reads to a store that never advances — a follower that only its own
+/// handle can see is not following anything a client would notice.
+pub type Publish = Arc<dyn Fn(Arc<Database>) + Send + Sync>;
+
 impl ReplicaFollower {
     /// Follow `archive` into `database`, replacing its handle as it catches up.
     ///
@@ -231,6 +240,20 @@ impl ReplicaFollower {
         config: sonic_core::config::SonicConfig,
         interval: Duration,
     ) -> SonicResult<ReplicaFollower> {
+        Self::start_with_publisher(database, base, archive, scratch, config, interval, None)
+    }
+
+    /// The same, publishing every catch-up to `publish`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_publisher(
+        database: Arc<Database>,
+        base: PathBuf,
+        archive: PathBuf,
+        scratch: PathBuf,
+        config: sonic_core::config::SonicConfig,
+        interval: Duration,
+        publish: Option<Publish>,
+    ) -> SonicResult<ReplicaFollower> {
         if interval.is_zero() {
             return Err(SonicError::InvalidArgument(
                 "the follow interval must be positive".to_owned(),
@@ -242,6 +265,7 @@ impl ReplicaFollower {
         let thread_stop = Arc::clone(&stop);
         let thread_applied = Arc::clone(&applied);
         let thread_current = Arc::clone(&current);
+        let thread_publish = publish;
         let thread = std::thread::Builder::new()
             .name("sonicdb-replica-follower".to_owned())
             .spawn(move || {
@@ -275,6 +299,12 @@ impl ReplicaFollower {
                             );
                             from = target;
                             thread_applied.store(target, std::sync::atomic::Ordering::Release);
+                            // A server hands its database out from a registry,
+                            // so the new one has to reach it or the listener
+                            // keeps answering from the store it opened.
+                            if let Some(publish) = &thread_publish {
+                                publish(Arc::clone(&thread_current.lock()));
+                            }
                             // The caught-up directory replaces the old one, so
                             // the old one is removed once nothing else holds
                             // it. Without this every catch-up left a full copy

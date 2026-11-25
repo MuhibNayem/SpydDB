@@ -116,6 +116,9 @@ fn a_replica_answers_an_eventual_read_from_what_it_has_applied() {
         directory.path(),
         Some(ReplicaRole {
             primary: "10.0.0.1:5433".to_owned(),
+            // These tests are about routing, not following: a replica that is
+            // not told where the stream is answers from the store it opened.
+            follow: None,
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -137,6 +140,9 @@ fn a_replica_refuses_a_read_that_wants_the_primary_and_names_it() {
         directory.path(),
         Some(ReplicaRole {
             primary: "10.0.0.1:5433".to_owned(),
+            // These tests are about routing, not following: a replica that is
+            // not told where the stream is answers from the store it opened.
+            follow: None,
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -159,6 +165,9 @@ fn a_replica_refuses_a_write_instead_of_storing_a_row_of_its_own() {
         directory.path(),
         Some(ReplicaRole {
             primary: "10.0.0.1:5433".to_owned(),
+            // These tests are about routing, not following: a replica that is
+            // not told where the stream is answers from the store it opened.
+            follow: None,
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -184,6 +193,9 @@ fn a_replica_cannot_be_written_to_by_adding_an_eventual_clause() {
         directory.path(),
         Some(ReplicaRole {
             primary: "10.0.0.1:5433".to_owned(),
+            // These tests are about routing, not following: a replica that is
+            // not told where the stream is answers from the store it opened.
+            follow: None,
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -286,6 +298,7 @@ fn a_replica_serves_the_rows_the_primary_shipped_to_it() {
         idle_timeout: Duration::from_secs(5),
         replica: Some(ReplicaRole {
             primary: "10.0.0.1:5433".to_owned(),
+            follow: None,
         }),
         ..ServerConfig::default()
     };
