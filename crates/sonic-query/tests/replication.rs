@@ -182,5 +182,12 @@ fn a_running_replica_answers_a_row_the_primary_wrote_after_it_started() {
         "the follower reports {} but the primary is at {second}",
         follower.applied_lsn()
     );
+    // A replica left running must not accumulate a copy of the store per
+    // catch-up, so only the one it is using remains.
+    let scratch_entries = std::fs::read_dir(scratch.path()).unwrap().count();
+    assert!(
+        scratch_entries <= 1,
+        "the follower left {scratch_entries} catch-up directories behind"
+    );
     follower.shutdown();
 }

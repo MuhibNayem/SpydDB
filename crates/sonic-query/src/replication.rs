@@ -246,6 +246,10 @@ impl ReplicaFollower {
             .name("sonicdb-replica-follower".to_owned())
             .spawn(move || {
                 // Start from whatever the replica was built at.
+                let base_directory = thread_current
+                    .lock()
+                    .data_directory()
+                    .to_path_buf();
                 let mut from = thread_current.lock().commit_sequence();
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::park_timeout(interval);
@@ -265,9 +269,22 @@ impl ReplicaFollower {
                     // than not answering at all.
                     match rebuild_at(&base, &archive, &scratch, target, &config) {
                         Ok(fresh) => {
-                            *thread_current.lock() = Arc::new(fresh);
+                            let previous = std::mem::replace(
+                                &mut *thread_current.lock(),
+                                Arc::new(fresh),
+                            );
                             from = target;
                             thread_applied.store(target, std::sync::atomic::Ordering::Release);
+                            // The caught-up directory replaces the old one, so
+                            // the old one is removed once nothing else holds
+                            // it. Without this every catch-up left a full copy
+                            // of the store on disk, which a replica left running
+                            // would fill a volume with.
+                            let stale = previous.data_directory().to_path_buf();
+                            drop(previous);
+                            if stale != base_directory {
+                                let _ = std::fs::remove_dir_all(&stale);
+                            }
                         }
                         Err(error) => {
                             log::error!("the replica cannot catch up to {target}: {error}");
@@ -332,10 +349,5 @@ fn rebuild_at(
     }
     let mut config = config.clone();
     config.storage.data_dir = destination.clone();
-    let database = Database::restore_to_lsn(base, &archive.join("wal"), &destination, target, &config)?;
-    // The base and WAL are no longer needed once the store is built.
-    if let Some(parent) = destination.parent() {
-        let _ = parent;
-    }
-    Ok(database)
+    Database::restore_to_lsn(base, &archive.join("wal"), &destination, target, &config)
 }
