@@ -793,7 +793,19 @@ fn health_needs_no_credentials_and_reports_a_drain() {
         assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
 
         handle.drain();
-        assert!(refused(address), "the listener is closed after a drain");
+        // A drain joins the accept threads, but the listening socket is closed
+        // by the operating system afterwards, so a connect can still succeed
+        // for a moment. Waiting for the refusal is what the assertion means;
+        // checking once is what made this test fail under a loaded machine and
+        // pass when it ran alone.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !refused(address) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the listener is still accepting after a drain"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let drained = client
             .health(Request::new(pb::HealthRequest {}))
             .await

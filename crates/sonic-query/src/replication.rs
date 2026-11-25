@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -180,4 +182,160 @@ pub fn promote_replica(
         target_lsn,
         config,
     )
+}
+
+/// A replica that keeps up with the primary as it writes.
+///
+/// A promoted snapshot answers with the rows that had shipped when it was
+/// promoted and never changes after that. This is what keeps it current: it
+/// watches the archive the primary ships to, and when the archive reaches a
+/// later LSN it rebuilds the store from the base and the WAL through the
+/// engine's own point-in-time recovery, then publishes the new database.
+///
+/// # Why recovery rather than applying records
+///
+/// A WAL record is a physical write to a version chain. Applying one below the
+/// engine puts the bytes in the store without rebuilding the version head a
+/// query reads through, so a row is *stored* and *invisible* — which is what an
+/// earlier attempt at this did, and it is indistinguishable from data loss.
+/// [`Database::restore_to_lsn`] is the path that reconstitutes visibility
+/// because it opens the store at a sequence, and the engine's recovery builds
+/// the heads. It is more expensive than an incremental apply, and it is the
+/// only version that answers correctly.
+///
+/// # Why the database is swapped rather than updated
+///
+/// `Engine::open_until` takes ownership of a directory. Making a running store
+/// see a new sequence in place is a different feature with different failure
+/// modes; rebuilding beside it and swapping the handle is the shape the shipped
+/// code already proves.
+pub struct ReplicaFollower {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    applied: Arc<std::sync::atomic::AtomicU64>,
+    current: Arc<Mutex<Arc<Database>>>,
+}
+
+impl ReplicaFollower {
+    /// Follow `archive` into `database`, replacing its handle as it catches up.
+    ///
+    /// `base` is the base backup the primary shipped, `archive` the directory
+    /// holding the WAL archive, and `scratch` a directory the follower rebuilds
+    /// in — it must be on the same filesystem as the final location and outside
+    /// both. `interval` bounds how stale the replica may be.
+    pub fn start(
+        database: Arc<Database>,
+        base: PathBuf,
+        archive: PathBuf,
+        scratch: PathBuf,
+        config: sonic_core::config::SonicConfig,
+        interval: Duration,
+    ) -> SonicResult<ReplicaFollower> {
+        if interval.is_zero() {
+            return Err(SonicError::InvalidArgument(
+                "the follow interval must be positive".to_owned(),
+            ));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let current = Arc::new(Mutex::new(Arc::clone(&database)));
+        let thread_stop = Arc::clone(&stop);
+        let thread_applied = Arc::clone(&applied);
+        let thread_current = Arc::clone(&current);
+        let thread = std::thread::Builder::new()
+            .name("sonicdb-replica-follower".to_owned())
+            .spawn(move || {
+                // Start from whatever the replica was built at.
+                let mut from = thread_current.lock().commit_sequence();
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::park_timeout(interval);
+                    if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let target = match replication_status(&archive) {
+                        Ok(status) => status.archived_lsn,
+                        // Nothing shipped yet, which is the ordinary case.
+                        Err(_) => continue,
+                    };
+                    if target <= from {
+                        continue;
+                    }
+                    // Rebuild at the new sequence, beside the running store so a
+                    // failure leaves the replica answering at the old one rather
+                    // than not answering at all.
+                    match rebuild_at(&base, &archive, &scratch, target, &config) {
+                        Ok(fresh) => {
+                            *thread_current.lock() = Arc::new(fresh);
+                            from = target;
+                            thread_applied.store(target, std::sync::atomic::Ordering::Release);
+                        }
+                        Err(error) => {
+                            log::error!("the replica cannot catch up to {target}: {error}");
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                SonicError::Internal(format!("the replica follower cannot start: {error}"))
+            })?;
+        Ok(ReplicaFollower {
+            stop,
+            thread: Some(thread),
+            applied,
+            current,
+        })
+    }
+
+    /// The last sequence this replica has caught up to.
+    pub fn applied_lsn(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The replica as it is now. It is replaced behind this handle as the
+    /// follower catches up, so a caller either gets the whole old database or
+    /// the whole new one.
+    pub fn database(&self) -> Arc<Database> {
+        Arc::clone(&self.current.lock())
+    }
+
+    /// Stop following. The database stays at the sequence it reached.
+    pub fn shutdown(mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.thread.take().map(|thread| thread.join());
+    }
+}
+
+impl Drop for ReplicaFollower {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.thread.take().map(|thread| thread.join());
+    }
+}
+
+/// A database rebuilt from the shipped base and WAL at `target`.
+fn rebuild_at(
+    base: &Path,
+    archive: &Path,
+    scratch: &Path,
+    target: u64,
+    config: &sonic_core::config::SonicConfig,
+) -> SonicResult<Database> {
+    // Each catch-up gets its own destination so a partially rebuilt directory
+    // can never be mistaken for a complete one.
+    let destination = scratch.join(format!("catchup-{target}"));
+    if destination.exists() {
+        std::fs::remove_dir_all(&destination).map_err(|error| {
+            SonicError::Internal(format!("the catch-up directory cannot be cleared: {error}"))
+        })?;
+    }
+    let mut config = config.clone();
+    config.storage.data_dir = destination.clone();
+    let database = Database::restore_to_lsn(base, &archive.join("wal"), &destination, target, &config)?;
+    // The base and WAL are no longer needed once the store is built.
+    if let Some(parent) = destination.parent() {
+        let _ = parent;
+    }
+    Ok(database)
 }

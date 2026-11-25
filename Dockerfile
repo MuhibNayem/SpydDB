@@ -1,11 +1,15 @@
 # Build the standalone SonicDB server in a pinned Rust image.
 #
 # `protoc` is in the build stage because `sonic-server`'s build script compiles
-# `proto/sonicdb/v1/sonicdb.proto` for the gRPC surface. Without it the crate
-# does not build at all, and without the `COPY` of `proto/` the script has
-# nothing to compile — a `Dockerfile` that ships only `crates/` fails at the
-# first gRPC build with a missing-file error rather than a missing-tool one.
-FROM rust:1.89-bookworm AS build
+# `crates/sonic-server/proto/sonicdb/v1/sonicdb.proto` for the gRPC surface.
+# The `.proto` lives inside the crate, so copying `crates/` brings it along; what
+# the image was missing was the compiler, and the build failed with a
+# missing-tool error.
+# `1.97`, not the `rust-version` the manifest declares: the dependency tree the
+# lockfile pins requires it (`wasmtime-internal-core` and its neighbour both
+# declare 1.97.0), so a 1.89 image fails at `cargo build` with an MSRV error
+# before it reaches any of this repository's code.
+FROM rust:1.97-bookworm AS build
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y protobuf-compiler \
@@ -13,7 +17,6 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY proto ./proto
 COPY benches ./benches
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

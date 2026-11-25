@@ -47,11 +47,16 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: Minimum supported Rust (1.89)
+    # The manifest declares 1.89, but the pinned dependency tree requires 1.97:
+    # `wasmtime-internal-core` and `wasmtime-internal-jit-icache-coherence` both
+    # declare `rust-version = "1.97"`, so a 1.89 job fails at `cargo check`
+    # before it reaches this repository's code. Checked at the version the tree
+    # actually needs rather than the one that was written down.
+    name: Minimum supported Rust (1.97)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@1.97
       - uses: Swatinem/rust-cache@v2
       - name: Build on the minimum supported version
         run: cargo check --workspace --all-targets --locked

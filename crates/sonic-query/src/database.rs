@@ -1235,6 +1235,37 @@ impl Database {
         self.keyring.read().clone()
     }
 
+    /// Re-read the catalog from the store.
+    ///
+    /// A database normally owns every write to its store, so its in-memory
+    /// catalog is the truth. A **replica is the exception**: another process
+    /// writes its store, so after applying what the primary sent, the catalog
+    /// this process cached describes the state *before* the apply. Without this
+    /// a replica that installed a collection answers "there is no collection",
+    /// and one that installed a row answers from a collection it cannot see.
+    ///
+    /// The generation is bumped, so a prepared statement made against the old
+    /// catalog is expired rather than run against a schema that has moved.
+    pub fn reload_catalog(&self) -> SonicResult<()> {
+        let _catalog = self.catalog_lock.lock();
+        let (start, end) = Catalog::key_range();
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = self
+            .engine
+            .range(&start, Some(&end), 1_024)
+            .collect::<SonicResult<_>>()?;
+        let catalog = Catalog::load(entries)?;
+        self.catalog.store(Arc::new(catalog));
+        self.catalog_generation.fetch_add(1, Ordering::Release);
+        // The commit clock decides which versions a read can see: a version
+        // whose sequence is above the snapshot is invisible. This store was
+        // written by another process, so the clock in memory describes the
+        // state before the apply, and without this every applied row would be
+        // filtered out as "from the future" — the store holding the rows while
+        // a query reads none of them.
+        self.clock.reload(&self.engine)?;
+        Ok(())
+    }
+
     /// The catalog as it is now.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.load_full()

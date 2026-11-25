@@ -87,7 +87,7 @@ pub use encryption::Keyring;
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
 pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
 pub use replication::{
-    ReplicationSpine, ReplicationStatus, promote_replica, replication_status,
+    ReplicaFollower, ReplicationSpine, ReplicationStatus, promote_replica, replication_status,
     start_replication_spine,
 };
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
