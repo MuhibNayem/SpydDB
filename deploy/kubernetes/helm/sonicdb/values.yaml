@@ -31,6 +31,13 @@ service:
     - name: http
       port: 8080
       targetPort: http
+    # The engine's own `/metrics`, which is a separate listener from the HTTP
+    # API. It is published so a chart-installed release is scrapable; the
+    # engine's `metrics_bind` must be reachable from the scraper, which
+    # 127.0.0.1 is not.
+    - name: metrics
+      port: 9090
+      targetPort: metrics
 
 config:
   secretName: sonicdb-config
