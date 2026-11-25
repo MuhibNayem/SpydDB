@@ -77,8 +77,8 @@ fail it.
 
 ### Measured behaviour
 
-From `crates/sonic-query/tests/parallel_bench.rs` and
-`crates/sonic-storage/tests/scan_scaling.rs`, on a 22-core host with the page
+From `crates/spyd-query/tests/parallel_bench.rs` and
+`crates/spyd-storage/tests/scan_scaling.rs`, on a 22-core host with the page
 store warm:
 
 | Rows | 1 worker | 8 workers | Speed-up |
@@ -191,7 +191,7 @@ ascending index is refused rather than silently mis-served.
 
 ### Proof
 
-`crates/sonic-query/tests/parallel.rs` runs every shape twice — once with
+`crates/spyd-query/tests/parallel.rs` runs every shape twice — once with
 `max_parallelism = 1` and once with several workers — on the same data and
 requires identical columns, rows, and affected counts:
 
@@ -208,7 +208,7 @@ requires identical columns, rows, and affected counts:
 | `a_scan_that_finds_nothing_is_empty_with_parallelism` | empty answer |
 | `parallel_and_sequential_runs_agree_under_a_repeat` | determinism |
 
-`crates/sonic-query/tests/parallel_bench.rs` measures the wall clock and
+`crates/spyd-query/tests/parallel_bench.rs` measures the wall clock and
 asserts only that the ratio stays below 3.0 — a regression guard, not a speed
 requirement.
 
@@ -267,9 +267,9 @@ is a compiled evaluator, not a machine-code JIT, and the matrix entry says so.
 
 ### Proof
 
-- Unit tests in `crates/sonic-query/src/compile.rs` check each instruction and
+- Unit tests in `crates/spyd-query/src/compile.rs` check each instruction and
   the three-valued cases.
-- `crates/sonic-query/tests/compile.rs` is differential: it evaluates the same
+- `crates/spyd-query/tests/compile.rs` is differential: it evaluates the same
   expression both ways over four rows chosen to hit null, a comparison, a
   conjunction, and a cast, and requires identical values.
 - `a_compiled_filter_keeps_the_null_semantics_of_the_interpreter` proves the
@@ -280,9 +280,9 @@ is a compiled evaluator, not a machine-code JIT, and the matrix entry says so.
 
 `crate::search` implements the six features a search *experience* needs, as
 pure functions over an analyzed text and over values. They are reachable from
-SonicQL and from a client library.
+SpydQL and from a client library.
 
-| Feature | API | SonicQL |
+| Feature | API | SpydQL |
 |---|---|---|
 | Highlighting | `highlight(text, query, options)` | `highlight(body, "rust")` → `…<em>rust</em>…` |
 | Custom markup | `HighlightOptions::tags` | `highlight(body, "rust", "[", "]")` |
@@ -318,25 +318,25 @@ did. `highlighting_does_not_match_a_partial_word` and
 
 ### Proof
 
-- 17 unit tests in `crates/sonic-query/src/search.rs`.
-- 13 integration tests in `crates/sonic-query/tests/search.rs`, including the
-  same highlight through SonicQL and through the library
+- 17 unit tests in `crates/spyd-query/src/search.rs`.
+- 13 integration tests in `crates/spyd-query/tests/search.rs`, including the
+  same highlight through SpydQL and through the library
   (`highlighting_a_document_is_the_same_answer_as_the_library`).
 
 ## Compared with PostgreSQL and ClickHouse
 
 `scripts/compare_engines.py` runs the same rows, the same five statements, and
 the same two secondary indexes against PostgreSQL 17, ClickHouse 25.8, and
-SonicDB, over each engine's own client, warm, best of three. Measured on a
+SpydDB, over each engine's own client, warm, best of three. Measured on a
 22-core host, 200 000 rows:
 
-The comparison is now run twice, because SonicDB has two storage layouts and
+The comparison is now run twice, because SpydDB has two storage layouts and
 one of them is decisively better for each shape. ClickHouse is a columnar
 engine, so the **columnar** run is the like-for-like comparison for scans and
 aggregates; the **row** run is the like-for-like comparison for indexed
 lookups and top-k.
 
-| Query | PostgreSQL | ClickHouse | SonicDB row | SonicDB column |
+| Query | PostgreSQL | ClickHouse | SpydDB row | SpydDB column |
 |---|---|---|---|---|
 | full scan (200k rows returned) | 586 ms | **90 ms** | 434 ms | 484 ms |
 | filtered count (`bucket = 7`) | 10.2 ms | **4.5 ms** | 12.7 ms | 187 ms |
@@ -344,7 +344,7 @@ lookups and top-k.
 | range scan (9 649 rows) | 19.1 ms | **5.6 ms** | **25.7 ms** | 570 ms |
 | top-20 by `amount` desc | **0.4 ms** | 4.2 ms | 1.5 ms | 138 ms |
 
-**SonicDB is not the fastest on this workload, on either layout.** What the
+**SpydDB is not the fastest on this workload, on either layout.** What the
 table does show is that each layout wins the shapes it is built for:
 
 - the **columnar** layout is 2.9× faster than the row layout on the grouped
@@ -354,7 +354,7 @@ table does show is that each layout wins the shapes it is built for:
   top-k, because an index probe reads one row instead of decoding a segment.
 
 That is the real finding of this measurement: a single storage layout cannot
-win every shape, and SonicDB lets a collection choose.
+win every shape, and SpydDB lets a collection choose.
 
 ### What the aggregate work changed
 
@@ -412,7 +412,7 @@ from a user session writes a durable audit record, measured at **3.9 ms per
 statement** (7.5 ms with the audit on against 3.7 ms with it off). The audit log
 is a required security control and is not disabled for a benchmark; the
 comparison table therefore reports the engine's time, which is what ClickHouse's
-9 ms also measures (its own query time, without a SonicDB-style audit chain).
+9 ms also measures (its own query time, without a SpydDB-style audit chain).
 
 ### The grouped aggregate: a positional table, and a decoder that built `Value`s
 
@@ -619,7 +619,7 @@ Three defects were found by measuring rather than by reasoning:
 A filtered scan of 100 000 rows spends about **1.4 ms in the filter** of an
 ~8 ms run: a filter that rejects every row costs the same as one that accepts
 every row (23.2 ms against 26.8 ms over three runs), and both are unchanged
-with `SONIC_NATIVE=0`. Row decoding is the rest. So a 5× faster expression
+with `SPYD_NATIVE=0`. Row decoding is the rest. So a 5× faster expression
 engine saves about 1.2 ms on this shape, which is inside run-to-run noise.
 
 It becomes visible where the filter is the work. A twenty-term conjunction over
@@ -736,7 +736,7 @@ remaining gaps are:
 Serde's derived form of `Value` is an externally tagged enum, so a scan of
 200 000 rows was written as 1.2 million objects of the shape `{"U64":123}`. The
 engine answered in 18 ms and the client waited 372 ms: **the encoding cost 354 ms
-and the query cost 18**. `RowsBody` in `crates/sonic-server/src/http.rs` writes
+and the query cost 18**. `RowsBody` in `crates/spyd-server/src/http.rs` writes
 the scalar the value names — `null`, `true`, `123`, `1.5`, `"text"` — and keeps
 the tagged form only for a shape that is not a plain scalar. A scan fell from
 372 ms to 122 ms and a row from 250 bytes to 44, with the answer unchanged.
@@ -798,7 +798,7 @@ work and both in the shared merge path:
   way, so this was a latent wrong answer there too.
 
 Measured over 200 000 rows, engine time, best of seven, eight workers, the two
-paths in **one process** (`SONIC_NO_PFOLD` selects the sequential fold):
+paths in **one process** (`SPYD_NO_PFOLD` selects the sequential fold):
 
 | Grouping | Sequential fold | Parallel fold |
 |---|---|---|
@@ -879,7 +879,7 @@ Measured on 200 000 rows, engine time:
 
 Server path, against both engines:
 
-| Query | SonicDB | PostgreSQL | ClickHouse |
+| Query | SpydDB | PostgreSQL | ClickHouse |
 |---|---|---|---|
 | range | **11 ms** wall 14 | 19.6 | 5.8 |
 | filter | 28 ms wall 32 | 9.9 | **4.5** |
@@ -889,10 +889,10 @@ Server path, against both engines:
 
 The range query now beats PostgreSQL. It is worth being clear about what that
 means and what it does not: PostgreSQL answers the range as a heap scan, while
-SonicDB reads the index and stops at the matching entries, and the 14 ms includes
+SpydDB reads the index and stops at the matching entries, and the 14 ms includes
 serialising 9 649 rows to JSON. ClickHouse is still 2× faster on this shape and
 3× faster on the filter, and the filter gap is the same one as before — ClickHouse
-reads a compressed vector where SonicDB materialises a `Value` per returned row.
+reads a compressed vector where SpydDB materialises a `Value` per returned row.
 
 ### The ordered index scan on a segment store
 
@@ -919,7 +919,7 @@ Two things this table says plainly:
 
 - **The index-probe gap is now 4.2× on the filter and 6.9× on the range**, down
   from 46× and 102× two turns ago and from 21× and 24× last turn. The remaining
-  difference is that ClickHouse reads a compressed vector and SonicDB still
+  difference is that ClickHouse reads a compressed vector and SpydDB still
   materialises a `Value` per row it returns.
 - **Top-k on the columnar layout is now 2.3 ms**, down from 117 ms. The ordered
   access path runs against a segment store: see below.
@@ -956,20 +956,20 @@ PostgreSQL's index-only answer.
 Three things that report would be wrong without:
 
 1. **The top-k loss was a planner gap, and the ordered index scan closed it.**
-   PostgreSQL answered it in 0.6 ms from the `amount` index while SonicDB
+   PostgreSQL answered it in 0.6 ms from the `amount` index while SpydDB
    scanned all 200 000 rows and kept a bounded heap: the plan was
    `take -> top rows by 1 keys -> scan bench by every row`. The plan is now
    `take -> scan bench by ordered index bench_amount, first rows`, which reads
    20 index entries and stops. The gap is closed to 1.3 ms against 0.6 ms.
-2. **The aggregate loss is the row-scan cost.** A SonicDB scan costs about
+2. **The aggregate loss is the row-scan cost.** A SpydDB scan costs about
    285 ns/row; the aggregate is that cost plus the grouping. ClickHouse reads
-   the same data as compressed columns. SonicDB's own columnar layout was
+   the same data as compressed columns. SpydDB's own columnar layout was
    measured as *slower* on this workload (139 ms for the same aggregate),
    because the row-to-segment pointer indirection costs more than the column
    decode saves at this row width. That is a real finding: columnar segments
    do not pay off for six narrow columns.
 3. **The first measurement was wrong, and the harness now says why.** An
-   earlier run showed SonicDB at 2 µs per statement because the query result
+   earlier run showed SpydDB at 2 µs per statement because the query result
    cache served repeated identical statements. The server bypasses that cache
    (a cancellable statement is never cached), so the server path is the honest
    one; the in-process path is not, and comparing against it would have
@@ -979,17 +979,17 @@ Three things that report would be wrong without:
 
 | Gate | Command |
 |---|---|
-| Query unit tests | `cargo test -p sonic-query --lib` (232) |
-| Parallel differential suite | `cargo test -p sonic-query --test parallel` (10) |
-| Parallel measurement | `cargo test -p sonic-query --test parallel_bench` (2) |
-| Compiler differential suite | `cargo test -p sonic-query --test compile` (10) |
-| Search suite | `cargo test -p sonic-query --test search` (13) |
-| Full query crate | `cargo test -p sonic-query` |
-| Strict lints | `cargo clippy -p sonic-query --all-targets -- -D warnings` |
+| Query unit tests | `cargo test -p spyd-query --lib` (232) |
+| Parallel differential suite | `cargo test -p spyd-query --test parallel` (10) |
+| Parallel measurement | `cargo test -p spyd-query --test parallel_bench` (2) |
+| Compiler differential suite | `cargo test -p spyd-query --test compile` (10) |
+| Search suite | `cargo test -p spyd-query --test search` (13) |
+| Full query crate | `cargo test -p spyd-query` |
+| Strict lints | `cargo clippy -p spyd-query --all-targets -- -D warnings` |
 
 ### An index range on a column store loses to walking the segments
 
-Measured in process (`cargo test -p sonic-query --test segment_cost
+Measured in process (`cargo test -p spyd-query --test segment_cost
 what_an_index_probe_spends_its_time_on`), 200 000 rows, three fields stored
 columnar, an index on `amount`:
 
@@ -1087,7 +1087,7 @@ optimisation, and every other decode path loses a similar factor, so the numbers
 in the earlier sections describe a debug build rather than the engine a
 deployment runs.
 
-The same tests in `--release`, 200 000 rows (`cargo test --release -p sonic-query
+The same tests in `--release`, 200 000 rows (`cargo test --release -p spyd-query
 --test segment_cost`):
 
 | Statement | `dev` | `--release` | factor |
@@ -1110,7 +1110,7 @@ exposed the mistake.
 End to end against ClickHouse 25.8 over HTTP, 200 000 rows, best of several runs,
 using the harness's own readers (`scripts/compare_engines.py`):
 
-| Query | ClickHouse | SonicDB engine | SonicDB wall |
+| Query | ClickHouse | SpydDB engine | SpydDB wall |
 |---|---:|---:|---:|
 | scan | 94.8 ms | **16 ms** | 137 ms |
 | filter | 10.5 ms | **6 ms** | 12 ms |
@@ -1118,10 +1118,10 @@ using the harness's own readers (`scripts/compare_engines.py`):
 | range (9 649 rows) | 13.4 ms | **4 ms** | 8 ms |
 | top-k (20 rows) | 8.7 ms | **1 ms** | 4 ms |
 
-The engine column is SonicDB's own `elapsed_ms`, which the server measures around
+The engine column is SpydDB's own `elapsed_ms`, which the server measures around
 the query call and excludes serialisation. ClickHouse reports no equivalent
 figure over HTTP, so its column is the whole request. The wall column is the
-whole request for SonicDB: a `SELECT *` of 200 000 rows is 7.7 MB of JSON, and
+whole request for SpydDB: a `SELECT *` of 200 000 rows is 7.7 MB of JSON, and
 CPython's `json.loads` on it costs about 80 ms, which is the entire gap on that
 row and is a property of the harness rather than of the engine.
 
@@ -1170,7 +1170,7 @@ optimizer's ability to hoist the per-column base pointer out of the row loop.
 Reverted, and a unit test that fails on an off-by-one in the key loop was added
 so the unchecked arithmetic cannot slip back in unguarded.
 
-Result, `cargo test --release -p sonic-query --test segment_cost`, three runs:
+Result, `cargo test --release -p spyd-query --test segment_cost`, three runs:
 
 | Statement | Before | After |
 |---|---:|---:|
@@ -1180,7 +1180,7 @@ Result, `cargo test --release -p sonic-query --test segment_cost`, three runs:
 
 End to end with a release server, ClickHouse 25.8, 200 000 rows, best of nine:
 
-| Query | SonicDB engine | ClickHouse | |
+| Query | SpydDB engine | ClickHouse | |
 |---|---:|---:|---|
 | scan | 13 ms | 92.5 ms | faster |
 | filter | 6 ms | 4.1 ms | 1.46x slower |
@@ -1203,7 +1203,7 @@ This is the same mistake one layer below the one fixed in the grouped fold
 (`integer_body`): both were "decode the dictionary entry for every row that
 refers to it".
 
-Measured in `--release`, `cargo test --release -p sonic-query --test
+Measured in `--release`, `cargo test --release -p spyd-query --test
 segment_cost`, `m | where bucket == 7 | count` over 200 000 rows:
 
 | | Before | After |
@@ -1217,10 +1217,10 @@ over TSV.
 
 Fair end-to-end comparison, release server, 200 000 rows, best of nine. The
 ClickHouse column asks for `FORMAT TSV` so it formats and transfers every row,
-as SonicDB's JSON does — with `FORMAT Null` its `SELECT *` reads almost nothing
+as SpydDB's JSON does — with `FORMAT Null` its `SELECT *` reads almost nothing
 and the comparison is not like-for-like:
 
-| Query | SonicDB engine | SonicDB wall | ClickHouse TSV | |
+| Query | SpydDB engine | SpydDB wall | ClickHouse TSV | |
 |---|---:|---:|---:|---|
 | scan | 16 ms | 121 ms | 25.4 ms | faster |
 | filter | 6 ms | 9.6 ms | 3.9 ms | 1.5x slower |
@@ -1240,7 +1240,7 @@ Both are now resolved once per statement: the folds into a `Vec<Fold>`, the key
 buffer into one reused `Vec` (the index keeps a copy, so only a new group pays
 for its key).
 
-Measured in `--release`, `cargo test --release -p sonic-query --test
+Measured in `--release`, `cargo test --release -p spyd-query --test
 segment_cost`, three runs:
 
 | Statement | Before | After |
@@ -1732,11 +1732,11 @@ same reason.
 
 ## The first end-to-end parity verdict since the filter/aggregate regression
 
-ClickHouse 25.8 and PostgreSQL 17 in containers, SonicDB from a `--release`
+ClickHouse 25.8 and PostgreSQL 17 in containers, SpydDB from a `--release`
 build, 200 000 rows, five repeats, `scripts/compare_engines.py`. This is the first
 live comparison in fifteen turns — Docker's daemon had been returning HTTP 500.
 
-| Query | SonicDB engine | SonicDB wall | ClickHouse | |
+| Query | SpydDB engine | SpydDB wall | ClickHouse | |
 |---|---:|---:|---:|---|
 | scan | 16 ms | 126.9 ms | 101.6 ms | engine faster |
 | filter | 6 ms | 9.9 ms | 4.6 ms | **slower** |
@@ -1745,10 +1745,10 @@ live comparison in fifteen turns — Docker's daemon had been returning HTTP 500
 | top-k | 1 ms | 1.8 ms | 4.2 ms | faster |
 
 **Read this table carefully, because the two columns measure different things.**
-SonicDB's engine column is its own `elapsed_ms`, taken around the query call and
+SpydDB's engine column is its own `elapsed_ms`, taken around the query call and
 excluding serialisation; ClickHouse exposes no such figure over HTTP, so its
 column is a whole request. The comparison therefore **favours ClickHouse**, and
-SonicDB still wins the engine column on three of five.
+SpydDB still wins the engine column on three of five.
 
 The scan row is the trap: its engine time is 16 ms, but its wall time is 127 ms
 because 200 000 rows are 7.7 MB of JSON, and CPython's `json.loads` on that is
@@ -1954,10 +1954,10 @@ implied.
 
 #### Live verdict after the visibility fix
 
-ClickHouse 25.8 in a container, SonicDB from `--release`, 200 000 rows, best of
+ClickHouse 25.8 in a container, SpydDB from `--release`, 200 000 rows, best of
 nine, engine time on both sides where available:
 
-| Query | SonicDB engine | ClickHouse | |
+| Query | SpydDB engine | ClickHouse | |
 |---|---:|---:|---|
 | scan | **13 ms** | 86.0 ms | faster |
 | filter | 5 ms | 3.9 ms | 1.3x slower |
@@ -2006,7 +2006,7 @@ avoids the row path.
 
 Live, after this change (`--release`, best of nine, ClickHouse 25.8):
 
-| Query | SonicDB engine | ClickHouse | |
+| Query | SpydDB engine | ClickHouse | |
 |---|---:|---:|---|
 | scan | **14 ms** | 85.5 ms | faster |
 | filter | 5 ms | 3.7 ms | 1.4x slower |
@@ -2056,7 +2056,7 @@ not a decode at all.
 
 Whether to use the prepared protocol is a decision about **what the benchmark
 measures**, not about the engine: ClickHouse re-plans every statement over HTTP
-too, so switching only SonicDB to prepared statements would compare unlike
+too, so switching only SpydDB to prepared statements would compare unlike
 things. That is the user's call and it is recorded here rather than acted on.
 
 ### Every statement re-analyzed per request: 0.59 ms -> 0.039 ms
@@ -2089,7 +2089,7 @@ by those three now serves a read's plan until the generation moves:
    query call, and for the benchmark's five statements the plan is a small share
    of the execution. Live, best of nine, after the change:
 
-   | Query | SonicDB engine | ClickHouse | |
+   | Query | SpydDB engine | ClickHouse | |
    |---|---:|---:|---|
    | scan | **13 ms** | 88.7 ms | faster |
    | filter | 5 ms | 3.7 ms | 1.4x slower |
@@ -2136,7 +2136,7 @@ seven, three runs each:
 That is **2.5x and 2.9x**. Live, against ClickHouse 25.8 over HTTP, best of nine,
 the aggregate repeated three times:
 
-| | SonicDB engine | ClickHouse |
+| | SpydDB engine | ClickHouse |
 |---|---:|---:|
 | aggregate | **1 ms, 1 ms, 1 ms** | 4.10, 3.41, 3.63 ms |
 
@@ -2170,10 +2170,10 @@ an update that removes no row (and checks the updated row moved), and it fails w
 proves the path is guarded and not only that the answer is right.
 
 **Live verdict after all of this turn's work.** ClickHouse 25.8 in a container,
-SonicDB from `--release`, 200 000 rows, best of nine, **three independent
+SpydDB from `--release`, 200 000 rows, best of nine, **three independent
 repetitions per engine**:
 
-| Query | SonicDB engine | ClickHouse | |
+| Query | SpydDB engine | ClickHouse | |
 |---|---:|---:|---|
 | scan | **12–14 ms** | 86.5–100.3 ms | faster |
 | filter | 5 ms | 3.62–3.85 ms | 1.3x slower |
@@ -2222,11 +2222,11 @@ Measured in process, `--release`, three runs:
 | decode CPU, one filtered scan | 31.90 ms | **19.86–20.98 ms** |
 | filter wall time | 7.44–8.43 ms | **4.05–5.26 ms** |
 
-**The live verdict, in full.** ClickHouse 25.8, SonicDB `--release`, 200 000
+**The live verdict, in full.** ClickHouse 25.8, SpydDB `--release`, 200 000
 rows, best of nine, **three independent repetitions per engine**, run twice on
 separate server starts:
 
-| Query | SonicDB engine | ClickHouse | |
+| Query | SpydDB engine | ClickHouse | |
 |---|---:|---:|---|
 | scan | **13–17 ms** | 84.0–105.9 ms | faster |
 | filter | **3–4 ms** | 4.0–5.3 ms | faster |
@@ -2248,24 +2248,24 @@ rather than the answer alone.
 
 ### RETRACTION: the earlier "all five faster" claim compared unlike metrics
 
-Every "faster than ClickHouse" verdict before this section compared SonicDB's
+Every "faster than ClickHouse" verdict before this section compared SpydDB's
 **server-side** `elapsed_ms` against ClickHouse's **client wall clock**, which
 includes the HTTP round trip, the response encoding, and the Python that reads
 it. That is not a comparison of engines. It is retracted.
 
 The like-for-like measure is the server's own reported time on both sides:
 
-- SonicDB: `elapsed_ms`, measured around `run(&token)` in `http.rs` — the engine
+- SpydDB: `elapsed_ms`, measured around `run(&token)` in `http.rs` — the engine
   call, stopping before the response is serialised.
 - ClickHouse: `X-ClickHouse-Summary`'s `elapsed_ns`, which is the query's own
   time and likewise excludes output serialisation. Verified: the same statement
   reports 4.19 ms with `FORMAT Null` (`result_rows: 200000`) and 1.80 ms with
   `FORMAT Native`, so the field measures execution, not formatting.
 
-ClickHouse 25.8, SonicDB `--release`, 200 000 rows, best of nine, **three
+ClickHouse 25.8, SpydDB `--release`, 200 000 rows, best of nine, **three
 independent repetitions per engine**:
 
-| Query | SonicDB server-side | ClickHouse server-side | |
+| Query | SpydDB server-side | ClickHouse server-side | |
 |---|---:|---:|---|
 | scan | 14 ms | **4.27–4.47 ms** | 3.2x slower |
 | filter | 3 ms | **1.64–1.73 ms** | 1.8x slower |
@@ -2279,7 +2279,7 @@ real and stand — the aggregate went from 6 ms to 1 ms, the filter from 10 ms t
 condition is not met, and the earlier verdict was measured wrongly.
 
 **Why the scan is 3.2x behind, precisely.** ClickHouse's scan answers in 4.3 ms
-while reading 11.9 MB of the same rows. SonicDB's 14 ms is spent building a
+while reading 11.9 MB of the same rows. SpydDB's 14 ms is spent building a
 `Vec<Value>` per row — 1.2 million `Value`s for the six columns — because its
 scan produces rows as values rather than passing columns to the encoder. That is
 the same per-cell cost identified for the filter, at the widest possible shape:
@@ -2340,7 +2340,7 @@ than they were.
 engines' own reported times for three repetitions each and only calls a verdict
 when the ranges do not overlap. Re-run after the measurement above:
 
-| Query | SonicDB server-side | ClickHouse server-side | |
+| Query | SpydDB server-side | ClickHouse server-side | |
 |---|---:|---:|---|
 | scan | 14 ms | **4.31–4.73 ms** | slower |
 | filter | 3 ms | **2.07–2.55 ms** | slower |
@@ -2381,7 +2381,7 @@ projection is forced down the in-place path.
 
 Measured against the live server, server-side on both engines:
 
-| statement | SonicDB | ClickHouse |
+| statement | SpydDB | ClickHouse |
 |---|---:|---:|
 | `count` (decodes every column, builds **no** row) | **3 ms** | — |
 | scan, all six columns | 14 ms | 4.85 ms |
@@ -2390,7 +2390,7 @@ Measured against the live server, server-side on both engines:
 So **11 of the scan's 14 ms is building and holding 200 000 rows**, and the
 decode — which is what the count pays — is 3 ms of it. ClickHouse's cost *falls
 with the projection width* (4.85 → 2.16) because it streams column buffers;
-SonicDB's barely moves (14 → 12). **The cause is not the allocator**, which an
+SpydDB's barely moves (14 → 12). **The cause is not the allocator**, which an
 experiment below corrects: a flat arena with no per-row allocation measured
 17.88 ms against 16.45 ms for fresh vectors. It is `sizeof(Value) = 48` against
 `sizeof(u64) = 8`.
@@ -2403,7 +2403,7 @@ needs typed column buffers, which is a redesign rather than a faster loop.
 **This turn's live verdict, best of nine, three repetitions, server-side both
 sides:**
 
-| Query | SonicDB | ClickHouse | |
+| Query | SpydDB | ClickHouse | |
 |---|---:|---:|---|
 | scan | 13–14 ms | **4.35–5.35 ms** | 2.9x slower |
 | filter | 3 ms | **1.56–1.80 ms** | 1.8x slower |
@@ -2438,7 +2438,7 @@ hold every SQL type, so a `u64` cell costs six times what the number costs.
 
 This is why the projection change could only take `pick id` from 21.5 to 14.7 ms
 — the row vector gets narrower but every cell is still 48 bytes — and why
-ClickHouse's scan *halves* when it projects (4.85 → 2.16 ms) while SonicDB's
+ClickHouse's scan *halves* when it projects (4.85 → 2.16 ms) while SpydDB's
 barely moves (14 → 12). It is also why `count`, which decodes every column and
 builds no row, answers in **3 ms**: it never materialises a `Value`.
 
@@ -2466,7 +2466,7 @@ of those were not instruction gaps at all — they were calling-convention gaps:
 The convention is now a tag and a number — `#[repr(C)] NativeAnswer`, two
 registers the platform ABI already uses for a small struct — and the lowering
 accepts `IsNull`, `InList`, `Between` and `Negate`. Measured with the backend
-on and off (`SONIC_NATIVE=0`), one process each, 100 000 rows, best of seven:
+on and off (`SPYD_NATIVE=0`), one process each, 100 000 rows, best of seven:
 
 | shape | interpreter | native | |
 |---|---:|---:|---|

@@ -6,7 +6,7 @@ import datetime as dt
 import unittest
 from decimal import Decimal as PyDecimal
 
-from sonicdb import (
+from spyddb import (
     Client,
     ColumnType,
     DecimalParam,
@@ -16,15 +16,15 @@ from sonicdb import (
     Text,
     UInt,
     Vector,
-    SonicProtocolError,
-    SonicUnsupportedError,
-    SonicValueError,
+    SpydProtocolError,
+    SpydUnsupportedError,
+    SpydValueError,
     crc32c,
     decode_value,
     encode_parameter,
     parse_type,
 )
-from sonicdb.orm import (
+from spyddb.orm import (
     Bool,
     Column,
     Database,
@@ -40,7 +40,13 @@ from sonicdb.orm import (
     count,
     sum,
 )
-from sonicdb.protocol import HEADER_BYTES, decode_frame, encode_frame
+from spyddb.protocol import (
+    HEADER_BYTES,
+    MAGIC_V2,
+    FrameReaderBuffer,
+    decode_frame,
+    encode_frame,
+)
 
 
 class FrameTests(unittest.TestCase):
@@ -57,18 +63,18 @@ class FrameTests(unittest.TestCase):
         )
         damaged = bytearray(frame)
         damaged[-1] ^= 0x01
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             decode_frame(bytes(damaged[:HEADER_BYTES]), bytes(damaged[HEADER_BYTES:]), 1024)
 
     def test_a_frame_above_the_bound_is_refused_from_the_header(self) -> None:
         frame = encode_frame(b"12345")
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             decode_frame(frame[:HEADER_BYTES], frame[HEADER_BYTES:], 4)
 
     def test_a_bad_magic_is_refused(self) -> None:
         frame = bytearray(encode_frame(b"ok"))
         frame[0] = ord("X")
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             decode_frame(bytes(frame[:HEADER_BYTES]), bytes(frame[HEADER_BYTES:]), 1024)
 
 
@@ -81,14 +87,14 @@ class ValueTests(unittest.TestCase):
         self.assertEqual(encode_parameter(2**64 - 1), {"U64": 2**64 - 1})
         self.assertEqual(encode_parameter(-1), {"I64": -1})
         self.assertEqual(decode_value({"U64": 2**64 - 1}), 2**64 - 1)
-        with self.assertRaises(SonicValueError):
+        with self.assertRaises(SpydValueError):
             encode_parameter(2**64)
-        with self.assertRaises(SonicValueError):
+        with self.assertRaises(SpydValueError):
             encode_parameter(-(2**63) - 1)
 
     def test_forced_integer_widths(self) -> None:
         self.assertEqual(encode_parameter(UInt(7, bits=16)), {"U16": 7})
-        with self.assertRaises(SonicValueError):
+        with self.assertRaises(SpydValueError):
             encode_parameter(UInt(70000, bits=16))
 
     def test_bytes_are_an_integer_array(self) -> None:
@@ -106,7 +112,7 @@ class ValueTests(unittest.TestCase):
     def test_decimal_decodes_exactly(self) -> None:
         value = decode_value({"Decimal": {"mantissa": 18446744073709551615, "scale": 2}})
         self.assertEqual(value, PyDecimal("184467440737095516.15"))
-        with self.assertRaises(SonicUnsupportedError):
+        with self.assertRaises(SpydUnsupportedError):
             encode_parameter(PyDecimal("1.25"))
 
     def test_decimal_parameter_is_text_plus_a_cast(self) -> None:
@@ -132,15 +138,15 @@ class ValueTests(unittest.TestCase):
         self.assertEqual(encode_parameter(Float32(1.5)), {"F32": 1.5})
 
     def test_nan_and_infinity_are_refused(self) -> None:
-        with self.assertRaises(SonicValueError):
+        with self.assertRaises(SpydValueError):
             encode_parameter(float("nan"))
-        with self.assertRaises(SonicValueError):
+        with self.assertRaises(SpydValueError):
             encode_parameter(float("inf"))
 
     def test_unknown_value_tags_are_refused(self) -> None:
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             decode_value({"Nope": 1})
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             decode_value(12)
 
 
@@ -166,9 +172,9 @@ class TypeTests(unittest.TestCase):
         self.assertEqual(parsed.enum_variant(9), 9)
 
     def test_a_broken_type_is_refused(self) -> None:
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             parse_type("Decimal { precision: 10 }")
-        with self.assertRaises(SonicProtocolError):
+        with self.assertRaises(SpydProtocolError):
             parse_type("String { max_len: Some(1) } trailing")
 
 
@@ -216,7 +222,7 @@ class ModelTests(unittest.TestCase):
             id = UInt64(primary=True)
             ssn = String(20, encrypted=True, unique=True)
 
-        from sonicdb.orm.schema import model_indexes
+        from spyddb.orm.schema import model_indexes
 
         indexes = model_indexes(Secret)
         self.assertEqual(len(indexes), 1)
@@ -302,10 +308,10 @@ class ModelTests(unittest.TestCase):
 
 class URLTests(unittest.TestCase):
     def test_connection_url_parsing(self) -> None:
-        from sonicdb import ConnectionOptions
+        from spyddb import ConnectionOptions
 
         parsed = ConnectionOptions.parse(
-            "sonicwire://db.example:6000?token_env=TOKEN&ca=/ca.pem&server_name=db"
+            "spydwire://db.example:6000?token_env=TOKEN&ca=/ca.pem&server_name=db"
         )
         self.assertEqual(parsed.host, "db.example")
         self.assertEqual(parsed.port, 6000)
@@ -315,10 +321,10 @@ class URLTests(unittest.TestCase):
         self.assertTrue(parsed.use_tls)
 
     def test_ipv6_and_percent_encoding(self) -> None:
-        from sonicdb import ConnectionOptions
+        from spyddb import ConnectionOptions
 
         parsed = ConnectionOptions.parse(
-            "sonicwire://[::1]:5433?token=a%2Bb%3Dc&timeout=5"
+            "spydwire://[::1]:5433?token=a%2Bb%3Dc&timeout=5"
         )
         self.assertEqual(parsed.host, "::1")
         self.assertEqual(parsed.port, 5433)
@@ -326,16 +332,164 @@ class URLTests(unittest.TestCase):
         self.assertEqual(parsed.timeout, 5.0)
 
     def test_unknown_url_parameters_are_refused(self) -> None:
-        from sonicdb import ConnectionOptions
+        from spyddb import ConnectionOptions
 
         with self.assertRaises(ValueError):
-            ConnectionOptions.parse("sonicwire://h:1?nope=1")
+            ConnectionOptions.parse("spydwire://h:1?nope=1")
 
     def test_token_and_user_are_exclusive(self) -> None:
-        from sonicdb import ConnectionOptions
+        from spyddb import ConnectionOptions
 
         with self.assertRaises(ValueError):
             ConnectionOptions(host="h", token="t", user="u").validate()
+
+
+class SPD2BinaryTests(unittest.TestCase):
+    def test_request_and_response_binary_roundtrip_and_safety(self) -> None:
+        import struct
+        from spyddb.binary import (
+            MAGIC_V2,
+            RESP_CANCELLED,
+            RESP_PONG,
+            RESP_RESULT,
+            RESP_STATEMENT_PREPARED,
+            VAL_ARRAY,
+            VAL_BOOL,
+            VAL_DECIMAL,
+            VAL_NULL,
+            VAL_U64,
+            BinaryWriter,
+            decode_binary_response,
+            encode_request_frame,
+        )
+        from spyddb.protocol import HEADER_BYTES, decode_frame_versioned
+
+        writer = BinaryWriter()
+        frame = encode_request_frame(
+            writer,
+            {
+                "type": "query",
+                "id": 9,
+                "sql": "items | where id == $1",
+                "parameters": [2**64 - 1, PyDecimal("-12.34"), GeoPoint(1.5, 2.5)],
+            },
+        )
+        self.assertEqual(bytes(frame[:4]), MAGIC_V2)
+        is_v2, checked = decode_frame_versioned(
+            frame[:HEADER_BYTES], frame[HEADER_BYTES:], 1024 * 1024
+        )
+        self.assertTrue(is_v2)
+        self.assertEqual(len(checked), len(frame) - HEADER_BYTES)
+
+        # Synthetic RESP_STATEMENT_PREPARED
+        prep_body = (
+            bytes([RESP_STATEMENT_PREPARED])
+            + struct.pack(">QQB", 9, 77, 1)
+            + struct.pack(">I", 1)
+            + struct.pack(">I", 2)
+            + b"id"
+            + struct.pack(">I", 3)
+            + b"U64"
+        )
+        decoded_prep = decode_binary_response(prep_body)
+        self.assertEqual(decoded_prep["type"], "statement_prepared")
+        self.assertEqual(decoded_prep["statement_id"], 77)
+        self.assertTrue(decoded_prep["read_only"])
+
+        # Synthetic RESP_RESULT with Decimal and U64::MAX
+        res_body = (
+            bytes([RESP_RESULT])
+            + struct.pack(">QQB", 9, 1, 0)
+            + struct.pack(">I", 1)
+            + struct.pack(">I", 5)
+            + b"price"
+            + struct.pack(">I", 29)
+            + b"Decimal { precision: 10, s:2}"
+            + struct.pack(">I", 1)
+            + struct.pack(">I", 2)
+            + bytes([VAL_U64])
+            + struct.pack(">Q", 2**64 - 1)
+            + bytes([VAL_DECIMAL])
+            + (-1999).to_bytes(16, "big", signed=True)
+            + bytes([2])
+        )
+        decoded_res = decode_binary_response(res_body)
+        self.assertTrue(decoded_res["_binary_decoded"])
+        self.assertEqual(decoded_res["rows"][0][0], 2**64 - 1)
+        self.assertEqual(decoded_res["rows"][0][1], PyDecimal("-19.99"))
+
+        # Safety checks: bad bool, trailing bytes, scale > 38, oversized count
+        with self.assertRaises(SpydProtocolError):
+            decode_binary_response(bytes([RESP_CANCELLED]) + struct.pack(">QB", 1, 2))
+        with self.assertRaises(SpydProtocolError):
+            decode_binary_response(bytes([RESP_PONG, 0xFF]))
+        with self.assertRaises(SpydProtocolError):
+            decode_binary_response(
+                bytes([RESP_RESULT])
+                + struct.pack(">QQB", 1, 0, 0)
+                + struct.pack(">I", 1)
+                + struct.pack(">I", 1)
+                + b"x"
+                + struct.pack(">I", 3)
+                + b"I64"
+                + struct.pack(">I", 1)
+                + struct.pack(">I", 1)
+                + bytes([VAL_DECIMAL])
+                + (1).to_bytes(16, "big", signed=True)
+                + bytes([39])
+            )
+        # Depth > 32 rejected
+        deep = bytearray(
+            bytes([RESP_RESULT])
+            + struct.pack(">QQB", 1, 0, 0)
+            + struct.pack(">I", 1)
+            + struct.pack(">I", 1)
+            + b"x"
+            + struct.pack(">I", 3)
+            + b"I64"
+            + struct.pack(">I", 1)
+            + struct.pack(">I", 1)
+        )
+        for _ in range(34):
+            deep.extend(bytes([VAL_ARRAY]) + struct.pack(">I", 1))
+        deep.append(VAL_NULL)
+        with self.assertRaises(SpydProtocolError):
+            decode_binary_response(bytes(deep))
+        # Boolean VAL_BOOL invalid byte inside RESP_RESULT
+        with self.assertRaises(SpydProtocolError):
+            decode_binary_response(
+                bytes([RESP_RESULT])
+                + struct.pack(">QQB", 1, 0, 0)
+                + struct.pack(">I", 1)
+                + struct.pack(">I", 1)
+                + b"b"
+                + struct.pack(">I", 4)
+                + b"Bool"
+                + struct.pack(">I", 1)
+                + struct.pack(">I", 1)
+                + bytes([VAL_BOOL, 9])
+            )
+
+    def test_frame_reader_buffer_clears_and_compacts_without_buffer_error(self) -> None:
+        import struct
+        from spyddb.binary import RESP_PONG, decode_binary_response
+
+        body = bytes([RESP_PONG])
+        frame = MAGIC_V2 + struct.pack(">II", len(body), crc32c(body)) + body
+        chunks = [frame[:5], frame[5:] + frame[:4], frame[4:]]
+
+        class FakeSocket:
+            def recv(self, _n: int) -> bytes:
+                return chunks.pop(0) if chunks else b""
+
+        reader = FrameReaderBuffer()
+        sock = FakeSocket()
+        is_bin1, body1 = reader.read_frame_versioned(sock)
+        self.assertTrue(is_bin1)
+        self.assertEqual(decode_binary_response(body1)["type"], "pong")
+        is_bin2, body2 = reader.read_frame_versioned(sock)
+        self.assertTrue(is_bin2)
+        self.assertEqual(decode_binary_response(body2)["type"], "pong")
 
 
 if __name__ == "__main__":

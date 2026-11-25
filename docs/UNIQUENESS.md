@@ -1,4 +1,4 @@
-# SonicDB Uniqueness Rules
+# SpydDB Uniqueness Rules
 
 > **Binding product law.** Every implementation, review, benchmark, and release
 > must satisfy these rules. A feature that violates a rule is not merged and is
@@ -13,26 +13,26 @@
 
 ## 1. Identity statement
 
-SonicDB is **one Rust-native engine with one language, SonicQL, across row,
+SpydDB is **one Rust-native engine with one language, SpydQL, across row,
 columnar, document/JSON, vector, geospatial, and search-shaped data**, with
 enterprise security and recovery built into the same engine. It runs embedded
 and as a server from the same core.
 
-SonicDB is **not** a collection of database products behind one logo, and it is
+SpydDB is **not** a collection of database products behind one logo, and it is
 **not** a PostgreSQL clone with extra drivers. Compatibility features are
 allowed only when they strengthen the identity above.
 
 ## 2. Non-negotiable rules
 
-### U1 — SonicQL is the only public language
+### U1 — SpydQL is the only public language
 
-- SonicQL **MUST** be the only language that defines SonicDB semantics.
+- SpydQL **MUST** be the only language that defines SpydDB semantics.
 - SQL, MQL, DSLs, and vendor query languages are capability inputs, never the
   product language.
 - A PostgreSQL/MySQL wire adapter **MAY** exist as an optional compatibility
-  gateway. It **MUST** be documented as an adapter, not as SonicDB's language.
+  gateway. It **MUST** be documented as an adapter, not as SpydDB's language.
 - No feature may be implemented only in an adapter. The engine must expose the
-  capability through SonicQL first.
+  capability through SpydQL first.
 
 ### U2 — One engine, no required sidecar
 
@@ -46,7 +46,7 @@ allowed only when they strengthen the identity above.
 
 ### U3 — One planner and execution model
 
-- Every query path **MUST** produce a SonicQL plan and run through the SonicQL
+- Every query path **MUST** produce a SpydQL plan and run through the SpydQL
   planner/executor.
 - A transport, adapter, or client **MUST NOT** implement its own semantics,
   filtering, security, or aggregation.
@@ -135,12 +135,12 @@ allowed only when they strengthen the identity above.
   semantics are forbidden.
 - The adapter's supported subset **MUST** be published, and its limits must be
   visible in the client path.
-- If SonicQL and an adapter disagree, SonicQL is authoritative.
+- If SpydQL and an adapter disagree, SpydQL is authoritative.
 
 ### U13 — "Omni" means one cross-model query
 
-- "Omni" is not a feature count. It **MUST** mean one SonicQL statement can
-  read/join/aggregate at least three SonicDB data models under one snapshot and
+- "Omni" is not a feature count. It **MUST** mean one SpydQL statement can
+  read/join/aggregate at least three SpydDB data models under one snapshot and
   one security context.
 - A multi-model claim **MUST** have an executable acceptance query and a test.
   The current proof is [`docs/OMNI_QUERY.md`](OMNI_QUERY.md).
@@ -150,7 +150,7 @@ allowed only when they strengthen the identity above.
 
 Every non-trivial change **MUST** name at least one pillar:
 
-- **P1 — One language:** SonicQL expresses the capability without an adapter.
+- **P1 — One language:** SpydQL expresses the capability without an adapter.
 - **P2 — One engine:** row/columnar/document/vector/geo/search share storage,
   snapshot, security, and recovery.
 - **P3 — Enterprise spine:** security, tenancy, durability, recovery, and
@@ -186,7 +186,7 @@ unless U16 is followed.
 | # | Question | Required answer |
 |---|---|---|
 | 1 | Which U14 pillar(s)? | At least one, or `MUST` row/correctness exception |
-| 2 | Is the capability available in SonicQL? | Yes |
+| 2 | Is the capability available in SpydQL? | Yes |
 | 3 | Does it require an adapter to work? | No |
 | 4 | Does it add a second public language? | No |
 | 5 | Does it require an external database/service for core operation? | No |
@@ -201,7 +201,7 @@ unless U16 is followed.
 
 ## 4. Current binding rulings
 
-1. **SonicQL is the only language.** The pgwire/SQL path is an optional adapter,
+1. **SpydQL is the only language.** The pgwire/SQL path is an optional adapter,
    not the product language. It must not acquire SQL-only semantics.
 2. **PostgreSQL is a capability target, not a language target.** Mongo,
    ClickHouse, CockroachDB, and Elasticsearch are capability targets with the
@@ -222,7 +222,7 @@ unless U16 is followed.
 - It is not a new syntax with no ecosystem.
 - It is not a longer feature checklist.
 - It is not "Postgres, Mongo, ClickHouse, CockroachDB, and Elasticsearch in one
-  binary" unless one SonicQL query owns the combined semantics.
+  binary" unless one SpydQL query owns the combined semantics.
 - It is not a benchmark claim without the workload and host.
 - It is not speed obtained by skipping security, recovery, or constraints.
 

@@ -12,7 +12,7 @@
 ## Command
 
 ```sh
-cargo run --release -p sonic-query --example omni_bench
+cargo run --release -p spyd-query --example omni_bench
 ```
 
 ## Measured
@@ -45,7 +45,7 @@ re-check. The report is a JSON document that records:
 
 The source digest is a SHA-256 over every tracked or untracked file outside
 `.gitignore`, listed with `git ls-files -co --exclude-standard` (a filesystem
-walk is the fallback), sorted by path, and framed as `sonicdb-source-tree-v1`.
+walk is the fallback), sorted by path, and framed as `spyddb-source-tree-v1`.
 No timestamp, owner, or permission takes part, so the digest is a property of
 the content alone.
 
@@ -62,7 +62,7 @@ python3 scripts/bench_report.py run \
 `--workload` selects `ycsb_bench`, `sql_bench`, or `analytical_bench`.
 `--profile` selects `debug` (the default) or `release`. Everything after `--`
 goes to the workload binary, which is built with
-`cargo build -p sonic-bench --bin <workload>` unless `--no-build` is passed.
+`cargo build -p spyd-bench --bin <workload>` unless `--no-build` is passed.
 Artifacts are written under `target/bench-reports/<stamp>-<workload>-<digest>/`,
 which `.gitignore` keeps out of the source digest. `--exclude` keeps any other
 path out of the digest, which is how a published document that lives in the
@@ -132,7 +132,7 @@ with synchronous WAL durability. Branch, teller, and account choices come from
 a seeded generator, so a run is repeatable.
 
 ```sh
-cargo run -p sonic-bench --bin sql_bench -- --accounts 100 --transactions 50
+cargo run -p spyd-bench --bin sql_bench -- --accounts 100 --transactions 50
 ```
 
 Add `--json` to print the machine-readable document instead of the human line.
@@ -156,7 +156,7 @@ primary-key collection. The default is 1,000 records, 1,000 operations, and a
 generator. It is YCSB-shaped, not an official YCSB driver result.
 
 ```sh
-cargo run -p sonic-bench --bin ycsb_bench -- \
+cargo run -p spyd-bench --bin ycsb_bench -- \
   --records 1000 --operations 1000 --read-percent 50
 ```
 
@@ -178,7 +178,7 @@ distinct grouping. It is ClickBench-shaped, not an official ClickBench result.
 subset described below.
 
 ```sh
-cargo run -p sonic-bench --bin analytical_bench -- \
+cargo run -p spyd-bench --bin analytical_bench -- \
   --rows 1000 --runs 3 --suite clickbench
 ```
 
@@ -212,7 +212,7 @@ query shapes, and no official dataset or scale factor. No TPC-H result or
 certification is claimed.
 
 ```sh
-cargo run -p sonic-bench --bin analytical_bench -- \
+cargo run -p spyd-bench --bin analytical_bench -- \
   --rows 100000 --runs 5 --suite tpc-h
 ```
 
@@ -237,7 +237,7 @@ that exists here, which is why `P8-12` stays `PARTIAL` in
 ## Machine-readable output
 
 Each binary accepts `--json` and prints one compact JSON document with schema
-`sonic-bench-result/1`: the non-official declaration, the parameters, the
+`spyd-bench-result/1`: the non-official declaration, the parameters, the
 counters, the raw latency percentiles, the per-statement rows, and the result
 fingerprint. The human line is unchanged. `scripts/bench_report.py` consumes the
 JSON document and never parses the human text.

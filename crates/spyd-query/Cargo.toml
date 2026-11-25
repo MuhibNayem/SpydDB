@@ -1,0 +1,64 @@
+[package]
+name = "spyd-query"
+description = "SpydQL lexer, parser, analyzer, planner, optimizer, and executor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The columnar formats, read and written by their own implementations rather
+# than by a subset of each. `COPY ... (FORMAT parquet|arrow|avro|orc)` is the
+# surface; these crates are what makes it the format itself.
+arrow = { version = "59", default-features = false, features = ["ipc"] }
+parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd", "brotli", "lz4", "flate2", "flate2-rust_backend"] }
+apache-avro = { version = "0.23", default-features = false, features = ["snappy", "zstandard", "bzip", "xz"] }
+# The zero-copy byte buffer the Parquet and ORC readers take, and the uuid type
+# Avro's logical type names.
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+orc-rust = { version = "0.9", default-features = false }
+spyd-core = { path = "../spyd-core" }
+log.workspace = true
+spyd-storage = { path = "../spyd-storage" }
+spyd-connect = { path = "../spyd-connect" }
+# The frame format the coordinator uses to reach a participant on another
+# server. The wire crate is the one the server also uses, so the two ends of a
+# two-phase message cannot disagree about the bytes.
+spyd-wire = { path = "../spyd-wire" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+aes-gcm-siv = "0.11"
+hmac = "0.12"
+crc32c = "0.6"
+xxhash-rust.workspace = true
+base64 = "0.22"
+getrandom = "0.2"
+zeroize.workspace = true
+chrono.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+sqlparser = "0.63"
+lz4_flex = "0.11"
+zstd = "0.13"
+icu_collator = "2.3"
+icu_locale = "2.3"
+# The native-code backend of the runtime compiler. See `src/jit.rs`.
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "x86"] }
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+cranelift-frontend = "0.138"
+
+[features]
+default = []
+# Test-only deterministic crash points. The production build leaves them as
+# no-ops because this feature is not enabled by default.
+failpoints = []
+
+[dev-dependencies]
+spyd-raft = { path = "../spyd-raft" }
+spyd-storage = { path = "../spyd-storage" }
+tempfile.workspace = true

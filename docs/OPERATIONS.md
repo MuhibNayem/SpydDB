@@ -1,4 +1,4 @@
-# SonicDB operations runbook
+# SpydDB operations runbook
 
 This runbook covers the surfaces that exist today. It deliberately does not
 pretend that automatic failover or WAL-archive recovery exist yet; those are
@@ -12,7 +12,7 @@ bind to a loopback address. It serves three read-only routes:
 | Route | Meaning |
 |---|---|
 | `GET /healthz` | The process is alive. Returns 200 until the listener stops. |
-| `GET /readyz` | The server accepts new SonicWire connections. Returns 503 once draining begins. |
+| `GET /readyz` | The server accepts new SpydWire connections. Returns 503 once draining begins. |
 | `GET /metrics` | Prometheus text exposition. |
 
 ```sh
@@ -82,42 +82,42 @@ so a copy never catches a maintenance pass halfway through.
 
 | Metric | Type | Use |
 |---|---|---|
-| `sonic_connections_total` | counter | Accepted connections. |
-| `sonic_active_connections` | gauge | Open connections, including authenticated idle ones. |
-| `sonic_authentication_failures_total` | counter | Rejected tokens. A sustained rise is a credential or attack signal. |
-| `sonic_frames_rejected_total` | counter | Malformed, oversized, or checksum-failing frames. |
-| `sonic_queries_total` | counter | Statements that reached execution. |
-| `sonic_queries_failed_total` | counter | Statements that returned an error. |
-| `sonic_queries_cancelled_total` | counter | Statements stopped by a cancellation token. |
-| `sonic_bytes_in_total`, `sonic_bytes_out_total` | counter | Bytes read and written by both transports. |
-| `sonic_http_requests_total` | counter | HTTP API requests served. |
-| `sonic_http_requests_failed_total` | counter | HTTP API requests with a status of 400 or above. |
-| `sonic_query_latency_seconds` | histogram | Execution latency, not network handshake time. |
+| `spyd_connections_total` | counter | Accepted connections. |
+| `spyd_active_connections` | gauge | Open connections, including authenticated idle ones. |
+| `spyd_authentication_failures_total` | counter | Rejected tokens. A sustained rise is a credential or attack signal. |
+| `spyd_frames_rejected_total` | counter | Malformed, oversized, or checksum-failing frames. |
+| `spyd_queries_total` | counter | Statements that reached execution. |
+| `spyd_queries_failed_total` | counter | Statements that returned an error. |
+| `spyd_queries_cancelled_total` | counter | Statements stopped by a cancellation token. |
+| `spyd_bytes_in_total`, `spyd_bytes_out_total` | counter | Bytes read and written by both transports. |
+| `spyd_http_requests_total` | counter | HTTP API requests served. |
+| `spyd_http_requests_failed_total` | counter | HTTP API requests with a status of 400 or above. |
+| `spyd_query_latency_seconds` | histogram | Execution latency, not network handshake time. |
 
 Example alerts are packaged as Prometheus rules in
-`dashboards/sonicdb-alerts.yml`; `dashboards/README.md` shows the scrape and
+`dashboards/spyddb-alerts.yml`; `dashboards/README.md` shows the scrape and
 rule-loading configuration. The examples below are the same alert conditions
 without the annotations:
 
 ```yaml
-- alert: SonicDBReadinessLost
-  expr: up{job="sonicdb"} == 0
+- alert: SpydDBReadinessLost
+  expr: up{job="spyddb"} == 0
   for: 1m
 
-- alert: SonicDBAuthenticationFailures
-  expr: increase(sonic_authentication_failures_total[5m]) > 20
+- alert: SpydDBAuthenticationFailures
+  expr: increase(spyd_authentication_failures_total[5m]) > 20
   for: 5m
 
-- alert: SonicDBQueryFailureRate
+- alert: SpydDBQueryFailureRate
   expr: |
-    sum(rate(sonic_queries_failed_total[5m]))
+    sum(rate(spyd_queries_failed_total[5m]))
       /
-    clamp_min(sum(rate(sonic_queries_total[5m])), 1)
+    clamp_min(sum(rate(spyd_queries_total[5m])), 1)
       > 0.01
   for: 10m
 
-- alert: SonicDBCancellationSpike
-  expr: increase(sonic_queries_cancelled_total[10m]) > 50
+- alert: SpydDBCancellationSpike
+  expr: increase(spyd_queries_cancelled_total[10m]) > 50
   for: 10m
 ```
 
@@ -129,15 +129,15 @@ claim of distributed availability:
 - **Availability:** 99.9% of successful readiness probes over a rolling 30 days.
 - **Query correctness:** zero acknowledged writes lost after a process crash;
   the transaction and crash tests enforce the invariant before release.
-- **Tracing:** JSON spans are emitted for each SonicWire, pgwire, and HTTP
+- **Tracing:** JSON spans are emitted for each SpydWire, pgwire, and HTTP
   query on stdout when the server starts. Set `otlp_endpoint` to an OTLP/HTTP
   collector base such as `http://127.0.0.1:4318` to export metrics to
   `/v1/metrics` and query spans to `/v1/traces`. Export is best-effort and
   plain HTTP only; put a local collector beside the server when TLS is
-  required. The Grafana dashboard template is in `dashboards/sonicdb.json`;
+  required. The Grafana dashboard template is in `dashboards/spyddb.json`;
   it reads the `/metrics` endpoint.
 - **Latency:** 99% of local point-query statements under 10 ms and 99.9% under
-  100 ms on the reference test host. Measure the `sonic_query_latency_seconds`
+  100 ms on the reference test host. Measure the `spyd_query_latency_seconds`
   histogram; the bucket bounds are 1, 5, 10, 50, 100, 500, and 1000 ms plus
   5 s.
 - **Recovery:** a verified backup restores from an isolated host copy, and a
@@ -174,23 +174,23 @@ The listeners load the certificate, private key, and optional client CA once
 at start. To rotate TLS material, start a replacement listener with the new
 files, shift traffic to it, then drain the old listener. `ServerHandle::reload`
 rotates the credential table only; it does not replace live TLS material.
-SonicWire and the HTTP API share one TLS configuration, so rotating the
+SpydWire and the HTTP API share one TLS configuration, so rotating the
 certificate replaces both at the same restart.
 
 ## Logical dump and restore
 
-`sonic-cli --embedded --dump FILE` writes a native JSON image of collection
+`spyd-cli --embedded --dump FILE` writes a native JSON image of collection
 definitions, indexes, partitions, foreign keys, exclusions, roles, views,
 functions, procedures, policies, triggers, sequences, named composite types,
 and typed rows. Restore it into an empty data directory with
-`sonic-cli --embedded --data DIR --restore FILE`. The image is SonicDB-specific;
+`spyd-cli --embedded --data DIR --restore FILE`. The image is SpydDB-specific;
 it is not a PostgreSQL dump. Sequence definitions and their current values are
 preserved, so a restored `nextval` continues where the dump left off.
 
-`sonic-cli --embedded --dump-sql FILE` writes a PostgreSQL-compatible textual
+`spyd-cli --embedded --dump-sql FILE` writes a PostgreSQL-compatible textual
 image: schemas, tables, columns, indexes, sequences, rows, foreign keys, and
-views, with `-- sonicdb:` annotations carrying SonicDB-specific details.
-PostgreSQL can load the file with `psql`; `sonic-cli --restore-sql` reads it
+views, with `-- spyddb:` annotations carrying SpydDB-specific details.
+PostgreSQL can load the file with `psql`; `spyd-cli --restore-sql` reads it
 back, including a documented subset of `pg_dump --inserts` plain SQL. Objects
 or values that cannot be represented faithfully are refused before a file is
 written. Full-fidelity backups should still use `--dump`.
@@ -204,11 +204,11 @@ needs the collection definitions to exist first — and `--dump` remains the
 full-fidelity image.
 
 ```sh
-sonic-cli --embedded --data /var/lib/sonicdb \
+spyd-cli --embedded --data /var/lib/spyddb \
   --query 'orders | pick id, customer, total, placed_at' \
   --export /var/backups/orders.csv
 
-sonic-cli --embedded --data /var/lib/sonicdb \
+spyd-cli --embedded --data /var/lib/spyddb \
   --query 'orders | pick id, customer, total, placed_at' \
   --export /var/backups/orders.ndjson.gz \
   --export-columns /var/backups/orders.columns.json
@@ -227,7 +227,7 @@ The export runs against a data directory (`--embedded`), because it streams
 rows from the executor and never holds the result set in memory; the row
 ceiling that bounds a materialized statement (1,000,000 rows by default) does
 not apply to it, while the query's memory budget does. A remote export is
-refused: one SonicWire response carries a whole result in a single frame, so a
+refused: one SpydWire response carries a whole result in a single frame, so a
 remote export could not stream. Use the pgwire `COPY` path below for a
 server-side export, or run the CLI against the data directory.
 
@@ -248,7 +248,7 @@ server-side export, or run the CLI against the data directory.
   and ranges, and the compact JSON text for a `json` or `hstore` value.
 - A CSV file carries no type information. Write `--export-columns` beside it
   and the document records each column name and declared type in query order:
-  `{"format": "sonicdb-export-columns", "version": 1, "columns": [{"name":
+  `{"format": "spyddb-export-columns", "version": 1, "columns": [{"name":
   "id", "type": "u64"}, …]}`. That document is what a loader needs to read
   `12.30` as a decimal rather than a string.
 
@@ -300,10 +300,10 @@ The three surfaces write different things and are not interchangeable:
 
 | Surface | Formats | Streams | Target |
 | --- | --- | --- | --- |
-| `sonic-cli --export` | CSV, JSON array, NDJSON, optional gzip | Yes, one row at a time | Any writable path the operator names; no size cap. |
+| `spyd-cli --export` | CSV, JSON array, NDJSON, optional gzip | Yes, one row at a time | Any writable path the operator names; no size cap. |
 | pgwire `COPY t TO STDOUT` | CSV, JSON array | Yes, in 64 KiB chunks | The client connection. |
 | pgwire `COPY t TO 'file'` | CSV, JSON array | No, built in memory | Inside the configured `copy_directory`; 64 MiB cap. |
-| `sonic-cli --dump` | Native SonicDB JSON | No | Any writable path. |
+| `spyd-cli --dump` | Native SpydDB JSON | No | Any writable path. |
 
 The pgwire `COPY` path is the server-side option for an authenticated client
 and stays the right choice when the client already speaks the PostgreSQL wire
@@ -316,8 +316,8 @@ conventions and `--export` when the value must not be lost.
 The export paths are covered by:
 
 ```sh
-cargo test -p sonic-cli --test export
-cargo test -p sonic-cli --lib export::
+cargo test -p spyd-cli --test export
+cargo test -p spyd-cli --lib export::
 ```
 
 ## Backup and point-in-time recovery
@@ -342,7 +342,7 @@ prints the measured restore duration and fails if the restore exceeds the
 30-second bound:
 
 ```sh
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_base_backup_and_wal_archive_restore_to_an_exact_lsn -- --nocapture
 ```
 
@@ -357,7 +357,7 @@ as available.
 Build the server binary with:
 
 ```sh
-cargo build --release -p sonic-server --bin sonic-server
+cargo build --release -p spyd-server --bin spyd-server
 ```
 
 The JSON configuration is validated before the store opens. Keep it private;
@@ -366,8 +366,8 @@ it contains bearer tokens even when it is not in a secret manager. A missing
 remove that key after provisioning roles.
 
 ```sh
-sonic-server --config /etc/sonic/server.json --check
-sonic-server --config /etc/sonic/server.json
+spyd-server --config /etc/spyd/server.json --check
+spyd-server --config /etc/spyd/server.json
 ```
 
 `SIGINT` and `SIGTERM` start a drain, wait up to 30 seconds for active
@@ -383,8 +383,8 @@ non-root read-only container; it is not an operator.
 Generate a verifier from standard input:
 
 ```sh
-printf '%s\n' "$SONIC_PASSWORD" | \
-  sonic-server --hash-password alice --iterations 600000
+printf '%s\n' "$SPYD_PASSWORD" | \
+  spyd-server --hash-password alice --iterations 600000
 ```
 
 Place the printed object in the `scram` array of the configuration. The
@@ -395,8 +395,8 @@ password is never sent to the server.
 
 Set `grpc_bind` in the server configuration to bind the authenticated gRPC
 listener; leaving it unset binds no gRPC socket. The service is
-`sonicdb.v1.Sonicdb` with `Execute`, `Query`, `Health`, and `Cancel` RPCs. The
-proto is `crates/sonic-server/proto/sonicdb/v1/sonicdb.proto`.
+`spyddb.v1.Spyddb` with `Execute`, `Query`, `Health`, and `Cancel` RPCs. The
+proto is `crates/spyd-server/proto/spyddb/v1/spyddb.proto`.
 
 Authentication uses the existing token table in the `authorization` metadata
 as `Bearer <token>`; the credential's roles, tenant, and attributes become the
@@ -405,11 +405,11 @@ loopback. The listener uses the same query limits, cancellation registry, and
 shutdown drain as the other transports. `grpc_max_request_bytes`,
 `grpc_max_response_bytes`, `grpc_max_rows`, and `grpc_request_timeout_secs`
 bound a call. The integration proof is
-`cargo test -p sonic-server --test grpc`.
+`cargo test -p spyd-server --test grpc`.
 
 ## Consistency qualification
 
-`cargo test -p sonic-query --test consistency` runs a deterministic
+`cargo test -p spyd-query --test consistency` runs a deterministic
 Jepsen-style register and transaction history checker, rejects forged
 serializable and linearizable histories, checks that a snapshot never exposes
 half a committed transaction, kills a writer with `SIGKILL` and verifies zero
@@ -419,12 +419,12 @@ single-host qualification, not a claim about a distributed cluster.
 
 ## Command-line client
 
-`sonic-cli` sends one statement, prints the columns and rows, and exits. For a
+`spyd-cli` sends one statement, prints the columns and rows, and exits. For a
 local check, the embedded form opens the data directory directly:
 
 ```sh
-cargo run -p sonic-cli --bin sonic-cli -- \
-  --embedded --data ./sonic-data \
+cargo run -p spyd-cli --bin spyd-cli -- \
+  --embedded --data ./spyd-data \
   --query 'system | stats collection demo'
 ```
 
@@ -432,18 +432,18 @@ The embedded form uses the trusted system session. Do not expose it to
 untrusted callers; use the authenticated server path for those.
 
 ```sh
-SONIC_TOKEN=secret cargo run -p sonic-cli --bin sonic-cli -- \
+SPYD_TOKEN=secret cargo run -p spyd-cli --bin spyd-cli -- \
   --address 127.0.0.1:5433 \
   --query 'items | count'
 
-cargo run -p sonic-cli --bin sonic-cli -- \
+cargo run -p spyd-cli --bin spyd-cli -- \
   --address 127.0.0.1:5433 \
-  --ca /etc/sonic/ca.pem \
+  --ca /etc/spyd/ca.pem \
   --server-name db.internal \
   --query 'items | count'
 ```
 
-Prefer `SONIC_TOKEN` over `--token`: command-line arguments are visible to
+Prefer `SPYD_TOKEN` over `--token`: command-line arguments are visible to
 other processes on the host. The CLI refuses TLS unless both the CA and a
 server name are supplied, so it cannot silently skip certificate
 verification. It has no interactive REPL yet; pipe SQL on standard input when
@@ -468,7 +468,7 @@ final line in the active segment is truncated because it was never
 acknowledged as durable; a torn final line in a sealed segment is corruption.
 The manifest is written to a private temporary file, synchronized, renamed,
 and the directory is synchronized. The sink is opened and verified when the
-database opens, before the SonicWire and HTTP listeners begin serving.
+database opens, before the SpydWire and HTTP listeners begin serving.
 
 For a write or DDL statement, the `started` record is synchronized before the
 statement executes, and the outcome record is synchronized before the client
@@ -522,7 +522,7 @@ appending can capture a torn tail; the next open repairs it, but the copy is
 not a point-in-time audit set unless the audit directory is quiesced.
 
 The recorded target is the first 256 characters of the statement text. Do not
-put inline secrets in SonicQL; bind them as `$n` parameters (parameters are not
+put inline secrets in SpydQL; bind them as `$n` parameters (parameters are not
 recorded). Set `LimitMEMLOCK` for the locked-memory requirement described
 below.
 
@@ -539,12 +539,12 @@ the catalog generation and a digest of the user, user id, roles, tenant, and
 ABAC attributes. Any committed schema, role, grant, or policy change bumps the
 generation, and a token reload that changes roles changes the fingerprint.
 Every execution re-authorizes against the current catalog and returns
-`409 statement_expired` if either key moved. The client prepares the SonicQL
+`409 statement_expired` if either key moved. The client prepares the SpydQL
 text again; the Java SDK does this automatically.
 
 The cache is process-local and does not survive a restart. Monitor
-`sonic_prepared_created_total`, `sonic_prepared_hits_total`,
-`sonic_prepared_expired_total`, and `sonic_prepared_missed_total`. There is no
+`spyd_prepared_created_total`, `spyd_prepared_hits_total`,
+`spyd_prepared_expired_total`, and `spyd_prepared_missed_total`. There is no
 cost-based or generic-vs-custom plan switching yet; the analyzer's plan is
 reused while the generation and security context are stable.
 
@@ -593,7 +593,7 @@ full refresh, not an incremental view-maintenance path.
 
 A continuous aggregate is a materialized view with its own due interval:
 
-```sonicql
+```spydql
 create continuous agg hourly_sales from orders {
   | group by hour(at) | agg count() as n, sum(total) as total
   | refresh every 1m
@@ -633,7 +633,7 @@ unsupported expressions already fall back automatically.
 The measurement harness is:
 
 ```sh
-cargo run --release --example columnar_bench -p sonic-query
+cargo run --release --example columnar_bench -p spyd-query
 ```
 
 It builds two identical 100,000-row collections, one accelerated and one with
@@ -676,16 +676,16 @@ key fails the open; it is never treated as an unencrypted store.
 
 ```toml
 [storage]
-encryption_key_path = "/etc/sonicdb/storage.key"
+encryption_key_path = "/etc/spyddb/storage.key"
 ```
 
 Back up the key separately from the data. A backup without its key is
 unreadable. The operator path is:
 
 ```sh
-sonic-cli --embedded --data /var/lib/sonicdb \
-  --storage-key /etc/sonicdb/storage-new.key \
-  --old-storage-key /etc/sonicdb/storage-old.key \
+spyd-cli --embedded --data /var/lib/spyddb \
+  --storage-key /etc/spyddb/storage-new.key \
+  --old-storage-key /etc/spyddb/storage-old.key \
   --rotate-storage --retire-storage-keys
 ```
 
@@ -709,11 +709,11 @@ platforms must configure the equivalent process-level crash-dump policy.
 From the CLI, with the database stopped:
 
 ```sh
-sonic-cli --embedded --data /var/lib/sonicdb \
-  --keyring /etc/sonicdb/keyring.json --rotate-keyring
+spyd-cli --embedded --data /var/lib/spyddb \
+  --keyring /etc/spyddb/keyring.json --rotate-keyring
 
-sonic-cli --embedded --data /var/lib/sonicdb \
-  --keyring /etc/sonicdb/keyring.json --retire-old-keys
+spyd-cli --embedded --data /var/lib/spyddb \
+  --keyring /etc/spyddb/keyring.json --retire-old-keys
 ```
 
 Rotate first. Retirement is refused unless every stored row and segment can

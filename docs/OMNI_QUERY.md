@@ -1,9 +1,9 @@
 # Omni acceptance query
 
-This is the executable U13 proof: one SonicQL statement reads four models
+This is the executable U13 proof: one SpydQL statement reads four models
 under one snapshot and one security context.
 
-```sonicql
+```spydql
 with nearby as (
   omni_docs | where nearest(v, $1, 2) | pick id
 )
@@ -25,8 +25,8 @@ It uses:
 Proof:
 
 ```sh
-cargo test -p sonic-query --test database \
-  one_sonicql_query_combines_row_fulltext_vector_and_geo
+cargo test -p spyd-query --test database \
+  one_spydql_query_combines_row_fulltext_vector_and_geo
 ```
 
 The test seeds `omni_docs` and asserts exactly one row (`id = 1`). The
@@ -40,7 +40,7 @@ shows the intersection.
 
 Two bounded-memory aggregates are available:
 
-```sonicql
+```spydql
 events | agg approx_count_distinct(user_id) as users
 events | agg approx_percentile(latency_ms, 0.95) as p95
 ```
@@ -48,7 +48,7 @@ events | agg approx_percentile(latency_ms, 0.95) as p95
 Continuous aggregates use the same materialized-view engine with an explicit
 refresh interval:
 
-```sonicql
+```spydql
 create continuous agg hourly_sales from orders {
   | group by hour(at) | agg count() as n, sum(total) as total
   | refresh every 1m

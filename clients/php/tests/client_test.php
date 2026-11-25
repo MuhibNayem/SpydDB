@@ -3,7 +3,7 @@
 /**
  * The PHP driver against a running server.
  *
- * The address comes from SONICDB_ADDRESS and the token from SONICDB_TOKEN. A
+ * The address comes from SPYDDB_ADDRESS and the token from SPYDDB_TOKEN. A
  * run without them prints SKIP and exits 0.
  */
 
@@ -11,8 +11,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../src/Client.php';
 
-use SonicDB\Client;
-use SonicDB\Error;
+use SpydDB\Client;
+use SpydDB\Error;
 
 $failures = 0;
 $checks = 0;
@@ -37,13 +37,13 @@ function check_text(?string $actual, string $expected, string $what): void
     }
 }
 
-$address = getenv('SONICDB_ADDRESS');
+$address = getenv('SPYDDB_ADDRESS');
 if ($address === false || $address === '') {
-    echo "SKIP: SONICDB_ADDRESS is not set\n";
+    echo "SKIP: SPYDDB_ADDRESS is not set\n";
     exit(0);
 }
-$token = getenv('SONICDB_TOKEN') ?: 'php-token';
-$dsn = "sonicdb://bench:{$token}@{$address}/bench";
+$token = getenv('SPYDDB_TOKEN') ?: 'php-token';
+$dsn = "spyddb://bench:{$token}@{$address}/bench";
 
 try {
     $client = new Client($dsn, 10000);
@@ -120,20 +120,20 @@ try {
     check($threw, 'a bad statement throws');
 
     // The pool reuses a connection.
-    $pool = new SonicDB\Pool($dsn, 4, 2);
+    $pool = new SpydDB\Pool($dsn, 4, 2);
     for ($index = 0; $index < 5; $index++) {
         $pool->query('system | stats catalog');
     }
     check($pool->idleCount() === 1, 'the pool kept one idle connection');
 
     // A connection string is read the way it is written.
-    $options = Client::parseDsn('sonicdb://bench:secret@10.0.0.1:6000/bench');
+    $options = Client::parseDsn('spyddb://bench:secret@10.0.0.1:6000/bench');
     check($options['host'] === '10.0.0.1', 'the host is read');
     check($options['port'] === 6000, 'the port is read');
     check($options['user'] === 'bench', 'the user is read');
     check($options['password'] === 'secret', 'the password is read');
     check($options['database'] === 'bench', 'the database is read');
-    $tokenOnly = Client::parseDsn('sonicdb://abc123@127.0.0.1/db');
+    $tokenOnly = Client::parseDsn('spyddb://abc123@127.0.0.1/db');
     check($tokenOnly['user'] === '' && $tokenOnly['password'] === 'abc123', 'a token has no user');
     check($tokenOnly['port'] === 5433, 'the port defaults');
 } catch (Error $error) {

@@ -1,0 +1,96 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: spyddb/server
+  tag: latest
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+replicaCount: 1
+
+namespace:
+  create: false
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+service:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: spydwire
+      port: 5433
+      targetPort: spydwire
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+    - name: http
+      port: 8080
+      targetPort: http
+
+config:
+  secretName: spyddb-config
+  key: server.json
+
+tls:
+  secretName: spyddb-tls
+
+persistence:
+  size: 20Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+terminationGracePeriodSeconds: 60
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+    add:
+      - IPC_LOCK
+
+readinessProbe:
+  path: /v1/health
+  scheme: HTTPS
+  initialDelaySeconds: 2
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 6
+
+livenessProbe:
+  path: /v1/health
+  scheme: HTTPS
+  initialDelaySeconds: 30
+  periodSeconds: 20
+  timeoutSeconds: 3
+  failureThreshold: 3

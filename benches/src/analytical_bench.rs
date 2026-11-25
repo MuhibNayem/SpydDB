@@ -4,14 +4,14 @@
 //! filtered count, aggregate, grouped aggregate, top-k, and distinct grouping
 //! in the `clickbench` suite, and a grouped aggregate, a filtered aggregate,
 //! and a top-k in the `tpc-h` suite. Neither suite is an official ClickBench or
-//! TPC-H result: the schema, the data, and the query text are SonicDB's own.
+//! TPC-H result: the schema, the data, and the query text are SpydDB's own.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sonic_core::SonicResult;
-use sonic_core::config::{SonicConfig, WalDurability};
-use sonic_query::Database;
+use spyd_core::SpydResult;
+use spyd_core::config::{SpydConfig, WalDurability};
+use spyd_query::Database;
 use tempfile::TempDir;
 
 use crate::fingerprint::Fingerprint;
@@ -22,7 +22,7 @@ const REGIONS: u64 = 10;
 const DEVICES: u64 = 5;
 
 /// The wording that marks both suites as unofficial in every document.
-const DISCLAIMER: &str = "A deterministic analytical workload over a SonicDB columnar table. It is \
+const DISCLAIMER: &str = "A deterministic analytical workload over a SpydDB columnar table. It is \
 ClickBench-shaped and TPC-H-shaped only; it is not an official ClickBench or TPC-H result, not a \
 certification, and not a capacity claim.";
 
@@ -164,7 +164,7 @@ impl AnalyticalReport {
     }
 }
 
-pub fn run(options: &AnalyticalOptions) -> SonicResult<AnalyticalReport> {
+pub fn run(options: &AnalyticalOptions) -> SpydResult<AnalyticalReport> {
     let temporary;
     let directory = match &options.data_directory {
         Some(directory) => {
@@ -176,7 +176,7 @@ pub fn run(options: &AnalyticalOptions) -> SonicResult<AnalyticalReport> {
             temporary.path()
         }
     };
-    let mut config = SonicConfig::default();
+    let mut config = SpydConfig::default();
     config.storage.data_dir = directory.to_path_buf();
     config.wal.durability = WalDurability::Async;
     config.memtable.max_size_bytes = 64 * 1024 * 1024;

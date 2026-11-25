@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 
-use sonic_bench::ycsb_bench::{self, YcsbOptions};
+use spyd_bench::ycsb_bench::{self, YcsbOptions};
 
 const USAGE: &str = "usage: ycsb_bench [--records N] [--operations N] [--read-percent N] [--seed N] [--data-dir PATH] [--json]";
 

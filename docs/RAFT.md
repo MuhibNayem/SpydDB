@@ -6,7 +6,7 @@ changes membership through the log. What is *not* claimed is a deployed
 multi-host service: the three-node run is three servers over real sockets within
 one test process, not three machines.
 
-`sonic-raft` connects raft-rs 0.7 to the physical SonicDB storage commit
+`spyd-raft` connects raft-rs 0.7 to the physical SpydDB storage commit
 boundary. It uses the existing engine and WAL rather than treating a
 successful asynchronous archive refresh as a quorum commit. A `raft` section in
 the server's configuration file — `id`, `cluster_id`, `voters`, `peer_bind`, the
@@ -41,12 +41,12 @@ remains standalone, or uses the separately documented asynchronous shipping API.
 
 A proposal timeout or leadership change can have an unknown outcome. A write
 that was proposed can commit later even if its caller receives an error. Do
-not blindly retry non-idempotent logical operations. `SonicError::Replication`
+not blindly retry non-idempotent logical operations. `SpydError::Replication`
 now carries `outcome_unknown`; a later barrier failure or multi-step failure
 after successful physical writes preserves that uncertainty. HTTP returns 503
 with `replication_unavailable` or `commit_outcome_unknown`; gRPC returns
 Unavailable with the corresponding code. Pgwire preserves typed transaction
-errors and uses SQLSTATE `57P03` or `08007`. The legacy SonicWire error frame
+errors and uses SQLSTATE `57P03` or `08007`. The legacy SpydWire error frame
 still carries error text; structured native error metadata remains work.
 
 ## Query/session integration
@@ -80,7 +80,7 @@ columns until sorting and resolves selected output aliases before projecting.
 Pgwire checks connection epochs before messages and idle notification delivery.
 A leadership/session change closes the connection, discarding portals, cursors,
 COPY state and the transaction actor. HTTP catalog metadata refuses followers;
-ordinary HTTP/gRPC/SonicWire data operations use the guarded database paths.
+ordinary HTTP/gRPC/SpydWire data operations use the guarded database paths.
 Raw `Database::catalog`/`engine` access remains trusted local diagnostic access,
 not a linearizable public query substitute.
 
@@ -135,7 +135,7 @@ Membership is static. Each message carries a fingerprint of the cluster,
 initial image, and voter configuration. The mailbox checks this fingerprint,
 source membership, destination, frame size, and queue capacity. The transport
 trait requires bounded/non-blocking sends and authenticated peers. In addition
-to the fault-injecting test transport, `sonic_raft::network` provides a real
+to the fault-injecting test transport, `spyd_raft::network` provides a real
 bounded TCP/mutual-TLS transport. It is available through the library; the
 standalone server still needs cluster activation configuration.
 
@@ -158,7 +158,7 @@ Each node needs a distinct CA-signed leaf certificate and key. The local
 Every `Peer` contains its immutable ID, socket address, validated server DNS/IP
 SAN and SHA-256 DER leaf-certificate pin. Certificates cannot share peer IDs or
 pins, and the local certificate cannot authorize a remote voter. Both endpoints
-require TLS 1.3 and ALPN `sonicdb-raft/1`. The client checks the CA, server SAN
+require TLS 1.3 and ALPN `spyddb-raft/1`. The client checks the CA, server SAN
 and expected pin; the server requires a valid client certificate and maps its
 pin to an authorized voter. Early data is disabled. Pin changes currently
 require coordinated restart; automatic credential rotation remains work.
@@ -191,7 +191,7 @@ unauthenticated handshakes. Shutdown aborts all socket tasks and joins the
 runtime thread; stalled peers do not keep background workers alive. Counters
 expose delivered/rejected frames/connections and failed outgoing frames.
 
-`cargo test -p sonic-raft --test network` uses real loopback sockets, distinct
+`cargo test -p spyd-raft --test network` uses real loopback sockets, distinct
 certificates and three durable stores. It covers commit/failover, stale-leader
 refusal, a restarted node catching up, missing/unpinned client certificates,
 server pin/SAN mismatch, spoofed header/body identities, malformed and
@@ -220,7 +220,7 @@ implemented and proved (see `Implementation and evidence` below). What is not:
 - **Cluster-wide maintenance and key distribution.** `backup_to`, local
   `rotate_keyring` and `retire_old_keys` refuse a cluster-bound database until the
   coordination exists. Standalone behaviour is unchanged.
-- **Structured native SonicWire error metadata** for an uncertain commit. The
+- **Structured native SpydWire error metadata** for an uncertain commit. The
   protocol reports a typed string; a driver cannot distinguish "this failed" from
   "this may have committed" without reading it.
 
@@ -251,9 +251,9 @@ on disk. The storage engine's disk admission controls remain separate.
 
 ```sh
 ulimit -c 0
-cargo test -p sonic-raft --all-features
-cargo test -p sonic-storage
-cargo test -p sonic-storage --lib replication::tests
+cargo test -p spyd-raft --all-features
+cargo test -p spyd-storage
+cargo test -p spyd-storage --lib replication::tests
 cargo check --all-targets --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 ```
@@ -270,7 +270,7 @@ committed state-machine application, reopen every store, and verify atomic
 recovery and a second restart. These tests establish these bounded cases; they
 are not network-service qualification or Jepsen certification.
 
-Query-layer verification: `cargo test -p sonic-query --test raft_queries`
+Query-layer verification: `cargo test -p spyd-query --test raft_queries`
 covers new-leader catalog/clock refresh, uncertainty draining while only append
 traffic is blocked, old-leader/regained-leader fencing, auto-increment
 reservations, prepared instance/epoch expiry, transaction snapshots, reentrant

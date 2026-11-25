@@ -6,9 +6,9 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <AssemblyName>SonicDb.Tests</AssemblyName>
+    <AssemblyName>SpydDb.Tests</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../SonicDb/SonicDb.csproj" />
+    <ProjectReference Include="../SpydDb/SpydDb.csproj" />
   </ItemGroup>
 </Project>

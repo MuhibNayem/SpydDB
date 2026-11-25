@@ -1,15 +1,15 @@
 # Identity federation
 
-SonicDB accepts five kinds of externally issued identity, all funnelled through
+SpydDB accepts five kinds of externally issued identity, all funnelled through
 one chokepoint so every transport inherits them:
 
 | Provider | Credential | Transports |
 |---|---|---|
-| static token | `Authorization: Bearer <token>` | SonicWire, HTTP, gRPC, pgwire password |
-| minted session | `Authorization: Bearer <session-jwt>` | SonicWire, HTTP, gRPC |
-| federated JWT | `Authorization: Bearer <idp-jwt>` | SonicWire, HTTP, gRPC, pgwire password |
-| LDAP / Active Directory | username + directory password | SonicWire `AuthenticatePassword`, pgwire password |
-| Kerberos 5 | AP-REQ (optionally GSS-wrapped) | SonicWire `AuthenticateKerberos`, pgwire GSSAPI |
+| static token | `Authorization: Bearer <token>` | SpydWire, HTTP, gRPC, pgwire password |
+| minted session | `Authorization: Bearer <session-jwt>` | SpydWire, HTTP, gRPC |
+| federated JWT | `Authorization: Bearer <idp-jwt>` | SpydWire, HTTP, gRPC, pgwire password |
+| LDAP / Active Directory | username + directory password | SpydWire `AuthenticatePassword`, pgwire password |
+| Kerberos 5 | AP-REQ (optionally GSS-wrapped) | SpydWire `AuthenticateKerberos`, pgwire GSSAPI |
 
 OIDC and SAML are browser flows: they authenticate the user at the IdP and mint
 a **minted session token**, which the client then presents as an ordinary
@@ -27,16 +27,16 @@ provider.
 ```jsonc
 {
   "identity": {
-    "realm": "sonicdb",
+    "realm": "spyddb",
 
     "jwt": {
       "issuer": "https://idp.example.com",
-      "audience": "sonicdb",
+      "audience": "spyddb",
       "algorithms": ["RS256", "ES256", "HS256"],
-      "hmac_secret_file": "/etc/sonicdb/jwt-hmac",
-      "jwks_file": "/etc/sonicdb/jwks.json",
+      "hmac_secret_file": "/etc/spyddb/jwt-hmac",
+      "jwks_file": "/etc/spyddb/jwks.json",
       "jwks_url": "https://idp.example.com/jwks.json",
-      "jwks_ca_file": "/etc/sonicdb/idp-ca.pem",
+      "jwks_ca_file": "/etc/spyddb/idp-ca.pem",
       "jwks_refresh_secs": 300,
       "clock_skew_secs": 60,
       "claim_user": "sub",
@@ -48,22 +48,22 @@ provider.
     },
 
     "minted": {
-      "audience": "sonicdb",
-      "key_file": "/etc/sonicdb/session-key",
+      "audience": "spyddb",
+      "key_file": "/etc/spyddb/session-key",
       "lifetime_secs": 900
     },
 
     "oidc": [{
       "name": "corp",
       "issuer": "https://idp.example.com",
-      "client_id": "sonicdb",
-      "client_secret_file": "/etc/sonicdb/oidc-secret",
+      "client_id": "spyddb",
+      "client_secret_file": "/etc/spyddb/oidc-secret",
       "redirect_url": "https://db.example.com/v1/auth/corp/callback",
       "scopes": ["openid", "profile", "email"],
       "authorization_endpoint": "https://idp.example.com/authorize",
       "token_endpoint": "https://idp.example.com/token",
       "jwks_uri": "https://idp.example.com/jwks.json",
-      "ca_file": "/etc/sonicdb/idp-ca.pem",
+      "ca_file": "/etc/spyddb/idp-ca.pem",
       "claim_user": "email",
       "claim_roles": "groups",
       "claim_tenant": "tenant",
@@ -75,7 +75,7 @@ provider.
 
     "saml": [{
       "name": "corp-saml",
-      "idp_metadata_file": "/etc/sonicdb/idp-metadata.xml",
+      "idp_metadata_file": "/etc/spyddb/idp-metadata.xml",
       "sp_entity_id": "https://db.example.com/saml",
       "acs_url": "https://db.example.com/v1/auth/corp-saml/callback",
       "audience": "https://db.example.com/saml",
@@ -92,10 +92,10 @@ provider.
       "name": "corp-ad",
       "url": "ldaps://dc1.example.com:636",
       "start_tls": false,
-      "ca_file": "/etc/sonicdb/directory-ca.pem",
+      "ca_file": "/etc/spyddb/directory-ca.pem",
       "bind_dn_template": "{user}@example.com",
-      "service_bind_dn": "CN=sonicdb,OU=Service,DC=example,DC=com",
-      "service_bind_password_file": "/etc/sonicdb/directory-bind",
+      "service_bind_dn": "CN=spyddb,OU=Service,DC=example,DC=com",
+      "service_bind_password_file": "/etc/spyddb/directory-bind",
       "base_dn": "dc=example,dc=com",
       "user_filter": "(&(objectClass=user)(sAMAccountName={user}))",
       "attributes": {
@@ -104,7 +104,7 @@ provider.
         "tenant": "extensionAttribute1"
       },
       "group_to_roles": {
-        "CN=Sonic Admins,OU=Groups,DC=example,DC=com": ["admin"]
+        "CN=Spyd Admins,OU=Groups,DC=example,DC=com": ["admin"]
       },
       "default_roles": [],
       "search_timeout_secs": 5,
@@ -117,8 +117,8 @@ provider.
     "kerberos": [{
       "name": "corp-krb",
       "realm": "EXAMPLE.COM",
-      "service_principal": "sonicdb/db.example.com@EXAMPLE.COM",
-      "keytab_file": "/etc/sonicdb/sonicdb.keytab",
+      "service_principal": "spyddb/db.example.com@EXAMPLE.COM",
+      "keytab_file": "/etc/spyddb/spyddb.keytab",
       "enctypes": ["aes256-cts-hmac-sha1-96", "aes128-cts-hmac-sha1-96"],
       "clock_skew_secs": 300,
       "replay_cache_entries": 4096,
@@ -203,8 +203,8 @@ revoked key stops verifying once the cache refreshes.
 A minted token is a real signed credential, not a shared secret:
 
 ```
-base64url({"alg":"HS256","kid":"<8 hex>","typ":"sonicdb-session+json"})
-  . base64url({iss:"sonicdb", aud:<audience>, sub:<user>, roles:[...],
+base64url({"alg":"HS256","kid":"<8 hex>","typ":"spyddb-session+json"})
+  . base64url({iss:"spyddb", aud:<audience>, sub:<user>, roles:[...],
                tenant, attributes, iat, exp, jti, provider})
   . base64url(HMAC-SHA256(...))
 ```
@@ -215,7 +215,7 @@ base64url({"alg":"HS256","kid":"<8 hex>","typ":"sonicdb-session+json"})
 - `kid` is the first four bytes of the key's SHA-256 digest. A token whose `kid`
   is not the current one is refused rather than tried against a key history.
 - Verification uses the signer's **own** key and audience, never the federated
-  JWT verifier, so an IdP key can never validate a SonicDB session.
+  JWT verifier, so an IdP key can never validate a SpydDB session.
 - `exp` is required and checked with zero leeway; `aud` and `iss` are checked.
   The signature comparison is constant time.
 - `lifetime_secs` is capped at 24 hours by validation; 15 minutes is the
@@ -435,9 +435,9 @@ keytab works.
 
 | Transport | Static token | Minted session | JWT | LDAP | Kerberos |
 |---|---|---|---|---|---|
-| SonicWire `Authenticate{token}` | yes | yes | yes | — | — |
-| SonicWire `AuthenticatePassword{user,password}` | yes (token as password) | — | yes (token as password) | yes | — |
-| SonicWire `AuthenticateKerberos{ap_req}` | — | — | — | — | yes |
+| SpydWire `Authenticate{token}` | yes | yes | yes | — | — |
+| SpydWire `AuthenticatePassword{user,password}` | yes (token as password) | — | yes (token as password) | yes | — |
+| SpydWire `AuthenticateKerberos{ap_req}` | — | — | — | — | yes |
 | HTTP `Authorization: Bearer` | yes | yes | yes | — | — |
 | gRPC `authorization` metadata | yes | yes | yes | — | — |
 | pgwire password | yes | — | yes | yes | — |
@@ -469,7 +469,7 @@ wrong local token cannot become a second directory guess.
 
 **What it cannot do**
 
-- Forge a static token, a SCRAM proof, or a SonicDB minted session (different
+- Forge a static token, a SCRAM proof, or a SpydDB minted session (different
   key, different audience).
 - Reach another provider's identities, or bypass a configured role map.
 - Change the `aud`, `iss`, or lifetime checks: those are configuration.
@@ -513,15 +513,15 @@ failed or whether a user exists.
 
 ```bash
 # Everything, including the fixtures' own RFC vector checks.
-cargo test -p sonic-server --test identity
+cargo test -p spyd-server --test identity
 
 # One provider.
-cargo test -p sonic-server --test identity jwt
-cargo test -p sonic-server --test identity saml
-cargo test -p sonic-server --test identity ldap
-cargo test -p sonic-server --test identity kerberos
-cargo test -p sonic-server --test identity oidc
-cargo test -p sonic-server --test identity minted
+cargo test -p spyd-server --test identity jwt
+cargo test -p spyd-server --test identity saml
+cargo test -p spyd-server --test identity ldap
+cargo test -p spyd-server --test identity kerberos
+cargo test -p spyd-server --test identity oidc
+cargo test -p spyd-server --test identity minted
 ```
 
 The tests are not mocks of the decision:
@@ -551,5 +551,5 @@ The tests are not mocks of the decision:
 | config round trip and validation | `the_identity_section_round_trips_through_json`, `duplicate_provider_names_are_refused`, `an_insecure_jwks_url_is_refused_except_on_loopback`, `a_production_identity_provider_without_tls_is_refused` |
 
 To test against a real IdP, point a provider at it and use
-`cargo test -p sonic-server --test identity` as the shape of the exchange; the
+`cargo test -p spyd-server --test identity` as the shape of the exchange; the
 fixtures document exactly which fields an IdP must produce.

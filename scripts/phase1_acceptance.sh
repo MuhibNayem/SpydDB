@@ -17,14 +17,14 @@ echo "== workspace tests =="
 cargo test --workspace --all-targets
 
 echo "== isolated-host restore =="
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_backup_restores_on_an_isolated_host_copy_with_its_rows -- --nocapture
 
 echo "== replication spine =="
-cargo test -p sonic-query --test replication -- --nocapture
+cargo test -p spyd-query --test replication -- --nocapture
 
 echo "== point-read acceptance (1M records, 200k reads) =="
-cargo bench -p sonic-bench --bench acceptance -- \
+cargo bench -p spyd-bench --bench acceptance -- \
   --records 1000000 --reads 200000
 
 echo "phase 1 acceptance: PASS"

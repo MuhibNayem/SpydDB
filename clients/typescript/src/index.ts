@@ -1,4 +1,4 @@
-/** Official TypeScript driver and ORM for SonicDB. */
+/** Official TypeScript driver and ORM for SpydDB. */
 
 export {
   Client,
@@ -8,29 +8,29 @@ export {
   parseConnectionString,
   resolveOptions,
 } from "./client.ts";
-export type { Column, ConnectionOptions, ResolvedOptions } from "./client.ts";
+export type { Column, ConnectionOptions, PreparedStatement, ResolvedOptions } from "./client.ts";
 export {
-  SonicError,
-  SonicValueError,
-  SonicConnectionError,
-  SonicTimeoutError,
-  SonicProtocolError,
-  SonicAuthenticationError,
-  SonicQueryError,
-  SonicTypeError,
-  SonicPermissionError,
-  SonicResourceError,
-  SonicConstraintError,
-  SonicSchemaError,
-  SonicCancelledError,
-  SonicConflictError,
-  SonicUnsupportedError,
-  SonicNoResultError,
-  SonicMultipleResultsError,
+  SpydError,
+  SpydValueError,
+  SpydConnectionError,
+  SpydTimeoutError,
+  SpydProtocolError,
+  SpydAuthenticationError,
+  SpydQueryError,
+  SpydTypeError,
+  SpydPermissionError,
+  SpydResourceError,
+  SpydConstraintError,
+  SpydSchemaError,
+  SpydCancelledError,
+  SpydConflictError,
+  SpydUnsupportedError,
+  SpydNoResultError,
+  SpydMultipleResultsError,
   classifyError,
 } from "./errors.ts";
 export { crc32c } from "./crc32c.ts";
-export { encodeFrame, decodeFrame, FrameReader, MAGIC, HEADER_BYTES, DEFAULT_MAX_FRAME_BYTES } from "./protocol.ts";
+export { encodeFrame, decodeFrame, FrameReader, MAGIC, MAGIC_V2, HEADER_BYTES, DEFAULT_MAX_FRAME_BYTES } from "./protocol.ts";
 export {
   Decimal,
   DecimalParam,

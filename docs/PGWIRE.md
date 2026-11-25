@@ -1,7 +1,7 @@
 # PostgreSQL wire compatibility
 
-SonicDB exposes a PostgreSQL wire v3 listener for standard clients. This is a
-compatibility layer over the SonicQL engine, not a claim that SonicDB is a
+SpydDB exposes a PostgreSQL wire v3 listener for standard clients. This is a
+compatibility layer over the SpydQL engine, not a claim that SpydDB is a
 drop-in PostgreSQL replacement.
 
 ## Start it
@@ -11,8 +11,8 @@ Set `pgwire_bind` in the server JSON:
 ```json
 {
   "pgwire_bind": "127.0.0.1:5432",
-  "copy_directory": "/var/lib/sonic/copy",
-  "tls": { "certificate": "/etc/sonic/tls/server.crt", "private_key": "/etc/sonic/tls/server.key" }
+  "copy_directory": "/var/lib/spyd/copy",
+  "tls": { "certificate": "/etc/spyd/tls/server.crt", "private_key": "/etc/spyd/tls/server.key" }
 }
 ```
 
@@ -97,8 +97,8 @@ changing semantics.
 The client conformance harness is:
 
 ```sh
-SONIC_PG_HOST=127.0.0.1 SONIC_PG_PORT=5432 \
-SONIC_PG_USER=admin SONIC_PG_PASSWORD=secret SONIC_PG_SSLMODE=disable \
+SPYD_PG_HOST=127.0.0.1 SPYD_PG_PORT=5432 \
+SPYD_PG_USER=admin SPYD_PG_PASSWORD=secret SPYD_PG_SSLMODE=disable \
 python3 scripts/pgwire_conformance.py
 ```
 

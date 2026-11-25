@@ -18,18 +18,18 @@ index=0
 
 # package|test-target|test-name|ignored
 cases=(
-    "sonic-query|transactions|a_process_killed_before_commit_leaves_no_uncommitted_row|"
-    "sonic-query|transactions|a_transaction_commit_is_all_or_nothing_after_a_process_kill|"
-    "sonic-query|transactions|a_transactional_ddl_killed_before_commit_leaves_no_catalog_or_rows|"
-    "sonic-query|transactions|a_transactional_ddl_killed_after_commit_keeps_catalog_and_rows|"
-    "sonic-query|enterprise|a_killed_query_process_keeps_every_acknowledged_row|"
-    "sonic-query|enterprise|a_killed_flash_sale_process_keeps_the_stock_invariant|"
-    "sonic-query|enterprise|a_deadline_cancels_a_query_without_corrupting_the_store|"
-    "sonic-query|database|a_crash_before_a_materialized_view_reclaim_is_finished_on_open|"
-    "sonic-query|database|a_crash_between_a_catalog_drop_and_the_reclaim_is_finished_on_open|"
-    "sonic-storage|batch|a_torn_batch_is_dropped_whole|"
-    "sonic-storage|security|a_log_that_was_cut_short_never_crashes_the_engine|"
-    "sonic-query|enterprise|a_heavy_soak_keeps_every_row_visible|ignored"
+    "spyd-query|transactions|a_process_killed_before_commit_leaves_no_uncommitted_row|"
+    "spyd-query|transactions|a_transaction_commit_is_all_or_nothing_after_a_process_kill|"
+    "spyd-query|transactions|a_transactional_ddl_killed_before_commit_leaves_no_catalog_or_rows|"
+    "spyd-query|transactions|a_transactional_ddl_killed_after_commit_keeps_catalog_and_rows|"
+    "spyd-query|enterprise|a_killed_query_process_keeps_every_acknowledged_row|"
+    "spyd-query|enterprise|a_killed_flash_sale_process_keeps_the_stock_invariant|"
+    "spyd-query|enterprise|a_deadline_cancels_a_query_without_corrupting_the_store|"
+    "spyd-query|database|a_crash_before_a_materialized_view_reclaim_is_finished_on_open|"
+    "spyd-query|database|a_crash_between_a_catalog_drop_and_the_reclaim_is_finished_on_open|"
+    "spyd-storage|batch|a_torn_batch_is_dropped_whole|"
+    "spyd-storage|security|a_log_that_was_cut_short_never_crashes_the_engine|"
+    "spyd-query|enterprise|a_heavy_soak_keeps_every_row_visible|ignored"
 )
 
 printf '%-46s %-8s %s\n' "case" "result" "elapsed"
@@ -71,7 +71,7 @@ done
 index=$((index + 1))
 log="$LOGS/$index.log"
 started=$(now_ms)
-if cargo test -p sonic-query --features failpoints --test failpoints -- --nocapture >"$log" 2>&1; then
+if cargo test -p spyd-query --features failpoints --test failpoints -- --nocapture >"$log" 2>&1; then
     result="passed"
 else
     result="FAILED"

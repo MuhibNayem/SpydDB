@@ -33,7 +33,7 @@
 
 - Plaintext on a non-loopback address is refused.
 - A production configuration without TLS is refused by
-  `SonicConfig::validate`.
+  `SpydConfig::validate`.
 - Authentication failures are bounded per peer.
 - Tenant admission is checked before the query runs.
 - A restore below the version retention floor is refused.

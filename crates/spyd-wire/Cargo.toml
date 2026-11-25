@@ -1,0 +1,18 @@
+[package]
+name = "spyd-wire"
+description = "The SpydWire frame format and its request and response messages"
+homepage = "https://hub.docker.com/r/nayem7663/spyddb"
+repository = "https://github.com/spyddb/spyddb"
+keywords = ["spyddb", "spydwire", "protocol", "database"]
+categories = ["database", "network-programming"]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spyd-core = { version = "0.1.0", path = "../spyd-core" }
+serde.workspace = true
+serde_json.workspace = true
+crc32c.workspace = true

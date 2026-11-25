@@ -2,13 +2,13 @@
 """Shared building blocks for the P8-09 soak and network-partition harnesses.
 
 This module owns only primitives; the two drivers are ``p8_09_soak.py`` and
-``p8_09_partition.py``. Everything here talks to a real ``sonic-server`` child
+``p8_09_partition.py``. Everything here talks to a real ``spyd-server`` child
 process over real loopback sockets. Nothing imports the Rust crates, nothing
 requires root, and nothing touches a host firewall: partitions are produced by a
 loopback TCP proxy that can refuse, reset, or black-hole the byte stream.
 
 The module deliberately has no third-party dependencies. CRC32C is the
-SonicWire frame checksum, so a pure-Python table-driven implementation is
+SpydWire frame checksum, so a pure-Python table-driven implementation is
 included with an optional fast path when a ``crc32c`` package is installed.
 """
 
@@ -35,18 +35,18 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 # ---------------------------------------------------------------------------
-# SonicWire framing constants (mirrors crates/sonic-server/src/protocol.rs).
+# SpydWire framing constants (mirrors crates/spyd-server/src/protocol.rs).
 # ---------------------------------------------------------------------------
 
-MAGIC = b"SNC1"
+MAGIC = b"SPD1"
 HEADER_BYTES = 12
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
-SONICWIRE = "sonicwire"
+SPYDWIRE = "spydwire"
 PGWIRE = "pgwire"
 HTTP = "http"
 
-TRANSPORTS = (SONICWIRE, PGWIRE, HTTP)
+TRANSPORTS = (SPYDWIRE, PGWIRE, HTTP)
 
 
 # ---------------------------------------------------------------------------
@@ -332,19 +332,19 @@ def parse_prometheus(text: str) -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# SonicWire client
+# SpydWire client
 # ---------------------------------------------------------------------------
 
 
-class SonicWireError(HarnessError):
-    """The SonicWire exchange failed."""
+class SpydWireError(HarnessError):
+    """The SpydWire exchange failed."""
 
 
-class SonicWireClosed(SonicWireError):
+class SpydWireClosed(SpydWireError):
     """The peer closed the connection (or the proxy reset it)."""
 
 
-class QueryError(SonicWireError):
+class QueryError(SpydWireError):
     """The server answered with an error response."""
 
     def __init__(self, message: str, query_id: int | None = None):
@@ -353,11 +353,11 @@ class QueryError(SonicWireError):
         self.query_id = query_id
 
 
-class SonicWireClient:
-    """One authenticated SonicWire connection."""
+class SpydWireClient:
+    """One authenticated SpydWire connection."""
 
     #: Linux ``TCP_QUICKACK`` disables the delayed ACK timer on the client
-    #: side. The SonicWire listener does not set ``TCP_NODELAY`` on accepted
+    #: side. The SpydWire listener does not set ``TCP_NODELAY`` on accepted
     #: sockets (unlike the HTTP and PostgreSQL listeners), so a small request
     #: whose response is written as a 12-byte header plus a body waits for the
     #: delayed ACK and adds roughly 40 ms per exchange. The harness asks for
@@ -434,7 +434,7 @@ class SonicWireClient:
             self._ask_quickack()
             chunk = self.sock.recv(length - len(chunks))
             if not chunk:
-                raise SonicWireClosed("the server closed the connection")
+                raise SpydWireClosed("the server closed the connection")
             chunks.extend(chunk)
         return bytes(chunks)
 
@@ -449,15 +449,15 @@ class SonicWireClient:
     def read_frame(self) -> bytes:
         header = self._read_exact(HEADER_BYTES)
         if header[:4] != MAGIC:
-            raise SonicWireError(f"the frame begins with {header[:4]!r}, not SNC1")
+            raise SpydWireError(f"the frame begins with {header[:4]!r}, not SPD1")
         length = struct.unpack(">I", header[4:8])[0]
         if length > DEFAULT_MAX_FRAME_BYTES:
-            raise SonicWireError(f"the frame length {length} is out of bounds")
+            raise SpydWireError(f"the frame length {length} is out of bounds")
         expected = struct.unpack(">I", header[8:12])[0]
         body = self._read_exact(length)
         actual = crc32c(body)
         if actual != expected:
-            raise SonicWireError(
+            raise SpydWireError(
                 f"the frame checksum is {actual:08x}, not {expected:08x}"
             )
         return body
@@ -471,13 +471,13 @@ class SonicWireClient:
     def authenticate(self, token: str) -> str:
         response = self.exchange({"type": "authenticate", "token": token})
         if response.get("type") != "authenticated":
-            raise SonicWireError(f"authentication failed: {response}")
+            raise SpydWireError(f"authentication failed: {response}")
         return str(response.get("user", ""))
 
     def ping(self) -> None:
         response = self.exchange({"type": "ping"})
         if response.get("type") != "pong":
-            raise SonicWireError(f"the ping returned {response}")
+            raise SpydWireError(f"the ping returned {response}")
 
     def query(self, sql: str, query_id: int | None = None) -> dict[str, Any]:
         if query_id is None:
@@ -490,7 +490,7 @@ class SonicWireClient:
         if kind == "error":
             raise QueryError(str(response.get("message", "")), query_id)
         if kind != "result":
-            raise SonicWireError(f"the query returned {response}")
+            raise SpydWireError(f"the query returned {response}")
         return response
 
     def rows(self, sql: str) -> list[list[Any]]:
@@ -499,7 +499,7 @@ class SonicWireClient:
     def one(self, sql: str) -> Any:
         rows = self.rows(sql)
         if not rows or not rows[0]:
-            raise SonicWireError(f"the query returned no row: {sql}")
+            raise SpydWireError(f"the query returned no row: {sql}")
         return rows[0][0]
 
     def count(self, collection: str) -> int:
@@ -531,7 +531,7 @@ class PgwireClient:
 
     The server accepts a configured token as the clear-text password for the
     user of the same name (see ``startup_authenticated`` in
-    ``crates/sonic-server/src/pgwire.rs``), which is what this client sends.
+    ``crates/spyd-server/src/pgwire.rs``), which is what this client sends.
     """
 
     def __init__(
@@ -540,7 +540,7 @@ class PgwireClient:
         port: int,
         user: str,
         password: str,
-        database: str = "sonicdb",
+        database: str = "spyddb",
         timeout: float = 10.0,
         connect_timeout: float = 5.0,
     ):
@@ -1092,7 +1092,7 @@ class TcpPartitionProxy:
 
 
 # ---------------------------------------------------------------------------
-# sonic-server child process
+# spyd-server child process
 # ---------------------------------------------------------------------------
 
 
@@ -1132,7 +1132,7 @@ class ServerConfig:
 
 
 class ServerProcess:
-    """A supervised ``sonic-server`` child with deterministic lifecycle."""
+    """A supervised ``spyd-server`` child with deterministic lifecycle."""
 
     def __init__(
         self,
@@ -1318,10 +1318,10 @@ class ServerProcess:
 
     # -- convenience clients ------------------------------------------------
 
-    def sonicwire(
+    def spydwire(
         self, timeout: float = 10.0, host: str = "127.0.0.1", port: int | None = None
-    ) -> SonicWireClient:
-        client = SonicWireClient(
+    ) -> SpydWireClient:
+        client = SpydWireClient(
             host, port or self.configuration.port, timeout=timeout
         )
         client.authenticate(self.configuration.token)
@@ -1354,7 +1354,7 @@ def workspace_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def default_binary(name: str = "sonic-server") -> Path:
+def default_binary(name: str = "spyd-server") -> Path:
     return workspace_root() / "target" / "debug" / name
 
 
@@ -1363,7 +1363,7 @@ def require_binary(path: Path) -> Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise HarnessError(
             f"the binary {path} is missing; build it first "
-            f"(cargo build -p sonic-server --bin sonic-server)"
+            f"(cargo build -p spyd-server --bin spyd-server)"
         )
     return path
 

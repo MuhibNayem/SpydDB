@@ -1,0 +1,84 @@
+groups:
+  - name: spyddb
+    rules:
+      - alert: SpydDBReadinessLost
+        expr: up{job="spyddb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: A SpydDB instance is not being scraped.
+          description: The target has been down for more than one minute.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBAuthenticationFailures
+        expr: increase(spyd_authentication_failures_total[5m]) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Authentication failures are elevated.
+          description: More than twenty token or SCRAM failures occurred in five minutes.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBQueryFailureRate
+        expr: |
+          sum(rate(spyd_queries_failed_total[5m]))
+            /
+          clamp_min(sum(rate(spyd_queries_total[5m])), 1)
+            > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than one percent of statements are failing.
+          description: Inspect the server error logs and the failing statement class.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBHttpFailureRate
+        expr: |
+          sum(rate(spyd_http_requests_failed_total[5m]))
+            /
+          clamp_min(sum(rate(spyd_http_requests_total[5m])), 1)
+            > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than one percent of HTTP requests are failing.
+          description: Inspect the HTTP status distribution and the server logs.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBQueryLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(spyd_query_latency_seconds_bucket[5m]))
+          ) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The p99 query latency is above one hundred milliseconds.
+          description: Compare the latency with the current query mix and storage load.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBCancellationSpike
+        expr: increase(spyd_queries_cancelled_total[10m]) > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Query cancellation is elevated.
+          description: More than fifty statements were cancelled in ten minutes.
+          runbook: docs/OPERATIONS.md#metrics
+
+      - alert: SpydDBFrameRejections
+        expr: increase(spyd_frames_rejected_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The server rejected malformed or oversized frames.
+          description: Check the client version, TLS termination, and maximum frame size.
+          runbook: docs/OPERATIONS.md#metrics

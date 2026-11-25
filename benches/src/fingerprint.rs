@@ -11,7 +11,7 @@
 //! durability or the correctness of the engine beyond "the same parameters
 //! produced the same returned rows".
 
-use sonic_core::types::datum::Value;
+use spyd_core::types::datum::Value;
 
 /// The FNV-1a 64-bit offset basis.
 const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

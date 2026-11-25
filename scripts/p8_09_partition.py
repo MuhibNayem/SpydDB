@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Smoke-tested network-partition harness for SonicWire, pgwire, and HTTP.
+"""Smoke-tested network-partition harness for SpydWire, pgwire, and HTTP.
 
-A loopback TCP proxy sits in front of a real ``sonic-server`` child. It can
+A loopback TCP proxy sits in front of a real ``spyd-server`` child. It can
 reset/refuse new and active connections or black-hole bytes silently. The
 harness checks that an in-flight request fails, that the server survives, and
 that a reconnected client reads the same committed rows after the partition is
@@ -36,7 +36,7 @@ def expect_failure(label: str, action: Any, report: common.Report) -> None:
 
 
 def run(binary: Path, workdir: Path | None = None) -> int:
-    workdir = common.make_workdir("sonicdb-p8-09-partition", str(workdir) if workdir else None)
+    workdir = common.make_workdir("spyddb-p8-09-partition", str(workdir) if workdir else None)
     ports = common.free_ports(4)
     configuration = common.ServerConfig(
         data_dir=workdir / "data",
@@ -60,19 +60,19 @@ def run(binary: Path, workdir: Path | None = None) -> int:
             "{ id: 2, body: \"b\" }, { id: 3, body: \"c\" }]",
         )
 
-        # SonicWire: reset an authenticated client in flight, then reconnect.
-        sonic_proxy = common.TcpPartitionProxy("127.0.0.1", configuration.port)
-        proxies.append(sonic_proxy)
-        sonic_proxy.start()
-        sonic = server.sonicwire(port=sonic_proxy.port)
-        report.check("SonicWire passes through", sonic.count("partition_rows") == 3)
-        sonic_proxy.set_mode(common.PartitionMode.RESET)
-        expect_failure("SonicWire reset fails the request", sonic.count, report)
-        sonic.close()
-        sonic_proxy.set_mode(common.PartitionMode.PASS)
-        sonic = server.sonicwire(port=sonic_proxy.port)
-        report.check("SonicWire reconnects after reset", sonic.count("partition_rows") == 3)
-        sonic.close()
+        # SpydWire: reset an authenticated client in flight, then reconnect.
+        spyd_proxy = common.TcpPartitionProxy("127.0.0.1", configuration.port)
+        proxies.append(spyd_proxy)
+        spyd_proxy.start()
+        spyd = server.spydwire(port=spyd_proxy.port)
+        report.check("SpydWire passes through", spyd.count("partition_rows") == 3)
+        spyd_proxy.set_mode(common.PartitionMode.RESET)
+        expect_failure("SpydWire reset fails the request", spyd.count, report)
+        spyd.close()
+        spyd_proxy.set_mode(common.PartitionMode.PASS)
+        spyd = server.spydwire(port=spyd_proxy.port)
+        report.check("SpydWire reconnects after reset", spyd.count("partition_rows") == 3)
+        spyd.close()
 
         # pgwire: a reset in the simple-query path must not take the server down.
         pg_proxy = common.TcpPartitionProxy("127.0.0.1", configuration.pgwire_port)
@@ -114,12 +114,12 @@ def run(binary: Path, workdir: Path | None = None) -> int:
         http.close()
 
         report.check("server survives every partition", server.healthz() == 200)
-        final_sonic = server.sonicwire(port=sonic_proxy.port)
+        final_spyd = server.spydwire(port=spyd_proxy.port)
         report.check(
             "committed rows survive every partition",
-            final_sonic.count("partition_rows") == 3,
+            final_spyd.count("partition_rows") == 3,
         )
-        final_sonic.close()
+        final_spyd.close()
         common.report_summary(report)
         return 0 if report.failures == 0 else 1
     finally:
@@ -136,7 +136,7 @@ def main() -> int:
         "--binary",
         type=Path,
         default=common.default_binary(),
-        help="path to the debug sonic-server binary",
+        help="path to the debug spyd-server binary",
     )
     parser.add_argument("--workdir", type=Path, default=None)
     arguments = parser.parse_args()

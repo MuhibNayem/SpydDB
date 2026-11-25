@@ -1,11 +1,11 @@
 /** JSON with big integers.
  *
- * SonicDB emits `u64`, `i64`, and decimal mantissas as plain JSON integer
+ * SpydDB emits `u64`, `i64`, and decimal mantissas as plain JSON integer
  * literals.  `JSON.parse` rounds anything above 2^53, so this module quotes
  * unsafe integers before parsing and revives them as `bigint`.
  */
 
-const MARKER = "\u0000sonicdb:bigint:";
+const MARKER = "\u0000spyddb:bigint:";
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER);
 

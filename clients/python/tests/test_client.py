@@ -1,4 +1,4 @@
-"""Integration tests for the raw driver against a real sonic-server."""
+"""Integration tests for the raw driver against a real spyd-server."""
 
 from __future__ import annotations
 
@@ -9,20 +9,20 @@ import unittest
 from decimal import Decimal as PyDecimal
 from pathlib import Path
 
-from sonicdb import (
+from spyddb import (
     Client,
     ConnectionOptions,
     DecimalParam,
     EnumName,
     GeoPoint,
     Pool,
-    SonicAuthenticationError,
-    SonicConstraintError,
-    SonicProtocolError,
-    SonicQueryError,
-    SonicSchemaError,
-    SonicTypeError,
-    SonicUnsupportedError,
+    SpydAuthenticationError,
+    SpydConstraintError,
+    SpydProtocolError,
+    SpydQueryError,
+    SpydSchemaError,
+    SpydTypeError,
+    SpydUnsupportedError,
     Text,
     Vector,
     encode_parameter,
@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
     from tls_support import make_tls_material, openssl_available
 
 
-@unittest.skipUnless(server_binary(), "no sonic-server binary")
+@unittest.skipUnless(server_binary(), "no spyd-server binary")
 class DriverIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -131,21 +131,21 @@ class DriverIntegrationTests(unittest.TestCase):
         )
 
     def test_errors_are_typed_and_the_connection_survives(self) -> None:
-        with self.assertRaises(SonicConstraintError):
+        with self.assertRaises(SpydConstraintError):
             self.client.execute(
                 "wire_types | insert { id: $1, s: $2 }", [10, "duplicate"]
             )
-        with self.assertRaises(SonicTypeError):
+        with self.assertRaises(SpydTypeError):
             self.client.execute("wire_types | get id=$1 | set { s: $2 }", [10, 5])
-        with self.assertRaises(SonicSchemaError):
+        with self.assertRaises(SpydSchemaError):
             self.client.execute("no_such_collection | count")
-        with self.assertRaises(SonicUnsupportedError):
+        with self.assertRaises(SpydUnsupportedError):
             self.client.execute(
                 "wire_types | get id=$1 | set { dec: $2 }",
                 [10, PyDecimal("1.25")],
             )
         self.assertGreaterEqual(self.client.execute("wire_types | count").scalar(), 1)
-        with self.assertRaises(SonicQueryError):
+        with self.assertRaises(SpydQueryError):
             self.client.execute("wire_types | count", ["unused", "extra"])
 
     def test_decimal_as_text_and_cast(self) -> None:
@@ -168,18 +168,18 @@ class DriverIntegrationTests(unittest.TestCase):
     def test_a_wrong_scram_password_is_refused(self) -> None:
         options = self.server.options(scram=True)
         options.password = "wrong"
-        with self.assertRaises(SonicAuthenticationError):
+        with self.assertRaises(SpydAuthenticationError):
             Client(options)
 
     def test_a_wrong_token_is_refused(self) -> None:
         options = self.server.options()
         options.token = "wrong"
-        with self.assertRaises(SonicAuthenticationError):
+        with self.assertRaises(SpydAuthenticationError):
             Client(options)
 
     @unittest.skipUnless(openssl_available(), "openssl is required for the TLS test")
     def test_tls_authentication(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sonicdb-tls-") as directory:
+        with tempfile.TemporaryDirectory(prefix="spyddb-tls-") as directory:
             material = make_tls_material(Path(directory))
             with Server(
                 tls={

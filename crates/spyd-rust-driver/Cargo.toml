@@ -1,0 +1,33 @@
+[package]
+name = "spyd-rust-driver"
+description = "The official Rust driver and ORM for SpydDB (SpydWire SPD2)"
+readme = "README.md"
+homepage = "https://hub.docker.com/r/nayem7663/spyddb"
+repository = "https://github.com/spyddb/spyddb"
+keywords = ["spyddb", "database", "driver", "orm", "spydwire"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+async = ["dep:tokio", "dep:tokio-rustls"]
+
+[dependencies]
+spyd-core = { version = "0.1.0", path = "../spyd-core" }
+spyd-wire = { version = "0.1.0", path = "../spyd-wire" }
+serde_json.workspace = true
+sha2.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+chrono.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }

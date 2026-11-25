@@ -1,4 +1,4 @@
-"""Shared helper that starts a real sonic-server for integration tests."""
+"""Shared helper that starts a real spyd-server for integration tests."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from sonicdb import ConnectionOptions
+from spyddb import ConnectionOptions
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOKEN = "integration-token"
@@ -18,25 +18,25 @@ SCRAM_PASSWORD = "pencil"
 
 
 def server_binary() -> Path | None:
-    configured = os.environ.get("SONIC_SERVER_BIN")
+    configured = os.environ.get("SPYD_SERVER_BIN")
     if configured:
         path = Path(configured)
         return path if path.exists() else None
     for profile in ("debug", "release"):
-        path = REPO_ROOT / "target" / profile / "sonic-server"
+        path = REPO_ROOT / "target" / profile / "spyd-server"
         if path.exists():
             return path
     return None
 
 
 class Server:
-    """A temporary SonicDB server with token and SCRAM credentials."""
+    """A temporary SpydDB server with token and SCRAM credentials."""
 
     def __init__(self, *, tls: dict | None = None) -> None:
         self.binary = server_binary()
         if self.binary is None:
-            raise FileNotFoundError("no sonic-server binary")
-        self.directory = tempfile.TemporaryDirectory(prefix="sonicdb-python-")
+            raise FileNotFoundError("no spyd-server binary")
+        self.directory = tempfile.TemporaryDirectory(prefix="spyddb-python-")
         self.root = Path(self.directory.name)
         self.tls = tls
         self.process: subprocess.Popen | None = None
@@ -84,7 +84,7 @@ class Server:
                     break
                 continue
             line = self.process.stdout.readline()
-            if line.startswith("SonicWire listening on "):
+            if line.startswith("SpydWire listening on "):
                 self.port = int(line.strip().rsplit(":", 1)[1])
                 break
         else:
@@ -137,10 +137,10 @@ class Server:
         assert self.port is not None
         if scram:
             return (
-                f"sonicwire://127.0.0.1:{self.port}"
+                f"spydwire://127.0.0.1:{self.port}"
                 f"?user={SCRAM_USER}&password={SCRAM_PASSWORD}"
             )
-        return f"sonicwire://127.0.0.1:{self.port}?token={TOKEN}"
+        return f"spydwire://127.0.0.1:{self.port}?token={TOKEN}"
 
     def stop(self) -> None:
         if self.process is not None:

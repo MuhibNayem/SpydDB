@@ -7,7 +7,7 @@ cd "$root"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo test -p sonic-server --test security --locked
+cargo test -p spyd-server --test security --locked
 cargo audit
 
 if command -v cargo-deny >/dev/null 2>&1; then

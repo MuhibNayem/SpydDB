@@ -37,7 +37,7 @@ Linux host, debug build, 2026-11-03:
 The deterministic failpoint test is feature-gated and runs in a child process:
 
 ```sh
-cargo test -p sonic-query --features failpoints --test failpoints -- --nocapture
+cargo test -p spyd-query --features failpoints --test failpoints -- --nocapture
 ```
 
 It covers `before-data-commit`, `after-data-commit`, `before-wal-commit`,
@@ -70,7 +70,7 @@ made by this repository.
 `scripts/p8_09_partition.py` places a loopback TCP proxy in front of a real
 server and exercises the actual transports without root or host firewall rules:
 
-- SonicWire: reset an authenticated in-flight client, then reconnect.
+- SpydWire: reset an authenticated in-flight client, then reconnect.
 - pgwire: reset a simple-query client, then reconnect.
 - HTTP: black-hole an in-flight request until it times out, then reconnect.
 

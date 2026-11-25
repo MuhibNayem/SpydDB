@@ -1,17 +1,17 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: sonicdb
+  name: spyddb
   labels:
-    app.kubernetes.io/name: sonicdb
+    app.kubernetes.io/name: spyddb
 spec:
   clusterIP: None
   selector:
-    app.kubernetes.io/name: sonicdb
+    app.kubernetes.io/name: spyddb
   ports:
-    - name: sonicwire
+    - name: spydwire
       port: 5433
-      targetPort: sonicwire
+      targetPort: spydwire
     - name: pgwire
       port: 5432
       targetPort: pgwire

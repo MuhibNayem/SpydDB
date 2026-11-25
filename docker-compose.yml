@@ -1,24 +1,35 @@
 services:
-  sonic:
+  spyd:
     build:
       context: .
       dockerfile: Dockerfile
-    image: sonicdb/server:local
+    image: ${SPYD_IMAGE:-spyddb/server:local}
     restart: unless-stopped
+    environment:
+      RUST_LOG: ${SPYD_LOG:-info}
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     ports:
-      - "5433:5433"
-      - "5432:5432"
-      - "8080:8080"
+      - "${SPYD_WIRE_PORT:-5433}:5433"
+      - "${SPYD_PG_PORT:-5432}:5432"
+      - "${SPYD_HTTP_PORT:-8080}:8080"
     volumes:
-      - sonic-data:/var/lib/sonic
-      - ./docker/tls:/etc/sonic/tls:ro
-      - ./docker/server.json.example:/etc/sonic/server.json:ro
+      - spyd-data:/var/lib/spyd
+      - ${SPYD_TLS_DIR:-./docker/tls}:/etc/spyd/tls:ro
+      - ${SPYD_CONFIG:-./docker/server.json.example}:/etc/spyd/server.json:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/readyz || exit 1"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
-      retries: 6
+      retries: 12
+      start_period: 3s
     stop_grace_period: 30s
 
 volumes:
-  sonic-data:
+  spyd-data:

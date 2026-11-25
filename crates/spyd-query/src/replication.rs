@@ -1,0 +1,718 @@
+//! Asynchronous log-shipping replication spine.
+//!
+//! Phase 1 needs a storage-level replication primitive, but full consensus,
+//! leader election, and automatic failover belong to Phase 9. This module
+//! ships an initial base backup plus refreshed WAL segments to a standby
+//! directory. Promotion restores the standby at an exact LSN.
+//!
+//! The contract is intentionally explicit:
+//! - one primary writer;
+//! - asynchronous shipping, so RPO is bounded by the archive interval;
+//! - manual promotion, not automatic failover;
+//! - no multi-writer or split-brain protection. Those are Phase 9 work.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use std::time::Duration;
+
+use serde::Deserialize;
+use spyd_core::{SpydError, SpydResult};
+
+use crate::{Database, WalArchiveHandle};
+
+/// A shipped standby image.
+pub struct ReplicationSpine {
+    base: PathBuf,
+    archive: PathBuf,
+    _archiver: WalArchiveHandle,
+}
+
+/// What the standby has received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationStatus {
+    /// Commit sequence in the base backup.
+    pub base_sequence: u64,
+    /// WAL position in the base backup.
+    pub base_lsn: u64,
+    /// Last WAL position in the refreshed archive.
+    pub archived_lsn: u64,
+    /// Retention floor recorded by the base backup.
+    pub floor: u64,
+}
+
+#[derive(Deserialize)]
+struct BaseManifest {
+    sequence: u64,
+    #[serde(default)]
+    lsn: u64,
+    #[serde(default)]
+    floor: u64,
+}
+
+#[derive(Deserialize)]
+struct ArchiveManifest {
+    last_lsn: u64,
+}
+
+impl ReplicationSpine {
+    /// Path of the immutable base image.
+    pub fn base_directory(&self) -> &Path {
+        &self.base
+    }
+
+    /// Path of the refreshed WAL archive.
+    pub fn archive_directory(&self) -> &Path {
+        &self.archive
+    }
+
+    /// Read the standby's current position.
+    pub fn status(&self) -> SpydResult<ReplicationStatus> {
+        replication_status(self.base.parent().unwrap_or(Path::new(".")))
+    }
+}
+
+/// Start shipping a base image and refreshed WAL to `destination`.
+///
+/// The destination layout is `destination/base` and `destination/wal`. The
+/// base image is created once; later calls only refresh the archive. The
+/// archive thread is stopped when the returned handle is dropped.
+pub fn start_replication_spine(
+    database: &Arc<Database>,
+    destination: PathBuf,
+    interval: Duration,
+) -> SpydResult<ReplicationSpine> {
+    if interval.is_zero() {
+        return Err(SpydError::InvalidArgument(
+            "the replication interval must be positive".to_owned(),
+        ));
+    }
+    if destination.starts_with(database.data_directory())
+        || database.data_directory().starts_with(&destination)
+    {
+        return Err(SpydError::InvalidArgument(
+            "the replication destination cannot contain or be inside the store".to_owned(),
+        ));
+    }
+    let base = destination.join("base");
+    let archive = destination.join("wal");
+    spyd_storage::security::create_private_directory(&destination)?;
+    if !base.join("backup.json").is_file() {
+        if base.exists()
+            && std::fs::read_dir(&base)
+                .map_err(|error| SpydError::Internal(error.to_string()))?
+                .next()
+                .is_some()
+        {
+            return Err(SpydError::Internal(
+                "the replication base directory is not empty and has no backup manifest".to_owned(),
+            ));
+        }
+        database.backup_to(&base)?;
+    }
+    let archiver = database.start_wal_archiver(archive.clone(), interval)?;
+    Ok(ReplicationSpine {
+        base,
+        archive,
+        _archiver: archiver,
+    })
+}
+
+/// Read the shipped position without opening or promoting the standby.
+pub fn replication_status(destination: &Path) -> SpydResult<ReplicationStatus> {
+    let base: BaseManifest = serde_json::from_slice(
+        &std::fs::read(destination.join("base").join("backup.json")).map_err(|error| {
+            SpydError::Internal(format!(
+                "the replication base manifest cannot be read: {error}"
+            ))
+        })?,
+    )
+    .map_err(|error| SpydError::Internal(format!("the base manifest is damaged: {error}")))?;
+    let archived_lsn = match std::fs::read(destination.join("wal").join("wal.json")) {
+        Ok(bytes) => {
+            let archive: ArchiveManifest = serde_json::from_slice(&bytes).map_err(|error| {
+                SpydError::Internal(format!("the archive manifest is damaged: {error}"))
+            })?;
+            archive.last_lsn
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => base.lsn,
+        Err(error) => {
+            return Err(SpydError::Internal(format!(
+                "the replication archive manifest cannot be read: {error}"
+            )));
+        }
+    };
+    Ok(ReplicationStatus {
+        base_sequence: base.sequence,
+        base_lsn: base.lsn,
+        archived_lsn,
+        floor: base.floor,
+    })
+}
+
+/// Promote a shipped standby into a new data directory at `target_lsn`.
+///
+/// This is a deliberate manual operation. It does not fence an old primary;
+/// operators must stop the primary before promoting, or Phase 9 fencing must
+/// be used when it exists.
+pub fn promote_replica(
+    destination: &Path,
+    target: &Path,
+    target_lsn: u64,
+    config: &spyd_core::config::SpydConfig,
+) -> SpydResult<Database> {
+    let status = replication_status(destination)?;
+    if target_lsn < status.base_lsn {
+        return Err(SpydError::InvalidArgument(format!(
+            "the promotion target {target_lsn} is before the base LSN {}",
+            status.base_lsn
+        )));
+    }
+    if target_lsn > status.archived_lsn {
+        return Err(SpydError::InvalidArgument(format!(
+            "the promotion target {target_lsn} is after the archived LSN {}; the standby is behind",
+            status.archived_lsn
+        )));
+    }
+    Database::restore_to_lsn(
+        &destination.join("base"),
+        &destination.join("wal"),
+        target,
+        target_lsn,
+        config,
+    )
+}
+
+/// Policy governing retry backoff, circuit breaking, and scratch disk budget
+/// for a [`ReplicaFollower`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowerPolicy {
+    /// Upper bound on exponential backoff between consecutive catch-up failures.
+    pub max_backoff: Duration,
+    /// Number of consecutive catch-up failures before the circuit breaker trips
+    /// and marks the follower stalled. Zero disables the circuit breaker (it
+    /// still backs off up to `max_backoff`).
+    pub max_consecutive_failures: u32,
+    /// Maximum bytes a fallback full-store rebuild may consume in `scratch`.
+    /// Zero means no explicit cap beyond filesystem free space and
+    /// `config.storage.reserve_bytes`.
+    pub max_scratch_bytes: u64,
+}
+
+impl Default for FollowerPolicy {
+    fn default() -> Self {
+        Self {
+            max_backoff: Duration::from_secs(60),
+            max_consecutive_failures: 10,
+            max_scratch_bytes: 0,
+        }
+    }
+}
+
+/// Health and progress snapshot of a running [`ReplicaFollower`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowerStatus {
+    /// Last primary LSN successfully applied to the replica.
+    pub applied_lsn: u64,
+    /// Latest primary LSN observed in the archive (0 if none observed yet).
+    pub target_lsn: u64,
+    /// Number of consecutive catch-up failures since the last success.
+    pub consecutive_failures: u32,
+    /// True once the failure circuit breaker has tripped and the follower is
+    /// stalled waiting for operator intervention.
+    pub stalled: bool,
+    /// Most recent catch-up error, if the follower is currently failing or
+    /// stalled.
+    pub last_error: Option<String>,
+    /// Number of catch-ups applied incrementally from WAL without rebuilding.
+    pub incremental_applies: u64,
+    /// Total WAL records applied incrementally without rebuilding.
+    pub incremental_records_applied: u64,
+    /// Number of catch-ups that required a full base + WAL store rebuild.
+    pub full_rebuilds: u64,
+}
+
+/// Read-only handle for observing a running [`ReplicaFollower`]'s health and
+/// progress (for example from a `/metrics` endpoint).
+#[derive(Clone)]
+pub struct FollowerMonitor {
+    status: Arc<Mutex<FollowerStatus>>,
+}
+
+impl FollowerMonitor {
+    /// Snapshot of the follower's current status.
+    pub fn status(&self) -> FollowerStatus {
+        self.status.lock().clone()
+    }
+}
+
+/// A replica that keeps up with the primary as it writes.
+///
+/// The follower watches the WAL archive the primary ships to and applies new
+/// records incrementally to the live store in O(delta WAL), refreshing the
+/// catalog, commit clock, and query caches in place. It falls back to a full
+/// base + WAL rebuild only when the WAL gap exceeds archive retention (or when
+/// the replica engine is read-only), enforcing a pre-copy disk-space budget and
+/// cleaning up partial scratch directories on failure.
+///
+/// Consecutive catch-up failures back off exponentially up to
+/// [`FollowerPolicy::max_backoff`] and trip a circuit breaker after
+/// [`FollowerPolicy::max_consecutive_failures`], surfacing stalled status via
+/// [`ReplicaFollower::status`].
+pub struct ReplicaFollower {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    applied: Arc<std::sync::atomic::AtomicU64>,
+    status: Arc<Mutex<FollowerStatus>>,
+    current: Arc<Mutex<Arc<Database>>>,
+}
+
+/// Told about every database a follower catches up to.
+///
+/// A follower replaces the store behind the handle it holds when a fallback
+/// rebuild occurs, and a server hands that database out from a registry of its
+/// own. Without a publisher the registry would keep answering from the old
+/// database after a rebuild.
+pub type Publish = Arc<dyn Fn(Arc<Database>) + Send + Sync>;
+
+impl ReplicaFollower {
+    /// Follow `archive` into `database`, applying WAL incrementally and falling
+    /// back to a bounded rebuild in `scratch` only when WAL retention is
+    /// exceeded.
+    pub fn start(
+        database: Arc<Database>,
+        base: PathBuf,
+        archive: PathBuf,
+        scratch: PathBuf,
+        config: spyd_core::config::SpydConfig,
+        interval: Duration,
+    ) -> SpydResult<ReplicaFollower> {
+        Self::start_with_policy(
+            database,
+            base,
+            archive,
+            scratch,
+            config,
+            interval,
+            None,
+            FollowerPolicy::default(),
+        )
+    }
+
+    /// The same, publishing any rebuilt database to `publish`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_publisher(
+        database: Arc<Database>,
+        base: PathBuf,
+        archive: PathBuf,
+        scratch: PathBuf,
+        config: spyd_core::config::SpydConfig,
+        interval: Duration,
+        publish: Option<Publish>,
+    ) -> SpydResult<ReplicaFollower> {
+        Self::start_with_policy(
+            database,
+            base,
+            archive,
+            scratch,
+            config,
+            interval,
+            publish,
+            FollowerPolicy::default(),
+        )
+    }
+
+    /// The same, with an explicit [`FollowerPolicy`] controlling backoff,
+    /// circuit breaking, and scratch disk budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_policy(
+        database: Arc<Database>,
+        base: PathBuf,
+        archive: PathBuf,
+        scratch: PathBuf,
+        config: spyd_core::config::SpydConfig,
+        interval: Duration,
+        publish: Option<Publish>,
+        policy: FollowerPolicy,
+    ) -> SpydResult<ReplicaFollower> {
+        if interval.is_zero() {
+            return Err(SpydError::InvalidArgument(
+                "the follow interval must be positive".to_owned(),
+            ));
+        }
+        let initial_lsn = database
+            .replica_applied_lsn()
+            .unwrap_or_else(|| database.last_lsn());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied = Arc::new(std::sync::atomic::AtomicU64::new(initial_lsn));
+        let status = Arc::new(Mutex::new(FollowerStatus {
+            applied_lsn: initial_lsn,
+            target_lsn: initial_lsn,
+            consecutive_failures: 0,
+            stalled: false,
+            last_error: None,
+            incremental_applies: 0,
+            incremental_records_applied: 0,
+            full_rebuilds: 0,
+        }));
+        let current = Arc::new(Mutex::new(Arc::clone(&database)));
+        let thread_stop = Arc::clone(&stop);
+        let thread_applied = Arc::clone(&applied);
+        let thread_status = Arc::clone(&status);
+        let thread_current = Arc::clone(&current);
+        let thread_publish = publish;
+        let max_backoff = policy.max_backoff.max(interval);
+        let thread = std::thread::Builder::new()
+            .name("spyddb-replica-follower".to_owned())
+            .spawn(move || {
+                let base_directory = thread_current
+                    .lock()
+                    .data_directory()
+                    .to_path_buf();
+                let mut from = initial_lsn;
+                let mut consecutive_failures = 0u32;
+                let mut next_wait = interval;
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::park_timeout(next_wait);
+                    if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let target = match replication_status(&archive) {
+                        Ok(st) => st.archived_lsn,
+                        // Nothing shipped yet, which is the ordinary case.
+                        Err(_) => {
+                            next_wait = interval;
+                            continue;
+                        }
+                    };
+                    {
+                        let mut st = thread_status.lock();
+                        if target > st.target_lsn {
+                            st.target_lsn = target;
+                        }
+                    }
+                    if target <= from {
+                        next_wait = interval;
+                        continue;
+                    }
+
+                    let current_db = Arc::clone(&thread_current.lock());
+                    let wal_dir = archive.join("wal");
+                    let step_result = match current_db.apply_wal_archive(
+                        &wal_dir,
+                        from,
+                        target,
+                        &config,
+                    ) {
+                        Ok(spyd_storage::WalReplayOutcome::Applied {
+                            records_applied, ..
+                        }) => {
+                            from = target;
+                            thread_applied.store(target, std::sync::atomic::Ordering::Release);
+                            let mut st = thread_status.lock();
+                            st.applied_lsn = target;
+                            st.consecutive_failures = 0;
+                            st.stalled = false;
+                            st.last_error = None;
+                            st.incremental_applies = st.incremental_applies.saturating_add(1);
+                            st.incremental_records_applied = st
+                                .incremental_records_applied
+                                .saturating_add(records_applied);
+                            Ok(())
+                        }
+                        Ok(spyd_storage::WalReplayOutcome::GapExceeded {
+                            expected_lsn,
+                            earliest_available_lsn,
+                        }) => {
+                            log::warn!(
+                                "replica WAL gap exceeded retention (expected LSN {expected_lsn}, \
+                                 archive starts at {earliest_available_lsn:?}); falling back to \
+                                 bounded full rebuild at LSN {target}"
+                            );
+                            run_fallback_rebuild(
+                                &base,
+                                &archive,
+                                &scratch,
+                                target,
+                                &config,
+                                policy.max_scratch_bytes,
+                                &base_directory,
+                                &thread_current,
+                                &thread_applied,
+                                &thread_status,
+                                &thread_publish,
+                            )
+                            .map(|()| {
+                                from = target;
+                            })
+                        }
+                        Err(SpydError::Storage(
+                            spyd_core::error::StorageError::StoreIsReadOnly,
+                        )) => run_fallback_rebuild(
+                            &base,
+                            &archive,
+                            &scratch,
+                            target,
+                            &config,
+                            policy.max_scratch_bytes,
+                            &base_directory,
+                            &thread_current,
+                            &thread_applied,
+                            &thread_status,
+                            &thread_publish,
+                        )
+                        .map(|()| {
+                            from = target;
+                        }),
+                        Err(error) => Err(error),
+                    };
+
+                    match step_result {
+                        Ok(()) => {
+                            consecutive_failures = 0;
+                            next_wait = interval;
+                        }
+                        Err(error) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let tripped = policy.max_consecutive_failures > 0
+                                && consecutive_failures >= policy.max_consecutive_failures;
+                            {
+                                let mut st = thread_status.lock();
+                                st.consecutive_failures = consecutive_failures;
+                                st.stalled = tripped;
+                                st.last_error = Some(error.to_string());
+                            }
+                            if tripped {
+                                log::error!(
+                                    "the replica follower stalled after {consecutive_failures} \
+                                     consecutive failures reaching LSN {target}: {error}"
+                                );
+                                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                    std::thread::park();
+                                }
+                                break;
+                            }
+                            let shift = consecutive_failures.saturating_sub(1).min(20);
+                            let multiplier = 1u32 << shift;
+                            next_wait = interval.saturating_mul(multiplier).min(max_backoff);
+                            log::error!(
+                                "the replica cannot catch up to {target} (attempt \
+                                 {consecutive_failures}, retrying in {:?}): {error}",
+                                next_wait
+                            );
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                SpydError::Internal(format!("the replica follower cannot start: {error}"))
+            })?;
+        Ok(ReplicaFollower {
+            stop,
+            thread: Some(thread),
+            applied,
+            status,
+            current,
+        })
+    }
+
+    /// The last sequence this replica has caught up to.
+    pub fn applied_lsn(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Snapshot of the follower's progress, failure count, and circuit-breaker
+    /// state.
+    pub fn status(&self) -> FollowerStatus {
+        self.status.lock().clone()
+    }
+
+    /// Read-only monitor handle for scraping follower status from metrics or
+    /// health endpoints.
+    pub fn monitor(&self) -> FollowerMonitor {
+        FollowerMonitor {
+            status: Arc::clone(&self.status),
+        }
+    }
+
+    /// True when the follower's circuit breaker has tripped after repeated
+    /// catch-up failures.
+    pub fn is_stalled(&self) -> bool {
+        self.status.lock().stalled
+    }
+
+    /// The replica as it is now. Under normal incremental catch-up this is the
+    /// same live database handle; on a fallback rebuild it is swapped
+    /// atomically so callers see either the complete old store or the complete
+    /// new store.
+    pub fn database(&self) -> Arc<Database> {
+        Arc::clone(&self.current.lock())
+    }
+
+    /// Stop following. The database stays at the sequence it reached.
+    pub fn shutdown(mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ReplicaFollower {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fallback_rebuild(
+    base: &Path,
+    archive: &Path,
+    scratch: &Path,
+    target: u64,
+    config: &spyd_core::config::SpydConfig,
+    max_scratch_bytes: u64,
+    base_directory: &Path,
+    current: &Arc<Mutex<Arc<Database>>>,
+    applied: &Arc<std::sync::atomic::AtomicU64>,
+    status: &Arc<Mutex<FollowerStatus>>,
+    publish: &Option<Publish>,
+) -> SpydResult<()> {
+    let fresh = rebuild_at(base, archive, scratch, target, config, max_scratch_bytes)?;
+    let previous = std::mem::replace(&mut *current.lock(), Arc::new(fresh));
+    applied.store(target, std::sync::atomic::Ordering::Release);
+    {
+        let mut st = status.lock();
+        st.applied_lsn = target;
+        st.consecutive_failures = 0;
+        st.stalled = false;
+        st.last_error = None;
+        st.full_rebuilds = st.full_rebuilds.saturating_add(1);
+    }
+    if let Some(publish) = publish {
+        publish(Arc::clone(&current.lock()));
+    }
+    let stale = previous.data_directory().to_path_buf();
+    drop(previous);
+    if stale != base_directory {
+        let _ = std::fs::remove_dir_all(&stale);
+    }
+    Ok(())
+}
+
+/// Estimate the disk bytes required for a restore of `base` + `wal_dir`
+/// including replay/checkpoint headroom.
+fn required_rebuild_bytes(base: &Path, wal_dir: &Path) -> SpydResult<u64> {
+    let base_bytes = directory_size_bytes(base, true)?;
+    let wal_bytes = if wal_dir.exists() {
+        directory_size_bytes(wal_dir, false)?
+    } else {
+        0
+    };
+    let raw = base_bytes.saturating_add(wal_bytes);
+    // Reserve 10% headroom for checkpoint/meta pages during replay.
+    let headroom = raw / 10;
+    Ok(raw.saturating_add(headroom))
+}
+
+fn directory_size_bytes(path: &Path, skip_restore_ignored: bool) -> SpydResult<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path).map_err(|error| {
+        SpydError::Internal(format!(
+            "cannot measure directory {}: {error}",
+            path.display()
+        ))
+    })? {
+        let entry = entry.map_err(|error| {
+            SpydError::Internal(format!(
+                "cannot read directory entry in {}: {error}",
+                path.display()
+            ))
+        })?;
+        if skip_restore_ignored {
+            let name = entry.file_name();
+            if name == "LOCK" || name == "wal" {
+                continue;
+            }
+        }
+        let kind = entry.file_type().map_err(|error| {
+            SpydError::Internal(format!(
+                "cannot inspect {}: {error}",
+                entry.path().display()
+            ))
+        })?;
+        if kind.is_dir() {
+            total = total.saturating_add(directory_size_bytes(&entry.path(), false)?);
+        } else if kind.is_file() {
+            let len = entry
+                .metadata()
+                .map_err(|error| {
+                    SpydError::Internal(format!(
+                        "cannot stat {}: {error}",
+                        entry.path().display()
+                    ))
+                })?
+                .len();
+            total = total.saturating_add(len);
+        }
+    }
+    Ok(total)
+}
+
+/// A database rebuilt from the shipped base and WAL at `target`, refusing
+/// before copying if the scratch budget or filesystem free space is
+/// insufficient, and cleaning up partial output on failure.
+fn rebuild_at(
+    base: &Path,
+    archive: &Path,
+    scratch: &Path,
+    target: u64,
+    config: &spyd_core::config::SpydConfig,
+    max_scratch_bytes: u64,
+) -> SpydResult<Database> {
+    spyd_storage::security::create_private_directory(scratch)?;
+    let wal_dir = archive.join("wal");
+    let required = required_rebuild_bytes(base, &wal_dir)?;
+    if max_scratch_bytes > 0 && required > max_scratch_bytes {
+        return Err(SpydError::Internal(format!(
+            "replica scratch rebuild needs {required} bytes, exceeding the configured scratch \
+             budget of {max_scratch_bytes} bytes"
+        )));
+    }
+    if let Some(available) = spyd_storage::available_filesystem_bytes(scratch)? {
+        let needed = required.saturating_add(config.storage.reserve_bytes);
+        if available < needed {
+            return Err(SpydError::Internal(format!(
+                "replica scratch volume has {available} free bytes, below the {needed} bytes \
+                 required for rebuild and reserve"
+            )));
+        }
+    }
+    // Each catch-up gets its own destination so a partially rebuilt directory
+    // can never be mistaken for a complete one.
+    let destination = scratch.join(format!("catchup-{target}"));
+    if destination.exists() {
+        std::fs::remove_dir_all(&destination).map_err(|error| {
+            SpydError::Internal(format!("the catch-up directory cannot be cleared: {error}"))
+        })?;
+    }
+    let mut config = config.clone();
+    config.storage.data_dir = destination.clone();
+    match Database::restore_to_lsn(base, &wal_dir, &destination, target, &config) {
+        Ok(database) => Ok(database),
+        Err(error) => {
+            // Remove any partially copied files so repeated failures cannot
+            // fill the volume.
+            let _ = std::fs::remove_dir_all(&destination);
+            Err(error)
+        }
+    }
+}

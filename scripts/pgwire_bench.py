@@ -13,19 +13,19 @@ import time
 
 import psycopg
 
-HOST = os.environ.get("SONIC_PG_HOST", "127.0.0.1")
-PORT = int(os.environ.get("SONIC_PG_PORT", "5432"))
-USER = os.environ.get("SONIC_PG_USER", "admin")
-PASSWORD = os.environ.get("SONIC_PG_PASSWORD", "secret")
-DATABASE = os.environ.get("SONIC_PG_DATABASE", "sonicdb")
-SSLMODE = os.environ.get("SONIC_PG_SSLMODE", "disable")
+HOST = os.environ.get("SPYD_PG_HOST", "127.0.0.1")
+PORT = int(os.environ.get("SPYD_PG_PORT", "5432"))
+USER = os.environ.get("SPYD_PG_USER", "admin")
+PASSWORD = os.environ.get("SPYD_PG_PASSWORD", "secret")
+DATABASE = os.environ.get("SPYD_PG_DATABASE", "spyddb")
+SSLMODE = os.environ.get("SPYD_PG_SSLMODE", "disable")
 TABLE = "pgwire_bench"
 
 
 def connection():
     options = f"host={HOST} port={PORT} user={USER} password={PASSWORD} dbname={DATABASE} sslmode={SSLMODE}"
     if SSLMODE != "disable":
-        options += f" sslrootcert={os.environ['SONIC_PG_CA']}"
+        options += f" sslrootcert={os.environ['SPYD_PG_CA']}"
     return psycopg.connect(options, connect_timeout=10)
 
 

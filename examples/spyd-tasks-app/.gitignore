@@ -1,0 +1,4 @@
+.env
+/spyd/tls/
+/spyd/server.json
+node_modules/

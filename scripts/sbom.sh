@@ -84,7 +84,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ -z "$metadata_file" ]; then
-    metadata_file=$(mktemp "${TMPDIR:-/tmp}/sonicdb-metadata.XXXXXX")
+    metadata_file=$(mktemp "${TMPDIR:-/tmp}/spyddb-metadata.XXXXXX")
     temporary_metadata=1
     # --locked refuses to invent a resolution the lockfile does not contain;
     # --offline refuses to touch the network. A stale lockfile is an error,
@@ -210,15 +210,15 @@ for package in packages:
     else:
         entry["licenses"] = [{"license": {"name": "NOASSERTION"}}]
     properties = [
-        {"name": "sonicdb:source", "value": source_of(package)},
-        {"name": "sonicdb:license-declared", "value": declared or "NOASSERTION"},
+        {"name": "spyddb:source", "value": source_of(package)},
+        {"name": "spyddb:license-declared", "value": declared or "NOASSERTION"},
         {
-            "name": "sonicdb:workspace-member",
+            "name": "spyddb:workspace-member",
             "value": "true" if package["id"] in workspace else "false",
         },
     ]
     if not declared:
-        properties.append({"name": "sonicdb:license-status", "value": "unknown"})
+        properties.append({"name": "spyddb:license-status", "value": "unknown"})
     entry["properties"] = properties
     components.append(entry)
 
@@ -250,16 +250,16 @@ document = {
         },
         "component": {
             "type": "application",
-            "bom-ref": "sonicdb-workspace",
-            "name": "SonicDB",
+            "bom-ref": "spyddb-workspace",
+            "name": "SpydDB",
             "version": versions[0] if len(versions) == 1 else "workspace",
         },
         "properties": [
             {
-                "name": "sonicdb:inventory-source",
+                "name": "spyddb:inventory-source",
                 "value": "Cargo.lock resolved by cargo metadata --locked --offline",
             },
-            {"name": "sonicdb:package-count", "value": str(len(components))},
+            {"name": "spyddb:package-count", "value": str(len(components))},
         ],
     },
     "components": components,

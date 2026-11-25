@@ -2,21 +2,22 @@
 resolver = "2"
 members = [
     "benches",
-    "crates/sonic-core",
-    "crates/sonic-cli",
-    "crates/sonic-query",
-    "crates/sonic-server",
-    "crates/sonic-storage",
-    "crates/sonic-raft",
-    "crates/sonic-connect",
-    "crates/sonic-wire",
-    "crates/sonic-rust-driver",
+    "crates/spyd-core",
+    "crates/spyd-cli",
+    "crates/spyd-query",
+    "crates/spyd-server",
+    "crates/spyd-storage",
+    "crates/spyd-raft",
+    "crates/spyd-connect",
+    "crates/spyd-wire",
+    "crates/spyd-rust-driver",
+    "crates/spyd-studio",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-authors = ["SonicDB Contributors"]
+authors = ["SpydDB Contributors"]
 license = "Apache-2.0"
 rust-version = "1.89"
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a verifiable audit-evidence bundle from a SonicDB audit directory.
+# Build a verifiable audit-evidence bundle from a SpydDB audit directory.
 #
 # The verifier does not trust the database, its manifest reader, or the
 # `audit` statement: it re-reads every byte of the manifest and every segment
@@ -29,7 +29,7 @@ Build a verifiable audit-evidence bundle.
 Usage: scripts/audit-evidence.sh --audit-dir DIR --out DIR [options]
 
   --audit-dir DIR   directory containing audit.manifest and its segments
-                    (default ./sonic-data)
+                    (default ./spyd-data)
   --out DIR         bundle directory to create (required)
   --force           replace an existing bundle directory
   -h, --help        print this message
@@ -38,7 +38,7 @@ Exit status: 0 verified, 2 usage, 3 verification failure.
 EOF
 }
 
-audit_dir="./sonic-data"
+audit_dir="./spyd-data"
 out=""
 force=0
 
@@ -556,7 +556,7 @@ os.chmod(os.path.join(bundle_audit, "audit.manifest"), 0o600)
 os.chmod(bundle_audit, 0o700)
 
 verified = {
-    "format": "sonicdb.audit-evidence/1",
+    "format": "spyddb.audit-evidence/1",
     "verification": {
         "result": "pass",
         "scheme": "sha256(prev_bytes || payload_bytes) per record; a record's prev is the previous record's hash",
@@ -635,7 +635,7 @@ def escape(value):
 lines = [
     "# Audit evidence bundle",
     "",
-    "This bundle is a self-contained copy of one SonicDB audit chain. The",
+    "This bundle is a self-contained copy of one SpydDB audit chain. The",
     "verifier re-read every byte and recomputed every record hash without",
     "using the database binary; it does not trust the server's manifest reader.",
     "",

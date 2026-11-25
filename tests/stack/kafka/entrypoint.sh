@@ -7,7 +7,7 @@
 # file avoids that rewrite, and keeps the configuration in the repository where
 # it can be read.
 set -euo pipefail
-CONFIG=/etc/kafka/sonicdb/server.properties
+CONFIG=/etc/kafka/spyddb/server.properties
 
 if [ ! -f /var/lib/kafka/data/meta.properties ]; then
   /opt/kafka/bin/kafka-storage.sh format -t "${CLUSTER_ID}" -c "$CONFIG" --ignore-formatted

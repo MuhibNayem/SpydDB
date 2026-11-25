@@ -1,6 +1,6 @@
 {
-    "name": "sonicdb/sonicdb",
-    "description": "The official PHP driver for SonicDB",
+    "name": "spyddb/spyddb",
+    "description": "The official PHP driver for SpydDB",
     "type": "library",
     "license": "Apache-2.0",
     "require": {
@@ -8,7 +8,7 @@
     },
     "autoload": {
         "psr-4": {
-            "SonicDB\\": "src/"
+            "SpydDB\\": "src/"
         }
     }
 }

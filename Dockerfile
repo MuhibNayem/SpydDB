@@ -1,7 +1,7 @@
-# Build the standalone SonicDB server in a pinned Rust image.
+# Build the standalone SpydDB server in a pinned Rust image.
 #
-# `protoc` is in the build stage because `sonic-server`'s build script compiles
-# `crates/sonic-server/proto/sonicdb/v1/sonicdb.proto` for the gRPC surface.
+# `protoc` is in the build stage because `spyd-server`'s build script compiles
+# `crates/spyd-server/proto/spyddb/v1/spyddb.proto` for the gRPC surface.
 # The `.proto` lives inside the crate, so copying `crates/` brings it along; what
 # the image was missing was the compiler, and the build failed with a
 # missing-tool error.
@@ -21,27 +21,29 @@ COPY benches ./benches
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p sonic-server --bin sonic-server --bin sonicdb-operator \
-    && cp /src/target/release/sonic-server /src/sonic-server \
-    && cp /src/target/release/sonicdb-operator /src/sonicdb-operator
+    cargo build --release --locked -p spyd-server --bin spyd-server --bin spyddb-operator \
+    && cp /src/target/release/spyd-server /src/spyd-server \
+    && cp /src/target/release/spyddb-operator /src/spyddb-operator
 
 FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --home-dir /var/lib/sonic --create-home sonic
+    && groupadd --system --gid 999 spyd \
+    && useradd --system --uid 999 --gid 999 --home-dir /var/lib/spyd --create-home spyd
 
-COPY --from=build /src/sonic-server /usr/local/bin/sonic-server
-COPY --from=build /src/sonicdb-operator /usr/local/bin/sonicdb-operator
-COPY docker/server.json.example /etc/sonic/server.json
+COPY --from=build /src/spyd-server /usr/local/bin/spyd-server
+COPY --from=build /src/spyddb-operator /usr/local/bin/spyddb-operator
+COPY docker/server.json.example /etc/spyd/server.json
 
-RUN mkdir -p /var/lib/sonic /etc/sonic/tls \
-    && chown -R sonic:sonic /var/lib/sonic /etc/sonic
+RUN mkdir -p /var/lib/spyd /etc/spyd/tls \
+    && chown -R 999:999 /var/lib/spyd /etc/spyd
 
-USER sonic
-VOLUME ["/var/lib/sonic"]
+USER 999:999
+VOLUME ["/var/lib/spyd"]
 EXPOSE 5432 5433 8080 9090
 HEALTHCHECK --interval=10s --timeout=3s --retries=6 \
     CMD curl -fsS http://127.0.0.1:9090/readyz || exit 1
-ENTRYPOINT ["sonic-server", "--config", "/etc/sonic/server.json"]
+ENTRYPOINT ["spyd-server"]
+CMD ["--config", "/etc/spyd/server.json"]

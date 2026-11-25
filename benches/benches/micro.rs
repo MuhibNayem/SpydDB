@@ -3,18 +3,18 @@
 //! The benchmarks isolate the components that dominate the latency of a
 //! request: the slotted page, the B+ tree descent, the log framing, the
 //! memtable, and the page checksum. They complement the acceptance harness in
-//! `sonic-bench`, which measures the latency of a complete request against a
+//! `spyd-bench`, which measures the latency of a complete request against a
 //! store that holds a million records.
 
 use std::sync::Arc;
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use sonic_storage::buffer_pool::BufferPool;
-use sonic_storage::memtable::{MemTable, payload_of};
-use sonic_storage::mmap::MmapRegion;
-use sonic_storage::page::{Page, PageType, SlotPosition};
-use sonic_storage::row_store::BTree;
-use sonic_storage::wal::{Record, decode_frame};
+use spyd_storage::buffer_pool::BufferPool;
+use spyd_storage::memtable::{MemTable, payload_of};
+use spyd_storage::mmap::MmapRegion;
+use spyd_storage::page::{Page, PageType, SlotPosition};
+use spyd_storage::row_store::BTree;
+use spyd_storage::wal::{Record, decode_frame};
 use tempfile::TempDir;
 
 /// Number of entries that the page benchmarks fill.
@@ -175,7 +175,7 @@ fn memtable(c: &mut Criterion) {
 
     group.bench_function("insert", |b| {
         b.iter(|| {
-            let table = MemTable::new(Arc::new(sonic_storage::buffer_pool::Arena::new(
+            let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(
                 1024 * 1024,
             )));
             for index in 0..1_000u32 {
@@ -193,7 +193,7 @@ fn memtable(c: &mut Criterion) {
 /// Measure the value path of the memtable, which is the part that runs on
 /// every read that is served from memory.
 fn memtable_value(c: &mut Criterion) {
-    let table = MemTable::new(Arc::new(sonic_storage::buffer_pool::Arena::new(
+    let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(
         1024 * 1024,
     )));
     for index in 0..1_000u32 {

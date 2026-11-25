@@ -1,22 +1,34 @@
-# @sonicdb/client
+# spyddb
 
-The official TypeScript driver and ORM for [SonicDB](../../README.md), for
-Node.js 22.18+ (the package ships TypeScript and runs through Node's native
-type stripping; `npm run build` emits JavaScript for other runtimes).
+The official TypeScript/JavaScript driver and ORM for SpydDB, speaking
+**SpydWire v2 (`SPD2` canonical binary fast path)** with transparent `SPD1` JSON
+compatibility, `TCP_NODELAY`, coalesced frame writes, 64 KiB read buffering,
+prepared statements (`prepare()` / `executePrepared()` / `closePrepared()` with
+automatic re-prepare on DDL schema changes), database selection
+(`useDatabase()`), interactive transactions (`begin()` / `commit()` /
+`rollback()`), connection pooling (`Pool`), and TLS 1.2/1.3.
 
 ## Install
 
 ```sh
-npm install @sonicdb/client
+npm install spyddb
+```
+
+## Server Docker image
+
+Run the SpydDB server container from Docker Hub ([`nayem7663/spyddb`](https://hub.docker.com/r/nayem7663/spyddb)):
+
+```sh
+docker pull nayem7663/spyddb:0.1.0
 ```
 
 ## Connect
 
 ```ts
-import { Client } from "@sonicdb/client";
+import { Client } from "spyddb";
 
 const client = await Client.connect(
-  "sonicwire://127.0.0.1:5433?token_env=SONIC_TOKEN",
+  "spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN",
 );
 try {
   const result = await client.execute(
@@ -35,8 +47,8 @@ const client = await Client.connect({
   host: "db.internal",
   port: 5433,
   user: "alice",
-  passwordEnv: "SONIC_PASSWORD",
-  ca: "/etc/sonic/ca.pem",
+  passwordEnv: "SPYD_PASSWORD",
+  ca: "/etc/spyd/ca.pem",
   serverName: "db.internal",
 });
 ```
@@ -48,7 +60,7 @@ loopback-only on the server; use `ca` and a client certificate for mTLS.
 
 ## Big integers
 
-SonicDB's `u64`, `i64`, and decimal mantissas can exceed
+SpydDB's `u64`, `i64`, and decimal mantissas can exceed
 `Number.MAX_SAFE_INTEGER`. The client parses JSON itself and returns `bigint`
 for values outside the safe range:
 
@@ -66,7 +78,7 @@ is refused rather than silently rounded.
 
 ## Values
 
-| TypeScript | SonicWire |
+| TypeScript | SpydWire |
 | --- | --- |
 | `null` / `undefined` | `"Null"` |
 | `boolean` | `{"Bool": ...}` |
@@ -103,7 +115,7 @@ The ORM adds the cast automatically for `f.decimal()` fields.
 ## ORM
 
 ```ts
-import { Database, Model, f, Decimal, sum, count } from "@sonicdb/client";
+import { Database, Model, f, Decimal, sum, count } from "spyddb";
 
 class User extends Model {
   static collection = "users";
@@ -118,7 +130,7 @@ class User extends Model {
 }
 
 const db = Database.connect(
-  "sonicwire://127.0.0.1:5433?token_env=SONIC_TOKEN",
+  "spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN",
   { models: [User] },
 );
 await db.createAll();
@@ -150,22 +162,22 @@ Query builder:
 - Aggregates: `count`, `sum`, `avg`, `min`, `max`, `groupBy`, `aggregate`.
 - Paging: `limit`, `offset`, `iterate(batchSize)` (async generator).
 - `explain()` returns the plan lines.
-- Joins and relations are not modelled; use `db.execute()` for SonicQL joins.
+- Joins and relations are not modelled; use `db.execute()` for SpydQL joins.
 
-SonicQL spells limit/offset `take`/`skip`, projects with `pick`, and has no
+SpydQL spells limit/offset `take`/`skip`, projects with `pick`, and has no
 `SELECT *`; the builder emits those.
 
 ### Schema and migrations
 
-The server has no schema introspection over SonicWire. The ORM records the
-definition it applied in `_sonic_orm_schema` and compares models against that
+The server has no schema introspection over SpydWire. The ORM records the
+definition it applied in `_spyd_orm_schema` and compares models against that
 record. `createAll()` is idempotent: an existing collection with no record is
 adopted as matching the model, because `if not exists` cannot inspect it. `sync()` applies additive changes (`add field`, `create index`);
 destructive changes are refused unless `allowDestructive: true`, and changing
 the storage layout is always refused.
 
 ```ts
-import { Migration } from "@sonicdb/client";
+import { Migration } from "spyddb";
 
 await db.migrate([
   new Migration(
@@ -176,14 +188,12 @@ await db.migrate([
 ]);
 ```
 
-Applied migrations live in `_sonic_orm_migrations` with a SHA-256 checksum;
-changing a migration after it ran is refused. There are no network
-transactions, so a migration that fails halfway leaves earlier statements
-committed.
+Applied migrations live in `_spyd_orm_migrations` with a SHA-256 checksum;
+changing a migration after it ran is refused. Interactive transactions are
+supported on `Client` via `begin()`, `commit()`, and `rollback()`.
 
 ## Limitations
 
-- No network transactions (`db.transaction()` throws `SonicUnsupportedError`).
 - No `DESCRIBE`; the ORM's recorded schema is the source of truth.
 - One result per frame (8 MiB default); page with `take`/`skip`.
 - Decimal parameters need `cast` (see above).
@@ -201,6 +211,6 @@ npm test
 node_modules/.bin/tsc --noEmit
 ```
 
-The integration suite starts `target/debug/sonic-server` (or
-`$SONIC_SERVER_BIN`) on a loopback port with a temporary data directory, token
+The integration suite starts `target/debug/spyd-server` (or
+`$SPYD_SERVER_BIN`) on a loopback port with a temporary data directory, token
 credentials, and a generated SCRAM verifier. The TLS test needs `openssl`.

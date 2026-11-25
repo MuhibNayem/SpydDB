@@ -735,7 +735,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
-name = "sonic-core"
+name = "spyd-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -747,16 +747,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "sonic-fuzz"
+name = "spyd-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "sonic-query",
- "sonic-server",
+ "spyd-query",
+ "spyd-server",
 ]
 
 [[package]]
-name = "sonic-query"
+name = "spyd-query"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
@@ -771,13 +771,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sonic-core",
- "sonic-storage",
+ "spyd-core",
+ "spyd-storage",
  "zeroize",
 ]
 
 [[package]]
-name = "sonic-server"
+name = "spyd-server"
 version = "0.1.0"
 dependencies = [
  "base64",
@@ -790,14 +790,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
- "sonic-core",
- "sonic-query",
+ "spyd-core",
+ "spyd-query",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "sonic-storage"
+name = "spyd-storage"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
@@ -809,7 +809,7 @@ dependencies = [
  "log",
  "memmap2",
  "parking_lot",
- "sonic-core",
+ "spyd-core",
  "zeroize",
 ]
 

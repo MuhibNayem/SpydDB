@@ -1,6 +1,6 @@
 # Hot/cold storage migration
 
-SonicDB can move existing row-oriented data between inline hot rows and
+SpydDB can move existing row-oriented data between inline hot rows and
 compressed immutable column segments. Both layouts use the same engine,
 indexes, tenant namespace, encryption keys, WAL, and version chains. Cold data
 remains directly queryable; no external service is required.
@@ -53,7 +53,7 @@ and version collection. It is not an unprivileged wire endpoint. Query access
 still uses the normal RBAC, tenant, policy, mask, and audit paths.
 
 ```rust,ignore
-use sonic_query::{MigrationCursor, MigrationPolicy, StorageTier};
+use spyd_query::{MigrationCursor, MigrationPolicy, StorageTier};
 
 let mut cursor = MigrationCursor::default();
 loop {
@@ -82,7 +82,7 @@ target, or before starting a new age-policy pass. A failed batch does not
 advance it. Callers must handle errors and retry, rather than treating an error
 as completion. An exhausted cursor returns `finished` without repeating work.
 
-There is no SonicQL `migrate ... where ...` syntax yet. Manual cutoff selection
+There is no SpydQL `migrate ... where ...` syntax yet. Manual cutoff selection
 is through this API; the server scheduler implements the write-age policy.
 
 ## Atomicity and recovery
@@ -137,9 +137,9 @@ The three gaps this document used to name are closed:
 
 - `cargo check --all-targets`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test -p sonic-query --features failpoints --lib --test tiering`
-- `cargo test -p sonic-query --test columnar`
-- `cargo test -p sonic-server --lib config::tests`
+- `cargo test -p spyd-query --features failpoints --lib --test tiering`
+- `cargo test -p spyd-query --test columnar`
+- `cargo test -p spyd-server --lib config::tests`
 
 The tiering tests verify bounded and resumable work, age eligibility,
 round-robin background progress, prompt wake/join, busy-lock behavior, hot

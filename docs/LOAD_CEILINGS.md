@@ -33,21 +33,21 @@ at measurement time. The working tree was not committed.
 Point-read acceptance:
 
 ```sh
-cargo bench -p sonic-bench --bench acceptance --locked \
+cargo bench -p spyd-bench --bench acceptance --locked \
   -- --records 1000000 --reads 200000
 ```
 
 TPC-B-like transactions:
 
 ```sh
-cargo run --release -p sonic-bench --bin sql_bench -- \
+cargo run --release -p spyd-bench --bin sql_bench -- \
   --accounts 1000 --transactions 1000
 ```
 
 YCSB-like reads and updates:
 
 ```sh
-cargo run --release -p sonic-bench --bin ycsb_bench -- \
+cargo run --release -p spyd-bench --bin ycsb_bench -- \
   --records 100000 --operations 100000 --read-percent 50
 ```
 
@@ -56,7 +56,7 @@ HTTP point queries, after starting a release server on loopback with a token:
 ```sh
 python3 scripts/http_bench.py \
   --url http://127.0.0.1:8080 \
-  --token "$SONIC_TOKEN" \
+  --token "$SPYD_TOKEN" \
   --rows 20000 --threads 8 --seconds 5
 ```
 
@@ -81,7 +81,7 @@ if the p99 exceeds 500 µs.
 - Query memory: `Limits::max_query_memory`.
 - Result rows: `Limits::max_result_rows`.
 - Write rows: `Limits::max_write_rows`.
-- Server connections: `SonicConfig::network.max_connections`.
+- Server connections: `SpydConfig::network.max_connections`.
 - Frame size: `ServerConfig::max_frame_bytes`.
 - Tenant connection/query admission: `ServerConfig::tenant_quotas`.
 - Workload connection/query admission: `ServerConfig::workload_quotas`,
@@ -92,4 +92,4 @@ if the p99 exceeds 500 µs.
   uncorrelated `IN` subquery sets spill to bucketed files; grace hash joins
   partition both equality inputs when the in-memory build side exceeds budget.
 - WAL segment, memtable, pool, and storage bounds: validated in
-  `SonicConfig::validate`.
+  `SpydConfig::validate`.

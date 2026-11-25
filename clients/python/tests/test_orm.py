@@ -1,4 +1,4 @@
-"""Integration tests for the ORM against a real sonic-server."""
+"""Integration tests for the ORM against a real spyd-server."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import datetime as dt
 import unittest
 from decimal import Decimal as PyDecimal
 
-from sonicdb import ConnectionOptions, SonicConstraintError, SonicSchemaError, SonicUnsupportedError
-from sonicdb.orm import (
+from spyddb import ConnectionOptions, SpydConstraintError, SpydSchemaError, SpydUnsupportedError
+from spyddb.orm import (
     Bool,
     Bytes,
     Database,
@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     from support import Server, server_binary
 
 
-@unittest.skipUnless(server_binary(), "no sonic-server binary")
+@unittest.skipUnless(server_binary(), "no spyd-server binary")
 class OrmIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -207,7 +207,7 @@ class OrmIntegrationTests(unittest.TestCase):
         self.assertEqual(Customer.count(), 1)
         self.assertEqual(updated.name, "A2")
         self.assertEqual(updated.balance, PyDecimal("5.00"))
-        with self.assertRaises(SonicConstraintError):
+        with self.assertRaises(SpydConstraintError):
             Customer.create(email="a@example.test", name="duplicate")
         self.assertEqual(Customer.count(), 1)
 
@@ -254,7 +254,7 @@ class OrmIntegrationTests(unittest.TestCase):
         db.drop_all([ValueV1])
         db.create_all([ValueV1])
         ValueV1.create(id=1, value=7)
-        with self.assertRaises(SonicSchemaError):
+        with self.assertRaises(SpydSchemaError):
             db.sync([ValueV2])
         db.sync([ValueV2], allow_destructive=True)
         row = db.execute("`orm_sync_values` | get id=1 | pick id, value").rows[0]
@@ -281,7 +281,7 @@ class OrmIntegrationTests(unittest.TestCase):
         ]
         db = self.database
         db.execute("drop collection if exists orm_migrated")
-        db.execute("drop collection if exists _sonic_orm_migrations")
+        db.execute("drop collection if exists _spyd_orm_migrations")
         self.assertEqual(db.migrate(migrations), ["0001_create", "0002_rows"])
         self.assertEqual(db.migrator().applied()["0001_create"], migrations[0].checksum)
         self.assertEqual(db.migrate(migrations), [])
@@ -292,15 +292,15 @@ class OrmIntegrationTests(unittest.TestCase):
             "0001_create",
             ["create collection orm_migrated { id: u64 primary }"],
         )
-        with self.assertRaises(SonicSchemaError):
+        with self.assertRaises(SpydSchemaError):
             db.migrate([tampered])
         self.assertEqual(db.rollback(migrations, steps=1), ["0002_rows"])
         self.assertEqual(db.execute("`orm_migrated` | count").scalar(), 0)
         self.assertEqual(db.rollback(migrations, steps=1), ["0001_create"])
-        with self.assertRaises(SonicSchemaError):
+        with self.assertRaises(SpydSchemaError):
             db.execute("orm_migrated | count")
 
-    def test_explain_and_unsupported_transactions(self) -> None:
+    def test_explain_and_transactions(self) -> None:
         class Simple(Model):
             __collection__ = "orm_simple"
             id = UInt64(primary=True)
@@ -313,8 +313,16 @@ class OrmIntegrationTests(unittest.TestCase):
         plan = Simple.where(Simple.id == 1).explain()
         self.assertTrue(plan)
         self.assertIn("scan", " ".join(plan).lower())
-        with self.assertRaises(SonicUnsupportedError):
-            db.transaction()
+
+        with self.assertRaises(RuntimeError):
+            with db.transaction():
+                Simple.create(id=2, name="rolled_back")
+                raise RuntimeError("abort tx")
+        self.assertIsNone(Simple.get(id=2))
+
+        with db.transaction():
+            Simple.create(id=3, name="committed")
+        self.assertEqual(Simple.require(id=3).name, "committed")
 
     def test_types_round_trip_through_a_model(self) -> None:
         class Everything(Model):

@@ -21,7 +21,7 @@ cd "$ROOT"
 export TMPDIR="$ROOT/target/tmp"
 mkdir -p "$TMPDIR"
 
-BIN="$ROOT/target/debug/sonic-server"
+BIN="$ROOT/target/debug/spyd-server"
 PYTHON="${PYTHON:-python3}"
 DRIVER="$ROOT/scripts/p8_09_soak.py"
 
@@ -34,7 +34,7 @@ done
 
 if [[ ! -x "$BIN" ]]; then
     echo "p8-09 soak: building $BIN"
-    cargo build -p sonic-server --bin sonic-server || {
+    cargo build -p spyd-server --bin spyd-server || {
         echo "p8-09 soak: the server binary could not be built" >&2
         exit 2
     }

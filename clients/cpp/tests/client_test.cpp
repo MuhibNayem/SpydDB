@@ -1,10 +1,10 @@
 // The C++ driver against a running server.
 //
-// The address comes from SONICDB_ADDRESS and the token from SONICDB_TOKEN. A
+// The address comes from SPYDDB_ADDRESS and the token from SPYDDB_TOKEN. A
 // run without them prints SKIP and exits 0, so a checkout without a server
 // still builds and links.
 
-#include "sonicdb.hpp"
+#include "spyddb.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -32,19 +32,45 @@ static void check_text(const std::string &actual, const std::string &expected,
 }
 
 int main() {
-    const char *address = std::getenv("SONICDB_ADDRESS");
-    if (address == nullptr) {
-        std::cout << "SKIP: SONICDB_ADDRESS is not set\n";
-        return 0;
+    /* Offline check: bad TLS CA fails closed with exception. */
+    bool ca_threw = false;
+    try {
+        spyddb::Client bad("spyddb://tok@127.0.0.1:5433/db?tls=true&ca=/nonexistent/ca.crt", 1000);
+    } catch (const spyddb::Error &) {
+        ca_threw = true;
     }
-    const char *token = std::getenv("SONICDB_TOKEN");
+    check(ca_threw, "missing CA fails closed");
+
+    const char *address = std::getenv("SPYDDB_ADDRESS");
+    if (address == nullptr || address[0] == '\0') {
+        std::cout << "SKIP: SPYDDB_ADDRESS is not set (" << checks << " offline checks passed)\n";
+        return failures == 0 ? 0 : 1;
+    }
+    const char *user = std::getenv("SPYDDB_USER");
+    const char *token = std::getenv("SPYDDB_TOKEN");
     if (token == nullptr) {
         token = "cpp-token";
     }
-    const std::string dsn = std::string("sonicdb://bench:") + token + "@" + address + "/bench";
+    std::string dsn = (user != nullptr && user[0] != '\0')
+        ? (std::string("spyddb://") + user + ":" + token + "@" + address + "/default")
+        : (std::string("spyddb://") + token + "@" + address + "/default");
+    char sep = '?';
+    auto add_q = [&](const char *env, const char *key) {
+        const char *val = std::getenv(env);
+        if (val != nullptr && val[0] != '\0') {
+            dsn += sep;
+            dsn += key;
+            dsn += '=';
+            dsn += val;
+            sep = '&';
+        }
+    };
+    add_q("SPYDDB_TLS", "tls");
+    add_q("SPYDDB_CA", "ca");
+    add_q("SPYDDB_SERVER_NAME", "server_name");
 
     try {
-        sonicdb::Client client(dsn, 10000);
+        spyddb::Client client(dsn, 10000);
         check(true, "the connection opened");
         client.ping();
         check(true, "the server answers a ping");
@@ -62,8 +88,6 @@ int main() {
         check(result.column_count() == 4, "the result has four columns");
         check_text(result.column_name(0), "id", "the first column is id");
 
-        // A u64 above MaxInt64 must survive, which is why the driver keeps the
-        // engine's own digits.
         auto id = result[0][0];
         check_text(id.kind(), "U64", "id is a U64");
         check_text(id.text(), "18446744073709551000", "the large u64 survived");
@@ -73,9 +97,8 @@ int main() {
         check_text(result[0][1].text(), "one", "the name is one");
         check_text(result[0][2].kind(), "F64", "score is an F64");
         check(result[0][3].as_bool().value_or(false), "ok is true");
-
-        // A column by name is the accessor a caller writes.
         check_text(result[0]["name"].text(), "one", "the name is found by name");
+        client.execute("drop collection if exists cpp_probe");
 
         // A null is null, not the empty string.
         client.execute("drop collection if exists cpp_nulls");
@@ -85,11 +108,12 @@ int main() {
         check(nulls.row_count() == 1, "the null row is read");
         check(nulls[0][0].is_null(), "the null survived");
         check(!nulls[0][0].as_string().has_value(), "and does not read as a string");
+        client.execute("drop collection if exists cpp_nulls");
 
-        // Range-for over the rows.
+        // Range-for + prepared statement + transaction.
         client.execute("drop collection if exists cpp_many");
-        client.execute("create collection cpp_many { id: u64 primary }");
-        client.execute("cpp_many | insert [{ id: 1 }, { id: 2 }, { id: 3 }]");
+        client.execute("create collection cpp_many { id: u64 primary, label: text }");
+        client.execute("cpp_many | insert [{ id: 1, label: \"a\" }, { id: 2, label: \"b\" }, { id: 3, label: \"c\" }]");
         auto many = client.query("cpp_many | sort id | pick id");
         std::uint64_t total = 0;
         std::size_t seen = 0;
@@ -100,19 +124,35 @@ int main() {
         check(seen == 3, "the range-for saw three rows");
         check(total == 6, "the ids are one, two and three");
 
-        // A failure is an exception rather than an empty result.
+        auto prep = client.prepare("cpp_many | where label == $1 | pick id, label");
+        check(prep.read_only(), "prepared statement is read_only");
+        auto pres = client.query_prepared(prep, {"b"});
+        check(pres.row_count() == 1 && pres[0][0].as_uint64().value_or(0) == 2,
+              "prepared statement executed accurately");
+        check(client.close_prepared(prep), "prepared statement closed");
+
+        client.begin();
+        client.execute("cpp_many | insert [{ id: 4, label: \"d\" }]");
+        client.rollback();
+        check(client.query("cpp_many | pick id").row_count() == 3, "rollback discarded row");
+
+        client.begin();
+        client.execute("cpp_many | insert [{ id: 4, label: \"d\" }]");
+        client.commit();
+        check(client.query("cpp_many | pick id").row_count() == 4, "commit persisted row");
+        client.execute("drop collection if exists cpp_many");
+
         bool threw = false;
         try {
             client.query("select absent from nowhere");
-        } catch (const sonicdb::Error &) {
+        } catch (const spyddb::Error &) {
             threw = true;
         }
         check(threw, "a bad statement throws");
 
-        // A moved-from result is safe to destroy.
-        sonicdb::Result moved = std::move(many);
+        spyddb::Result moved = std::move(many);
         check(moved.row_count() == 3, "a moved result keeps its rows");
-    } catch (const sonicdb::Error &error) {
+    } catch (const spyddb::Error &error) {
         std::cout << "FAIL open: " << error.what() << "\n";
         return 1;
     }

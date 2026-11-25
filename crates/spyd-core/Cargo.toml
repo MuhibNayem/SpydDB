@@ -1,0 +1,23 @@
+[package]
+name = "spyd-core"
+description = "Core types, error handling, and configuration for SpydDB"
+homepage = "https://hub.docker.com/r/nayem7663/spyddb"
+repository = "https://github.com/spyddb/spyddb"
+keywords = ["spyddb", "database", "types"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+crc32c.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

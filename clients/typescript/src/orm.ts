@@ -1,17 +1,17 @@
-/** Declarative models, a SonicQL query builder, schema sync, and migrations. */
+/** Declarative models, a SpydQL query builder, schema sync, and migrations. */
 
 import { createHash } from "node:crypto";
 
 import { Client, Pool, Result } from "./client.ts";
 import type { ConnectionOptions } from "./client.ts";
 import {
-  SonicConstraintError,
-  SonicMultipleResultsError,
-  SonicNoResultError,
-  SonicQueryError,
-  SonicSchemaError,
-  SonicUnsupportedError,
-  SonicValueError,
+  SpydConstraintError,
+  SpydMultipleResultsError,
+  SpydNoResultError,
+  SpydQueryError,
+  SpydSchemaError,
+  SpydUnsupportedError,
+  SpydValueError,
 } from "./errors.ts";
 import {
   Decimal,
@@ -76,7 +76,7 @@ export interface FieldDef extends FieldOptions {
 
 export type FieldMap = Record<string, FieldDef>;
 
-export const NOW = Symbol("sonicdb.now");
+export const NOW = Symbol("spyddb.now");
 
 function def(kind: FieldKind, options: FieldOptions = {}): FieldDef {
   return { kind, ...options };
@@ -139,7 +139,7 @@ export function quoteIdentifier(name: string): string {
 
 export function quoteString(value: string): string {
   if (value.includes("\n") || value.includes("\r")) {
-    throw new SonicValueError("a SonicQL literal cannot span lines");
+    throw new SpydValueError("a SpydQL literal cannot span lines");
   }
   return JSON.stringify(value);
 }
@@ -205,7 +205,7 @@ function renderLiteral(value: unknown, field: FieldDef, name: string): string {
   if (typeof value === "bigint") return value.toString();
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new SonicValueError(`the default of \`${name}\` is not finite`);
+      throw new SpydValueError(`the default of \`${name}\` is not finite`);
     }
     return String(value);
   }
@@ -217,8 +217,8 @@ function renderLiteral(value: unknown, field: FieldDef, name: string): string {
     }
     return quoteString(value.toISOString());
   }
-  throw new SonicValueError(
-    `the default of \`${name}\` has no SonicQL literal form`,
+  throw new SpydValueError(
+    `the default of \`${name}\` has no SpydQL literal form`,
   );
 }
 
@@ -231,7 +231,7 @@ export function modelIndexes(model: typeof Model): IndexDef[] {
     if (field.unique) {
       const indexName = `${name}_unique`;
       if (names.has(indexName)) {
-        throw new SonicSchemaError(`the index name \`${indexName}\` is used twice`);
+        throw new SpydSchemaError(`the index name \`${indexName}\` is used twice`);
       }
       indexes.push({
         name: indexName,
@@ -243,7 +243,7 @@ export function modelIndexes(model: typeof Model): IndexDef[] {
     } else if (field.index) {
       const indexName = `${name}_index`;
       if (names.has(indexName)) {
-        throw new SonicSchemaError(`the index name \`${indexName}\` is used twice`);
+        throw new SpydSchemaError(`the index name \`${indexName}\` is used twice`);
       }
       indexes.push({ name: indexName, fields: [name], kind: field.index });
       names.add(indexName);
@@ -358,14 +358,14 @@ function decimalText(value: unknown): Decimal {
 export function validateField(name: string, field: FieldDef, value: unknown): void {
   if (value === null || value === undefined) {
     if (!nullableOf(field) && !field.autoIncrement) {
-      throw new SonicValueError(`\`${name}\` cannot be null`);
+      throw new SpydValueError(`\`${name}\` cannot be null`);
     }
     return;
   }
   const bits = INTEGER_BITS[field.kind];
   if (bits !== undefined) {
     if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isInteger(value))) {
-      throw new SonicValueError(`\`${name}\` needs an integer`);
+      throw new SpydValueError(`\`${name}\` needs an integer`);
     }
     const big = typeof value === "bigint" ? value : BigInt(value as number);
     const signed = field.kind.startsWith("i");
@@ -374,55 +374,55 @@ export function validateField(name: string, field: FieldDef, value: unknown): vo
       ? (1n << BigInt(bits - 1)) - 1n
       : (1n << BigInt(bits)) - 1n;
     if (big < low || big > high) {
-      throw new SonicValueError(`${value} does not fit ${field.kind}`);
+      throw new SpydValueError(`${value} does not fit ${field.kind}`);
     }
   } else {
     switch (field.kind) {
       case "bool":
-        if (typeof value !== "boolean") throw new SonicValueError(`\`${name}\` needs a boolean`);
+        if (typeof value !== "boolean") throw new SpydValueError(`\`${name}\` needs a boolean`);
         break;
       case "f32":
       case "f64":
         if (typeof value !== "number" || !Number.isFinite(value)) {
-          throw new SonicValueError(`\`${name}\` needs a finite number`);
+          throw new SpydValueError(`\`${name}\` needs a finite number`);
         }
         break;
       case "string":
-        if (typeof value !== "string") throw new SonicValueError(`\`${name}\` needs a string`);
+        if (typeof value !== "string") throw new SpydValueError(`\`${name}\` needs a string`);
         if (field.maxLen !== undefined && Buffer.byteLength(value, "utf8") > field.maxLen) {
-          throw new SonicValueError(`\`${name}\` holds at most ${field.maxLen} bytes`);
+          throw new SpydValueError(`\`${name}\` holds at most ${field.maxLen} bytes`);
         }
         break;
       case "text":
-        if (typeof value !== "string") throw new SonicValueError(`\`${name}\` needs a string`);
+        if (typeof value !== "string") throw new SpydValueError(`\`${name}\` needs a string`);
         break;
       case "bytes":
         if (!(value instanceof Uint8Array)) {
-          throw new SonicValueError(`\`${name}\` needs a Uint8Array`);
+          throw new SpydValueError(`\`${name}\` needs a Uint8Array`);
         }
         break;
       case "timestamp":
         if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
-          throw new SonicValueError(`\`${name}\` needs a Date`);
+          throw new SpydValueError(`\`${name}\` needs a Date`);
         }
         break;
       case "date":
         if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
-          throw new SonicValueError(`\`${name}\` needs a Date`);
+          throw new SpydValueError(`\`${name}\` needs a Date`);
         }
         break;
       case "decimal": {
         const parsed = decimalText(value);
         const fraction = parsed.toString().split(".")[1] ?? "";
         if (fraction.length > (field.scale ?? 0)) {
-          throw new SonicValueError(
+          throw new SpydValueError(
             `\`${name}\` keeps ${field.scale} digits after the point`,
           );
         }
         const digits = parsed.toString().replace("-", "").replace(".", "").replace(/^0+/, "")
           .length;
         if (digits > (field.precision ?? 38)) {
-          throw new SonicValueError(
+          throw new SpydValueError(
             `\`${name}\` holds at most ${field.precision} digits`,
           );
         }
@@ -430,10 +430,10 @@ export function validateField(name: string, field: FieldDef, value: unknown): vo
       }
       case "vector":
         if (!Array.isArray(value) && !(value instanceof VectorValue)) {
-          throw new SonicValueError(`\`${name}\` needs an array`);
+          throw new SpydValueError(`\`${name}\` needs an array`);
         }
         if ((Array.isArray(value) ? value.length : value.values.length) !== field.dimensions) {
-          throw new SonicValueError(
+          throw new SpydValueError(
             `\`${name}\` needs exactly ${field.dimensions} dimensions`,
           );
         }
@@ -444,12 +444,12 @@ export function validateField(name: string, field: FieldDef, value: unknown): vo
           (typeof value === "string" && !(field.variants ?? []).includes(value)) ||
           (typeof value === "number" && !(Number.isInteger(value) && value >= 0 && value < (field.variants ?? []).length))
         ) {
-          throw new SonicValueError(`\`${name}\` is not one of the enum variants`);
+          throw new SpydValueError(`\`${name}\` is not one of the enum variants`);
         }
         break;
       case "geo_point":
         if (!(value instanceof GeoPoint)) {
-          throw new SonicValueError(`\`${name}\` needs a GeoPoint`);
+          throw new SpydValueError(`\`${name}\` needs a GeoPoint`);
         }
         break;
       case "json":
@@ -551,7 +551,7 @@ abstract class Operand {
     if (other === null || other === undefined) {
       if (operator === "==") return new Expression(`${this.sql} is null`, [...this.values]);
       if (operator === "!=") return new Expression(`${this.sql} is not null`, [...this.values]);
-      throw new SonicValueError("null only supports `==` and `!=`");
+      throw new SpydValueError("null only supports `==` and `!=`");
     }
     if (other instanceof Column || other instanceof Expression) {
       return new Expression(
@@ -731,7 +731,7 @@ export class Aggregate {
   sql(): string {
     let inner = this.operand ? this.operand.sql : this.fn === "count" ? "*" : "";
     if (this.distinct) {
-      if (!this.operand) throw new SonicValueError("count(*) cannot be distinct");
+      if (!this.operand) throw new SpydValueError("count(*) cannot be distinct");
       inner = `distinct ${inner}`;
     }
     let text = `${this.fn}(${inner})`;
@@ -939,7 +939,7 @@ export class Model {
     primary: Record<string, unknown>,
   ): Promise<T> {
     const row = await this.get(primary);
-    if (!row) throw new SonicNoResultError("the row does not exist");
+    if (!row) throw new SpydNoResultError("the row does not exist");
     return row;
   }
 
@@ -1018,7 +1018,7 @@ export class Model {
     }
     const binder = new Binder();
     if (Object.values(primary).some((value) => value === null || value === undefined)) {
-      throw new SonicValueError("the primary key is incomplete");
+      throw new SpydValueError("the primary key is incomplete");
     }
     const where = Object.entries(primary).map(([name, value]) => {
       const field = fieldMap(model)[name];
@@ -1049,7 +1049,7 @@ export class Model {
     const binder = new Binder();
     const primary = this.primaryKey();
     if (Object.values(primary).some((value) => value === null || value === undefined)) {
-      throw new SonicValueError("the primary key is incomplete");
+      throw new SpydValueError("the primary key is incomplete");
     }
     const where = Object.entries(primary).map(([name, value]) => {
       const field = fieldMap(model)[name];
@@ -1069,7 +1069,7 @@ export class Model {
       model as ModelConstructor<any>,
       this.primaryKey(),
     );
-    if (!fresh) throw new SonicNoResultError("the row does not exist");
+    if (!fresh) throw new SpydNoResultError("the row does not exist");
     this.__data = fresh.__data;
     this.__dirty.clear();
     this.__isNew = false;
@@ -1287,21 +1287,21 @@ export class Query<T extends Model = Model> {
   async one(): Promise<T | Record<string, unknown>> {
     if (this.projected) {
       const rows = await this.limit(2).rows();
-      if (rows.length === 0) throw new SonicNoResultError("the query returned no row");
-      if (rows.length > 1) throw new SonicMultipleResultsError("the query returned more than one row");
+      if (rows.length === 0) throw new SpydNoResultError("the query returned no row");
+      if (rows.length > 1) throw new SpydMultipleResultsError("the query returned more than one row");
       return rows[0];
     }
     const rows = await this.limit(2).all();
-    if (rows.length === 0) throw new SonicNoResultError("the query returned no row");
-    if (rows.length > 1) throw new SonicMultipleResultsError("the query returned more than one row");
+    if (rows.length === 0) throw new SpydNoResultError("the query returned no row");
+    if (rows.length > 1) throw new SpydMultipleResultsError("the query returned more than one row");
     return rows[0];
   }
 
   async scalar(): Promise<unknown> {
     const rows = await this.rows();
-    if (rows.length === 0) throw new SonicNoResultError("the query returned no row");
+    if (rows.length === 0) throw new SpydNoResultError("the query returned no row");
     const values = Object.values(rows[0]);
-    if (values.length !== 1) throw new SonicValueError("a scalar query returns one column");
+    if (values.length !== 1) throw new SpydValueError("a scalar query returns one column");
     return values[0];
   }
 
@@ -1440,8 +1440,8 @@ function nonNegative(value: number, what: string): number {
 // Schema
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_COLLECTION = "_sonic_orm_schema";
-export const MIGRATIONS_COLLECTION = "_sonic_orm_migrations";
+export const SCHEMA_COLLECTION = "_spyd_orm_schema";
+export const MIGRATIONS_COLLECTION = "_spyd_orm_migrations";
 
 const SCHEMA_DDL =
   `create collection if not exists ${quoteIdentifier(SCHEMA_COLLECTION)} {` +
@@ -1500,7 +1500,7 @@ export class SchemaManager {
         } catch (error) {
           if (
             change.action === "create index" &&
-            error instanceof SonicQueryError &&
+            error instanceof SpydQueryError &&
             error.message.toLowerCase().includes("exist")
           ) {
             continue;
@@ -1538,7 +1538,7 @@ export class SchemaManager {
       destructive.push(...losses);
     }
     if (destructive.length > 0 && !options.allowDestructive) {
-      throw new SonicSchemaError(
+      throw new SpydSchemaError(
         "the schema needs destructive changes; pass allowDestructive: true after " +
           "taking a backup:\n" +
           destructive.map((change) => `  ${change.model}: ${change.action}: ${change.statement}`).join("\n"),
@@ -1551,7 +1551,7 @@ export class SchemaManager {
       } catch (error) {
         if (
           change.action === "create index" &&
-          error instanceof SonicQueryError &&
+          error instanceof SpydQueryError &&
           error.message.toLowerCase().includes("exist")
         ) {
           continue;
@@ -1592,7 +1592,7 @@ function diff(
   const safe: SchemaChange[] = [];
   const destructive: SchemaChange[] = [];
   if ((existing.layout ?? "row") !== (desired.layout ?? "row")) {
-    throw new SonicSchemaError(
+    throw new SpydSchemaError(
       `\`${collection}\` cannot change its storage layout; create a new collection and copy`,
     );
   }
@@ -1608,7 +1608,7 @@ function diff(
       .map(([name]) => name)
       .sort();
   if (JSON.stringify(primaryOf(existingFields)) !== JSON.stringify(primaryOf(desiredFields))) {
-    throw new SonicSchemaError("the primary key is fixed when the collection is created");
+    throw new SpydSchemaError("the primary key is fixed when the collection is created");
   }
   const existingIndexes = Object.fromEntries(
     ((existing.indexes as Array<Record<string, unknown>>) ?? []).map((item) => [String(item.name), item]),
@@ -1624,7 +1624,7 @@ function diff(
   const removed = Object.keys(existingFields).filter((name) => !(name in desiredFields));
   const rebuilt = new Set([...changed, ...removed]);
   if (rebuilt.has(primaryOf(desiredFields)[0])) {
-    throw new SonicSchemaError("a primary-key field cannot be dropped or changed");
+    throw new SpydSchemaError("a primary-key field cannot be dropped or changed");
   }
   const dropped = new Set<string>();
   for (const [name, index] of Object.entries(existingIndexes)) {
@@ -1647,7 +1647,7 @@ function diff(
     const field = fieldMap(model)[name];
     if (!field) continue;
     if (!nullableOf(field) && field.default === undefined && !field.autoIncrement) {
-      throw new SonicSchemaError(
+      throw new SpydSchemaError(
         `\`${collection}.${name}\` is not nullable, so adding it needs a default`,
       );
     }
@@ -1786,8 +1786,8 @@ export class Database {
   }
 
   transaction(): never {
-    throw new SonicUnsupportedError(
-      "SonicWire has no transaction messages yet; BEGIN/COMMIT/ROLLBACK are refused by the engine",
+    throw new SpydUnsupportedError(
+      "SpydWire has no transaction messages yet; BEGIN/COMMIT/ROLLBACK are refused by the engine",
     );
   }
 
@@ -1850,12 +1850,12 @@ export class Migrator {
     for (const migration of migrations) {
       if (migration.id in applied) {
         if (applied[migration.id] !== migration.checksum) {
-          throw new SonicSchemaError(`migration \`${migration.id}\` changed after it ran`);
+          throw new SpydSchemaError(`migration \`${migration.id}\` changed after it ran`);
         }
         continue;
       }
       if (migration.up.length === 0) {
-        throw new SonicSchemaError(`migration \`${migration.id}\` has no statements`);
+        throw new SpydSchemaError(`migration \`${migration.id}\` has no statements`);
       }
       for (const statement of migration.up) await this.database.execute(statement);
       await this.database.execute(
@@ -1877,7 +1877,7 @@ export class Migrator {
     const ran: string[] = [];
     for (const migration of reversible.slice(-steps).reverse()) {
       if (migration.down.length === 0) {
-        throw new SonicSchemaError(`migration \`${migration.id}\` has no rollback`);
+        throw new SpydSchemaError(`migration \`${migration.id}\` has no rollback`);
       }
       for (const statement of migration.down) await this.database.execute(statement);
       await this.database.execute(
@@ -1910,7 +1910,7 @@ function checkDuplicateMigrations(migrations: Migration[]): void {
   const seen = new Set<string>();
   for (const migration of migrations) {
     if (seen.has(migration.id)) {
-      throw new SonicSchemaError(`migration \`${migration.id}\` is declared twice`);
+      throw new SpydSchemaError(`migration \`${migration.id}\` is declared twice`);
     }
     seen.add(migration.id);
   }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the SonicDB compliance evidence pack.
+# Build the SpydDB compliance evidence pack.
 #
 # The pack is the artefact an assessor reads first: a software bill of
 # materials, a licence-policy audit against `deny.toml`, the dependency
@@ -92,7 +92,7 @@ if [ -e "$out" ]; then
 fi
 mkdir -p "$out/sbom" "$out/licenses" "$out/advisories" "$out/gates" "$out/inputs"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/sonicdb-pack.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/spyddb-pack.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 
 # --------------------------------------------------------------- input facts
@@ -134,7 +134,7 @@ from datetime import datetime, timezone
 
 path, rev, dirty, cargo, rustc, python, lock, deny, stamp = sys.argv[1:10]
 document = {
-    "format": "sonicdb.compliance-inputs/1",
+    "format": "spyddb.compliance-inputs/1",
     "commit": rev,
     "worktree_dirty": dirty == "true" if dirty in ("true", "false") else dirty,
     "toolchain": {"cargo": cargo, "rustc": rustc, "python": python},
@@ -345,7 +345,7 @@ counts = {
     "unparsed": sum(1 for item in packages if item["status"] == "unparsed"),
 }
 summary = {
-    "format": "sonicdb.licence-audit/1",
+    "format": "spyddb.licence-audit/1",
     "policy": {
         "allow": sorted(allow),
         "exceptions": {name: sorted(values) for name, values in sorted(exceptions.items())},
@@ -562,7 +562,7 @@ else:
     overall = "pass"
 
 summary = {
-    "format": "sonicdb.compliance-pack/1",
+    "format": "spyddb.compliance-pack/1",
     "overall": overall,
     "commit": commit,
     "worktree_dirty": dirty == "true" if dirty in ("true", "false") else dirty,
@@ -663,11 +663,11 @@ python3 --version
 scripts/compliance-pack.sh --force
 
 # 4. With the code gates and an audit chain.
-scripts/compliance-pack.sh --force --full --audit-dir /var/lib/sonic/data
+scripts/compliance-pack.sh --force --full --audit-dir /var/lib/spyd/data
 
 # 5. Individually, if you want to inspect a step.
 scripts/sbom.sh --out /tmp/sbom/sbom.cdx.json
-scripts/audit-evidence.sh --audit-dir /var/lib/sonic/data --out /tmp/evidence
+scripts/audit-evidence.sh --audit-dir /var/lib/spyd/data --out /tmp/evidence
 cargo metadata --format-version 1 --locked --offline
 ```
 
@@ -722,7 +722,7 @@ for directory, _, names in os.walk(out):
         )
 files.sort(key=lambda entry: entry["path"])
 manifest = {
-    "format": "sonicdb.compliance-manifest/1",
+    "format": "spyddb.compliance-manifest/1",
     "root": ".",
     "file_count": len(files),
     "total_bytes": sum(entry["size"] for entry in files),

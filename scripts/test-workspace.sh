@@ -11,11 +11,11 @@
 # and skips 43.
 #
 # Environment:
-#   SONICDB_S3_ENDPOINT     e.g. http://127.0.0.1:9000
-#   SONICDB_S3_BUCKET       e.g. lake
-#   SONICDB_S3_ACCESS_KEY   e.g. sonicdb
-#   SONICDB_S3_SECRET_KEY   e.g. sonicdb-secret
-#   SONICDB_KAFKA_BOOTSTRAP e.g. 127.0.0.1:9092
+#   SPYDDB_S3_ENDPOINT     e.g. http://127.0.0.1:9000
+#   SPYDDB_S3_BUCKET       e.g. lake
+#   SPYDDB_S3_ACCESS_KEY   e.g. spyddb
+#   SPYDDB_S3_SECRET_KEY   e.g. spyddb-secret
+#   SPYDDB_KAFKA_BOOTSTRAP e.g. 127.0.0.1:9092
 #
 # The stack is in tests/stack; tests/stack/README.md says how to start it.
 set -eu
@@ -27,8 +27,8 @@ needs_kafka='kafka_real pipeline_kafka kafka_minio'
 skipped=''
 ran=0
 
-if [ -n "${SONICDB_S3_ENDPOINT:-}" ]; then
-    echo "object store: $SONICDB_S3_ENDPOINT (bucket ${SONICDB_S3_BUCKET:-?})"
+if [ -n "${SPYDDB_S3_ENDPOINT:-}" ]; then
+    echo "object store: $SPYDDB_S3_ENDPOINT (bucket ${SPYDDB_S3_BUCKET:-?})"
     ran=$((ran + 1))
 else
     for suite in $needs_minio; do
@@ -36,8 +36,8 @@ else
     done
 fi
 
-if [ -n "${SONICDB_KAFKA_BOOTSTRAP:-}" ]; then
-    echo "broker:       $SONICDB_KAFKA_BOOTSTRAP"
+if [ -n "${SPYDDB_KAFKA_BOOTSTRAP:-}" ]; then
+    echo "broker:       $SPYDDB_KAFKA_BOOTSTRAP"
     ran=$((ran + 1))
 else
     for suite in $needs_kafka; do
@@ -45,7 +45,7 @@ else
     done
 fi
 
-cargo test --workspace --no-fail-fast -- --test-threads=8 "$@" 2>&1 | tee /tmp/sonicdb-test.log
+cargo test --workspace --no-fail-fast -- --test-threads=8 "$@" 2>&1 | tee /tmp/spyddb-test.log
 
 if [ -n "$skipped" ]; then
     echo
@@ -80,5 +80,5 @@ if [ -n "$skipped" ]; then
 fi
 
 # A failure is a failure however the counts read.
-grep -qE '^test result: FAILED' /tmp/sonicdb-test.log && exit 1
+grep -qE '^test result: FAILED' /tmp/spyddb-test.log && exit 1
 exit 0

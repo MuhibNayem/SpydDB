@@ -1,4 +1,4 @@
-/** CRC-32C (Castagnoli), the checksum SonicWire puts on a frame body. */
+/** CRC-32C (Castagnoli), the checksum SpydWire puts on a frame body. */
 
 const POLY = 0x82f63b78;
 const TABLE = new Uint32Array(256);

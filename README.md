@@ -1,12 +1,12 @@
-# SonicDB
+# SpydDB
 
-SonicDB is a storage engine written in Rust for mixed operational workloads. It
+SpydDB is a storage engine written in Rust for mixed operational workloads. It
 combines a row store with a log-structured write path, and it is built so that
 every committed write survives a crash without being acknowledged before it is
 durable.
 
 The project is organised in phases. This branch holds **Phase 1** and **Phase
-2**: the storage foundation that every later phase builds on, and the SonicQL
+2**: the storage foundation that every later phase builds on, and the SpydQL
 compiler that sits on top of it. Phase 2 carries the lexer, the parser, the
 analyzer, the planner and optimizer, the executor, the persisted catalog, the
 write path, window functions, and uncorrelated subqueries. Correlated
@@ -17,16 +17,16 @@ subqueries and a cost-based physical planner remain future work.
 The one-shot CLI can open a local data directory directly, without a server:
 
 ```sh
-cargo run -p sonic-cli --bin sonic-cli -- \
-  --embedded --data ./sonic-data \
+cargo run -p spyd-cli --bin spyd-cli -- \
+  --embedded --data ./spyd-data \
   --query 'create collection demo { id: u64 primary, name: string(40) }'
 
-cargo run -p sonic-cli --bin sonic-cli -- \
-  --embedded --data ./sonic-data \
+cargo run -p spyd-cli --bin spyd-cli -- \
+  --embedded --data ./spyd-data \
   --query 'demo | insert [{ id: 1, name: "Ada" }, { id: 2, name: "Grace" }]'
 
-cargo run -p sonic-cli --bin sonic-cli -- \
-  --embedded --data ./sonic-data \
+cargo run -p spyd-cli --bin spyd-cli -- \
+  --embedded --data ./spyd-data \
   --query 'demo | sort id | pick id, name'
 ```
 
@@ -39,9 +39,9 @@ between commands. The embedded mode uses the trusted system session, so use
 Build and start the binary from a JSON configuration:
 
 ```sh
-cargo build --release -p sonic-server --bin sonic-server
-./target/release/sonic-server --config examples/server.json --check
-./target/release/sonic-server --config examples/server.json
+cargo build --release -p spyd-server --bin spyd-server
+./target/release/spyd-server --config examples/server.json --check
+./target/release/spyd-server --config examples/server.json
 ```
 
 The configuration includes `data_dir`, `environment`, `bind_address`, `port`,
@@ -58,8 +58,8 @@ For password authentication, generate a stored SCRAM verifier and put the
 resulting JSON object in the `scram` array:
 
 ```sh
-printf '%s\n' "$SONIC_PASSWORD" | \
-  ./target/release/sonic-server --hash-password alice --iterations 600000
+printf '%s\n' "$SPYD_PASSWORD" | \
+  ./target/release/spyd-server --hash-password alice --iterations 600000
 ```
 
 The password never appears in the configuration. Prefer TLS or a loopback
@@ -68,7 +68,7 @@ bind; a token or SCRAM secret in a shared file is still a secret to protect.
 ### Query over HTTP
 
 Setting `http_bind` opens an authenticated HTTP/1.1 query API beside
-SonicWire. It reuses the server's TLS/mTLS material, credential table, tenant
+SpydWire. It reuses the server's TLS/mTLS material, credential table, tenant
 quotas, cancellation registry, audit log, and metrics:
 
 ```sh
@@ -87,9 +87,9 @@ behaviour, and cancellation route are in
 [docs/HTTP_API.md](docs/HTTP_API.md).
 
 The native Java 21 SDK in [`clients/java`](clients/java) wraps this API with
-typed `SonicValue` parameters, streaming decode, client-chosen cancellation,
+typed `SpydValue` parameters, streaming decode, client-chosen cancellation,
 read-only transport retries, prepared statements, and a measured benchmark. It
-is SonicQL-native: no JDBC, no SQL dialect, no `?` placeholders.
+is SpydQL-native: no JDBC, no SQL dialect, no `?` placeholders.
 
 `POST /v1/prepare` parses and analyzes a statement once; `POST /v1/execute`
 reuses the read plan under a catalog-generation and session-security key.
@@ -98,7 +98,7 @@ owner-scoped, and expires on any DDL, role, policy, or session change; see
 [docs/HTTP_API.md](docs/HTTP_API.md).
 
 The Compose stack and a local certificate generator live in `docker/`. The
-SonicWire contract is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the
+SpydWire contract is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the
 PostgreSQL compatibility listener is documented in
 [`docs/PGWIRE.md`](docs/PGWIRE.md). The canonical feature inventory is
 [`docs/OMNI_FEATURE_MATRIX.md`](docs/OMNI_FEATURE_MATRIX.md); the binding identity
@@ -112,18 +112,18 @@ runtime-compiled expressions, and the search functions are in
 [`docs/ENGINE_PERFORMANCE.md`](docs/ENGINE_PERFORMANCE.md); model inference and
 graph traversal are in [`docs/ML_GRAPH_INFERENCE.md`](docs/ML_GRAPH_INFERENCE.md);
 federated identity is in [`docs/IDENTITY.md`](docs/IDENTITY.md) and the compliance
-evidence pack in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md). The stable SonicQL
-client surface is that protocol and `sonic-cli`; `sonicdb.v1.Sonicdb` is the gRPC
+evidence pack in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md). The stable SpydQL
+client surface is that protocol and `spyd-cli`; `spyddb.v1.Spyddb` is the gRPC
 service.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Core types, write-ahead log, memtable, B+ tree row store, memory-mapped region, buffer pool, microbenchmarks | **Complete** |
-| 2 | SonicQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog, window functions, uncorrelated subqueries | **Complete** |
+| 2 | SpydQL lexer, parser, analyzer, planner, optimizer, executor, persisted catalog, window functions, uncorrelated subqueries | **Complete** |
 | 3 | Columnar segments, compression, vectorised and spill-capable execution, full-text and geospatial indexes | In progress: immutable columnar segments with dictionary, run-length, and LZ4 compression, pointer-based MVCC, batched scans, conservative zone maps, chunk predicates, column count/aggregate, AVX2 integer masks with scalar fallback, schema evolution, segment compaction and GC, and external sort spill, columnar joins, full-text and geospatial indexes, highlighting and search application functions, JSON model inference and graph traversal, and runtime-compiled predicates; parallel scans are implemented but measured at roughly parity on resident rows because the scan is bound by the shared B-tree walk, so a wider speed-up awaits a statement-lifetime worker pool and a concurrently readable page table |
 | 4 | RBAC, row-level security, column encryption, audit, authentication, tenant quotas, independent penetration testing | In progress: RBAC/RLS/audit, token and SCRAM auth, TLS/mTLS, server admission quotas, AES-256-GCM-SIV column encryption, keyed blind indexes, collection-wide masking, ABAC session attributes; physical tenant namespaces with per-tenant byte/row quotas and overrides, role-targeted masks, JWT/OIDC/SAML/LDAP/Kerberos identity federation, and a reproducible compliance evidence pack (SBOM, licence gate, audit-chain verifier, control mapping); an independent penetration test remains external |
 | 5 | Transactions, isolation levels, MVCC, online backup/restore, point-in-time recovery | In progress: persistent MVCC snapshots, conflict validation, version collection, checkpoint barrier, live backup, automatic WAL archive refresh, exact-LSN replay, logical sequence/timestamp PITR with retention floor, transactional DDL with a private catalog overlay and catalog-generation conflict detection, versioned catalog images for PITR rewind, serialization-graph SSI for explicit and autocommit writes, and logical replication with replication slots and consistent snapshot export; RPO/RTO measurement and separate-host drills pending |
-| 6 | SonicWire, gRPC, CLI, TLS, cancellation/timeouts, hot configuration reload, graceful drain | In progress: standalone server binary and JSON config, SonicWire TCP, token and SCRAM authentication, TLS 1.3/mTLS, cancellation, credential reload, drain, interactive CLI, client pool, per-tenant admission/rate limits, and gRPC |
+| 6 | SpydWire, gRPC, CLI, TLS, cancellation/timeouts, hot configuration reload, graceful drain | In progress: standalone server binary and JSON config, SpydWire TCP, token and SCRAM authentication, TLS 1.3/mTLS, cancellation, credential reload, drain, interactive CLI, client pool, per-tenant admission/rate limits, and gRPC |
 | 7 | Hot/cold migration, retention, downsampling, continuous aggregates | In progress: retention and checkpoint GC, read-time downsampling/rollups, and scheduled continuous aggregates; hot/cold migration pending |
 | 8 | OpenTelemetry, diagnostics, soak/chaos testing, SLOs/runbooks, upgrade/rollback, cross-platform release qualification | In progress: Prometheus metrics, health/readiness, JSON tracing spans, Grafana dashboard template, SLO/runbook and load-ceiling templates, heavy soak; OTLP export, published ceiling, upgrade automation, cross-platform qualification pending |
 | 9 | Distribution, automatic failover, disaster recovery | Future |
@@ -166,12 +166,12 @@ typed ABAC session attributes, tenant-bound AAD, role-targeted masks, per-tenant
 byte/row and query limits, and core-dump suppression with best-effort locked
 pages. Remaining Phase 4 work is buffer-pool partitioning and the independent
 penetration test. A developer-first attack-surface
-suite and fuzz targets live in `crates/sonic-server/tests/security.rs` and
+suite and fuzz targets live in `crates/spyd-server/tests/security.rs` and
 `fuzz/`; they are not a substitute for an independent penetration test.
 
 ## Enterprise test suite
 
-`crates/sonic-query/tests/enterprise.rs` contains the real-world and fault
+`crates/spyd-query/tests/enterprise.rs` contains the real-world and fault
 suites:
 
 - A multi-tenant SaaS workflow with RBAC, RLS, joins, windows, scalar
@@ -188,7 +188,7 @@ suites:
 - Boundary values, nulls, overflow, invalid types, uniqueness, not-null,
   policy denial, backup, and empty-window/aggregate behavior.
 
-`crates/sonic-query/tests/transactions.rs` separately covers commit,
+`crates/spyd-query/tests/transactions.rs` separately covers commit,
 rollback, read-your-writes, concurrent snapshots, write-write conflicts,
 write-skew rejection, version collection, failed-statement rollback,
 transactional create/alter/drop/truncate/index DDL, catalog-generation
@@ -197,16 +197,16 @@ across a process kill, sequence/timestamp PITR restores, restore-floor refusal,
 a multi-row PITR load restore, and a 1,000-row transaction.
 
 ```sh
-cargo test -p sonic-query --test enterprise -- --test-threads=1
-cargo test -p sonic-query --test enterprise -- --ignored --test-threads=1
+cargo test -p spyd-query --test enterprise -- --test-threads=1
+cargo test -p spyd-query --test enterprise -- --ignored --test-threads=1
 ```
 
 ## Layout
 
 ```
-crates/sonic-core      Value model, schema, configuration, error types
-crates/sonic-query     SonicQL lexer, parser, analyzer, planner, executor, catalog
-crates/sonic-storage   Write-ahead log, memtable, B+ tree, buffer pool, mmap, engine
+crates/spyd-core      Value model, schema, configuration, error types
+crates/spyd-query     SpydQL lexer, parser, analyzer, planner, executor, catalog
+crates/spyd-storage   Write-ahead log, memtable, B+ tree, buffer pool, mmap, engine
 benches                Acceptance harness and criterion microbenchmarks
 docs                   Architecture, security model, and phase roadmap
 ```
@@ -362,8 +362,8 @@ checkpoint that a crash can never leave half applied.
 Run the acceptance harness with:
 
 ```bash
-cargo build --release -p sonic-bench
-./target/release/sonic-bench --records 1000000 --reads 200000
+cargo build --release -p spyd-bench
+./target/release/spyd-bench --records 1000000 --reads 200000
 ```
 
 The harness exits with a non-zero status when the ninety-ninth percentile
@@ -371,13 +371,13 @@ leaves the budget. The same measurement is also a benchmark target, so
 `cargo bench` reports the outcome of the exit criterion:
 
 ```bash
-cargo bench -p sonic-bench --bench acceptance -- --records 1000000 --reads 200000
+cargo bench -p spyd-bench --bench acceptance -- --records 1000000 --reads 200000
 ```
 
 The component level benchmarks live in `cargo bench` as well:
 
 ```bash
-cargo bench -p sonic-bench --bench micro
+cargo bench -p spyd-bench --bench micro
 ```
 
 ## Building and testing
@@ -394,7 +394,7 @@ crashes between the log and the row store, pages torn by a power loss during
 a flush, corrupt pages, oversized values, concurrent writers against
 concurrent flushes, and permission failures on the store directory.
 
-`crates/sonic-storage/tests/security.rs` is the hostile half of the suite. It
+`crates/spyd-storage/tests/security.rs` is the hostile half of the suite. It
 feeds the engine the bytes that it did not write itself — a flipped bit in
 every byte of a page header, a file that was cut short, a metadata page that
 describes a store the file cannot be, a staging area full of pages that name
@@ -449,11 +449,11 @@ every slot has to point inside the tuple region, the keys of the slots have to
 be in ascending order, and the tuples must not overlap. A page that
 contradicts itself is refused instead of being interpreted.
 
-`crates/sonic-storage/tests/security.rs` holds the penetration suite. Every
+`crates/spyd-storage/tests/security.rs` holds the penetration suite. Every
 hostile input in it has to end in a reported error, and none of them may crash
 the engine, hang it, or lose the data that the store already held.
 
-`docs/SONICDB_ARCHITECTURE.md` holds the full security model, including the
+`docs/SPYDDB_ARCHITECTURE.md` holds the full security model, including the
 threat model, the planned column encryption scheme, and the row-level security
 design.
 

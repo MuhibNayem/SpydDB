@@ -7,7 +7,7 @@ benches/target/criterion/
 **/criterion/
 
 # Local store data
-/sonicdb_data/
+/spyddb_data/
 *.db
 *.db.wal
 /wal/
@@ -30,8 +30,10 @@ node_modules/
 dist/
 *.tsbuildinfo
 
-# Generated development certificates and the keys that go with them
+# Generated development certificates, local compose overrides, and keys
 /docker/tls/
+/docker/server.json
+/.env
 
 # Compliance pack and evidence bundles are build output, not sources
 /compliance-pack/

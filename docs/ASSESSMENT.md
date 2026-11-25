@@ -1,6 +1,6 @@
 # Independent assessment procedure
 
-This is the procedure an **external assessor** runs against SonicDB. It is
+This is the procedure an **external assessor** runs against SpydDB. It is
 written so that a firm with no prior knowledge of the code can execute it,
 compare the result with the evidence pack, and report findings without needing
 the maintainers in the loop.
@@ -18,8 +18,8 @@ each control and an explicit list of what remains external.
 
 | Area | Surfaces |
 |---|---|
-| Network listeners | SonicWire binary protocol, PostgreSQL wire (pgwire), gRPC, HTTP query API, health and metrics listener |
-| Authentication | Static token, SCRAM-SHA-256 (SonicWire, pgwire), TLS server authentication, optional mTLS client authentication |
+| Network listeners | SpydWire binary protocol, PostgreSQL wire (pgwire), gRPC, HTTP query API, health and metrics listener |
+| Authentication | Static token, SCRAM-SHA-256 (SpydWire, pgwire), TLS server authentication, optional mTLS client authentication |
 | Authorisation | RBAC grants and denies, row policies (`filter:`, `deny where`), rule policies, field-level grants, role-scoped masks, ABAC session attributes |
 | Query engine | Lexer, parser, analyzer, planner, executor, prepared statements, stored procedures, triggers, views, materialized views |
 | Storage | Page store, WAL, double-write area, checkpoints, MVCC version history, PITR, backup and restore, tiering |
@@ -104,8 +104,8 @@ this reason; an assessment of a dirty tree must say so in the report.
 ### Build the target
 
 ```sh
-cargo build --locked -p sonic-server --bin sonic-server
-cargo build --locked -p sonic-cli --bin sonic-cli
+cargo build --locked -p spyd-server --bin spyd-server
+cargo build --locked -p spyd-cli --bin spyd-cli
 ```
 
 Do not use `--release` unless the engagement is about the release profile.
@@ -157,13 +157,13 @@ are installed. It is a developer preflight, **not** an independent test.
 ### 4.3 Attack suites
 
 ```sh
-cargo test -p sonic-server --test security -- --nocapture
-cargo test -p sonic-query --test penetration -- --nocapture
-cargo test -p sonic-query --test enterprise -- --nocapture
-cargo test -p sonic-query --test tenants -- --nocapture
-cargo test -p sonic-storage --test security -- --nocapture
-cargo test -p sonic-storage --test encryption -- --nocapture
-cargo test -p sonic-query --test encryption -- --nocapture
+cargo test -p spyd-server --test security -- --nocapture
+cargo test -p spyd-query --test penetration -- --nocapture
+cargo test -p spyd-query --test enterprise -- --nocapture
+cargo test -p spyd-query --test tenants -- --nocapture
+cargo test -p spyd-storage --test security -- --nocapture
+cargo test -p spyd-storage --test encryption -- --nocapture
+cargo test -p spyd-query --test encryption -- --nocapture
 ```
 
 What the suites cover, so an assessor can look for the gaps rather than repeat
@@ -171,13 +171,13 @@ the tests:
 
 | Suite | Covers |
 |---|---|
-| `sonic-server --test security` | Bad magic, truncated and oversized frames, pipelined frames, empty and duplicate authentication, SCRAM enumeration and proof replay, plaintext to a TLS listener, untrusted certificate and hostname mismatch, mTLS without a client certificate, slow-client partial frame, connection bound, token non-disclosure, per-peer authentication failure limiting, tenant connection quota, metrics endpoint method and traversal |
-| `sonic-query --test penetration` | RLS tautologies and index access, cross-tenant writes, hostile text as data, privilege escalation, audit tampering, ABAC attributes, backup and WAL path traversal, null and boundary values, masked-field projection |
-| `sonic-query --test enterprise` | Multi-tenant isolation, backup beside writers, masks before predicate and projection, role-targeted masks, field grants and denies, `returning` through a mask, crash and soak consistency |
-| `sonic-query --test tenants` | Tenant row separation, partitioned indexes and columnar segments, quota enforcement and overrides, query limits |
-| `sonic-storage --test security` | Flipped bits in metadata, data, and log pages; truncated data and log files; forged page metadata; forged slots; key and value size boundaries |
-| `sonic-storage --test encryption` | Encrypted round trip with no plaintext on disk, key from the environment, wrong or missing key, group-readable key file, staging ciphertext, rotation, retirement, logical rebuild |
-| `sonic-query --test encryption` | Encrypted field round trip, blind index equality and uniqueness, columnar encrypted segments, old key required after rotation, bulk rotation, backup verification, encrypted backup without a key |
+| `spyd-server --test security` | Bad magic, truncated and oversized frames, pipelined frames, empty and duplicate authentication, SCRAM enumeration and proof replay, plaintext to a TLS listener, untrusted certificate and hostname mismatch, mTLS without a client certificate, slow-client partial frame, connection bound, token non-disclosure, per-peer authentication failure limiting, tenant connection quota, metrics endpoint method and traversal |
+| `spyd-query --test penetration` | RLS tautologies and index access, cross-tenant writes, hostile text as data, privilege escalation, audit tampering, ABAC attributes, backup and WAL path traversal, null and boundary values, masked-field projection |
+| `spyd-query --test enterprise` | Multi-tenant isolation, backup beside writers, masks before predicate and projection, role-targeted masks, field grants and denies, `returning` through a mask, crash and soak consistency |
+| `spyd-query --test tenants` | Tenant row separation, partitioned indexes and columnar segments, quota enforcement and overrides, query limits |
+| `spyd-storage --test security` | Flipped bits in metadata, data, and log pages; truncated data and log files; forged page metadata; forged slots; key and value size boundaries |
+| `spyd-storage --test encryption` | Encrypted round trip with no plaintext on disk, key from the environment, wrong or missing key, group-readable key file, staging ciphertext, rotation, retirement, logical rebuild |
+| `spyd-query --test encryption` | Encrypted field round trip, blind index equality and uniqueness, columnar encrypted segments, old key required after rotation, bulk rotation, backup verification, encrypted backup without a key |
 
 An assessor should add tests the suites do not have. The known gaps are listed
 in section 8.
@@ -200,7 +200,7 @@ cargo fuzz run frame -- -max_total_time=3600
 
 The seed corpus is not committed. An assessor who wants a stronger run should
 seed the parser with the SQL grammar in `docs/PROTOCOL.md` and the frame fuzzer
-with captured frames from `crates/sonic-server/tests/security.rs`.
+with captured frames from `crates/spyd-server/tests/security.rs`.
 
 ### 4.5 TLS and mTLS drills
 
@@ -230,7 +230,7 @@ Then check, one at a time, and record the exact error:
 | Plaintext client to a TLS listener | Connection refused or reset; no authentication and no query executes |
 | Client without the CA | Certificate verification failure; the server must not be reachable |
 | Server name that does not match the certificate | Hostname verification failure |
-| mTLS listener, client sends no certificate | Handshake fails before any SonicWire frame is read |
+| mTLS listener, client sends no certificate | Handshake fails before any SpydWire frame is read |
 | mTLS listener, client sends a certificate from another CA | Handshake fails |
 | TLS 1.2 client | Connects, because the build enables the `tls12` feature. **This is a known gap**, not a pass; record the negotiated version |
 | Protocol downgrade attempt | No plaintext fallback exists; confirm it |
@@ -246,11 +246,11 @@ file. Run it against a copy, never the live directory.
 
 ```sh
 # 1. Take a baseline that must verify.
-scripts/audit-evidence.sh --audit-dir /var/lib/sonic/data --out /tmp/ev-0
+scripts/audit-evidence.sh --audit-dir /var/lib/spyd/data --out /tmp/ev-0
 
 # 2. For each mutation, copy the directory, mutate the copy, and confirm the
 #    verifier refuses it with exit status 3 and a precise message.
-cp -r /var/lib/sonic/data /tmp/tamper
+cp -r /var/lib/spyd/data /tmp/tamper
 python3 - <<'PY'
 import pathlib
 p = next(pathlib.Path("/tmp/tamper").glob("audit-*.log"))
@@ -297,11 +297,11 @@ does not address them:
 ### 4.7 Backup and restore drill
 
 ```sh
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_backup_restores_on_an_isolated_host_copy_with_its_rows -- --nocapture
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_base_backup_and_wal_archive_restore_to_an_exact_lsn -- --nocapture
-cargo test -p sonic-query --test consistency \
+cargo test -p spyd-query --test consistency \
   a_backup_and_wal_archive_restore_on_a_separate_host_within_the_rto_bound -- --nocapture
 scripts/operator_drills.sh
 ```
@@ -343,7 +343,7 @@ Confirm from `sbom.txt` and `licenses/licenses.json`:
 
 ```sh
 scripts/compliance-pack.sh --out compliance-pack --force --full \
-  --audit-dir /var/lib/sonic/data
+  --audit-dir /var/lib/spyd/data
 ```
 
 Then verify the pack itself:
@@ -373,13 +373,13 @@ RustSec database changed, and `gates/` may differ if the source did.
 ### 4.10 Process hardening (Linux)
 
 ```sh
-cargo test -p sonic-server --test server -- --nocapture
+cargo test -p spyd-server --test server -- --nocapture
 ```
 
 Then on a running server:
 
 ```sh
-pid=$(pgrep -f 'sonic-server --config')
+pid=$(pgrep -f 'spyd-server --config')
 grep -E 'CoreDumping|NoNewPrivs|Seccomp' /proc/$pid/status
 grep Cap /proc/$pid/status
 ```
@@ -398,10 +398,10 @@ One row per finding. Do not merge findings; a merged row cannot be retested.
 
 | Field | Content |
 |---|---|
-| ID | `SONIC-ASSESS-YYYY-NNN` |
+| ID | `SPYD-ASSESS-YYYY-NNN` |
 | Title | One sentence, no jargon |
 | Affected commit | `git rev-parse HEAD` of the tested tree |
-| Component | `sonic-server`, `sonic-query`, `sonic-storage`, `sonic-raft`, build, docs |
+| Component | `spyd-server`, `spyd-query`, `spyd-storage`, `spyd-raft`, build, docs |
 | Surface | Listener, statement class, file, or build step |
 | Reproduction | Exact commands and the observed output |
 | Evidence | Path and SHA-256 of the evidence bundle or log |
@@ -462,7 +462,7 @@ test the assessor performs or a document the assessor obtains.
    or the ticket record that holds the checkpoint hash. Without it, the chain is
    tamper-evident only.
 4. **That every listener is covered by TLS.** Probe each port in
-   `docker/server.json.example`, including pgwire and gRPC, not only SonicWire.
+   `docker/server.json.example`, including pgwire and gRPC, not only SpydWire.
 5. **That the negotiation is what is claimed.** Read the negotiated version and
    cipher from `openssl s_client`; the build enables TLS 1.2 as well as 1.3.
 6. **That the configured controls are the effective ones.** A production
@@ -499,7 +499,7 @@ test the assessor performs or a document the assessor obtains.
 ## 7. Reporting template
 
 ```text
-Assessment of SonicDB
+Assessment of SpydDB
 =====================
 Commit:            <git rev-parse HEAD>
 Worktree clean:    yes / no
@@ -569,7 +569,7 @@ documented limits.
 ```sh
 git rev-parse HEAD
 scripts/compliance-pack.sh --out compliance-pack --force --full \
-  --audit-dir /var/lib/sonic/data
+  --audit-dir /var/lib/spyd/data
 cd compliance-pack && python3 -m json.tool MANIFEST.json >/dev/null
 ```
 

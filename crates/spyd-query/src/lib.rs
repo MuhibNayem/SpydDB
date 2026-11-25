@@ -1,0 +1,94 @@
+//! SpydQL: the query language of SpydDB.
+//!
+//! A query travels through the stages of this crate in order: the lexer
+//! turns its text into tokens, the parser turns the tokens into a syntax
+//! tree, the analyzer resolves names and checks types against the catalog,
+//! the planner and the optimizer turn the tree into a plan, and the executor
+//! runs the plan against the storage engine.
+
+pub mod analyzer;
+pub mod archive;
+pub mod ast;
+mod audit;
+mod cancel;
+pub mod bulk;
+pub mod catalog;
+pub mod changestream;
+mod catalog_image;
+pub mod collation;
+mod columnar;
+pub mod cost;
+pub mod compile;
+mod jit;
+
+mod columnar_aggregate;
+pub mod database;
+pub mod diagnostic;
+pub mod distributed;
+mod encryption;
+mod exclusion;
+pub mod exec;
+pub mod ilm;
+pub mod expr;
+mod failpoints;
+mod foreign;
+pub mod fulltext;
+pub mod geo;
+pub mod graph_index;
+mod group_by;
+pub mod hnsw;
+pub mod keys;
+pub mod lexer;
+pub mod logical;
+mod materialized;
+pub mod ml;
+pub mod parser;
+pub mod partition;
+pub mod pool;
+pub mod pipeline;
+pub mod plan;
+pub mod replication;
+pub mod row;
+pub mod search;
+pub mod security;
+mod serialization;
+mod simd;
+pub mod sql;
+pub mod store;
+pub mod stream;
+pub mod streamjob;
+mod subquery;
+pub mod token;
+mod transaction;
+pub mod type_catalog;
+pub mod transform;
+pub mod types;
+mod vector;
+pub mod vector_index;
+mod versioned;
+mod wire_client;
+mod window;
+pub mod write;
+mod zonemap;
+
+pub use cancel::CancellationToken;
+
+/// The current time in microseconds since the Unix epoch.
+pub(crate) fn now_micros() -> i64 {
+    chrono::Utc::now().timestamp_micros()
+}
+pub use database::{
+    Database, EventTimeCutoff, Limits, MigrationBatch, MigrationCursor, MigrationPolicy,
+    PreparedStatement,
+    QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StatementNeed, StorageTier,
+    StorageTieringHandle, VersionGcHandle, WalArchiveHandle, statement_need,
+};
+pub use encryption::Keyring;
+pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
+pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
+pub use replication::{
+    FollowerMonitor, FollowerPolicy, FollowerStatus, ReplicaFollower, ReplicationSpine,
+    ReplicationStatus, promote_replica, replication_status, start_replication_spine,
+};
+pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
+pub use transaction::Transaction;

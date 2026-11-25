@@ -8,7 +8,7 @@
 
 use std::process::ExitCode;
 
-use sonic_bench::analytical_bench::{self, AnalyticalOptions, AnalyticalSuite};
+use spyd_bench::analytical_bench::{self, AnalyticalOptions, AnalyticalSuite};
 
 const USAGE: &str = "usage: analytical_bench [--rows N] [--runs N] [--seed N] [--suite clickbench|tpc-h] [--data-dir PATH] [--json]";
 

@@ -1,0 +1,17 @@
+{
+  "name": "spyd-tasks-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "End-user Task & Analytics application powered by SpydDB over TLS SpydWire",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "db:setup": "./scripts/setup-db.sh",
+    "db:migrate": "node src/migrate.ts",
+    "db:seed": "node src/seed.ts",
+    "start": "node src/server.ts",
+    "test": "node --test test/app.test.ts"
+  }
+}

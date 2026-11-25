@@ -35,7 +35,7 @@ def make_tls_material(directory: Path) -> dict:
     run(
         "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", str(ca_key), "-out", str(ca_pem),
-        "-days", "2", "-subj", "/CN=SonicDB Test CA",
+        "-days", "2", "-subj", "/CN=SpydDB Test CA",
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
     )

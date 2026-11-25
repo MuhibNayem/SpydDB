@@ -13,8 +13,8 @@
 
 use std::process::ExitCode;
 
-use sonic_bench::BenchmarkOptions;
-use sonic_bench::storage_bench;
+use spyd_bench::BenchmarkOptions;
+use spyd_bench::storage_bench;
 
 fn main() -> ExitCode {
     let mut options = BenchmarkOptions::default();

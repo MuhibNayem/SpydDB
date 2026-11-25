@@ -1,10 +1,10 @@
-/** Exception hierarchy for SonicDB.
+/** Exception hierarchy for SpydDB.
  *
  * The server sends one flat `message` field and no error code, so the classes
- * below classify by the stable prefixes of `SonicError::Display`.
+ * below classify by the stable prefixes of `SpydError::Display`.
  */
 
-export class SonicError extends Error {
+export class SpydError extends Error {
   readonly queryId?: number;
   readonly raw: string;
 
@@ -20,13 +20,13 @@ export class SonicError extends Error {
   }
 }
 
-export class SonicValueError extends SonicError {}
-export class SonicConnectionError extends SonicError {}
-export class SonicTimeoutError extends SonicConnectionError {}
-export class SonicProtocolError extends SonicConnectionError {}
-export class SonicAuthenticationError extends SonicError {}
+export class SpydValueError extends SpydError {}
+export class SpydConnectionError extends SpydError {}
+export class SpydTimeoutError extends SpydConnectionError {}
+export class SpydProtocolError extends SpydConnectionError {}
+export class SpydAuthenticationError extends SpydError {}
 
-export class SonicQueryError extends SonicError {
+export class SpydQueryError extends SpydError {
   get retryable(): boolean {
     const text = this.raw.toLowerCase();
     return (
@@ -38,20 +38,20 @@ export class SonicQueryError extends SonicError {
   }
 }
 
-export class SonicTypeError extends SonicQueryError {}
-export class SonicPermissionError extends SonicQueryError {}
-export class SonicResourceError extends SonicQueryError {}
-export class SonicConstraintError extends SonicQueryError {}
-export class SonicSchemaError extends SonicQueryError {}
-export class SonicCancelledError extends SonicQueryError {}
-export class SonicConflictError extends SonicQueryError {
+export class SpydTypeError extends SpydQueryError {}
+export class SpydPermissionError extends SpydQueryError {}
+export class SpydResourceError extends SpydQueryError {}
+export class SpydConstraintError extends SpydQueryError {}
+export class SpydSchemaError extends SpydQueryError {}
+export class SpydCancelledError extends SpydQueryError {}
+export class SpydConflictError extends SpydQueryError {
   get retryable(): boolean {
     return true;
   }
 }
-export class SonicUnsupportedError extends SonicError {}
-export class SonicNoResultError extends SonicQueryError {}
-export class SonicMultipleResultsError extends SonicQueryError {}
+export class SpydUnsupportedError extends SpydError {}
+export class SpydNoResultError extends SpydQueryError {}
+export class SpydMultipleResultsError extends SpydQueryError {}
 
 const CONSTRAINT_MARKERS = [
   "holds a row with",
@@ -63,25 +63,25 @@ const CONSTRAINT_MARKERS = [
   "has a fraction",
 ];
 
-export function classifyError(message: string, queryId?: number): SonicError {
+export function classifyError(message: string, queryId?: number): SpydError {
   const text = message.trim();
   const lowered = text.toLowerCase();
   const options = { queryId, raw: text };
-  if (lowered.includes("cancelled")) return new SonicCancelledError(text, options);
+  if (lowered.includes("cancelled")) return new SpydCancelledError(text, options);
   if (lowered.includes("serialization conflict")) {
-    return new SonicConflictError(text, options);
+    return new SpydConflictError(text, options);
   }
   if (
     lowered.includes("permission denied") ||
     lowered.startsWith("security error:")
   ) {
-    return new SonicPermissionError(text, options);
+    return new SpydPermissionError(text, options);
   }
   if (
     lowered.includes("resource budget exceeded") ||
     lowered.includes("quota exceeded")
   ) {
-    return new SonicResourceError(text, options);
+    return new SpydResourceError(text, options);
   }
   if (
     lowered.startsWith("schema error:") ||
@@ -94,16 +94,16 @@ export function classifyError(message: string, queryId?: number): SonicError {
     lowered.includes("there is no index") ||
     (lowered.includes("index") && lowered.includes("does not exist"))
   ) {
-    return new SonicSchemaError(text, options);
+    return new SpydSchemaError(text, options);
   }
   if (lowered.includes("type error:")) {
     if (CONSTRAINT_MARKERS.some((marker) => lowered.includes(marker))) {
-      return new SonicConstraintError(text, options);
+      return new SpydConstraintError(text, options);
     }
-    return new SonicTypeError(text, options);
+    return new SpydTypeError(text, options);
   }
   if (CONSTRAINT_MARKERS.some((marker) => lowered.includes(marker))) {
-    return new SonicConstraintError(text, options);
+    return new SpydConstraintError(text, options);
   }
-  return new SonicQueryError(text, options);
+  return new SpydQueryError(text, options);
 }

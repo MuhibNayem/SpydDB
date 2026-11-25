@@ -1,4 +1,4 @@
-/** SCRAM-SHA-256 exactly as `crates/sonic-server/src/scram.rs` implements it. */
+/** SCRAM-SHA-256 exactly as `crates/spyd-server/src/scram.rs` implements it. */
 
 import {
   createHash,
@@ -9,8 +9,8 @@ import {
 } from "node:crypto";
 
 import {
-  SonicAuthenticationError,
-  SonicProtocolError,
+  SpydAuthenticationError,
+  SpydProtocolError,
 } from "./errors.ts";
 
 function attribute(message: string, key: string): string | undefined {
@@ -28,7 +28,7 @@ export class ScramClient {
   private authMessage = Buffer.alloc(0);
 
   constructor(user: string, password: string) {
-    if (!user) throw new SonicAuthenticationError("SCRAM needs a user name");
+    if (!user) throw new SpydAuthenticationError("SCRAM needs a user name");
     this.user = user;
     this.password = password;
   }
@@ -44,15 +44,15 @@ export class ScramClient {
     const saltText = attribute(serverFirst, "s");
     const iterationsText = attribute(serverFirst, "i");
     if (!combinedNonce || saltText === undefined || iterationsText === undefined) {
-      throw new SonicProtocolError("the SCRAM challenge is incomplete");
+      throw new SpydProtocolError("the SCRAM challenge is incomplete");
     }
     const nonce = this.clientFirstBare.slice(this.clientFirstBare.indexOf("r=") + 2);
     if (!combinedNonce.startsWith(nonce)) {
-      throw new SonicProtocolError("the server changed the SCRAM nonce");
+      throw new SpydProtocolError("the server changed the SCRAM nonce");
     }
     const iterations = Number(iterationsText);
     if (!Number.isInteger(iterations) || iterations < 4096) {
-      throw new SonicProtocolError("the server offered a weak SCRAM iteration count");
+      throw new SpydProtocolError("the server offered a weak SCRAM iteration count");
     }
     const salt = Buffer.from(saltText, "base64");
     const salted = pbkdf2Sync(this.password, salt, iterations, 32, "sha256");
@@ -76,14 +76,14 @@ export class ScramClient {
 
   verify(serverFinal: string): void {
     if (!serverFinal.startsWith("v=")) {
-      throw new SonicProtocolError("the server did not send a SCRAM signature");
+      throw new SpydProtocolError("the server did not send a SCRAM signature");
     }
     const expected = createHmac("sha256", this.serverKey)
       .update(this.authMessage)
       .digest();
     const received = Buffer.from(serverFinal.slice(2), "base64");
     if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
-      throw new SonicAuthenticationError("the server signature does not match");
+      throw new SpydAuthenticationError("the server signature does not match");
     }
   }
 }

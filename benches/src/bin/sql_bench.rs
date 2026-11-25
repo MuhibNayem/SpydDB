@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 
-use sonic_bench::sql_bench::{self, SqlBenchOptions};
+use spyd_bench::sql_bench::{self, SqlBenchOptions};
 
 const USAGE: &str =
     "usage: sql_bench [--accounts N] [--transactions N] [--seed N] [--data-dir PATH] [--json]";

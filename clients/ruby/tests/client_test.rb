@@ -1,10 +1,10 @@
 # The Ruby driver against a running server.
 #
-# The address comes from SONICDB_ADDRESS and the token from SONICDB_TOKEN. A
+# The address comes from SPYDDB_ADDRESS and the token from SPYDDB_TOKEN. A
 # run without them prints SKIP and exits 0.
 
 $LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
-require "sonicdb"
+require "spyddb"
 
 $failures = 0
 $checks = 0
@@ -25,16 +25,16 @@ def check_text(actual, expected, what)
   puts "FAIL #{what}: expected `#{expected}`, got `#{actual.inspect}`"
 end
 
-address = ENV["SONICDB_ADDRESS"]
+address = ENV["SPYDDB_ADDRESS"]
 if address.nil? || address.empty?
-  puts "SKIP: SONICDB_ADDRESS is not set"
+  puts "SKIP: SPYDDB_ADDRESS is not set"
   exit 0
 end
-token = ENV["SONICDB_TOKEN"] || "ruby-token"
-dsn = "sonicdb://bench:#{token}@#{address}/bench"
+token = ENV["SPYDDB_TOKEN"] || "ruby-token"
+dsn = "spyddb://bench:#{token}@#{address}/bench"
 
 begin
-  client = SonicDB::Client.new(dsn, timeout: 10)
+  client = SpydDB::Client.new(dsn, timeout: 10)
   check(true, "the connection opened")
   client.ping
   check(true, "the server answers a ping")
@@ -101,31 +101,31 @@ begin
   raised = false
   begin
     client.query("select absent from nowhere")
-  rescue SonicDB::Error
+  rescue SpydDB::Error
     raised = true
   end
   check(raised, "a bad statement raises")
 
   # The pool reuses a connection.
-  pool = SonicDB::Pool.new(dsn, max_open: 4, max_idle: 2)
+  pool = SpydDB::Pool.new(dsn, max_open: 4, max_idle: 2)
   5.times { pool.query("system | stats catalog") }
   check(pool.idle_count == 1, "the pool kept one idle connection")
   check(pool.open_count == 1, "and opened one connection for five calls")
   pool.close
 
   # A connection string is read the way it is written.
-  options = SonicDB::Client.parse_dsn("sonicdb://bench:secret@10.0.0.1:6000/bench")
+  options = SpydDB::Client.parse_dsn("spyddb://bench:secret@10.0.0.1:6000/bench")
   check_text(options[:host], "10.0.0.1", "the host is read")
   check(options[:port] == 6000, "the port is read")
   check_text(options[:user], "bench", "the user is read")
   check_text(options[:password], "secret", "the password is read")
   check_text(options[:database], "bench", "the database is read")
-  token_only = SonicDB::Client.parse_dsn("sonicdb://abc123@127.0.0.1/db")
+  token_only = SpydDB::Client.parse_dsn("spyddb://abc123@127.0.0.1/db")
   check(token_only[:user].empty? && token_only[:password] == "abc123", "a token has no user")
   check(token_only[:port] == 5433, "the port defaults")
 
   client.close
-rescue SonicDB::Error => error
+rescue SpydDB::Error => error
   puts "FAIL open: #{error.message}"
   exit 1
 end

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The P8-09 long-running soak harness.
 
-One ``sonic-server`` child, one data directory, and an evidence trail on disk:
+One ``spyd-server`` child, one data directory, and an evidence trail on disk:
 
 * ``run.json``        the exact arguments and host facts of this run
 * ``soak.jsonl``      append-only lifecycle and invariant events
@@ -254,29 +254,29 @@ class Gate:
 
 
 class Endpoint:
-    """One reconnecting SonicWire connection owned by one worker thread."""
+    """One reconnecting SpydWire connection owned by one worker thread."""
 
     def __init__(self, host: str, port: int, token: str, timeout: float = 20.0):
         self.host = host
         self.port = port
         self.token = token
         self.timeout = timeout
-        self.client: common.SonicWireClient | None = None
+        self.client: common.SpydWireClient | None = None
         self.connects = 0
         self.reconnects = 0
 
-    def ensure(self) -> common.SonicWireClient:
+    def ensure(self) -> common.SpydWireClient:
         if self.client is not None:
             return self.client
         delay = 0.1
         last: Exception | None = None
         for attempt in range(8):
             try:
-                client = common.SonicWireClient(
+                client = common.SpydWireClient(
                     self.host, self.port, timeout=self.timeout, connect_timeout=5.0
                 )
                 client.authenticate(self.token)
-            except (OSError, common.SonicWireError) as error:
+            except (OSError, common.SpydWireError) as error:
                 last = error
                 time.sleep(min(delay, 2.0))
                 delay *= 2
@@ -312,7 +312,7 @@ class Endpoint:
                 return client.query(sql)
             except common.QueryError:
                 raise
-            except (OSError, common.SonicWireError):
+            except (OSError, common.SpydWireError):
                 self.close()
                 if attempt == 1:
                     raise
@@ -465,7 +465,7 @@ class Harness:
 
     def verify_state(self, expected: int, highest: int, reason: str) -> None:
         """Verify the exact ledger after a restart (or at the end of the run)."""
-        client = common.SonicWireClient(
+        client = common.SpydWireClient(
             "127.0.0.1", self.server.configuration.port, timeout=60.0
         )
         try:
@@ -617,7 +617,7 @@ class Harness:
 
     def open_collection(self) -> None:
         assert self.server is not None
-        client = common.SonicWireClient(
+        client = common.SpydWireClient(
             "127.0.0.1", self.server.configuration.port, timeout=60.0
         )
         try:
@@ -744,7 +744,7 @@ class Harness:
                     self.count_op("retry")
                 else:
                     self.record_error("insert", f"writer {worker}: {error.message}")
-            except (OSError, common.SonicWireError) as error:
+            except (OSError, common.SpydWireError) as error:
                 self.record_error("transport", f"writer {worker}: {error}")
             except common.HarnessError as error:
                 self.record_error("invariant", f"writer {worker}: {error}")
@@ -762,7 +762,7 @@ class Harness:
     def reconcile_batch(self, worker: int, seq: int, batch: int) -> str:
         """Classify an ambiguous batch: converged, absent, or corrupt.
 
-        ``sonic-server`` applies one statement atomically, so a batch is either
+        ``spyd-server`` applies one statement atomically, so a batch is either
         fully present or fully absent. A mixture is an atomicity violation and
         is reported as ``corrupt`` so the supervisor fails the run.
         """
@@ -780,7 +780,7 @@ class Harness:
                     f"{self.options.collection} | get id={identifier} "
                     "| pick worker, seq, payload"
                 )
-            except (OSError, common.SonicWireError):
+            except (OSError, common.SpydWireError):
                 return "unknown"
             if not rows:
                 continue
@@ -882,7 +882,7 @@ class Harness:
                             "read",
                             f"reader {index}: id {identifier} has the wrong payload",
                         )
-            except (OSError, common.SonicWireError) as error:
+            except (OSError, common.SpydWireError) as error:
                 self.record_error("transport", f"reader {index}: {error}")
             except common.HarnessError as error:
                 self.record_error("invariant", f"reader {index}: {error}")
@@ -922,14 +922,14 @@ class Harness:
             "server": {
                 key: metrics[key]
                 for key in (
-                    "sonic_connections_total",
-                    "sonic_active_connections",
-                    "sonic_queries_total",
-                    "sonic_queries_failed_total",
-                    "sonic_frames_rejected_total",
-                    "sonic_authentication_failures_total",
-                    "sonic_bytes_in_total",
-                    "sonic_bytes_out_total",
+                    "spyd_connections_total",
+                    "spyd_active_connections",
+                    "spyd_queries_total",
+                    "spyd_queries_failed_total",
+                    "spyd_frames_rejected_total",
+                    "spyd_authentication_failures_total",
+                    "spyd_bytes_in_total",
+                    "spyd_bytes_out_total",
                 )
                 if key in metrics
             },
@@ -1252,7 +1252,7 @@ class Harness:
 def parse_args(argv: list[str]) -> Options:
     options = Options()
     parser = argparse.ArgumentParser(
-        description="P8-09 long-running soak harness for sonic-server",
+        description="P8-09 long-running soak harness for spyd-server",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--duration", default="1h", help="wall-clock duration, e.g. 30m, 72h")

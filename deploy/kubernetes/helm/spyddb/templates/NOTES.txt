@@ -1,0 +1,10 @@
+SpydDB is installed as a single-writer StatefulSet.
+
+Check the pod and service:
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "spyddb.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get pods,svc
+
+The chart expects the {{ .Values.config.secretName }} and {{ .Values.tls.secretName }}
+Secrets to exist before the pod starts. See deploy/kubernetes/README.md for the
+secret commands and operational limits.

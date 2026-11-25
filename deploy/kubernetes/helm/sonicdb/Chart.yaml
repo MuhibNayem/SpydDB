@@ -1,6 +1,0 @@
-apiVersion: v2
-name: sonicdb
-description: Single-writer SonicDB StatefulSet with TLS listeners and persistent storage
-type: application
-version: 0.1.0
-appVersion: "0.1.0"

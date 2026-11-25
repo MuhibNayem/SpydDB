@@ -7,7 +7,7 @@ independent penetration test and must not be presented as one.
 
 | Surface | Test or control |
 |---|---|
-| Frame smuggling and invalid magic | `sonic-server/tests/security.rs`, protocol unit tests |
+| Frame smuggling and invalid magic | `spyd-server/tests/security.rs`, protocol unit tests |
 | Oversized frame before body allocation | Bound check in `protocol::read_frame` |
 | CRC32C corruption | Protocol unit test and frame fuzz target |
 | Token brute force | Per-peer authentication failure limiter |
@@ -51,7 +51,7 @@ engine/SQL attacks:
 - **Resolved: truncate privilege mismatch.** `truncate collection` was
   authorised with the `delete` privilege. A tenant holding delete could
   truncate the whole collection. It now requires `truncate`; the regression is
-  in `crates/sonic-query/tests/penetration.rs`.
+  in `crates/spyd-query/tests/penetration.rs`.
 - **Resolved: SCRAM malformed-first user enumeration.** A known user with a
   malformed client-first message received a different error from an unknown
   user. Both now return the same generic failure and consume the rate limit.

@@ -4,7 +4,7 @@
 # Each driver's tests skip, saying so, when no server is reachable, so this
 # script builds what it can and reports what it could not run.
 #
-#   SONICDB_ADDRESS=127.0.0.1:5433 SONICDB_TOKEN=token ./clients/run-tests.sh
+#   SPYDDB_ADDRESS=127.0.0.1:5433 SPYDDB_TOKEN=token ./clients/run-tests.sh
 #
 # The token must be one the server accepts as an admin, because the tests create
 # and drop collections.
@@ -47,7 +47,7 @@ fi
 
 # ---------------------------------------------------------------- Rust
 if command -v cargo >/dev/null 2>&1; then
-    if cargo test -p sonic-rust-driver --quiet >/dev/null 2>&1; then
+    if cargo test -p spyd-rust-driver --quiet >/dev/null 2>&1; then
         say rust ok
     else
         say rust FAILED
@@ -57,12 +57,12 @@ else
 fi
 
 # ---------------------------------------------------------------- C
-c_object="$out/sonicdb.o"
+c_object="$out/spyddb.o"
 if command -v gcc >/dev/null 2>&1; then
-    if gcc -std=c11 -Wall -Wextra -Werror -Iclients/c/include -c -o "$c_object" \
-        clients/c/src/sonicdb.c 2>/dev/null &&
-        gcc -std=c11 -Wall -Wextra -Werror -Iclients/c/include -o "$out/c_test" \
-            clients/c/tests/client_test.c "$c_object" 2>/dev/null; then
+    if gcc -std=c11 -O2 -Wall -Wextra -Werror -Iclients/c/include -c -o "$c_object" \
+        clients/c/src/spyddb.c 2>/dev/null &&
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -Iclients/c/include -o "$out/c_test" \
+            clients/c/tests/client_test.c "$c_object" -lssl -lcrypto 2>/dev/null; then
         if "$out/c_test" >/dev/null 2>&1; then
             say c ok
         else
@@ -77,8 +77,8 @@ fi
 
 # ---------------------------------------------------------------- C++
 if command -v g++ >/dev/null 2>&1 && [ -f "$c_object" ]; then
-    if g++ -std=c++17 -Wall -Wextra -Werror -Iclients/c/include -Iclients/cpp/include \
-        -o "$out/cpp_test" clients/cpp/tests/client_test.cpp "$c_object" 2>/dev/null; then
+    if g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iclients/c/include -Iclients/cpp/include \
+        -o "$out/cpp_test" clients/cpp/tests/client_test.cpp "$c_object" -lssl -lcrypto 2>/dev/null; then
         if "$out/cpp_test" >/dev/null 2>&1; then
             say c++ ok
         else
@@ -133,7 +133,7 @@ fi
 # ---------------------------------------------------------------- Ruby
 ruby=${RUBY_BIN:-$(command -v ruby 2>/dev/null || true)}
 if [ -n "$ruby" ]; then
-    if "$ruby" -c clients/ruby/lib/sonicdb.rb >/dev/null 2>&1; then
+    if "$ruby" -c clients/ruby/lib/spyddb.rb >/dev/null 2>&1; then
         if "$ruby" clients/ruby/tests/client_test.rb >/dev/null 2>&1; then
             say ruby ok
         else

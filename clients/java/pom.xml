@@ -4,19 +4,31 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>dev.sonicdb</groupId>
-  <artifactId>sonicdb-client</artifactId>
+  <groupId>io.github.muhibnayem</groupId>
+  <artifactId>spyddb-client</artifactId>
   <version>0.1.0</version>
   <packaging>jar</packaging>
 
-  <name>SonicDB Java Client</name>
-  <description>Native SonicQL client for SonicDB over the HTTP query API</description>
+  <name>SpydDB Java SDK</name>
+  <description>Official Java 21 sync/async SpydWire SPD2 driver, HTTP client, and type-safe ORM for SpydDB</description>
+  <url>https://hub.docker.com/r/nayem7663/spyddb</url>
   <licenses>
     <license>
       <name>Apache-2.0</name>
       <url>https://www.apache.org/licenses/LICENSE-2.0</url>
     </license>
   </licenses>
+  <developers>
+    <developer>
+      <id>muhibnayem</id>
+      <name>A K M Muhibullah Nayem</name>
+    </developer>
+  </developers>
+  <scm>
+    <connection>scm:git:https://github.com/spyddb/spyddb.git</connection>
+    <developerConnection>scm:git:ssh://github.com/spyddb/spyddb.git</developerConnection>
+    <url>https://github.com/spyddb/spyddb</url>
+  </scm>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -59,6 +71,68 @@
           <classpathScope>test</classpathScope>
         </configuration>
       </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.3.1</version>
+        <executions>
+          <execution>
+            <id>attach-sources</id>
+            <goals>
+              <goal>jar</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.10.1</version>
+        <configuration>
+          <doclint>none</doclint>
+        </configuration>
+        <executions>
+          <execution>
+            <id>attach-javadocs</id>
+            <goals>
+              <goal>jar</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>sign</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.7.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

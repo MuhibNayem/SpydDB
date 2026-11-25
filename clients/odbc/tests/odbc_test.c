@@ -6,7 +6,7 @@
  * tool would: connect with a connection string, prepare, bind a parameter,
  * execute, describe the result, fetch it, and read the diagnosis of a failure.
  *
- * The server must be listening; the address comes from SONICDB_ODBC.
+ * The server must be listening; the address comes from SPYDDB_ODBC.
  */
 #include <sql.h>
 #include <sqlext.h>
@@ -38,7 +38,7 @@ static void check_text(const char *actual, const char *expected, const char *wha
 
 /* The connection string the environment names. */
 static const char *connection_string(void) {
-    const char *value = getenv("SONICDB_ODBC");
+    const char *value = getenv("SPYDDB_ODBC");
     return value != NULL ? value : "SERVER=127.0.0.1:55433;UID=bench;PWD=odbc-token";
 }
 
@@ -76,7 +76,7 @@ int main(void) {
     check(SQLGetInfo(connection, SQL_DBMS_NAME, product, sizeof(product), &product_length) ==
               SQL_SUCCESS,
           "the product name is read");
-    check_text((const char *)product, "SonicDB", "the product name is SonicDB");
+    check_text((const char *)product, "SpydDB", "the product name is SpydDB");
 
     check(SQLAllocHandle(SQL_HANDLE_STMT, connection, &statement) == SQL_SUCCESS,
           "a statement is allocated");

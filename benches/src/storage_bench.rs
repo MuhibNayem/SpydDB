@@ -1,4 +1,4 @@
-//! Storage benchmark suite for SonicDB.
+//! Storage benchmark suite for SpydDB.
 //!
 //! The suite measures the point-read latency of the storage engine against a
 //! store that holds one million records, which is the acceptance criterion
@@ -16,8 +16,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sonic_core::{SonicError, SonicResult};
-use sonic_storage::StorageEngine;
+use spyd_core::{SpydError, SpydResult};
+use spyd_storage::StorageEngine;
 
 use crate::{
     BenchmarkOptions, Latencies, Rng, engine_config, format_duration, key_of, measure_point_read,
@@ -100,7 +100,7 @@ fn estimate_pages(records: u64, value_size: usize) -> usize {
 }
 
 /// Measure the point-read latency against a store that holds the records.
-pub fn run(options: &BenchmarkOptions) -> SonicResult<StorageReport> {
+pub fn run(options: &BenchmarkOptions) -> SpydResult<StorageReport> {
     let resident_pages = estimate_pages(options.records, options.value_size);
     let hot_pages = options.pool_pages.max(resident_pages + 256);
     let warm_pages = (resident_pages / 2).max(64);
@@ -147,7 +147,7 @@ fn measure_scenario(
     pool_pages: usize,
     write_seconds: f64,
     flush_seconds: f64,
-) -> SonicResult<ScenarioReport> {
+) -> SpydResult<ScenarioReport> {
     let mut rng = Rng::new(options.seed);
     let mut latencies = Latencies::with_capacity(options.reads as usize);
     let mut verified = 0u64;
@@ -164,7 +164,7 @@ fn measure_scenario(
         match value {
             Some(value) if value == value_of(index, options.value_size) => verified += 1,
             _ => {
-                return Err(SonicError::Internal(format!(
+                return Err(SpydError::Internal(format!(
                     "the point read for key {index} returned the wrong value"
                 )));
             }

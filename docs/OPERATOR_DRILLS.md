@@ -34,7 +34,7 @@ Measured output:
 
 The readiness-503-during-drain behavior is covered separately by
 `health_readiness_and_metrics_report_the_server_state` in
-`crates/sonic-server/tests/server.rs`: it drains the listener, observes
+`crates/spyd-server/tests/server.rs`: it drains the listener, observes
 `/readyz` 503, and observes `/healthz` 200.
 
 ### Defect found and fixed
@@ -46,7 +46,7 @@ stop flag, and their handles then joined that sleep. Both loops now use
 regression test is:
 
 ```sh
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   background_collectors_stop_without_waiting_for_their_interval -- --nocapture
 ```
 
@@ -56,9 +56,9 @@ The isolated-host base-backup restore and exact-LSN WAL restore drills are
 covered by:
 
 ```sh
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_backup_restores_on_an_isolated_host_copy_with_its_rows -- --nocapture
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   a_base_backup_and_wal_archive_restore_to_an_exact_lsn -- --nocapture
 ```
 
@@ -79,7 +79,7 @@ The Prometheus rules are validated with:
 ```sh
 python3 - <<'PY'
 import yaml
-with open("dashboards/sonicdb-alerts.yml") as handle:
+with open("dashboards/spyddb-alerts.yml") as handle:
     rules = [r for g in yaml.safe_load(handle)["groups"] for r in g["rules"]]
 assert len(rules) == 7
 print("validated", len(rules), "alert rules")

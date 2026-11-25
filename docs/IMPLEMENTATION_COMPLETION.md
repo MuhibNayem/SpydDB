@@ -15,10 +15,10 @@ checking ownership.
   after dropping a row field. Mixed layouts use row operators; columnar
   vectorization is separately tracked by P3-04.
 - Initial P1-06 validation: `cargo check --all-targets`; `cargo clippy --all-targets -- -D
-  warnings`; `cargo test -p sonic-query --lib --test columnar` (195 unit and
+  warnings`; `cargo test -p spyd-query --lib --test columnar` (195 unit and
   25 integration tests passed). Disk usage was 1.5 GiB before cleanup.
 - Changes for this item are in `catalog.rs`, `columnar.rs`, `exec.rs`, and
-  `tests/columnar.rs` under `crates/sonic-query`, plus columnar documentation
+  `tests/columnar.rs` under `crates/spyd-query`, plus columnar documentation
   and the matrix. These files also contain pre-existing user changes.
 
 - **P1-16 local tiers:** bounded, resumable cold column migration and hot
@@ -55,7 +55,7 @@ checking ownership.
   native machine-code JIT is not implemented.
 - **P3-24 search application features (DONE):** highlighting, snippets,
   suggestions, one-hop synonyms, percolation, pinning, and runtime values, with
-  `highlight`/`snippet` as SonicQL functions. 17 unit and 13 integration tests.
+  `highlight`/`snippet` as SpydQL functions. 17 unit and 13 integration tests.
 - **P3-25 ML, graph, and inference (PARTIAL):** vector kernels, JSON
   linear/logistic/decision-list models scored with `ml_score`/`ml_class`, and
   bounded graph reachability/shortest-path/degree over an edge-list
@@ -84,7 +84,7 @@ gift.
 | P3-02 | DONE | cost-based access-path choice over segment statistics; `explain` prints the numbers |
 | P3-04 | DONE | filtered and projected columnar joins; an ordered join merges instead of hashing |
 | P4-10 | DONE | AWS KMS `GenerateDataKey`/`Decrypt` and a `kms://` keyring, with retryable and permanent refusals distinguished |
-| P5-05 | DONE | two-phase commit with the decision durable in the Raft log, driven across **separate server processes** over SonicWire; an intent with no decision is dropped |
+| P5-05 | DONE | two-phase commit with the decision durable in the Raft log, driven across **separate server processes** over SpydWire; an intent with no decision is dropped |
 | P6-03 | DONE | real psycopg 3.3.9 and SQLAlchemy 2.1.9: `RESULT 10 checks passed` |
 | P6-05 | DONE | ten drivers; Go, Rust, C, C++, PHP, Ruby and .NET proved against a live server (.NET: 35 checks, 0 failed) |
 | P6-09 | DONE | Parquet, ORC, Avro, Arrow and Protobuf read and written by their own crates; `COPY (query)` both ways |
@@ -160,8 +160,8 @@ server from attaching the engine it owns through a shared reference. Both take
 `&`, and clippy found the six test call sites that had been passing `&mut` to
 match.
 
-Validation: `cargo test -p sonic-raft` (18: 4 durable-log unit, 8 consensus, 6
-real-socket network), `cargo test -p sonic-server --lib` (97, including
+Validation: `cargo test -p spyd-raft` (18: 4 durable-log unit, 8 consensus, 6
+real-socket network), `cargo test -p spyd-server --lib` (97, including
 `three_configured_nodes_form_one_cluster_and_commit_through_a_server_path` and the
 ten operator tests), and `cargo clippy --workspace --all-targets -- -D warnings`.
 

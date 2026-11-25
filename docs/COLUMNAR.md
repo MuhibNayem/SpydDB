@@ -153,7 +153,7 @@ are checked against identical data by the tests.
 
 ## Measurement
 
-`cargo run --release --example columnar_bench -p sonic-query` builds two
+`cargo run --release --example columnar_bench -p spyd-query` builds two
 identical 100,000-row columnar collections and compares the default path with
 both switches disabled. On the development host:
 
@@ -245,7 +245,7 @@ This is the first columnar execution slice, not the completed Phase 3 engine:
 
 ## Mixed-layout verification
 
-`cargo test -p sonic-query --lib --test columnar` covers mixed encoding,
+`cargo test -p spyd-query --lib --test columnar` covers mixed encoding,
 selected decode, defaults and dropped fields, corruption refusal, tenant-bound
 encryption, inserts, indexes, primary-key moves, deletes, historical snapshots,
 compaction, and reopen. The existing fully columnar tests cover backup/restore,

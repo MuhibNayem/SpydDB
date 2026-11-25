@@ -1,6 +1,6 @@
 # Encryption
 
-SonicDB has two independent encryption layers:
+SpydDB has two independent encryption layers:
 
 - **Storage encryption** protects pages, WAL payloads, and the double-write
   staging area at rest. See [STORAGE_ENCRYPTION.md](./STORAGE_ENCRYPTION.md).
@@ -21,7 +21,7 @@ retention window.
 
 ### Implemented foundation
 
-`sonic-query::Keyring` provides the storage-independent cryptographic layer:
+`spyd-query::Keyring` provides the storage-independent cryptographic layer:
 
 - AES-256-GCM-SIV keyed envelopes;
 - key identifiers and a durable private keyring file;

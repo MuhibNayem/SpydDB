@@ -17,16 +17,16 @@ The asynchronous primitive described below is **not** Phase 9 high availability.
 ## API
 
 ```rust
-let spine = sonic_query::start_replication_spine(
+let spine = spyd_query::start_replication_spine(
     &database,
-    PathBuf::from("/srv/sonic-standby"),
+    PathBuf::from("/srv/spyd-standby"),
     Duration::from_secs(5),
 )?;
 
 let status = spine.status()?;
-let promoted = sonic_query::promote_replica(
-    Path::new("/srv/sonic-standby"),
-    Path::new("/srv/sonic-promoted"),
+let promoted = spyd_query::promote_replica(
+    Path::new("/srv/spyd-standby"),
+    Path::new("/srv/spyd-promoted"),
     status.archived_lsn,
     &config,
 )?;
@@ -35,7 +35,7 @@ let promoted = sonic_query::promote_replica(
 Standby layout:
 
 ```text
-/srv/sonic-standby/
+/srv/spyd-standby/
 ├── base/       base backup and backup.json
 └── wal/        refreshed WAL segments and wal.json
 ```
@@ -47,7 +47,7 @@ archived LSN.
 ## Proof
 
 ```sh
-cargo test -p sonic-query --test replication -- --nocapture
+cargo test -p spyd-query --test replication -- --nocapture
 ```
 
 Complete database consensus/failover activation, multi-region placement, and

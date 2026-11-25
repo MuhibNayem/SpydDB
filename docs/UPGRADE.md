@@ -3,7 +3,7 @@
 ## On-disk format
 
 The storage metadata carries a format version. The current build writes
-version 3 and reads versions 2 and 3 (see `crates/sonic-storage/src/meta.rs`).
+version 3 and reads versions 2 and 3 (see `crates/spyd-storage/src/meta.rs`).
 A version outside that range is refused rather than guessed at.
 
 Pages carry a separate format version. This build writes and reads only page
@@ -43,7 +43,7 @@ store lock.
 
 ## Automated rehearsal
 
-`crates/sonic-query/tests/transactions.rs` contains
+`crates/spyd-query/tests/transactions.rs` contains
 `an_older_format_rehearses_upgrade_and_backup_rollback`. The test:
 
 1. writes a row, records its commit sequence, and takes a pre-upgrade backup;
@@ -55,7 +55,7 @@ store lock.
 Run it with:
 
 ```sh
-cargo test -p sonic-query --test transactions \
+cargo test -p spyd-query --test transactions \
   an_older_format_rehearses_upgrade_and_backup_rollback -- --nocapture
 ```
 

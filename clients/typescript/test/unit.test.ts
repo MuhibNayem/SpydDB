@@ -13,9 +13,9 @@ import {
   IntValue,
   Model,
   NOW,
-  SonicProtocolError,
-  SonicUnsupportedError,
-  SonicValueError,
+  SpydProtocolError,
+  SpydUnsupportedError,
+  SpydValueError,
   TextValue,
   UIntValue,
   VectorValue,
@@ -48,7 +48,7 @@ test("a frame round-trips and a changed byte is refused", () => {
   damaged[damaged.length - 1] ^= 1;
   assert.throws(
     () => decodeFrame(damaged.subarray(0, 12), damaged.subarray(12), 1024),
-    SonicProtocolError,
+    SpydProtocolError,
   );
 });
 
@@ -56,7 +56,7 @@ test("an oversized frame is refused from the header", () => {
   const frame = encodeFrame(Buffer.from("12345"));
   assert.throws(
     () => decodeFrame(frame.subarray(0, 12), frame.subarray(12), 4),
-    SonicProtocolError,
+    SpydProtocolError,
   );
 });
 
@@ -104,7 +104,7 @@ test("decoding keeps big integers, bytes, timestamps and decimals", () => {
     "19.99",
   );
   assert.equal(decodeValue({ Enum: 1 }), 1);
-  assert.throws(() => decodeValue({ Nope: 1 }), SonicProtocolError);
+  assert.throws(() => decodeValue({ Nope: 1 }), SpydProtocolError);
 });
 
 test("decimal parsing keeps exact digits", () => {
@@ -116,14 +116,14 @@ test("decimal parsing keeps exact digits", () => {
 });
 
 test("uint and int widths are checked", () => {
-  assert.throws(() => encodeValue(new UIntValue(70000, 16)), SonicValueError);
-  assert.throws(() => encodeValue(new IntValue(200, 8)), SonicValueError);
-  assert.throws(() => encodeValue(2n ** 64n), SonicValueError);
-  assert.throws(() => encodeValue(Number.MAX_SAFE_INTEGER + 2), SonicValueError);
+  assert.throws(() => encodeValue(new UIntValue(70000, 16)), SpydValueError);
+  assert.throws(() => encodeValue(new IntValue(200, 8)), SpydValueError);
+  assert.throws(() => encodeValue(2n ** 64n), SpydValueError);
+  assert.throws(() => encodeValue(Number.MAX_SAFE_INTEGER + 2), SpydValueError);
 });
 
 test("a Decimal parameter is refused without a cast", () => {
-  assert.throws(() => encodeValue(new Decimal(1n, 2)), SonicUnsupportedError);
+  assert.throws(() => encodeValue(new Decimal(1n, 2)), SpydUnsupportedError);
   assert.deepEqual(encodeValue(new DecimalParam("19.99", 10, 2)), {
     String: "19.99",
   });
@@ -140,21 +140,21 @@ test("the Rust Debug type rendering parses", () => {
   assert.equal(parseType("Decimal { precision: 10, scale: 2 }").scale, 2);
   assert.equal(parseType("Vector { dimensions: 1536 }").dimensions, 1536);
   assert.deepEqual(parseType('Enum { variants: ["a", "b"] }').variants, ["a", "b"]);
-  assert.throws(() => parseType("Decimal { precision: 10 }"), SonicProtocolError);
+  assert.throws(() => parseType("Decimal { precision: 10 }"), SpydProtocolError);
 });
 
 test("connection URLs parse and unknown parameters are refused", () => {
   const options = parseConnectionString(
-    "sonicwire://db.example:6000?token_env=TOKEN&ca=/ca.pem&server_name=db",
+    "spydwire://db.example:6000?token_env=TOKEN&ca=/ca.pem&server_name=db",
   );
   assert.equal(options.host, "db.example");
   assert.equal(options.port, 6000);
   assert.equal(options.tokenEnv, "TOKEN");
   assert.equal(options.ca, "/ca.pem");
   assert.equal(options.serverName, "db");
-  assert.throws(() => parseConnectionString("sonicwire://h:1?nope=1"));
+  assert.throws(() => parseConnectionString("spydwire://h:1?nope=1"));
   const ipv6 = parseConnectionString(
-    "sonicwire://[::1]:5433?token=a%2Bb%3Dc&timeout=5",
+    "spydwire://[::1]:5433?token=a%2Bb%3Dc&timeout=5",
   );
   assert.equal(ipv6.host, "::1");
   assert.equal(ipv6.port, 5433);
@@ -260,4 +260,53 @@ test("a model without a primary key gets an implicit _id", () => {
 
 test("database construction validates credentials", () => {
   assert.throws(() => Database.connect({ host: "127.0.0.1", port: 1 }));
+});
+
+test("SPD2 binary codec round-trips values and rejects malformed payloads", async () => {
+  const {
+    MAGIC_V2,
+    encodeBinaryRequestFrame,
+    decodeBinaryResponse,
+    RESP_RESULT,
+    VAL_U64,
+    VAL_UUID,
+    HEADER_BYTES,
+  } = await import("../src/binary.ts");
+  const reqFrame = encodeBinaryRequestFrame({
+    type: "query",
+    id: 7,
+    sql: "items | where id == $1",
+    parameters: [new Decimal(1999n, 2), new TextValue("ada"), new UIntValue(42, 16), new GeoPoint(1.5, 2.5)],
+  });
+  assert.ok(reqFrame.subarray(0, 4).equals(MAGIC_V2));
+
+  // Verify RESP_RESULT safe vs large u64 conversion matching JSON parity.
+  const body = Buffer.concat([
+    Buffer.from([RESP_RESULT]),
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 7]),
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]),
+    Buffer.from([0]),
+    Buffer.from([0, 0, 0, 2]),
+    Buffer.from([0, 0, 0, 2]), Buffer.from("id"),
+    Buffer.from([0, 0, 0, 3]), Buffer.from("U64"),
+    Buffer.from([0, 0, 0, 3]), Buffer.from("big"),
+    Buffer.from([0, 0, 0, 3]), Buffer.from("U64"),
+    Buffer.from([0, 0, 0, 1]),
+    Buffer.from([0, 0, 0, 2]),
+    Buffer.from([VAL_U64, 0, 0, 0, 0, 0, 0, 0, 5]),
+    Buffer.from([VAL_U64, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+  ]);
+  const decoded = decodeBinaryResponse(body);
+  assert.equal(decoded.type, "result");
+  const rows = decoded.rows as unknown[][];
+  assert.equal(rows[0][0], 5);
+  assert.equal(rows[0][1], 2n ** 64n - 1n);
+
+  // Invalid bool byte rejected.
+  assert.throws(() => decodeBinaryResponse(Buffer.from([0x85, 0, 0, 0, 0, 0, 0, 0, 1, 0x02])), SpydProtocolError);
+  // Trailing bytes rejected.
+  assert.throws(() => decodeBinaryResponse(Buffer.from([0x84, 0x99])), SpydProtocolError);
+  // Truncated UUID rejected.
+  assert.throws(() => decodeBinaryResponse(Buffer.from([VAL_UUID, 1, 2])), SpydProtocolError);
+  assert.equal(HEADER_BYTES, 12);
 });

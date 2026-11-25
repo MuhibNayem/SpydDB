@@ -1,6 +1,6 @@
 # Security policy
 
-SonicDB is pre-production software. Do not expose it to untrusted networks
+SpydDB is pre-production software. Do not expose it to untrusted networks
 without TLS and a reviewed credential configuration.
 
 ## Reporting a vulnerability
@@ -33,7 +33,7 @@ implementing file, and the proof for each row.
   identity.
 - Token authentication with constant-time comparison, and SCRAM-SHA-256 with a
   4096-iteration and 16-byte-salt floor.
-- TLS on SonicWire, pgwire, gRPC, and HTTP, with optional mTLS. Plaintext off
+- TLS on SpydWire, pgwire, gRPC, and HTTP, with optional mTLS. Plaintext off
   loopback is refused, and a production configuration without TLS refuses to
   start.
 - A configurable IPv4/IPv6 CIDR allowlist enforced before authentication, and a

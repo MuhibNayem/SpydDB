@@ -11,18 +11,18 @@ checkout without Docker still passes the whole suite.
 
 ## The S3 tests
 
-    export SONICDB_S3_ENDPOINT=http://127.0.0.1:9000
-    export SONICDB_S3_BUCKET=lake
-    export SONICDB_S3_ACCESS_KEY=sonicdb
-    export SONICDB_S3_SECRET_KEY=sonicdb-secret
-    cargo test -p sonic-connect --test s3_minio
-    cargo test -p sonic-query   --test lake_minio
+    export SPYDDB_S3_ENDPOINT=http://127.0.0.1:9000
+    export SPYDDB_S3_BUCKET=lake
+    export SPYDDB_S3_ACCESS_KEY=spyddb
+    export SPYDDB_S3_SECRET_KEY=spyddb-secret
+    cargo test -p spyd-connect --test s3_minio
+    cargo test -p spyd-query   --test lake_minio
 
 ## The Kafka tests
 
-    export SONICDB_KAFKA_BOOTSTRAP=127.0.0.1:9092
-    cargo test -p sonic-connect --test kafka_real
-    cargo test -p sonic-query   --test kafka_minio
+    export SPYDDB_KAFKA_BOOTSTRAP=127.0.0.1:9092
+    cargo test -p spyd-connect --test kafka_real
+    cargo test -p spyd-query   --test kafka_minio
 
 Run the whole suite with both sets of variables and every test runs:
 

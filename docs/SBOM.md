@@ -18,7 +18,7 @@ Each component carries:
 | `name`, `version` | From `Cargo.lock`; the version is the resolved one, not a requirement |
 | `scope` | `required` for the closure of normal dependency edges from the workspace members, `optional` for anything reachable only through dev or build edges |
 | `licenses` | The crate's declared licence. An SPDX expression is written as `expression`; the deprecated slash form (`MIT/Apache-2.0`) and free text are written as a licence `name` rather than guessed into an expression; a crate that declares nothing is `NOASSERTION` |
-| `properties` | `sonicdb:source` (`workspace`, `crates.io`, `git`, `other`), `sonicdb:license-declared`, `sonicdb:workspace-member`, and `sonicdb:license-status=unknown` when no licence is declared |
+| `properties` | `spyddb:source` (`workspace`, `crates.io`, `git`, `other`), `spyddb:license-declared`, `spyddb:workspace-member`, and `spyddb:license-status=unknown` when no licence is declared |
 
 `dependencies` holds the resolved graph as `{ref, dependsOn[]}` edges with
 every list sorted. `metadata.component` names the workspace, and

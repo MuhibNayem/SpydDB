@@ -1,0 +1,30 @@
+[package]
+name = "spyd-connect"
+description = "External tables, federation, streaming connectors and object storage"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spyd-core = { path = "../spyd-core" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+chrono.workspace = true
+zstd = "0.13"
+crc32c.workspace = true
+sha2.workspace = true
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+flate2 = "1"
+lz4_flex = { version = "0.11", features = ["frame"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+rustls-pki-types = "1"
+percent-encoding = "2"
+
+[dev-dependencies]
+tempfile.workspace = true

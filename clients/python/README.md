@@ -1,22 +1,30 @@
-# SonicDB Python driver and ORM
+# SpydDB Python driver and ORM
 
-The official Python client for [SonicDB](../../README.md). It has no runtime
+The official Python client for SpydDB. It has no runtime
 dependencies: the frame layer, CRC-32C, SCRAM-SHA-256, TLS, the value codec,
 the ORM, and migrations use only the standard library.
 
 ## Install
 
 ```sh
-pip install ./clients/python
+pip install spyddb
+```
+
+## Server Docker image
+
+Run the SpydDB server container from Docker Hub ([`nayem7663/spyddb`](https://hub.docker.com/r/nayem7663/spyddb)):
+
+```sh
+docker pull nayem7663/spyddb:0.1.0
 ```
 
 ## Connect
 
 ```python
-from sonicdb import Client
+from spyddb import Client
 
 with Client.connect(
-    "sonicwire://127.0.0.1:5433?token_env=SONIC_TOKEN"
+    "spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN"
 ) as client:
     result = client.execute(
         "users | where active == true | pick id, email | sort id | take 10"
@@ -30,8 +38,8 @@ instead of a token:
 
 ```python
 client = Client.connect(
-    "sonicwire://db.internal:5433?user=alice&password_env=SONIC_PASSWORD"
-    "&ca=/etc/sonic/ca.pem&server_name=db.internal"
+    "spydwire://db.internal:5433?user=alice&password_env=SPYD_PASSWORD"
+    "&ca=/etc/spyd/ca.pem&server_name=db.internal"
 )
 ```
 
@@ -45,7 +53,7 @@ certificate for mTLS) elsewhere.
 
 Parameters are positional (`$1`, `$2`, …) and may be written as Python values:
 
-| Python | SonicWire |
+| Python | SpydWire |
 | --- | --- |
 | `None` | `"Null"` |
 | `bool` | `{"Bool": ...}` |
@@ -56,9 +64,9 @@ Parameters are positional (`$1`, `$2`, …) and may be written as Python values:
 | `datetime` | `{"Timestamp": microseconds}` |
 | `date` | `{"Date": days}` |
 | `dict`, `list` | `{"Json": ...}` |
-| `sonicdb.Vector` | `{"Vector": [...]}` |
-| `sonicdb.GeoPoint` | `{"GeoPoint": {...}}` |
-| `sonicdb.Text`, `Float32`, `UInt`, `Int`, `EnumName` | forced variants |
+| `spyddb.Vector` | `{"Vector": [...]}` |
+| `spyddb.GeoPoint` | `{"GeoPoint": {...}}` |
+| `spyddb.Text`, `Float32`, `UInt`, `Int`, `EnumName` | forced variants |
 
 Results are decoded to `int`, `float`, `str`, `bytes`, `datetime` (UTC),
 `date`, `decimal.Decimal`, `list`, `dict`, `GeoPoint`, and the enum *variant
@@ -66,7 +74,7 @@ name* (resolved from the column type).
 
 ### Decimal parameters
 
-The current SonicWire request decoder cannot carry `i128`, so a
+The current SpydWire request decoder cannot carry `i128`, so a
 `{"Decimal": ...}` parameter is rejected at the frame layer. Send the decimal
 as text and cast it:
 
@@ -77,26 +85,60 @@ client.execute(
 )
 ```
 
-`sonicdb.DecimalParam` carries the precision and scale for this purpose. The
+`spyddb.DecimalParam` carries the precision and scale for this purpose. The
 ORM adds the cast automatically.
 
 ## Driver features
 
-- `Client`: serialized requests, one connection, query IDs, ping, cancel.
-- `Pool`: bounded lazy pool, LIFO reuse, optional ping on checkout, discards
-  broken connections.
+- **Sync + native `asyncio` (`AsyncClient`, `AsyncPool`)**: Zero external dependencies (`asyncio.open_connection` + stdlib `ssl`); same `SPD2` binary fast path with `SPD1` JSON compatibility, `TCP_NODELAY`, coalesced writes, and 64 KiB read buffering.
+- `Client` / `AsyncClient`: serialized requests, `prepare()` / `execute_prepared()` / `close_prepared()` (with automatic re-prepare on DDL invalidation), `use_database()`, interactive transactions (`begin()`, `commit()`, `rollback()`, `transaction()`), query IDs, ping, and cancel.
+- `Pool` / `AsyncPool`: bounded lazy pool (`asyncio.Semaphore` backpressure in `AsyncPool`), LIFO reuse, optional ping on checkout, discards broken connections.
+
+## Async driver and ORM (`asyncio`)
+
+```python
+import asyncio
+from decimal import Decimal
+from spyddb import AsyncClient, AsyncPool
+from spyddb.orm import AsyncDatabase, Bool, Model, String, UInt64
+
+class User(Model):
+    __collection__ = "users"
+    id = UInt64(primary=True, auto_increment=True)
+    email = String(160, unique=True, nullable=False)
+    active = Bool(default=True)
+
+async def main() -> None:
+    async with AsyncDatabase.connect(
+        "spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN",
+        models=[User],
+    ) as db:
+        await db.create_all()
+        async with db.transaction():
+            ada = await db.create(User, email="ada@example.test", active=True)
+
+        rows = await db.query(User).where(User.active == True).order_by(User.id.asc()).all()
+        print(ada.id, len(rows))
+
+    # Raw async pool
+    async with AsyncPool("spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN", max_size=16) as pool:
+        res = await pool.execute("users | count")
+        print(res.scalar())
+
+asyncio.run(main())
+```
 - `Result`: `rows`, `dicts`, `first()`, `one()`, `scalar()`.
-- Typed errors: `SonicAuthenticationError`, `SonicTypeError`,
-  `SonicConstraintError`, `SonicConflictError`, `SonicPermissionError`,
-  `SonicResourceError`, `SonicSchemaError`, `SonicCancelledError`, …
-- `ConnectionOptions.parse` for `sonicwire://` URLs.
+- Typed errors: `SpydAuthenticationError`, `SpydTypeError`,
+  `SpydConstraintError`, `SpydConflictError`, `SpydPermissionError`,
+  `SpydResourceError`, `SpydSchemaError`, `SpydCancelledError`, …
+- `ConnectionOptions.parse` for `spydwire://` URLs.
 - TLS 1.2/1.3 with a CA, SNI/server name, and optional client certificate.
 
 ## ORM
 
 ```python
 from decimal import Decimal
-from sonicdb.orm import (
+from spyddb.orm import (
     Database, Model, UInt64, String, Decimal, Bool, Timestamp, Index,
 )
 
@@ -110,7 +152,7 @@ class User(Model):
     joined = Timestamp()
 
 database = Database.connect(
-    "sonicwire://127.0.0.1:5433?token_env=SONIC_TOKEN",
+    "spydwire://127.0.0.1:5433?token_env=SPYD_TOKEN",
     models=[User],
 )
 database.create_all()          # create collection + indexes
@@ -149,13 +191,13 @@ print(
 - Paging: `.limit()`, `.offset()`, `.iterate(batch_size=...)`.
 - `.explain()` for the plan.
 
-SonicQL has no `LIMIT`, `OFFSET`, `SELECT *`, or `HAVING`; the builder emits
+SpydQL has no `LIMIT`, `OFFSET`, `SELECT *`, or `HAVING`; the builder emits
 `take`, `skip`, explicit `pick`, and `where` after aggregation.
 
 ### Schema and migrations
 
-The server has no schema introspection over SonicWire. The ORM records the
-definition it applied in `_sonic_orm_schema` and compares that record with the
+The server has no schema introspection over SpydWire. The ORM records the
+definition it applied in `_spyd_orm_schema` and compares that record with the
 models. `create_all()` is idempotent: because it cannot inspect an existing
 collection, a collection that has no record is adopted as matching the model
 (the `if not exists` creation is a no-op and indexes are added). `sync()` applies additive changes (`add field`, `create index`).
@@ -165,7 +207,7 @@ key, change the storage layout) are refused unless
 needs a new collection and a copy.
 
 ```python
-from sonicdb.orm import Migration
+from spyddb.orm import Migration
 
 database.migrate([
     Migration(
@@ -176,15 +218,11 @@ database.migrate([
 ])
 ```
 
-Applied migrations are recorded in `_sonic_orm_migrations` with a SHA-256
-checksum; changing a migration after it ran is refused. SonicWire has no
-transaction messages, so a migration that fails halfway leaves the earlier
-statements committed. Keep each migration small.
+Applied migrations are recorded in `_spyd_orm_migrations` with a SHA-256
+checksum; changing a migration after it ran is refused. Keep each migration small.
 
 ## Not supported by the server yet
 
-- Network transactions: `BEGIN`/`COMMIT`/`ROLLBACK` parse but are refused.
-  `Database.transaction()` raises `SonicUnsupportedError`.
 - Schema introspection and `DESCRIBE`.
 - Server-side pagination of one result: a response must fit the 8 MiB frame.
   Use `take`/`skip` and `iterate`.
@@ -204,7 +242,7 @@ cd clients/python
 python3 -m unittest discover -s tests -v
 ```
 
-The integration tests start `target/debug/sonic-server` on a loopback port
+The integration tests start `target/debug/spyd-server` on a loopback port
 with a temporary data directory, token credentials, and a generated SCRAM
-verifier. Set `SONIC_SERVER_BIN` to use another binary; the tests skip when no
+verifier. Set `SPYD_SERVER_BIN` to use another binary; the tests skip when no
 binary exists.

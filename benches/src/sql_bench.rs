@@ -8,12 +8,12 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sonic_core::SonicError;
-use sonic_core::SonicResult;
-use sonic_core::config::{SonicConfig, WalDurability};
-use sonic_core::types::datum::Value;
-use sonic_query::security::Session;
-use sonic_query::{Database, QueryResult};
+use spyd_core::SpydError;
+use spyd_core::SpydResult;
+use spyd_core::config::{SpydConfig, WalDurability};
+use spyd_core::types::datum::Value;
+use spyd_query::security::Session;
+use spyd_query::{Database, QueryResult};
 use tempfile::TempDir;
 
 use crate::fingerprint::Fingerprint;
@@ -24,7 +24,7 @@ const BRANCHES: u64 = 10;
 const TELLERS: u64 = 10;
 
 /// The wording that marks this workload as unofficial in every document.
-const DISCLAIMER: &str = "A seeded, TPC-B-shaped bank transaction over the SonicDB SQL engine. This is \
+const DISCLAIMER: &str = "A seeded, TPC-B-shaped bank transaction over the SpydDB SQL engine. This is \
 not an official TPC-B result, not a TPC audit, and not a capacity claim.";
 
 /// Settings for one TPC-B-like run.
@@ -71,7 +71,7 @@ impl SqlBenchReport {
 }
 
 /// Run the seeded bank workload.
-pub fn run(options: &SqlBenchOptions) -> SonicResult<SqlBenchReport> {
+pub fn run(options: &SqlBenchOptions) -> SpydResult<SqlBenchReport> {
     let temporary;
     let directory = match &options.data_directory {
         Some(directory) => {
@@ -83,7 +83,7 @@ pub fn run(options: &SqlBenchOptions) -> SonicResult<SqlBenchReport> {
             temporary.path()
         }
     };
-    let mut config = SonicConfig::default();
+    let mut config = SpydConfig::default();
     config.storage.data_dir = directory.to_path_buf();
     config.wal.durability = WalDurability::Sync;
     config.memtable.max_size_bytes = 64 * 1024 * 1024;
@@ -169,7 +169,7 @@ pub fn run(options: &SqlBenchOptions) -> SonicResult<SqlBenchReport> {
     ] {
         let observed = sum(database.execute(&format!("{collection} | pick {field}"))?);
         if observed != total {
-            return Err(SonicError::Internal(format!(
+            return Err(SpydError::Internal(format!(
                 "{collection}.{field} sums to {observed}, but the workload moved {total}"
             )));
         }
@@ -185,7 +185,7 @@ pub fn run(options: &SqlBenchOptions) -> SonicResult<SqlBenchReport> {
     })
 }
 
-fn seed(database: &Database, accounts: u64) -> SonicResult<()> {
+fn seed(database: &Database, accounts: u64) -> SpydResult<()> {
     database.execute("create collection accounts { id: u64 primary, balance: i64 not_null }")?;
     database.execute("create collection branches { id: u64 primary, balance: i64 not_null }")?;
     database.execute("create collection tellers { id: u64 primary, balance: i64 not_null }")?;

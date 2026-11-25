@@ -1,6 +1,6 @@
 # Logical replication and snapshot export
 
-This document specifies how SonicDB exports a consistent snapshot and streams
+This document specifies how SpydDB exports a consistent snapshot and streams
 every committed row change to a consumer. It covers **P4-15**'s companion
 capability **P5-14** (snapshot export and logical replication).
 
@@ -140,7 +140,7 @@ The header records the **change sequence the snapshot corresponds to**:
   "format": 1,
   "sequence": 91,
   "time": 1795168901000000,
-  "database": "sonic-data",
+  "database": "spyd-data",
   "collections": [
     { "id": 7, "name": "orders", "tenant": null,
       "fields": ["id", "status"], "rows": 1200 }
@@ -215,7 +215,7 @@ complementary:
 
 ## Proof
 
-`crates/sonic-query/tests/logical.rs`:
+`crates/spyd-query/tests/logical.rs`:
 
 | Test | Proves |
 |---|---|
@@ -232,7 +232,7 @@ complementary:
 | `a_session_without_the_system_privilege_cannot_read_the_stream` | privilege |
 | `an_unread_stream_captures_nothing` | opt-in capture |
 
-Unit tests in `crates/sonic-query/src/logical.rs` cover the record encoding,
+Unit tests in `crates/spyd-query/src/logical.rs` cover the record encoding,
 the chain-of-segments digest, and the two retention bugs that were found:
 
 - `a_slot_holds_retention_behind_it` — a slot confirmed at 0 must pin the log;

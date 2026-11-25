@@ -1,11 +1,11 @@
 using System.Text.Json.Nodes;
 
-namespace SonicDb.Tests;
+namespace SpydDb.Tests;
 
 /// <summary>
 /// The .NET driver against a running server.
 ///
-/// The address comes from SONICDB_ADDRESS and the token from SONICDB_TOKEN. A run
+/// The address comes from SPYDDB_ADDRESS and the token from SPYDDB_TOKEN. A run
 /// without them prints SKIP and exits 0, so a checkout without a server still
 /// builds.
 /// </summary>
@@ -36,23 +36,23 @@ public static class Program
 
     public static int Main()
     {
-        var address = Environment.GetEnvironmentVariable("SONICDB_ADDRESS");
+        var address = Environment.GetEnvironmentVariable("SPYDDB_ADDRESS");
         if (string.IsNullOrEmpty(address))
         {
-            Console.WriteLine("SKIP: SONICDB_ADDRESS is not set");
+            Console.WriteLine("SKIP: SPYDDB_ADDRESS is not set");
             return 0;
         }
-        var token = Environment.GetEnvironmentVariable("SONICDB_TOKEN") ?? "dotnet-token";
+        var token = Environment.GetEnvironmentVariable("SPYDDB_TOKEN") ?? "dotnet-token";
         // The user is the name the server's credential table gives the token, so
         // a test runs against any deployment by naming it.
-        var user = Environment.GetEnvironmentVariable("SONICDB_USER") ?? "bench";
-        var dsn = $"sonicdb://{user}:{token}@{address}/bench";
+        var user = Environment.GetEnvironmentVariable("SPYDDB_USER") ?? "bench";
+        var dsn = $"spyddb://{user}:{token}@{address}/bench";
 
         try
         {
             Run(dsn);
         }
-        catch (SonicException error)
+        catch (SpydException error)
         {
             Console.WriteLine("FAIL open: " + error.Message);
             return 1;
@@ -64,7 +64,7 @@ public static class Program
 
     private static void Run(string dsn)
     {
-        using var client = new SonicClient(dsn, 10000);
+        using var client = new SpydClient(dsn, 10000);
         Check(true, "the connection opened");
         client.Ping();
         Check(true, "the server answers a ping");
@@ -136,7 +136,7 @@ public static class Program
         {
             client.Query("select absent from nowhere");
         }
-        catch (SonicException)
+        catch (SpydException)
         {
             threw = true;
         }
@@ -144,7 +144,7 @@ public static class Program
         Check(!string.IsNullOrEmpty(client.Error), "and the connection remembers why");
 
         // The pool reuses a connection.
-        using (var pool = new SonicPool(dsn, maxOpen: 4, maxIdle: 2))
+        using (var pool = new SpydPool(dsn, maxOpen: 4, maxIdle: 2))
         {
             for (var index = 0; index < 5; index++)
             {
@@ -155,13 +155,13 @@ public static class Program
         }
 
         // A connection string is read the way it is written.
-        var options = SonicClient.ParseDsn("sonicdb://bench:secret@10.0.0.1:6000/bench");
+        var options = SpydClient.ParseDsn("spyddb://bench:secret@10.0.0.1:6000/bench");
         CheckText(options.Host, "10.0.0.1", "the host is read");
         Check(options.Port == 6000, "the port is read");
         CheckText(options.User, "bench", "the user is read");
         CheckText(options.Password, "secret", "the password is read");
         CheckText(options.Database, "bench", "the database is read");
-        var tokenOnly = SonicClient.ParseDsn("sonicdb://abc123@127.0.0.1/db");
+        var tokenOnly = SpydClient.ParseDsn("spyddb://abc123@127.0.0.1/db");
         Check(tokenOnly.User.Length == 0 && tokenOnly.Password == "abc123", "a token has no user");
         Check(tokenOnly.Port == 5433, "the port defaults");
 

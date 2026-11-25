@@ -4,14 +4,14 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>dev.sonicdb</groupId>
-  <artifactId>sonicdb-jdbc</artifactId>
+  <groupId>dev.spyddb</groupId>
+  <artifactId>spyddb-jdbc</artifactId>
   <version>0.1.0</version>
   <packaging>jar</packaging>
 
-  <name>SonicDB JDBC Driver</name>
-  <description>JDBC 4.2 driver for SonicDB over the Postgres wire protocol</description>
-  <url>https://sonicdb.dev</url>
+  <name>SpydDB JDBC Driver</name>
+  <description>JDBC 4.2 driver for SpydDB over the Postgres wire protocol</description>
+  <url>https://spyddb.dev</url>
 
   <licenses>
     <license>
@@ -63,7 +63,7 @@
         <configuration>
           <archive>
             <manifestEntries>
-              <Automatic-Module-Name>dev.sonicdb.jdbc</Automatic-Module-Name>
+              <Automatic-Module-Name>dev.spyddb.jdbc</Automatic-Module-Name>
             </manifestEntries>
           </archive>
         </configuration>

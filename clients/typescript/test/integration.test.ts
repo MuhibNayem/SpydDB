@@ -14,12 +14,12 @@ import {
   Migration,
   Model,
   Pool,
-  SonicAuthenticationError,
-  SonicConstraintError,
-  SonicQueryError,
-  SonicSchemaError,
-  SonicTypeError,
-  SonicUnsupportedError,
+  SpydAuthenticationError,
+  SpydConstraintError,
+  SpydQueryError,
+  SpydSchemaError,
+  SpydTypeError,
+  SpydUnsupportedError,
   TextValue,
   VectorValue,
   count,
@@ -38,7 +38,7 @@ import {
 const hasServer = serverBinary() !== null;
 
 if (!hasServer) {
-  test("integration tests skipped: no sonic-server binary", { skip: true }, () => {});
+  test("integration tests skipped: no spyd-server binary", { skip: true }, () => {});
 } else {
   describe("driver integration", () => {
     let server: Server;
@@ -135,24 +135,24 @@ if (!hasServer) {
       await assert.rejects(
         () =>
           client.execute("ts_wire | insert { id: $1, s: $2 }", [10, "duplicate"]),
-        SonicConstraintError,
+        SpydConstraintError,
       );
       await assert.rejects(
         () => client.execute("no_such_collection | count"),
-        SonicSchemaError,
+        SpydSchemaError,
       );
       await assert.rejects(
         () => client.execute("ts_wire | get id=$1 | set { s: $2 }", [10, 5]),
-        SonicTypeError,
+        SpydTypeError,
       );
       await assert.rejects(
         () => client.execute("ts_wire | count", ["unused", "extra"]),
-        SonicQueryError,
+        SpydQueryError,
       );
       await assert.rejects(
         () =>
           client.execute("ts_wire | get id=$1 | set { dec: $2 }", [10, new Decimal("1.25")]),
-        SonicUnsupportedError,
+        SpydUnsupportedError,
       );
       assert.ok((await client.execute("ts_wire | count")).scalar() as number >= 1);
     });
@@ -180,13 +180,13 @@ if (!hasServer) {
     test("a wrong SCRAM password is refused", async () => {
       const options = server.options({ scram: true });
       options.password = "wrong";
-      await assert.rejects(() => Client.connect(options), SonicAuthenticationError);
+      await assert.rejects(() => Client.connect(options), SpydAuthenticationError);
     });
 
     test("a wrong token is refused", async () => {
       const options = server.options();
       options.token = "wrong";
-      await assert.rejects(() => Client.connect(options), SonicAuthenticationError);
+      await assert.rejects(() => Client.connect(options), SpydAuthenticationError);
     });
 
     test("the pool reuses connections under concurrency", async () => {
@@ -206,7 +206,7 @@ if (!hasServer) {
     });
 
     test("TLS authentication", { skip: !opensslAvailable() }, async () => {
-      const directory = mkdtempSync(path.join(tmpdir(), "sonicdb-ts-tls-"));
+      const directory = mkdtempSync(path.join(tmpdir(), "spyddb-ts-tls-"));
       try {
         const material = tlsMaterial(directory);
         const secure = await new Server({
@@ -437,7 +437,7 @@ if (!hasServer) {
         assert.equal(updated.balance.toString(), "5.00");
         await assert.rejects(
           () => Customer.create({ email: "a@example.test", name: "dup" }),
-          SonicConstraintError,
+          SpydConstraintError,
         );
         assert.equal(await Customer.count(), 1);
       } finally {
@@ -488,7 +488,7 @@ if (!hasServer) {
 
         await db.createAll([ValueV1]);
         await ValueV1.create({ id: 1, value: 7 });
-        await assert.rejects(() => db.sync([ValueV2]), SonicSchemaError);
+        await assert.rejects(() => db.sync([ValueV2]), SpydSchemaError);
         await db.sync([ValueV2], { allowDestructive: true });
         const value = await db.execute("`ts_orm_values` | get id=1 | pick value");
         assert.equal(value.rows[0][0], null);
@@ -517,7 +517,7 @@ if (!hasServer) {
       const db = database();
       try {
         await db.execute("drop collection if exists ts_orm_migrated");
-        await db.execute("drop collection if exists _sonic_orm_migrations");
+        await db.execute("drop collection if exists _spyd_orm_migrations");
         assert.deepEqual(await db.migrate([first, second]), ["0001_create", "0002_rows"]);
         assert.equal((await db.migrator().applied())["0001_create"], first.checksum);
         assert.deepEqual(await db.migrate([first, second]), []);
@@ -526,11 +526,11 @@ if (!hasServer) {
           "0001_create",
           ["create collection ts_orm_migrated { id: u64 primary }"],
         );
-        await assert.rejects(() => db.migrate([tampered]), SonicSchemaError);
+        await assert.rejects(() => db.migrate([tampered]), SpydSchemaError);
         assert.deepEqual(await db.rollback([first, second]), ["0002_rows"]);
         assert.equal((await db.execute("`ts_orm_migrated` | count")).scalar(), 0);
         assert.deepEqual(await db.rollback([first, second]), ["0001_create"]);
-        await assert.rejects(() => db.execute("ts_orm_migrated | count"), SonicSchemaError);
+        await assert.rejects(() => db.execute("ts_orm_migrated | count"), SpydSchemaError);
       } finally {
         await db.close();
       }
@@ -587,7 +587,7 @@ if (!hasServer) {
     test("transactions are refused over the wire", async () => {
       const db = database();
       try {
-        assert.throws(() => db.transaction(), SonicUnsupportedError);
+        assert.throws(() => db.transaction(), SpydUnsupportedError);
       } finally {
         await db.close();
       }

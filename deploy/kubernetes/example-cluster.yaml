@@ -1,4 +1,4 @@
-# One SonicDB cluster, as an operator manages it.
+# One SpydDB cluster, as an operator manages it.
 #
 # Apply this after the CRD and the operator:
 #
@@ -7,17 +7,19 @@
 #
 # The operator turns it into a Secret holding the engine configuration, a
 # headless Service, and a StatefulSet whose pods each own a volume.
-apiVersion: sonicdb.dev/v1
-kind: SonicDbCluster
+apiVersion: spyddb.dev/v1
+kind: SpydDbCluster
 metadata:
   name: bench
   namespace: default
 spec:
-  image: sonicdb/server:0.1.0
+  image: spyddb/server:0.1.0
   replicas: 3
   # Any token of at least 16 characters. It is written into the Secret the pod
   # mounts, never onto the pod's command line.
   token: change-this-token-before-deploying
+  # Kubernetes Secret holding tls.crt and tls.key for the non-loopback listeners.
+  tlsSecret: bench-tls
   storage: 20Gi
   # A class name pins the volume to a device; empty asks the cluster's default.
   storageClass: ""
@@ -26,7 +28,7 @@ spec:
   config:
     max_connections: 256
     pgwire_bind: "0.0.0.0:5432"
-    metrics_bind: "0.0.0.0:9090"
+    metrics_bind: "127.0.0.1:9090"
   resources:
     requests:
       cpu: 500m

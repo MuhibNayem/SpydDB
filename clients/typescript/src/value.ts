@@ -1,9 +1,9 @@
-/** The SonicDB value model, big integers included. */
+/** The SpydDB value model, big integers included. */
 
 import {
-  SonicProtocolError,
-  SonicUnsupportedError,
-  SonicValueError,
+  SpydProtocolError,
+  SpydUnsupportedError,
+  SpydValueError,
 } from "./errors.ts";
 
 export type JsonValue =
@@ -57,7 +57,7 @@ export class Decimal {
       return;
     }
     if (!Number.isInteger(scale) || scale < 0 || scale > 38) {
-      throw new SonicValueError("a decimal scale is 0..38");
+      throw new SpydValueError("a decimal scale is 0..38");
     }
     this.mantissa = BigInt(mantissa);
     this.scale = scale;
@@ -65,7 +65,7 @@ export class Decimal {
 
   static parse(text: string): Decimal {
     const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text.trim());
-    if (!match) throw new SonicValueError(`\`${text}\` is not a decimal`);
+    if (!match) throw new SpydValueError(`\`${text}\` is not a decimal`);
     const [, sign, whole, fraction = "", exponent = "0"] = match;
     let mantissa = BigInt(`${sign}${whole}${fraction}`);
     let scale = fraction.length - Number(exponent);
@@ -80,7 +80,7 @@ export class Decimal {
     if (typeof value === "string") return Decimal.parse(value);
     if (typeof value === "bigint") return new Decimal(value, 0);
     if (!Number.isFinite(value)) {
-      throw new SonicValueError("a decimal cannot be NaN or infinity");
+      throw new SpydValueError("a decimal cannot be NaN or infinity");
     }
     return Decimal.parse(value.toString());
   }
@@ -102,7 +102,7 @@ export class Decimal {
     if (scale < this.scale) {
       const divisor = 10n ** BigInt(this.scale - scale);
       if (this.mantissa % divisor !== 0n) {
-        throw new SonicValueError(
+        throw new SpydValueError(
           `the decimal does not fit ${scale} digits after the point`,
         );
       }
@@ -185,7 +185,7 @@ export class EnumName {
   }
 }
 
-/** A decimal encoded as text for an explicit `cast(...)` in SonicQL. */
+/** A decimal encoded as text for an explicit `cast(...)` in SpydQL. */
 export class DecimalParam {
   readonly value: Decimal;
   readonly precision: number;
@@ -216,11 +216,11 @@ export function encodeValue(value: unknown): WireValue {
   if (typeof value === "bigint") return encodeBigInt(value);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new SonicValueError("JSON cannot carry NaN or infinity");
+      throw new SpydValueError("JSON cannot carry NaN or infinity");
     }
     if (Number.isInteger(value)) {
       if (!Number.isSafeInteger(value)) {
-        throw new SonicValueError(
+        throw new SpydValueError(
           "the integer is above 2^53; pass a bigint so no digit is lost",
         );
       }
@@ -237,8 +237,8 @@ export function encodeValue(value: unknown): WireValue {
     return { Date: value.days };
   }
   if (value instanceof Decimal) {
-    throw new SonicUnsupportedError(
-      "SonicDB cannot decode a Decimal parameter at the protocol layer; " +
+    throw new SpydUnsupportedError(
+      "SpydDB cannot decode a Decimal parameter at the protocol layer; " +
         "send its text and cast it in the statement, or use DecimalParam and the ORM",
     );
   }
@@ -246,7 +246,7 @@ export function encodeValue(value: unknown): WireValue {
   if (value instanceof TextValue) return { Text: value.value };
   if (value instanceof Float32Value) {
     if (!Number.isFinite(value.value)) {
-      throw new SonicValueError("JSON cannot carry NaN or infinity");
+      throw new SpydValueError("JSON cannot carry NaN or infinity");
     }
     return { F32: value.value };
   }
@@ -254,7 +254,7 @@ export function encodeValue(value: unknown): WireValue {
   if (value instanceof IntValue) return encodeSigned(BigInt(value.value), value.bits);
   if (value instanceof VectorValue) {
     if (!value.values.every(Number.isFinite)) {
-      throw new SonicValueError("a vector cannot carry NaN or infinity");
+      throw new SpydValueError("a vector cannot carry NaN or infinity");
     }
     return { Vector: [...value.values] };
   }
@@ -265,23 +265,23 @@ export function encodeValue(value: unknown): WireValue {
   if (Array.isArray(value) || isPlainObject(value)) {
     return { Json: jsonDocument(value) };
   }
-  throw new SonicValueError(
-    `${(value as object).constructor?.name ?? typeof value} is not a SonicDB value`,
+  throw new SpydValueError(
+    `${(value as object).constructor?.name ?? typeof value} is not a SpydDB value`,
   );
 }
 
 function encodeBigInt(value: bigint): WireValue {
   if (value >= 0n) {
-    if (value > U64_MAX) throw new SonicValueError(`${value} does not fit u64`);
+    if (value > U64_MAX) throw new SpydValueError(`${value} does not fit u64`);
     return { U64: value };
   }
-  if (value < I64_MIN) throw new SonicValueError(`${value} does not fit i64`);
+  if (value < I64_MIN) throw new SpydValueError(`${value} does not fit i64`);
   return { I64: value };
 }
 
 function encodeUnsigned(value: bigint, bits: number): WireValue {
   if (value < 0n || value > (1n << BigInt(bits)) - 1n) {
-    throw new SonicValueError(`${value} does not fit u${bits}`);
+    throw new SpydValueError(`${value} does not fit u${bits}`);
   }
   const tag = `U${bits}` as "U8" | "U16" | "U32" | "U64";
   return { [tag]: value } as WireValue;
@@ -291,7 +291,7 @@ function encodeSigned(value: bigint, bits: number): WireValue {
   const low = -(1n << BigInt(bits - 1));
   const high = (1n << BigInt(bits - 1)) - 1n;
   if (value < low || value > high) {
-    throw new SonicValueError(`${value} does not fit i${bits}`);
+    throw new SpydValueError(`${value} does not fit i${bits}`);
   }
   const tag = `I${bits}` as "I8" | "I16" | "I32" | "I64";
   return { [tag]: value } as WireValue;
@@ -309,13 +309,13 @@ export function jsonDocument(value: unknown): unknown {
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new SonicValueError("JSON cannot carry NaN or infinity");
+      throw new SpydValueError("JSON cannot carry NaN or infinity");
     }
     return value;
   }
   if (typeof value === "bigint") {
     if (value < I64_MIN || value > U64_MAX) {
-      throw new SonicValueError("a JSON document holds at most u64/i64 integers");
+      throw new SpydValueError("a JSON document holds at most u64/i64 integers");
     }
     return value;
   }
@@ -330,7 +330,7 @@ export function jsonDocument(value: unknown): unknown {
     }
     return output;
   }
-  throw new SonicValueError(
+  throw new SpydValueError(
     `${(value as object).constructor?.name ?? typeof value} is not JSON-compatible`,
   );
 }
@@ -338,11 +338,11 @@ export function jsonDocument(value: unknown): unknown {
 export function decodeValue(value: unknown): unknown {
   if (value === "Null") return null;
   if (typeof value !== "object" || value === null) {
-    throw new SonicProtocolError(`not a SonicDB value: ${String(value)}`);
+    throw new SpydProtocolError(`not a SpydDB value: ${String(value)}`);
   }
   const entries = Object.entries(value as Record<string, unknown>);
   if (entries.length !== 1) {
-    throw new SonicProtocolError(`not a SonicDB value: ${String(value)}`);
+    throw new SpydProtocolError(`not a SpydDB value: ${String(value)}`);
   }
   const [tag, payload] = entries[0];
   switch (tag) {
@@ -390,7 +390,7 @@ export function decodeValue(value: unknown): unknown {
     case "Enum":
       return Number(payload);
     default:
-      throw new SonicProtocolError(`unknown SonicDB value tag \`${tag}\``);
+      throw new SpydProtocolError(`unknown SpydDB value tag \`${tag}\``);
   }
 }
 
@@ -436,7 +436,7 @@ class TypeParser {
     }
     this.skipSpace();
     if (this.position !== this.source.length) {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `the type \`${this.source}\` has trailing text at ${this.position}`,
       );
     }
@@ -469,7 +469,7 @@ class TypeParser {
           return { kind };
       }
     } catch (error) {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `the type \`${this.source}\` is incomplete: ${String(error)}`,
       );
     }
@@ -526,7 +526,7 @@ class TypeParser {
       this.position += 1;
     }
     if (start === this.position) {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `expected a name in \`${this.source}\` at ${this.position}`,
       );
     }
@@ -538,7 +538,7 @@ class TypeParser {
     let output = "";
     for (;;) {
       if (this.position >= this.source.length) {
-        throw new SonicProtocolError(`an unterminated string in \`${this.source}\``);
+        throw new SpydProtocolError(`an unterminated string in \`${this.source}\``);
       }
       const character = this.source[this.position];
       this.position += 1;
@@ -589,7 +589,7 @@ class TypeParser {
   private take(text: string): void {
     this.skipSpace();
     if (!this.source.startsWith(text, this.position)) {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `expected \`${text}\` in the type \`${this.source}\` at ${this.position}`,
       );
     }
@@ -601,14 +601,14 @@ export function typeDdl(type: ColumnType): string {
   switch (type.kind) {
     case "Decimal":
       if (type.precision === undefined || type.scale === undefined) {
-        throw new SonicValueError("decimal needs precision and scale");
+        throw new SpydValueError("decimal needs precision and scale");
       }
       return `decimal(${type.precision}, ${type.scale})`;
     case "String":
       return type.maxLen === undefined ? "string" : `string(${type.maxLen})`;
     case "Vector":
       if (type.dimensions === undefined) {
-        throw new SonicValueError("vector needs a dimension count");
+        throw new SpydValueError("vector needs a dimension count");
       }
       return `vector(${type.dimensions})`;
     case "Enum":

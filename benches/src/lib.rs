@@ -1,4 +1,4 @@
-//! Shared measurement primitives for the SonicDB benchmark harness.
+//! Shared measurement primitives for the SpydDB benchmark harness.
 //!
 //! The harness measures the latency of individual operations rather than the
 //! throughput of a loop, because the acceptance criterion of the storage
@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use sonic_core::config::{SonicConfig, WalDurability};
-use sonic_core::{SonicError, SonicResult};
-use sonic_storage::StorageEngine;
+use spyd_core::config::{SpydConfig, WalDurability};
+use spyd_core::{SpydError, SpydResult};
+use spyd_storage::StorageEngine;
 
 pub mod analytical_bench;
 pub mod fingerprint;
@@ -25,7 +25,7 @@ use crate::json::Json;
 ///
 /// The value changes when the shape of a document changes incompatibly, and
 /// `scripts/bench_report.py` refuses a document it does not know.
-pub const RESULT_SCHEMA: &str = "sonic-bench-result/1";
+pub const RESULT_SCHEMA: &str = "spyd-bench-result/1";
 
 /// A deterministic pseudo-random generator.
 ///
@@ -208,8 +208,8 @@ pub fn value_of(index: u64, value_size: usize) -> Vec<u8> {
 /// costs one `fsync` per record, which would make the benchmark measure the
 /// disk rather than the engine. The log is synchronised before the measured
 /// phase begins.
-pub fn engine_config(data_directory: &Path, pool_pages: usize) -> SonicConfig {
-    let mut config = SonicConfig::default();
+pub fn engine_config(data_directory: &Path, pool_pages: usize) -> SpydConfig {
+    let mut config = SpydConfig::default();
     config.storage.data_dir = data_directory.to_path_buf();
     config.wal.durability = WalDurability::Async;
     config.memtable.max_size_bytes = 64 * 1024 * 1024;
@@ -221,7 +221,7 @@ pub fn engine_config(data_directory: &Path, pool_pages: usize) -> SonicConfig {
 ///
 /// The returned pair holds the time the writes took and the time the flush
 /// into the row store took.
-pub fn populate(engine: &StorageEngine, options: &BenchmarkOptions) -> SonicResult<(f64, f64)> {
+pub fn populate(engine: &StorageEngine, options: &BenchmarkOptions) -> SpydResult<(f64, f64)> {
     let write_started = Instant::now();
 
     for index in 0..options.records {
@@ -239,10 +239,10 @@ pub fn populate(engine: &StorageEngine, options: &BenchmarkOptions) -> SonicResu
 }
 
 /// Verify that the store holds the expected number of records.
-pub fn verify(engine: &StorageEngine, options: &BenchmarkOptions) -> SonicResult<()> {
+pub fn verify(engine: &StorageEngine, options: &BenchmarkOptions) -> SpydResult<()> {
     let count = engine.count()?;
     if count != options.records {
-        return Err(SonicError::Internal(format!(
+        return Err(SpydError::Internal(format!(
             "the store holds {count} records but {} were written",
             options.records
         )));

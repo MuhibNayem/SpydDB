@@ -1,6 +1,6 @@
 [package]
-name = "sonic-bench"
-description = "Benchmark and acceptance harness for SonicDB"
+name = "spyd-bench"
+description = "Benchmark and acceptance harness for SpydDB"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -8,9 +8,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-sonic-core = { path = "../crates/sonic-core" }
-sonic-query = { path = "../crates/sonic-query" }
-sonic-storage = { path = "../crates/sonic-storage" }
+spyd-core = { path = "../crates/spyd-core" }
+spyd-query = { path = "../crates/spyd-query" }
+spyd-storage = { path = "../crates/spyd-storage" }
 tempfile.workspace = true
 
 [dev-dependencies]

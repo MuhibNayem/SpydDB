@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sonic_core::SonicResult;
-use sonic_core::config::{SonicConfig, WalDurability};
-use sonic_query::Database;
+use spyd_core::SpydResult;
+use spyd_core::config::{SpydConfig, WalDurability};
+use spyd_query::Database;
 use tempfile::TempDir;
 
 use crate::fingerprint::Fingerprint;
@@ -17,7 +17,7 @@ use crate::json::Json;
 use crate::{Latencies, RESULT_SCHEMA, Rng, format_duration, latency_json};
 
 /// The wording that marks this workload as unofficial in every document.
-const DISCLAIMER: &str = "A seeded, YCSB-shaped read/update mix over one SonicDB collection. This is \
+const DISCLAIMER: &str = "A seeded, YCSB-shaped read/update mix over one SpydDB collection. This is \
 not an official YCSB driver result, not a certification, and not a capacity claim.";
 
 #[derive(Debug, Clone)]
@@ -64,9 +64,9 @@ impl YcsbReport {
     }
 }
 
-pub fn run(options: &YcsbOptions) -> SonicResult<YcsbReport> {
+pub fn run(options: &YcsbOptions) -> SpydResult<YcsbReport> {
     if options.read_percent > 100 {
-        return Err(sonic_core::SonicError::InvalidArgument(
+        return Err(spyd_core::SpydError::InvalidArgument(
             "--read-percent must be between zero and one hundred".to_owned(),
         ));
     }
@@ -81,7 +81,7 @@ pub fn run(options: &YcsbOptions) -> SonicResult<YcsbReport> {
             temporary.path()
         }
     };
-    let mut config = SonicConfig::default();
+    let mut config = SpydConfig::default();
     config.storage.data_dir = directory.to_path_buf();
     config.wal.durability = WalDurability::Sync;
     config.memtable.max_size_bytes = 64 * 1024 * 1024;

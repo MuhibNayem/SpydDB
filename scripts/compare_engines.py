@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare SonicDB against PostgreSQL and ClickHouse on the same workload.
+"""Compare SpydDB against PostgreSQL and ClickHouse on the same workload.
 
 This is a like-for-like measurement, not a marketing number. Every engine gets:
 
@@ -24,7 +24,7 @@ The engines must already be running:
     ClickHouse   docker run -d --name bench-ch -e CLICKHOUSE_USER=bench \\
                  -e CLICKHOUSE_PASSWORD=bench -p 58123:8123 \\
                  clickhouse/clickhouse-server:25.8
-    SonicDB      ./target/release/sonic-server --config examples/bench-server.json
+    SpydDB      ./target/release/spyd-server --config examples/bench-server.json
 """
 
 from __future__ import annotations
@@ -54,39 +54,39 @@ SCHEMA = [
 ]
 
 # The five statements every engine runs. The SQL forms are kept semantically
-# identical; the SonicDB forms use its pipeline syntax.
+# identical; the SpydDB forms use its pipeline syntax.
 QUERIES = [
     {
         "name": "scan",
-        "sonic": "bench",
+        "spyd": "bench",
         "postgres": "SELECT id, tenant, bucket, amount, score, label FROM bench",
         "clickhouse": "SELECT id, tenant, bucket, amount, score, label FROM bench",
         "check": "row count",
     },
     {
         "name": "filter",
-        "sonic": 'bench | where bucket == 7',
+        "spyd": 'bench | where bucket == 7',
         "postgres": "SELECT id, tenant, bucket, amount, score, label FROM bench WHERE bucket = 7",
         "clickhouse": "SELECT id, tenant, bucket, amount, score, label FROM bench WHERE bucket = 7",
         "check": "row count",
     },
     {
         "name": "aggregate",
-        "sonic": "bench | group by bucket | agg count() as n, sum(amount) as total",
+        "spyd": "bench | group by bucket | agg count() as n, sum(amount) as total",
         "postgres": "SELECT bucket, count(*), sum(amount) FROM bench GROUP BY bucket",
         "clickhouse": "SELECT bucket, count(), sum(amount) FROM bench GROUP BY bucket",
         "check": "group count",
     },
     {
         "name": "range",
-        "sonic": "bench | where amount > 900 and amount < 950 | pick id",
+        "spyd": "bench | where amount > 900 and amount < 950 | pick id",
         "postgres": "SELECT id FROM bench WHERE amount > 900 AND amount < 950",
         "clickhouse": "SELECT id FROM bench WHERE amount > 900 AND amount < 950",
         "check": "row count",
     },
     {
         "name": "top-k",
-        "sonic": "bench | sort amount desc | take 20 | pick id, amount",
+        "spyd": "bench | sort amount desc | take 20 | pick id, amount",
         "postgres": "SELECT id, amount FROM bench ORDER BY amount DESC LIMIT 20",
         "clickhouse": "SELECT id, amount FROM bench ORDER BY amount DESC LIMIT 20",
         "check": "row count",
@@ -283,7 +283,7 @@ def ch_query_timed(sql, target="http://localhost:58123/"):
     A wall-clock measurement from the client includes the HTTP round trip, the
     response encoding, and the Python that reads it, none of which is the
     engine. ClickHouse reports what the query itself took in
-    `X-ClickHouse-Summary`, so that is the number to compare with SonicDB's
+    `X-ClickHouse-Summary`, so that is the number to compare with SpydDB's
     `elapsed_ms` — both are the server's own measure of the query, and neither
     counts the transport.
 
@@ -315,10 +315,10 @@ def ch_query_timed(sql, target="http://localhost:58123/"):
     return server_ms, rows
 
 
-# --------------------------------------------------------------- sonicdb
+# --------------------------------------------------------------- spyddb
 
-def sonic_query(base, statement, token="bench-token"):
-    """Run one SonicQL statement over the HTTP API."""
+def spyd_query(base, statement, token="bench-token"):
+    """Run one SpydQL statement over the HTTP API."""
     payload = json.dumps({"sql": statement}).encode()
     request = urllib.request.Request(
         base + "/v1/query",
@@ -334,10 +334,10 @@ def sonic_query(base, statement, token="bench-token"):
     return body
 
 
-def compare_server_times(sonic_base, ch_base="http://localhost:58123/", repeats=9, rounds=3):
+def compare_server_times(spyd_base, ch_base="http://localhost:58123/", repeats=9, rounds=3):
     """Compare the two engines on their **own** reported server times.
 
-    This is the only like-for-like comparison in this file. `sonic_query` returns
+    This is the only like-for-like comparison in this file. `spyd_query` returns
     `elapsed_ms`, which the server measures around the engine call and stops
     before the response is serialised; `ch_query_timed` returns ClickHouse's
     `X-ClickHouse-Summary` `elapsed_ns`, which likewise excludes output
@@ -346,12 +346,12 @@ def compare_server_times(sonic_base, ch_base="http://localhost:58123/", repeats=
     """
     results = []
     for query in QUERIES:
-        sonic = []
+        spyd = []
         clickhouse = []
         for _ in range(rounds):
-            sonic.append(
+            spyd.append(
                 min(
-                    sonic_query(sonic_base, query["sonic"]).get("elapsed_ms")
+                    spyd_query(spyd_base, query["spyd"]).get("elapsed_ms")
                     for _ in range(repeats)
                 )
             )
@@ -367,20 +367,20 @@ def compare_server_times(sonic_base, ch_base="http://localhost:58123/", repeats=
         results.append(
             {
                 "name": query["name"],
-                "sonic_ms": sonic,
+                "spyd_ms": spyd,
                 "clickhouse_ms": clickhouse,
                 # A verdict is only called when the ranges do not overlap; the
                 # noise between repetitions was enough to invert two of these
                 # before the ranges were checked.
-                "faster": max(sonic) < min(clickhouse),
-                "slower": min(sonic) > max(clickhouse),
+                "faster": max(spyd) < min(clickhouse),
+                "slower": min(spyd) > max(clickhouse),
             }
         )
     return results
 
 
-def sonic_columns(body, name):
-    """The values of one column of a SonicDB result."""
+def spyd_columns(body, name):
+    """The values of one column of a SpydDB result."""
     for index, column in enumerate(body.get("columns", [])):
         if column.get("name") == name:
             return [row[index] for row in body.get("rows", [])]
@@ -397,7 +397,7 @@ def best_of(repeats, function, warm: bool = False):
     serve its own plan cache. What is *not* allowed is a cache that makes the
     second run of the same statement return a stored result without doing the
     work, which would let one engine look faster than another for a reason
-    the benchmark does not state. SonicDB's result cache is bypassed by the
+    the benchmark does not state. SpydDB's result cache is bypassed by the
     server (a cancellable statement is never cached), so the server path is
     already the honest one; this comment records why.
     """
@@ -418,13 +418,13 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--pg", default="localhost:55432")
     parser.add_argument("--ch", default="http://localhost:58123/")
-    parser.add_argument("--sonic", default=None, help="the SonicDB JSON API base")
+    parser.add_argument("--spyd", default=None, help="the SpydDB JSON API base")
     parser.add_argument("--out", default="target/engine-comparison.json")
     parser.add_argument(
         "--layout",
         choices=["row", "column"],
         default="column",
-        help="SonicDB's storage layout; ClickHouse is columnar, so column is the "
+        help="SpydDB's storage layout; ClickHouse is columnar, so column is the "
         "like-for-like comparison and row is the point-lookup layout",
     )
     parser.add_argument("--load-only", action="store_true")
@@ -480,19 +480,19 @@ def main():
         request = urllib.request.Request(url, data=chunk.encode(), method="POST")
         urllib.request.urlopen(request, timeout=300).read()
 
-    # ---- SonicDB
-    sonic = args.sonic
-    if sonic:
-        print("loading sonicdb...", file=sys.stderr)
-        sonic_query(sonic, "drop collection bench", ) if False else None
+    # ---- SpydDB
+    spyd = args.spyd
+    if spyd:
+        print("loading spyddb...", file=sys.stderr)
+        spyd_query(spyd, "drop collection bench", ) if False else None
         try:
-            sonic_query(sonic, "drop collection bench")
+            spyd_query(spyd, "drop collection bench")
         except Exception:
             pass
-        sonic_query(
-            sonic,
+        spyd_query(
+            spyd,
             # ClickHouse is a columnar engine, so the like-for-like comparison
-            # is against SonicDB's columnar layout. The row layout is measured
+            # is against SpydDB's columnar layout. The row layout is measured
             # separately below, because a deployment that writes point
             # lookups may prefer it.
             "create collection bench {{ id: u64 primary, tenant: u64, bucket: u64, "
@@ -506,7 +506,7 @@ def main():
         )
         for start in range(0, loaded, 2000):
             chunk = data[start:start + 2000]
-            # SonicQL object literals use bare keys; the label is a quoted
+            # SpydQL object literals use bare keys; the label is a quoted
             # string with its quotes escaped.
             body = ",".join(
                 "{{ id: {}, tenant: {}, bucket: {}, amount: {}, score: {}, label: \"{}\" }}".format(
@@ -514,8 +514,8 @@ def main():
                 )
                 for row in chunk
             )
-            sonic_query(sonic, "bench | insert [" + body + "]")
-        print(f"sonicdb: inserted {loaded} rows", file=sys.stderr)
+            spyd_query(spyd, "bench | insert [" + body + "]")
+        print(f"spyddb: inserted {loaded} rows", file=sys.stderr)
 
     if args.load_only:
         print("loaded", file=sys.stderr)
@@ -539,18 +539,18 @@ def main():
         line = (
             f"  postgres {pg_time*1000:9.2f} ms   clickhouse {ch_time*1000:9.2f} ms"
         )
-        if sonic:
-            sonic_time, sonic_answer = best_of(
+        if spyd:
+            spyd_time, spyd_answer = best_of(
                 args.repeats,
-                lambda q=query: len(sonic_query(sonic, q["sonic"]).get("rows", [])),
+                lambda q=query: len(spyd_query(spyd, q["spyd"]).get("rows", [])),
             )
-            results["engines"].setdefault("sonicdb", {})[query["name"]] = {
-                "seconds": sonic_time,
-                "answer": sonic_answer,
+            results["engines"].setdefault("spyddb", {})[query["name"]] = {
+                "seconds": spyd_time,
+                "answer": spyd_answer,
             }
-            line += f"   sonicdb {sonic_time*1000:9.2f} ms"
-            if sonic_answer != pg_answer:
-                line += f"   (sonicdb returned {sonic_answer}, others {pg_answer})"
+            line += f"   spyddb {spyd_time*1000:9.2f} ms"
+            if spyd_answer != pg_answer:
+                line += f"   (spyddb returned {spyd_answer}, others {pg_answer})"
         line += f"   rows {pg_answer}"
         print(line, file=sys.stderr)
 

@@ -1,4 +1,4 @@
-//! Command line entry point of the SonicDB benchmark harness.
+//! Command line entry point of the SpydDB benchmark harness.
 //!
 //! The binary runs the storage benchmark and reports whether the acceptance
 //! criterion of the storage engine was met. It exits with a failure code when
@@ -7,8 +7,8 @@
 
 use std::process::ExitCode;
 
-use sonic_bench::BenchmarkOptions;
-use sonic_bench::storage_bench;
+use spyd_bench::BenchmarkOptions;
+use spyd_bench::storage_bench;
 
 fn main() -> ExitCode {
     let options = match parse_options() {
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("error: {message}");
             eprintln!(
-                "usage: sonic-bench [--records N] [--reads N] [--value-size N] [--pool-pages N] [--data-dir PATH]"
+                "usage: spyd-bench [--records N] [--reads N] [--value-size N] [--pool-pages N] [--data-dir PATH]"
             );
             return ExitCode::FAILURE;
         }
@@ -77,7 +77,7 @@ fn parse_options() -> Result<BenchmarkOptions, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: sonic-bench [--records N] [--reads N] [--value-size N] [--pool-pages N] [--data-dir PATH]"
+                    "usage: spyd-bench [--records N] [--reads N] [--value-size N] [--pool-pages N] [--data-dir PATH]"
                 );
                 std::process::exit(0);
             }

@@ -2,7 +2,7 @@ target
 .git
 .commandcode
 *.log
-sonic-data
+spyd-data
 crates/*/target
 clients
 docs

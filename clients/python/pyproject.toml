@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sonicdb"
-version = "0.1.0"
-description = "Official Python driver and ORM for SonicDB"
+name = "spyddb"
+version = "0.1.2"
+description = "Official Python driver (sync + asyncio) and ORM for SpydDB"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "SonicDB Contributors" }]
-keywords = ["sonicdb", "database", "driver", "orm", "sonicwire"]
+authors = [{ name = "SpydDB Contributors" }]
+keywords = ["spyddb", "database", "driver", "orm", "spydwire"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -22,11 +22,12 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sonicdb/sonicdb"
-Documentation = "https://github.com/sonicdb/sonicdb/blob/main/docs/PROTOCOL.md"
+Homepage = "https://github.com/spyddb/spyddb"
+Docker = "https://hub.docker.com/r/nayem7663/spyddb"
+Documentation = "https://github.com/spyddb/spyddb/blob/main/docs/PROTOCOL.md"
 
 [tool.setuptools.packages.find]
-include = ["sonicdb*"]
+include = ["spyddb*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

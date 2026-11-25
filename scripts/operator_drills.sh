@@ -8,7 +8,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT/target/debug/sonic-server"
+BIN="$ROOT/target/debug/spyd-server"
 DATA="$(mktemp -d)"
 CONFIG="$DATA/server.json"
 LOG="$DATA/server.log"
@@ -58,7 +58,7 @@ cat >"$CONFIG" <<EOF
 EOF
 
 if [[ ! -x "$BIN" ]]; then
-    cargo build -p sonic-server --bin sonic-server
+    cargo build -p spyd-server --bin spyd-server
 fi
 
 start_server() {

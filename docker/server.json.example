@@ -1,11 +1,11 @@
 {
-  "data_dir": "/var/lib/sonic/data",
+  "data_dir": "/var/lib/spyd/data",
   "bind_address": "0.0.0.0",
   "port": 5433,
   "metrics_bind": "127.0.0.1:9090",
   "http_bind": "0.0.0.0:8080",
   "max_connections": 256,
-  "wal_archive_dir": "/var/lib/sonic/wal-archive",
+  "wal_archive_dir": "/var/lib/spyd/wal-archive",
   "wal_archive_interval_secs": 5,
   "audit_segment_bytes": 67108864,
   "audit_retention_secs": 220752000,
@@ -16,8 +16,8 @@
   "columnar_zone_maps": true,
   "columnar_vectorized": true,
   "tls": {
-    "certificate": "/etc/sonic/tls/server.crt",
-    "private_key": "/etc/sonic/tls/server.key"
+    "certificate": "/etc/spyd/tls/server.crt",
+    "private_key": "/etc/spyd/tls/server.key"
   },
   "tokens": [
     {

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark report runner and verifier for SonicDB.
+"""Reproducible benchmark report runner and verifier for SpydDB.
 
 The harness prints one machine-readable document per run (``--json`` on the
-``sonic-bench`` binaries). This script wraps such a run and produces a report
+``spyd-bench`` binaries). This script wraps such a run and produces a report
 that records everything a reader needs to judge the number:
 
 * the host facts (operating system, kernel, CPU, memory, storage, toolchain),
@@ -49,9 +49,9 @@ from typing import Any, Iterable, Sequence
 # Schema and workload declarations
 # ---------------------------------------------------------------------------
 
-REPORT_SCHEMA = "sonicdb-benchmark-report/1"
-VERIFICATION_SCHEMA = "sonicdb-benchmark-verification/1"
-RESULT_SCHEMA = "sonic-bench-result/1"
+REPORT_SCHEMA = "spyddb-benchmark-report/1"
+VERIFICATION_SCHEMA = "spyddb-benchmark-verification/1"
+RESULT_SCHEMA = "spyd-bench-result/1"
 SOURCE_DIGEST_ALGORITHM = "sha256-tree-v1"
 
 #: The workloads the runner knows how to build, run, and describe.
@@ -81,7 +81,7 @@ WORKLOADS: dict[str, dict[str, str]] = {
 
 #: The declaration carried by every generated report.
 NON_OFFICIAL_STATEMENT = (
-    "This measurement was produced by SonicDB's own harness. It is not an "
+    "This measurement was produced by SpydDB's own harness. It is not an "
     "official TPC-B, TPC-H, ClickBench, or YCSB result: no certification body "
     "reviewed the run, no official driver, dataset, or schema was used, and no "
     "cross-engine comparison was executed. It is reproducible smoke evidence "
@@ -111,7 +111,7 @@ DEFAULT_LIMITS = [
     "The numbers are smoke evidence from a debug build unless the report says "
     "otherwise; a capacity statement needs a release build on the reference "
     "host with the production filesystem.",
-    "No official TPC, ClickBench, or YCSB certification exists for SonicDB, so "
+    "No official TPC, ClickBench, or YCSB certification exists for SpydDB, so "
     "the P8-12 row in `docs/OMNI_FEATURE_MATRIX.md` stays `PARTIAL`.",
     "No PostgreSQL, MongoDB, ClickHouse, CockroachDB, or Elasticsearch "
     "comparison was executed for this report, so no ranking is claimed.",
@@ -330,13 +330,13 @@ def source_inventory(
 def tree_digest(entries: Sequence[dict[str, Any]]) -> str:
     """The digest of a source inventory.
 
-    The framing is explicit (`sonicdb-source-tree-v1`), every field is
+    The framing is explicit (`spyddb-source-tree-v1`), every field is
     length-delimited by a NUL, and the entry order is the caller's — the
     inventory sorts by path, so the digest is stable across filesystems.
     """
 
     digest = hashlib.sha256()
-    digest.update(b"sonicdb-source-tree-v1\n")
+    digest.update(b"spyddb-source-tree-v1\n")
     for entry in entries:
         digest.update(entry["path"].encode("utf-8", "surrogateescape"))
         digest.update(b"\0")
@@ -571,7 +571,7 @@ def host_section(root: Path) -> dict[str, Any]:
 def build_command(workload: str, profile: str) -> list[str]:
     """The Cargo invocation that produces the benchmark binary."""
 
-    command = ["cargo", "build", "-p", "sonic-bench", "--bin", workload]
+    command = ["cargo", "build", "-p", "spyd-bench", "--bin", workload]
     if profile == "release":
         command.append("--release")
     return command
@@ -1408,7 +1408,7 @@ def render_document(
     lines.extend(
         [
             "> **Not an official benchmark.** Every number in this document was produced by",
-            "> SonicDB's own harness. None of it is an official TPC-B, TPC-H, ClickBench, or",
+            "> SpydDB's own harness. None of it is an official TPC-B, TPC-H, ClickBench, or",
             "> YCSB result. No certification body reviewed the runs, no official driver,",
             "> dataset, or schema was used, and no cross-engine comparison was executed.",
             "> Treat the numbers as reproducible smoke evidence for the source tree named",
@@ -1443,7 +1443,7 @@ def render_document(
             "  captures the machine-readable result document, the raw stdout, and the raw",
             "  stderr as artifacts.",
             "- The source digest is a SHA-256 over every tracked or untracked file outside",
-            "  `.gitignore`, framed as `sonicdb-source-tree-v1` and sorted by path. The",
+            "  `.gitignore`, framed as `spyddb-source-tree-v1` and sorted by path. The",
             "  report records the per-file digests, so a mismatch names the changed files.",
             "- The binary digest is the SHA-256 of the executable that produced the numbers.",
             "- The parameters and the exact command line are recorded next to the results.",
@@ -1684,7 +1684,7 @@ def build_parser() -> argparse.ArgumentParser:
     """The command-line surface."""
 
     parser = argparse.ArgumentParser(
-        description="Reproducible benchmark report runner and verifier for SonicDB",
+        description="Reproducible benchmark report runner and verifier for SpydDB",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Every workload is non-official. See docs/OMNI_BENCHMARK.md for the "

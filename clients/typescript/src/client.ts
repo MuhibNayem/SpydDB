@@ -1,4 +1,4 @@
-/** The SonicWire client, result, and pool. */
+/** The SpydWire client, result, and pool. */
 
 import net from "node:net";
 import tls from "node:tls";
@@ -7,27 +7,27 @@ import { readFileSync } from "node:fs";
 import { ScramClient } from "./auth.ts";
 import {
   classifyError,
-  SonicAuthenticationError,
-  SonicConnectionError,
-  SonicProtocolError,
-  SonicTimeoutError,
-  SonicValueError,
-  SonicError,
-  SonicMultipleResultsError,
-  SonicNoResultError,
+  SpydAuthenticationError,
+  SpydConnectionError,
+  SpydProtocolError,
+  SpydTimeoutError,
+  SpydValueError,
+  SpydError,
+  SpydMultipleResultsError,
+  SpydNoResultError,
 } from "./errors.ts";
 import {
   DEFAULT_MAX_FRAME_BYTES,
   FrameReader,
-  writeMessage,
+  writeBinaryMessage,
 } from "./protocol.ts";
+import type { BinaryRequest } from "./binary.ts";
 import {
   decodeRow,
   decodeValue,
-  encodeValue,
   parseType,
 } from "./value.ts";
-import type { ColumnType, WireValue } from "./value.ts";
+import type { ColumnType } from "./value.ts";
 
 export const DEFAULT_PORT = 5433;
 
@@ -69,8 +69,8 @@ export interface ResolvedOptions {
 
 export function parseConnectionString(url: string): ConnectionOptions {
   const parsed = new URL(url);
-  if (parsed.protocol !== "sonicwire:") {
-    throw new Error("a SonicWire URL must start with sonicwire://");
+  if (parsed.protocol !== "spydwire:" && parsed.protocol !== "spyddb:") {
+    throw new Error("a SpydWire URL must start with spydwire:// or spyddb://");
   }
   const options: ConnectionOptions = {
     host: parsed.hostname.replace(/^\[|\]$/g, ""),
@@ -213,9 +213,9 @@ export class Result {
 
   one(): Record<string, unknown> {
     const rows = this.dicts;
-    if (rows.length === 0) throw new SonicNoResultError("the statement returned no row");
+    if (rows.length === 0) throw new SpydNoResultError("the statement returned no row");
     if (rows.length > 1) {
-      throw new SonicMultipleResultsError(
+      throw new SpydMultipleResultsError(
         `the statement returned ${rows.length} rows; exactly one was expected`,
       );
     }
@@ -226,7 +226,7 @@ export class Result {
     const row = this.one();
     const values = Object.values(row);
     if (values.length !== 1) {
-      throw new SonicValueError("the statement returned more than one column");
+      throw new SpydValueError("the statement returned more than one column");
     }
     return values[0];
   }
@@ -238,6 +238,13 @@ export class Result {
   [Symbol.iterator](): Iterator<Record<string, unknown>> {
     return this.dicts[Symbol.iterator]();
   }
+}
+
+export interface PreparedStatement {
+  id: bigint;
+  readOnly: boolean;
+  columns: Column[];
+  sql: string;
 }
 
 export class Client {
@@ -283,30 +290,30 @@ export class Client {
       const response = await this.receive();
       if (response.type === "authenticated") return;
       if (response.type === "error") {
-        throw new SonicAuthenticationError(
+        throw new SpydAuthenticationError(
           String(response.message ?? "authentication failed"),
         );
       }
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `unexpected response to authenticate: ${String(response.type)}`,
       );
     }
     const user = this.options.user;
     const password = this.options.password;
     if (user === undefined || password === undefined) {
-      throw new SonicAuthenticationError("SCRAM needs a user and a password");
+      throw new SpydAuthenticationError("SCRAM needs a user and a password");
     }
     const scram = new ScramClient(user, password);
     const clientFirst = scram.start();
     await this.send({ type: "start_scram", user, client_first: clientFirst });
     const challenge = await this.receive();
     if (challenge.type === "error") {
-      throw new SonicAuthenticationError(
+      throw new SpydAuthenticationError(
         String(challenge.message ?? "authentication failed"),
       );
     }
     if (challenge.type !== "scram_challenge") {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `unexpected response to start_scram: ${String(challenge.type)}`,
       );
     }
@@ -314,12 +321,12 @@ export class Client {
     await this.send({ type: "scram_proof", proof, client_final: clientFinal });
     const done = await this.receive();
     if (done.type === "error") {
-      throw new SonicAuthenticationError(
+      throw new SpydAuthenticationError(
         String(done.message ?? "authentication failed"),
       );
     }
     if (done.type !== "scram_authenticated") {
-      throw new SonicProtocolError(
+      throw new SpydProtocolError(
         `unexpected response to scram_proof: ${String(done.type)}`,
       );
     }
@@ -342,13 +349,13 @@ export class Client {
     if (socket) socket.destroy();
   }
 
-  private async send(message: unknown): Promise<void> {
-    if (!this.socket) throw new SonicConnectionError("the connection is closed");
-    await writeMessage(this.socket, message);
+  private async send(message: BinaryRequest): Promise<void> {
+    if (!this.socket) throw new SpydConnectionError("the connection is closed");
+    await writeBinaryMessage(this.socket, message);
   }
 
   private async receive(timeoutMs = this.options.timeoutMs): Promise<Record<string, unknown>> {
-    if (!this.reader) throw new SonicConnectionError("the connection is closed");
+    if (!this.reader) throw new SpydConnectionError("the connection is closed");
     if (timeoutMs <= 0) return this.reader.read(this.options.maxFrameBytes);
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -357,7 +364,7 @@ export class Client {
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
             this.destroy();
-            reject(new SonicTimeoutError("the server did not answer in time"));
+            reject(new SpydTimeoutError("the server did not answer in time"));
           }, timeoutMs);
         }),
       ]);
@@ -373,7 +380,7 @@ export class Client {
       () => undefined,
     );
     return run.catch((error) => {
-      if (error instanceof SonicConnectionError) this.destroy();
+      if (error instanceof SpydConnectionError) this.destroy();
       throw error;
     });
   }
@@ -394,22 +401,21 @@ export class Client {
     if (!Array.isArray(parameters)) {
       throw new Error("parameters is an array");
     }
-    const encoded: WireValue[] = parameters.map((value) => encodeValue(value));
     return this.enqueue(async () => {
-      if (this.closed) throw new SonicConnectionError("the connection is closed");
+      if (this.closed) throw new SpydConnectionError("the connection is closed");
       const queryId = this.allocateId();
       await this.send({
         type: "query",
         id: queryId,
         sql,
-        parameters: encoded,
+        parameters,
       });
       for (;;) {
         const response = await this.receive(options.timeoutMs ?? this.options.timeoutMs);
         const type = response.type;
         if (type === "result") {
           if (Number(response.id) !== queryId) {
-            throw new SonicProtocolError(
+            throw new SpydProtocolError(
               "the server answered a different query identifier",
             );
           }
@@ -417,17 +423,194 @@ export class Client {
         }
         if (type === "error") {
           if (response.id === null || response.id === undefined) {
-            throw new SonicProtocolError(
+            throw new SpydProtocolError(
               `the server could not decode the request: ${String(response.message)}`,
             );
           }
           if (Number(response.id) !== queryId) {
-            throw new SonicProtocolError("the server reported an error for another query");
+            throw new SpydProtocolError("the server reported an error for another query");
           }
           throw classifyError(String(response.message), queryId);
         }
         if (type === "pong" || type === "cancelled") continue;
-        throw new SonicProtocolError(`unexpected response \`${String(type)}\``);
+        throw new SpydProtocolError(`unexpected response \`${String(type)}\``);
+      }
+    });
+  }
+
+  private async prepareUnlocked(sql: string): Promise<PreparedStatement> {
+    if (this.closed) throw new SpydConnectionError("the connection is closed");
+    const queryId = this.allocateId();
+    await this.send({ type: "prepare_statement", id: queryId, sql });
+    const response = await this.receive();
+    if (response.type === "error") {
+      throw classifyError(String(response.message), queryId);
+    }
+    if (response.type !== "statement_prepared" || Number(response.id) !== queryId) {
+      throw new SpydProtocolError(
+        `unexpected response to prepare_statement: ${String(response.type)}`,
+      );
+    }
+    const rawCols = (response.columns as Array<Record<string, unknown>>) ?? [];
+    const columns: Column[] = rawCols.map((c) => {
+      const dataType = String(c.data_type ?? "");
+      return { name: String(c.name), dataType, type: parseType(dataType) };
+    });
+    return {
+      id: BigInt(response.statement_id as bigint | number | string),
+      readOnly: Boolean(response.read_only),
+      columns,
+      sql,
+    };
+  }
+
+  private async executePreparedOnceUnlocked(
+    statementId: bigint,
+    parameters: unknown[],
+    timeoutMs: number,
+  ): Promise<
+    | { result: Result }
+    | { errorCode: string | null; message: string; queryId: number }
+  > {
+    const queryId = this.allocateId();
+    await this.send({
+      type: "execute_prepared",
+      id: queryId,
+      statement_id: statementId,
+      parameters,
+    });
+    for (;;) {
+      const response = await this.receive(timeoutMs);
+      if (response.type === "result") {
+        if (Number(response.id) !== queryId) {
+          throw new SpydProtocolError("the server answered a different query identifier");
+        }
+        return { result: this.toResult(response) };
+      }
+      if (response.type === "error") {
+        if (response.id === null || response.id === undefined) {
+          throw new SpydProtocolError(
+            `the server could not decode the request: ${String(response.message)}`,
+          );
+        }
+        return {
+          errorCode: response.code == null ? null : String(response.code),
+          message: String(response.message),
+          queryId,
+        };
+      }
+      if (response.type === "pong" || response.type === "cancelled") continue;
+      throw new SpydProtocolError(`unexpected response \`${String(response.type)}\``);
+    }
+  }
+
+  async prepare(sql: string): Promise<PreparedStatement> {
+    if (typeof sql !== "string" || sql.trim() === "") {
+      throw new Error("a statement cannot be empty");
+    }
+    return this.enqueue(() => this.prepareUnlocked(sql));
+  }
+
+  async executePrepared(
+    statement: PreparedStatement | bigint | number,
+    parameters: unknown[] = [],
+    options: { timeoutMs?: number } = {},
+  ): Promise<Result> {
+    const isHandle = typeof statement === "object" && statement !== null;
+    const initialId = isHandle ? statement.id : BigInt(statement);
+    if (!Array.isArray(parameters)) {
+      throw new Error("parameters is an array");
+    }
+    const timeoutMs = options.timeoutMs ?? this.options.timeoutMs;
+    return this.enqueue(async () => {
+      if (this.closed) throw new SpydConnectionError("the connection is closed");
+      const first = await this.executePreparedOnceUnlocked(initialId, parameters, timeoutMs);
+      if ("result" in first) return first.result;
+      const expired =
+        first.errorCode === "statement_expired" ||
+        first.errorCode === "statement_not_found" ||
+        first.message.includes("prepared statement has expired");
+      if (isHandle && expired) {
+        const refreshed = await this.prepareUnlocked(statement.sql);
+        statement.id = refreshed.id;
+        statement.readOnly = refreshed.readOnly;
+        statement.columns = refreshed.columns;
+        const second = await this.executePreparedOnceUnlocked(
+          statement.id,
+          parameters,
+          timeoutMs,
+        );
+        if ("result" in second) return second.result;
+        throw classifyError(second.message, second.queryId);
+      }
+      throw classifyError(first.message, first.queryId);
+    });
+  }
+
+  async closePrepared(statement: PreparedStatement | bigint | number): Promise<boolean> {
+    const statementId =
+      typeof statement === "object" ? statement.id : BigInt(statement);
+    return this.enqueue(async () => {
+      if (this.closed) throw new SpydConnectionError("the connection is closed");
+      const queryId = this.allocateId();
+      await this.send({ type: "close_prepared", id: queryId, statement_id: statementId });
+      const response = await this.receive();
+      if (response.type === "error") {
+        throw classifyError(String(response.message), queryId);
+      }
+      if (response.type !== "statement_closed" || Number(response.id) !== queryId) {
+        throw new SpydProtocolError("unexpected response to close_prepared");
+      }
+      return Boolean(response.closed);
+    });
+  }
+
+  async useDatabase(database: string): Promise<string> {
+    return this.enqueue(async () => {
+      if (this.closed) throw new SpydConnectionError("the connection is closed");
+      const queryId = this.allocateId();
+      await this.send({ type: "use_database", id: queryId, database });
+      const response = await this.receive();
+      if (response.type === "error") {
+        throw classifyError(String(response.message), queryId);
+      }
+      if (response.type !== "database_selected" || Number(response.id) !== queryId) {
+        throw new SpydProtocolError("unexpected response to use_database");
+      }
+      return String(response.database);
+    });
+  }
+
+  async begin(): Promise<void> {
+    await this.txOp("begin_transaction", "begun");
+  }
+
+  async commit(): Promise<void> {
+    await this.txOp("commit_transaction", "committed");
+  }
+
+  async rollback(): Promise<void> {
+    await this.txOp("rollback_transaction", "rolled_back");
+  }
+
+  private async txOp(
+    type: "begin_transaction" | "commit_transaction" | "rollback_transaction",
+    expectedState: "begun" | "committed" | "rolled_back",
+  ): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.closed) throw new SpydConnectionError("the connection is closed");
+      const queryId = this.allocateId();
+      await this.send({ type, id: queryId });
+      const response = await this.receive();
+      if (response.type === "error") {
+        throw classifyError(String(response.message), queryId);
+      }
+      if (
+        response.type !== "transaction_state" ||
+        Number(response.id) !== queryId ||
+        response.state !== expectedState
+      ) {
+        throw new SpydProtocolError(`unexpected tx response: ${String(response.type)}`);
       }
     });
   }
@@ -437,7 +620,7 @@ export class Client {
       await this.send({ type: "ping" });
       const response = await this.receive();
       if (response.type !== "pong") {
-        throw new SonicProtocolError(
+        throw new SpydProtocolError(
           `unexpected response to ping: ${String(response.type)}`,
         );
       }
@@ -449,7 +632,7 @@ export class Client {
       await this.send({ type: "cancel", id: queryId });
       const response = await this.receive();
       if (response.type !== "cancelled" || Number(response.id) !== queryId) {
-        throw new SonicProtocolError("unexpected response to cancel");
+        throw new SpydProtocolError("unexpected response to cancel");
       }
       return Boolean(response.found);
     });
@@ -470,11 +653,22 @@ export class Client {
       };
     });
     const rawRows = (response.rows as unknown[][]) ?? [];
-    const rows = rawRows.map((row) =>
-      row.length === columns.length
-        ? decodeRow(row, columns.map((column) => column.type))
-        : row.map(decodeValue),
-    );
+    const binaryDecoded = Boolean(response.binaryDecoded);
+    const columnTypes = columns.map((column) => column.type);
+    const rows = rawRows.map((row) => {
+      if (binaryDecoded) {
+        return row.map((cell, index) => {
+          const column = columnTypes[index];
+          if (column?.kind === "Enum" && typeof cell === "number") {
+            return column.variants?.[cell] ?? cell;
+          }
+          return cell;
+        });
+      }
+      return row.length === columns.length
+        ? decodeRow(row, columnTypes)
+        : row.map(decodeValue);
+    });
     return new Result(
       columns,
       rows,
@@ -490,7 +684,7 @@ export class Client {
 function connectSocket(options: ResolvedOptions): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     let socket: net.Socket;
-    const fail = (error: Error) => reject(new SonicConnectionError(error.message));
+    const fail = (error: Error) => reject(new SpydConnectionError(error.message));
     if (options.useTls) {
       const socketOptions: tls.ConnectionOptions = {
         host: options.host,
@@ -513,12 +707,12 @@ function connectSocket(options: ResolvedOptions): Promise<net.Socket> {
     }
     socket.setTimeout(options.connectTimeoutMs, () => {
       socket.destroy();
-      fail(new SonicTimeoutError("the connection timed out"));
+      fail(new SpydTimeoutError("the connection timed out"));
     });
     socket.once("error", fail);
     socket.once("close", () => {
       if (socket.connecting) {
-        reject(new SonicConnectionError("the connection closed before it opened"));
+        reject(new SpydConnectionError("the connection closed before it opened"));
       }
     });
   });
@@ -562,7 +756,7 @@ export class Pool {
     const timeout = this.settings.checkoutTimeoutMs ?? 30_000;
     const deadline = Date.now() + timeout;
     for (;;) {
-      if (this.closed) throw new SonicConnectionError("the pool is closed");
+      if (this.closed) throw new SpydConnectionError("the pool is closed");
       const idle = this.idle.pop();
       if (idle) {
         if (this.settings.validateOnCheckout === false) return idle;
@@ -587,7 +781,7 @@ export class Pool {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new SonicTimeoutError("no pooled connection became available");
+        throw new SpydTimeoutError("no pooled connection became available");
       }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, remaining);
@@ -622,7 +816,10 @@ export class Pool {
     try {
       return await operation(client);
     } catch (error) {
-      broken = error instanceof SonicConnectionError;
+      broken =
+        error instanceof SpydConnectionError ||
+        error instanceof SpydProtocolError ||
+        error instanceof SpydTimeoutError;
       throw error;
     } finally {
       await this.release(client, broken);
@@ -643,4 +840,4 @@ export class Pool {
   }
 }
 
-export { SonicError };
+export { SpydError };

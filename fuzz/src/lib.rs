@@ -1,1 +1,1 @@
-//! Fuzz targets for the parser and SonicWire frame reader.
+//! Fuzz targets for the parser and SpydWire frame reader.

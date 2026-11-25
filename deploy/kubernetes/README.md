@@ -1,25 +1,25 @@
 # Kubernetes deployment
 
-This base runs one SonicDB process with a persistent volume, TLS on every
+This base runs one SpydDB process with a persistent volume, TLS on every
 listener, HTTP health probes, a non-root read-only container, and no automatic
 service-account token. It is a packaging base, not an operator: resizing,
 failover, and rolling upgrades remain operator work.
 
 ## Prerequisites
 
-- A `sonicdb/server` image in a registry the cluster can pull.
+- A `spyddb/server` image in a registry the cluster can pull.
 - A TLS certificate and key for the service DNS name.
 - A server configuration containing a real bearer token or SCRAM verifier.
 
 ## Create the namespace and secrets
 
 ```sh
-kubectl create namespace sonicdb
-kubectl -n sonicdb create secret tls sonicdb-tls \
+kubectl create namespace spyddb
+kubectl -n spyddb create secret tls spyddb-tls \
   --cert=tls.crt --key=tls.key
 cp deploy/kubernetes/server.json.example server.json
 # Replace the token, then:
-kubectl -n sonicdb create secret generic sonicdb-config \
+kubectl -n spyddb create secret generic spyddb-config \
   --from-file=server.json=server.json
 ```
 
@@ -30,23 +30,23 @@ for its config or TLS volume.
 
 ```sh
 kubectl apply -k deploy/kubernetes/base
-kubectl -n sonicdb rollout status statefulset/sonicdb
-kubectl -n sonicdb get pods
+kubectl -n spyddb rollout status statefulset/spyddb
+kubectl -n spyddb get pods
 ```
 
 The StatefulSet has one replica because the storage engine is single-writer.
-The service is headless at `sonicdb.sonicdb.svc.cluster.local`; clients can use
-that name or the per-pod name `sonicdb-0.sonicdb`.
+The service is headless at `spyddb.spyddb.svc.cluster.local`; clients can use
+that name or the per-pod name `spyddb-0.spyddb`.
 
 ## Helm
 
-The chart in `deploy/kubernetes/helm/sonicdb` packages the same StatefulSet.
+The chart in `deploy/kubernetes/helm/spyddb` packages the same StatefulSet.
 Create the namespace and secrets first, then install:
 
 ```sh
-helm lint deploy/kubernetes/helm/sonicdb
-helm install sonicdb deploy/kubernetes/helm/sonicdb \
-  --namespace sonicdb --create-namespace
+helm lint deploy/kubernetes/helm/spyddb
+helm install spyddb deploy/kubernetes/helm/spyddb \
+  --namespace spyddb --create-namespace
 ```
 
 Override the image, storage size, secret names, resources, or probes in a
@@ -54,14 +54,14 @@ values file:
 
 ```yaml
 image:
-  repository: registry.example.com/sonicdb/server
+  repository: registry.example.com/spyddb/server
   tag: "0.1.0"
 persistence:
   size: 100Gi
 config:
-  secretName: sonicdb-config
+  secretName: spyddb-config
 tls:
-  secretName: sonicdb-tls
+  secretName: spyddb-tls
 ```
 
 `helm template` renders the manifests for review. The chart does not create the
@@ -70,12 +70,12 @@ single-writer.
 
 ## Operate
 
-The HTTP and pgwire listeners use TLS on ports 8080 and 5432. SonicWire uses
+The HTTP and pgwire listeners use TLS on ports 8080 and 5432. SpydWire uses
 TLS on 5433. The metrics listener stays on loopback inside the pod, as required
 by the server configuration, so scrape it through an exec probe or a sidecar:
 
 ```sh
-kubectl -n sonicdb exec statefulset/sonicdb -- \
+kubectl -n spyddb exec statefulset/spyddb -- \
   curl -fsS http://127.0.0.1:9090/metrics
 ```
 
@@ -104,23 +104,23 @@ cluster *has* three replicas, and here is why not if it does not".
 
 | file | what it is |
 |------|------------|
-| `crd.yaml` | the `SonicDbCluster` CustomResourceDefinition, generated from the code |
+| `crd.yaml` | the `SpydDbCluster` CustomResourceDefinition, generated from the code |
 | `example-cluster.yaml` | one cluster, as a person applies it |
 
 The CRD is generated rather than hand-written, and a test fails if the file and
 the struct drift apart:
 
-    cargo run -p sonic-server --example print-crd > deploy/kubernetes/crd.yaml
+    cargo run -p spyd-server --example print-crd > deploy/kubernetes/crd.yaml
 
 ### What one resource becomes
 
-One `SonicDbCluster` reconciles into three objects:
+One `SpydDbCluster` reconciles into three objects:
 
 | object | what it holds |
 |--------|---------------|
 | `Secret` `<name>-config` | the engine configuration and the client token |
 | `StatefulSet` `<name>` | one pod per replica, each with its own volume |
-| `Service` `<name>` | the SonicWire port, headless so each pod is addressable |
+| `Service` `<name>` | the SpydWire port, headless so each pod is addressable |
 
 A StatefulSet rather than a Deployment because a database needs a stable identity
 per pod: `bench-0` and `bench-1` are names, not a race for whichever pod starts

@@ -26,15 +26,15 @@ directory. Create it with owner-only permissions:
 
 ```sh
 umask 077
-head -c 32 /dev/urandom > /etc/sonicdb/storage.key
-chmod 600 /etc/sonicdb/storage.key
+head -c 32 /dev/urandom > /etc/spyddb/storage.key
+chmod 600 /etc/spyddb/storage.key
 ```
 
-Configure it in `sonicdb.toml`:
+Configure it in `spyddb.toml`:
 
 ```toml
 [storage]
-encryption_key_path = "/etc/sonicdb/storage.key"
+encryption_key_path = "/etc/spyddb/storage.key"
 ```
 
 A key file that is readable by group or world is refused on Unix. A store
@@ -74,9 +74,9 @@ Losing the key makes the data and every backup permanently unreadable.
 With the database stopped:
 
 ```sh
-sonic-cli --embedded --data /var/lib/sonicdb \
-  --storage-key /etc/sonicdb/storage-new.key \
-  --old-storage-key /etc/sonicdb/storage-old.key \
+spyd-cli --embedded --data /var/lib/spyddb \
+  --storage-key /etc/spyddb/storage-new.key \
+  --old-storage-key /etc/spyddb/storage-old.key \
   --rotate-storage --retire-storage-keys
 ```
 
@@ -90,10 +90,10 @@ To move a logical dataset into a fresh store, for example to rekey without
 rewriting pages, rebuild into a new directory:
 
 ```sh
-sonic-cli --embedded --data /var/lib/sonicdb \
-  --storage-key /etc/sonicdb/storage-new.key \
-  --old-storage-key /etc/sonicdb/storage-old.key \
-  --rebuild-to /var/lib/sonicdb-rebuild
+spyd-cli --embedded --data /var/lib/spyddb \
+  --storage-key /etc/spyddb/storage-new.key \
+  --old-storage-key /etc/spyddb/storage-old.key \
+  --rebuild-to /var/lib/spyddb-rebuild
 ```
 
 Check the rebuilt store, then move it into place while the source is stopped.
@@ -129,8 +129,8 @@ succeeds.
 
 ```toml
 [storage]
-encryption_key_path = "/etc/sonicdb/storage-new.key"
-encryption_old_key_paths = ["/etc/sonicdb/storage-old.key"]
+encryption_key_path = "/etc/spyddb/storage-new.key"
+encryption_old_key_paths = ["/etc/spyddb/storage-old.key"]
 ```
 
 Column-encryption key rotation remains available through the keyring and is

@@ -1,6 +1,6 @@
 # Key management
 
-SonicDB has two independent key layers:
+SpydDB has two independent key layers:
 
 - **Storage key**: one 256-bit key encrypts pages and WAL records.
 - **Column keyring**: a JSON keyring with an active key, retained old keys, and
@@ -16,19 +16,19 @@ A path may be an environment reference instead of a filesystem path:
 ```json
 {
   "storage": {
-    "encryption_key_path": "env:SONICDB_STORAGE_KEY"
+    "encryption_key_path": "env:SPYDDB_STORAGE_KEY"
   },
   "security": {
     "column_encryption_enabled": true,
-    "master_key_path": "env:SONICDB_COLUMN_KEYRING"
+    "master_key_path": "env:SPYDDB_COLUMN_KEYRING"
   }
 }
 ```
 
-`SONICDB_STORAGE_KEY` is either 32 raw bytes or 64 hexadecimal characters.
-`SONICDB_COLUMN_KEYRING` is the JSON keyring document itself. A secrets
+`SPYDDB_STORAGE_KEY` is either 32 raw bytes or 64 hexadecimal characters.
+`SPYDDB_COLUMN_KEYRING` is the JSON keyring document itself. A secrets
 manager or KMS sidecar can inject these variables at process start, so the key
-material is never written into the SonicDB data tree.
+material is never written into the SpydDB data tree.
 
 `env:` keys are read-only for rotation: persist a new key in the external
 provider and restart with it. File-backed keys can use the rotation commands
@@ -41,15 +41,15 @@ For file-backed storage keys:
 1. Write the new storage key to a private file.
 2. Start the server with the new active key and the old key in
    `storage.encryption_old_key_paths`.
-3. Run `sonic-cli --embedded --data DIR --storage-key NEW
+3. Run `spyd-cli --embedded --data DIR --storage-key NEW
    --old-storage-key OLD --rotate-storage --retire-storage-keys`.
 4. Keep the old key until every retained backup expires.
 
 For the column keyring:
 
 ```sh
-sonic-cli --embedded --data DIR --keyring KEYRING --rotate-keyring
-sonic-cli --embedded --data DIR --keyring KEYRING --retire-old-keys
+spyd-cli --embedded --data DIR --keyring KEYRING --rotate-keyring
+spyd-cli --embedded --data DIR --keyring KEYRING --retire-old-keys
 ```
 
 Rotation writes the new active key before rewriting values. Retirement scans

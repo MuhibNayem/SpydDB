@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: SonicDB HTTP Query API
+  title: SpydDB HTTP Query API
   version: 0.1.0
   description: |
-    Authenticated HTTP/1.1 access to SonicDB. Statements are SonicQL, and
+    Authenticated HTTP/1.1 access to SpydDB. Statements are SpydQL, and
     values use the tagged JSON encoding documented in PROTOCOL.md.
     `GET /v1/health` is the only unauthenticated route.
 servers:
@@ -33,7 +33,7 @@ paths:
   /v1/query:
     post:
       operationId: query
-      summary: Run one SonicQL statement
+      summary: Run one SpydQL statement
       requestBody:
         required: true
         content:
@@ -44,7 +44,7 @@ paths:
         "200":
           description: The statement succeeded.
           headers:
-            X-Sonic-Query-Id:
+            X-Spyd-Query-Id:
               schema:
                 type: integer
               description: Identifier of the statement, usable with the cancel route.
@@ -71,7 +71,7 @@ paths:
   /v1/prepare:
     post:
       operationId: prepareStatement
-      summary: Parse and analyze a SonicQL statement for repeated execution
+      summary: Parse and analyze a SpydQL statement for repeated execution
       requestBody:
         required: true
         content:
@@ -111,7 +111,7 @@ paths:
         "200":
           description: The statement succeeded.
           headers:
-            X-Sonic-Query-Id:
+            X-Spyd-Query-Id:
               schema:
                 type: integer
               description: Identifier of the statement, usable with the cancel route.
@@ -224,7 +224,7 @@ components:
       properties:
         sql:
           type: string
-          description: One SonicQL statement.
+          description: One SpydQL statement.
           maxLength: 1048576
         parameters:
           type: array
@@ -245,7 +245,7 @@ components:
       properties:
         sql:
           type: string
-          description: One SonicQL statement.
+          description: One SpydQL statement.
           maxLength: 1048576
     PrepareResponse:
       type: object

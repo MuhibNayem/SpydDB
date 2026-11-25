@@ -1,22 +1,102 @@
-# SonicDB Java SDK
+# SpydDB Java SDK & ORM
 
-A native **SonicQL** client for SonicDB over the authenticated HTTP query API.
-It is deliberately not JDBC and not a SQL layer: there is no `java.sql`, no
-`Statement`, no `?` placeholder, no `SQLException`, and no dialect translation.
-You send SonicQL; typed `$1`, `$2`, … values are bound on the server.
+The official **Java 21+** SDK and type-safe ORM for SpydDB, speaking **SpydWire v2 (`SPD2`)** binary framing over TCP/TLS (`TCP_NODELAY`, coalesced writes, unpinned `ReentrantLock` virtual-thread safety, semaphore-bounded pooling, prepared statements with DDL auto-reprepare, and interactive transactions) plus the HTTP query client (`SpydClient`).
+
+## Server Docker image
+
+Run SpydDB from Docker Hub ([`nayem7663/spyddb`](https://hub.docker.com/r/nayem7663/spyddb)):
+
+```sh
+docker pull nayem7663/spyddb:0.1.0
+```
+
+## Installation (Maven)
+
+```xml
+<dependency>
+  <groupId>io.github.muhibnayem</groupId>
+  <artifactId>spyddb-client</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+## Sync & Async Driver (`SpydWireClient` / `SpydAsyncClient`)
 
 ```java
-try (SonicClient client = SonicClient.builder()
+// Sync binary SPD2 client (thread-safe & virtual-thread unpinned)
+try (SpydWireClient wire = SpydWireClient.connect(
+        "spydwire://YOUR_TOKEN@127.0.0.1:5433?tls=true&ca=/path/ca.crt&server_name=localhost")) {
+    SpydResult res = wire.query("users | where id == $1 | pick id, email", SpydValue.u64(1));
+}
+
+// Native Java 21 virtual-thread Async client
+try (SpydAsyncClient async = SpydAsyncClient.connect(
+        "spydwire://YOUR_TOKEN@127.0.0.1:5433?tls=true&ca=/path/ca.crt&server_name=localhost")) {
+    async.query("users | where active == $1", SpydValue.bool(true))
+         .thenAccept(r -> System.out.println("count=" + r.size()))
+         .join();
+}
+```
+
+## Sync & Async Java ORM (`dev.spyddb.orm`)
+
+Works natively with both immutable **Java `record`s** and **POJOs**:
+
+```java
+import dev.spyddb.orm.*;
+import java.math.BigDecimal;
+
+@SpydCollection("users")
+public record User(
+    @SpydField(primary = true, autoIncrement = true) Long id,
+    @SpydField(notNull = true, unique = true, maxLength = 160) String email,
+    @SpydField(notNull = true, maxLength = 80) String name,
+    @SpydField(precision = 12, scale = 2, defaultValue = "0.00") BigDecimal balance,
+    @SpydField(notNull = true, defaultValue = "true") Boolean active
+) {}
+
+// Synchronous ORM
+try (SpydDatabase db = SpydDatabase.connect("spydwire://YOUR_TOKEN@127.0.0.1:5433?tls=true&ca=ca.crt&server_name=localhost")) {
+    db.createAll(User.class);
+    User ada = db.create(new User(null, "ada@example.test", "Ada", new BigDecimal("12.50"), true));
+    List<User> active = db.query(User.class)
+        .filter(Col.of("active").eq(true))
+        .orderBy(Col.of("id").asc())
+        .limit(20)
+        .all();
+
+    db.transaction(tx -> {
+        return tx.save(new User(ada.id(), ada.email(), "Ada Lovelace", new BigDecimal("25.00"), true));
+    });
+}
+
+// Asynchronous ORM (CompletableFuture)
+try (SpydAsyncDatabase asyncDb = SpydAsyncDatabase.connect("spydwire://YOUR_TOKEN@127.0.0.1:5433?tls=true&ca=ca.crt&server_name=localhost")) {
+    asyncDb.createAll(User.class).join();
+    List<User> active = asyncDb.query(User.class)
+        .filter(Col.of("balance").gte(new BigDecimal("10.00")))
+        .all()
+        .join();
+}
+```
+
+## HTTP Query Client (`SpydClient`)
+It is deliberately not JDBC and not a SQL layer: there is no `java.sql`, no
+`Statement`, no `?` placeholder, no `SQLException`, and no dialect translation.
+You send SpydQL; typed `$1`, `$2`, … values are bound on the server.
+
+```java
+try (SpydClient client = SpydClient.builder()
         .endpoint("https://db.internal:8080")
-        .tokenFromEnv("SONIC_TOKEN")
-        .ca(Path.of("/etc/sonic/ca.crt"))
+        .tokenFromEnv("SPYD_TOKEN")
+        .ca(Path.of("/etc/spyd/ca.crt"))
         .build()) {
 
-    SonicResult result = client.query(
+    SpydResult result = client.query(
             "demo | where id == $1 | pick id, name",
-            SonicValue.u64(1));
+            SpydValue.u64(1));
 
-    for (SonicRow row : result.rows()) {
+    for (SpydRow row : result.rows()) {
         System.out.println(row.getLong("id") + " " + row.getString("name"));
     }
 }
@@ -32,16 +112,16 @@ try (SonicClient client = SonicClient.builder()
 
 ```sh
 cd clients/java
-mvn test                       # unit tests, live tests skipped without SONIC_URL
-mvn package                    # target/sonicdb-client-0.1.0.jar
+mvn test                       # unit tests, live tests skipped without SPYD_URL
+mvn package                    # target/spyddb-client-0.1.0.jar
 ```
 
 Live tests run against a server when these are set:
 
 ```sh
-export SONIC_URL=https://localhost:8080
-export SONIC_TOKEN='<token>'
-export SONIC_CA=../../docker/tls/ca.crt
+export SPYD_URL=https://localhost:8080
+export SPYD_TOKEN='<token>'
+export SPYD_CA=../../docker/tls/ca.crt
 mvn test
 ```
 
@@ -54,7 +134,7 @@ reprepare, client-chosen query ids and cancellation, error codes, streaming,
 ## Surface
 
 ```java
-SonicClient client = SonicClient.builder()
+SpydClient client = SpydClient.builder()
         .endpoint("https://db.internal:8080")   // or endpoint(URI)
         .token(() -> secrets.read())             // rotating token supplier
         .ca(Path.of("ca.crt"))                   // explicit trust anchor
@@ -67,13 +147,13 @@ SonicClient client = SonicClient.builder()
 
 | Call | Purpose |
 | --- | --- |
-| `query(String, SonicValue...)` | Read; rows materialized. Retries transient failures. |
-| `query(String, List<SonicValue>)` | Same, with a dynamic parameter list. |
-| `execute(String, SonicValue...)` | Write/DDL; returns `SonicSummary`. **Never retried.** |
-| `prepare(String)` | Analyze once; returns a `SonicPreparedStatement`. |
-| `prepared.execute(SonicValue...)` | Run a prepared handle; reprepare once on expiry. |
+| `query(String, SpydValue...)` | Read; rows materialized. Retries transient failures. |
+| `query(String, List<SpydValue>)` | Same, with a dynamic parameter list. |
+| `execute(String, SpydValue...)` | Write/DDL; returns `SpydSummary`. **Never retried.** |
+| `prepare(String)` | Analyze once; returns a `SpydPreparedStatement`. |
+| `prepared.execute(SpydValue...)` | Run a prepared handle; reprepare once on expiry. |
 | `prepared.close()` | Close the server-side handle; idempotent. |
-| `submit(...)` | Start a statement and get a `SonicQuery`; never retried. |
+| `submit(...)` | Start a statement and get a `SpydQuery`; never retried. |
 | `stream(sql, row -> …, params...)` | Consume rows as they are decoded; no row list. |
 | `stream(queryId, sql, consumer, params...)` | Stream under an id chosen by the caller. |
 | `cancel(long queryId)` | Stop a running statement; `false` if it was not running. |
@@ -82,22 +162,22 @@ SonicClient client = SonicClient.builder()
 | `rawQuery(sql, params...)` | The raw JSON response for advanced callers. |
 | `metrics()` | Requests, failures, retries, in-flight, latency histogram. |
 
-`SonicQuery` is a `CompletableFuture<SonicResult>` handle with the client-chosen
+`SpydQuery` is a `CompletableFuture<SpydResult>` handle with the client-chosen
 id known immediately, so `query.cancel()` can interrupt a long statement.
 
 ## Prepared statements
 
 ```java
-try (SonicPreparedStatement prepared = client.prepare(
+try (SpydPreparedStatement prepared = client.prepare(
         "demo | where id == $1 | pick id, name")) {
-    SonicResult ada = prepared.execute(SonicValue.u64(1));
-    SonicResult grace = prepared.execute(SonicValue.u64(2));
+    SpydResult ada = prepared.execute(SpydValue.u64(1));
+    SpydResult grace = prepared.execute(SpydValue.u64(2));
 }
 ```
 
 A read keeps its parsed, analyzed plan on the server. A write keeps its parsed
 syntax and is re-analyzed at execution, so a schema change cannot leave a write
-using a stale collection. There is no JDBC here: the text is SonicQL and the
+using a stale collection. There is no JDBC here: the text is SpydQL and the
 parameters are typed `$n` values.
 
 The server scopes a handle to one user and tenant. The plan is invalidated when
@@ -111,7 +191,7 @@ retried.
 
 ## Values
 
-`SonicValue` mirrors the server's tagged encoding exactly. There are no silent
+`SpydValue` mirrors the server's tagged encoding exactly. There are no silent
 string coercions.
 
 | Factory | JSON tag |
@@ -133,7 +213,7 @@ string coercions.
 | `nullValue()` | `"Null"` |
 
 Rows expose typed getters (`getLong`, `getString`, `getDecimal`, …) plus
-`values()` and `columns()`. A wrong type is a `SonicException`, never a cast
+`values()` and `columns()`. A wrong type is a `SpydException`, never a cast
 surprise.
 
 ## Security
@@ -154,12 +234,12 @@ surprise.
   policies and masks compiled for the session; the server re-authorizes on
   every execution and expires the handle when the catalog or security
   fingerprint changes.
-- **Rows are not cached or logged.** `SonicValue.toString` redacts bulk values;
+- **Rows are not cached or logged.** `SpydValue.toString` redacts bulk values;
   the parser streams the response instead of materializing a JSON tree.
 
 ## Concurrency and retries
 
-One `SonicClient` is thread-safe and owns one HTTP connection pool, one
+One `SpydClient` is thread-safe and owns one HTTP connection pool, one
 semaphore, and one query-id space. `maxConcurrency` bounds in-flight
 statements; permits are held across a retry, so a retry cannot exceed the
 bound.
@@ -168,8 +248,8 @@ Reads through `query` retry a transport failure, a truncated response, `429`,
 `503`, and a retryable engine error with exponential backoff and jitter, up to
 `retries` attempts (default 2). `submit`, `execute`, and `stream` do not retry.
 **Each query attempt uses a fresh query id**, because an attempt whose response
-was lost may still be running on the server; `SonicQuery.id()` is the current
-attempt and `SonicResult.queryId()` is the authoritative final one.
+was lost may still be running on the server; `SpydQuery.id()` is the current
+attempt and `SpydResult.queryId()` is the authoritative final one.
 
 Writes are never retried: a lost response does not mean the write rolled back.
 Use an idempotent key in the data model if a caller must retry a write.
@@ -206,7 +286,7 @@ These are one-host, one-query-shape numbers, not a leader-parity claim.
 Audit segmentation adds no per-record work; it writes and synchronises the
 manifest once per sealed segment (64 MiB by default), not per request. A later
 run while Docker Desktop's virtual machine held roughly 950% CPU measured
-about 5–11k/s, so re-run `SonicBenchmark` on a quiet host before publishing a
+about 5–11k/s, so re-run `SpydBenchmark` on a quiet host before publishing a
 capacity ceiling.
 
 Prepared reads remove the parse and analysis work on the hot path. On the
@@ -214,7 +294,7 @@ final image (20,000 queries, 8 in flight) a prepared read measured p50 1.75 ms
 versus 1.86 ms for text and 2.37k/s versus 2.26k/s; earlier runs on the same
 noisy host ranged 1.46–1.84 ms prepared versus 2.09–2.14 ms text. The gain
 grows with statement complexity; treat this simple query as a direction, not a
-ceiling. `BENCH_PREPARED=true` switches `SonicBenchmark` to the prepared path.
+ceiling. `BENCH_PREPARED=true` switches `SpydBenchmark` to the prepared path.
 
 ## Server limits this client inherits
 
@@ -230,7 +310,7 @@ ceiling. `BENCH_PREPARED=true` switches `SonicBenchmark` to the prepared path.
   multi-endpoint failover yet.** `metrics()` is pull-based; there is no
   OpenTelemetry exporter.
 - **No transaction messages over HTTP.** Each statement is autocommit; the
-  engine's transaction API is available to embedded Rust callers and SonicWire,
+  engine's transaction API is available to embedded Rust callers and SpydWire,
   not this HTTP surface.
 - **Audit retention is server-side and local.** Sealed segments are
   hash-chained and pruned by age, but there is no WORM/object-storage

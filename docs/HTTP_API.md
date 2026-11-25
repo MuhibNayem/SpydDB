@@ -1,11 +1,11 @@
 # HTTP query API
 
-`sonic-server` exposes an authenticated HTTP/1.1 query surface in addition to
-SonicWire. It exists so that every language, browser, and shell can run a
-statement without a SonicWire client, and so that operational tooling can
+`spyd-server` exposes an authenticated HTTP/1.1 query surface in addition to
+SpydWire. It exists so that every language, browser, and shell can run a
+statement without a SpydWire client, and so that operational tooling can
 correlate a request with a query identifier and a cancellation token.
 
-The endpoint is **not** a SQL compatibility layer: the body carries SonicQL,
+The endpoint is **not** a SQL compatibility layer: the body carries SpydQL,
 and the values are the same tagged JSON values documented in
 [PROTOCOL.md](./PROTOCOL.md#values). The machine-readable contract is
 [openapi.yaml](./openapi.yaml).
@@ -20,7 +20,7 @@ The listener is configured with `http_bind`:
 }
 ```
 
-- It is separate from the SonicWire listener (`bind_address`/`port`) and from
+- It is separate from the SpydWire listener (`bind_address`/`port`) and from
   the operational listener (`metrics_bind`).
 - It reuses the server's TLS certificate, private key, and optional mTLS
   client CA.
@@ -39,7 +39,7 @@ Authorization: Bearer <token>
 ```
 
 The token selects the user, roles, tenant, and ABAC attributes; those are the
-same session identity that SonicWire uses. A bearer token is compared in
+same session identity that SpydWire uses. A bearer token is compared in
 constant time and is never logged. Authentication failures are counted per
 peer address and throttled by `auth_failure_limit` within
 `auth_failure_window`; a successful authentication does not clear a live
@@ -53,7 +53,7 @@ override a tenant with a header.
 Every authenticated request may select a database with:
 
 ```http
-X-Sonic-Database: analytics
+X-Spyd-Database: analytics
 ```
 
 When the header is absent, the server's default database is used. An unknown
@@ -62,7 +62,7 @@ database supplies the catalog, roles, row policies, masks, search path, and
 `current_database()`; the credential's tenant still comes only from the token.
 
 A prepared statement is bound to the database that prepared it. Executing or
-closing it with a different `X-Sonic-Database` value reports that the statement
+closing it with a different `X-Spyd-Database` value reports that the statement
 does not exist. Database DDL (`CREATE DATABASE`/`DROP DATABASE`) is available
 through the PostgreSQL wire listener, not this HTTP query surface.
 
@@ -110,7 +110,7 @@ Success is `200`:
 }
 ```
 
-The response headers include `X-Sonic-Query-Id` and `X-Request-Id`. A client
+The response headers include `X-Spyd-Query-Id` and `X-Request-Id`. A client
 may supply `X-Request-Id`; it is echoed only when it is 1–64 characters of
 `A-Z`, `a-z`, `0-9`, `.`, `_`, or `-`. Otherwise the server generates one.
 
@@ -121,7 +121,7 @@ result could not be returned, not that the write was rolled back.
 
 ### `POST /v1/prepare`
 
-Parses and analyzes one SonicQL statement for the authenticated session and
+Parses and analyzes one SpydQL statement for the authenticated session and
 returns a handle for repeated execution.
 
 ```http
@@ -266,7 +266,7 @@ error is logged with the request and query identifiers.
 | prepared statements | — | 2,048 total; 128 per owner; 64 MiB total / 8 MiB per owner (estimated); 30-minute TTL |
 | prepared identifier | — | positive 63-bit number |
 | query execution | engine limits | per-tenant memory, time, and rows |
-| concurrent connections | `max_connections` | shared with SonicWire |
+| concurrent connections | `max_connections` | shared with SpydWire |
 
 `http_request_timeout_secs` is a **total** budget for reading one request and
 writing its response. The socket poll interval is 250 ms, and the parser
@@ -276,11 +276,11 @@ when the same budget expires.
 
 The HTTP listener shares `max_connections`, the tenant active-query quota,
 the engine's per-tenant limits, the audit log, and the query latency histogram
-with SonicWire. The prepared-plan cache belongs to the HTTP listener;
-SonicWire has no prepare message yet.
+with SpydWire. The prepared-plan cache belongs to the HTTP listener;
+SpydWire has no prepare message yet.
 
 The HTTP prepare/execute surface binds positional `$1`, `$2`, … values. Named
-SonicQL parameters are available to the embedded Rust API; they are not
+SpydQL parameters are available to the embedded Rust API; they are not
 exposed by this HTTP contract.
 
 ## Framing rules
@@ -304,16 +304,16 @@ The parser is strict on purpose:
 
 The operational listener exposes the existing counters plus:
 
-- `sonic_http_requests_total`
-- `sonic_http_requests_failed_total`
-- `sonic_prepared_created_total`
-- `sonic_prepared_hits_total`
-- `sonic_prepared_expired_total`
-- `sonic_prepared_missed_total`
+- `spyd_http_requests_total`
+- `spyd_http_requests_failed_total`
+- `spyd_prepared_created_total`
+- `spyd_prepared_hits_total`
+- `spyd_prepared_expired_total`
+- `spyd_prepared_missed_total`
 
-HTTP statements also advance `sonic_queries_total`,
-`sonic_queries_failed_total`, `sonic_queries_cancelled_total`, and
-`sonic_query_latency_seconds`.
+HTTP statements also advance `spyd_queries_total`,
+`spyd_queries_failed_total`, `spyd_queries_cancelled_total`, and
+`spyd_query_latency_seconds`.
 
 ## Operational notes
 
@@ -324,7 +324,7 @@ HTTP statements also advance `sonic_queries_total`,
   connections are refused. A keep-alive connection is closed after its
   current response while draining.
 - **Audit is the engine's.** Statements run through `Database::execute_as`, so
-  the hash-chained audit log applies exactly as it does to SonicWire. Write
+  the hash-chained audit log applies exactly as it does to SpydWire. Write
   and DDL records are synchronized before the response; read records are
   appended asynchronously and synchronized at least once per second. See
   [OPERATIONS.md](./OPERATIONS.md#audit-log).
@@ -335,7 +335,7 @@ HTTP statements also advance `sonic_queries_total`,
   the write rolled back. The listener closes a keep-alive connection after
   65,536 requests and marks that final response `Connection: close`.
 - **TLS terminates in the server.** The listener speaks HTTP directly over
-  the same rustls configuration as SonicWire; a TLS-terminating proxy is
+  the same rustls configuration as SpydWire; a TLS-terminating proxy is
   optional, not required.
 
 ## Examples

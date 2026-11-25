@@ -1,4 +1,4 @@
-/** Start a real sonic-server for integration tests. */
+/** Start a real spyd-server for integration tests. */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
@@ -25,11 +25,11 @@ export const SCRAM_USER = "alice";
 export const SCRAM_PASSWORD = "pencil";
 
 export function serverBinary(): string | null {
-  if (process.env.SONIC_SERVER_BIN) {
-    return process.env.SONIC_SERVER_BIN;
+  if (process.env.SPYD_SERVER_BIN) {
+    return process.env.SPYD_SERVER_BIN;
   }
   for (const profile of ["debug", "release"]) {
-    const candidate = path.join(REPO_ROOT, "target", profile, "sonic-server");
+    const candidate = path.join(REPO_ROOT, "target", profile, "spyd-server");
     try {
       readFileSync(candidate);
       return candidate;
@@ -49,13 +49,13 @@ export class Server {
 
   constructor(tls?: { certificate: string; privateKey: string }) {
     this.tls = tls;
-    this.root = mkdtempSync(path.join(tmpdir(), "sonicdb-ts-"));
+    this.root = mkdtempSync(path.join(tmpdir(), "spyddb-ts-"));
     this.stderrPath = path.join(this.root, "server.err");
   }
 
   private verifier(): Record<string, unknown> {
     const binary = serverBinary();
-    if (!binary) throw new Error("no sonic-server binary");
+    if (!binary) throw new Error("no spyd-server binary");
     const completed = spawnSync(
       binary,
       ["--hash-password", SCRAM_USER, "--iterations", "4096"],
@@ -70,7 +70,7 @@ export class Server {
 
   async start(): Promise<this> {
     const binary = serverBinary();
-    if (!binary) throw new Error("no sonic-server binary");
+    if (!binary) throw new Error("no spyd-server binary");
     const configuration: Record<string, unknown> = {
       data_dir: path.join(this.root, "data"),
       bind_address: "127.0.0.1",
@@ -103,7 +103,7 @@ export class Server {
     const started = await Promise.race([
       (async () => {
         for await (const line of reader) {
-          const match = /SonicWire listening on 127\.0\.0\.1:(\d+)/.exec(line);
+          const match = /SpydWire listening on 127\.0\.0\.1:(\d+)/.exec(line);
           if (match) return Number(match[1]);
         }
         throw new Error("the server exited before it listened");
@@ -151,8 +151,8 @@ export class Server {
 
   url(scram = false): string {
     return scram
-      ? `sonicwire://127.0.0.1:${this.port}?user=${SCRAM_USER}&password=${SCRAM_PASSWORD}`
-      : `sonicwire://127.0.0.1:${this.port}?token=${TOKEN}`;
+      ? `spydwire://127.0.0.1:${this.port}?user=${SCRAM_USER}&password=${SCRAM_PASSWORD}`
+      : `spydwire://127.0.0.1:${this.port}?token=${TOKEN}`;
   }
 
   stop(): void {
@@ -198,7 +198,7 @@ export function tlsMaterial(directory: string): {
   run([
     "req", "-x509", "-newkey", "rsa:2048", "-nodes",
     "-keyout", caKey, "-out", ca,
-    "-days", "2", "-subj", "/CN=SonicDB Test CA",
+    "-days", "2", "-subj", "/CN=SpydDB Test CA",
     "-addext", "basicConstraints=critical,CA:TRUE",
     "-addext", "keyUsage=critical,keyCertSign,cRLSign",
   ]);

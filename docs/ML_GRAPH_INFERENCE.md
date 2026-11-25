@@ -1,9 +1,9 @@
 # ML, graph, and inference
 
 This document specifies the machine-learning, graph, and inference surface of
-SonicDB. It covers **P3-25**.
+SpydDB. It covers **P3-25**.
 
-The guiding rule is that a database is not a training framework. SonicDB
+The guiding rule is that a database is not a training framework. SpydDB
 **scores** a row with a model, **traverses** a graph that is stored as rows, and
 **fits a small model over the rows a statement already reads** — the one thing a
 stored model cannot do, which is learn from the data as it is now. It does not
@@ -37,7 +37,7 @@ A vector longer than `MAX_VECTOR = 65 536` is refused; a mismatched length is
 refused with the two lengths named; a zero vector normalises to itself rather
 than dividing by zero.
 
-### In SonicQL
+### In SpydQL
 
 ```text
 products | where vector_similarity(embedding, $1) > 0.8
