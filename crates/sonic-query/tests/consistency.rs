@@ -1197,7 +1197,11 @@ fn a_killed_writer_loses_no_acknowledged_row_and_recovers_within_the_rto_bound()
             "row {id} recovered with a torn value"
         );
     }
-    let lost = acknowledged - recovered;
+    // More rows than acknowledgements is allowed within the slack — a row can
+    // be durable before its acknowledgement reaches the writer — so the
+    // subtraction has to saturate. Written as a plain `-` it panics on exactly
+    // that case, which is a correct outcome of the run and not a failure.
+    let lost = acknowledged.saturating_sub(recovered);
     assert_eq!(lost, 0, "RPO: {lost} acknowledged rows were lost");
     assert!(
         database.is_serviceable(),
