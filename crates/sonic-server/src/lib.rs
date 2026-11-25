@@ -30,6 +30,7 @@ pub mod balancer;
 pub mod grpc;
 pub mod operator;
 pub mod protocol;
+pub mod replica;
 pub mod scram;
 
 mod config;
@@ -920,6 +921,40 @@ pub struct ServerConfig {
     /// static token and SCRAM tables are accepted.
     #[serde(default)]
     pub identity: IdentityConfig,
+    /// This server's replication role, when it serves a copy of another
+    /// server's data.
+    ///
+    /// `None`, the default, is a standalone server and answers every statement.
+    /// `Some(ReplicaRole { primary })` makes it a replica: reads that opt in
+    /// with `consistency eventual` are answered locally and every write is
+    /// refused with the primary's address, so a client cannot write to a copy
+    /// that would then diverge.
+    ///
+    /// This is deliberately configuration and not discovered from the
+    /// consensus node: a server that guesses its own role can guess wrong at
+    /// exactly the wrong moment, and a role that is written down is what an
+    /// operator can inspect.
+    #[serde(default)]
+    pub replica: Option<ReplicaRole>,
+}
+
+/// A server that serves a replica of another server's data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaRole {
+    /// Where a client should send a write, as `host:port`.
+    ///
+    /// Reported in the refusal so a client is told where to go rather than only
+    /// that it failed.
+    pub primary: String,
+}
+
+impl ReplicaRole {
+    /// The routing role this configuration describes.
+    pub fn role(&self) -> crate::replica::Role {
+        crate::replica::Role::Replica {
+            primary: Some(self.primary.clone()),
+        }
+    }
 }
 
 fn default_http_max_body() -> usize {
@@ -991,6 +1026,7 @@ impl Default for ServerConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             idle_timeout: default_idle_timeout(),
             metrics_bind: None,
+            replica: None,
             otlp_endpoint: None,
             tenant_quotas: Vec::new(),
             workload_quotas: Vec::new(),
@@ -2124,6 +2160,9 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
         peer,
         connection_id,
     } = context;
+    // Read once per connection: the role is configuration and does not change
+    // while this process runs.
+    let replica_role = configuration.read().replica.as_ref().map(|replica| replica.role());
     let maximum = configuration.read().max_frame_bytes;
     let write_response =
         |stream: &mut S, response: &Response| send_response(stream, response, &metrics);
@@ -2649,6 +2688,51 @@ fn serve_stream<S: Read + Write>(stream: &mut S, context: ConnectionContext) -> 
                         continue;
                     }
                 };
+                // A replica answers a read that opted into eventual consistency
+                // and refuses everything else, naming the primary. This runs
+                // before execution so a write cannot reach the engine on a copy
+                // that would then diverge from the primary.
+                let routed = match replica_role
+                    .as_ref()
+                    .map_or(Ok(crate::replica::Route::Local), |role| {
+                        let need = match sonic_query::parse_statement(&sql) {
+                            Ok(statement) => sonic_query::statement_need(&statement),
+                            // An unparseable statement is routed as a write: on
+                            // a replica that refuses it, which is right, and on
+                            // a primary it is executed and reports its own
+                            // parse error.
+                            Err(_) => sonic_query::StatementNeed::Write,
+                        };
+                        crate::replica::route(role, need.into())
+                    }) {
+                    Ok(route) => route,
+                    Err(error) => {
+                        cancellations.lock().remove(&(connection_id, id));
+                        metrics.query(Duration::ZERO, false, true);
+                        write_response(
+                            stream,
+                            &Response::Error {
+                                id: Some(id),
+                                message: error.to_string(),
+                            },
+                        )?;
+                        continue;
+                    }
+                };
+                if let crate::replica::Route::Refuse { message } = routed {
+                    cancellations.lock().remove(&(connection_id, id));
+                    // Refused for a reason the client can act on, so it is
+                    // counted as refused rather than failed by the engine.
+                    metrics.query(Duration::ZERO, false, true);
+                    write_response(
+                        stream,
+                        &Response::Error {
+                            id: Some(id),
+                            message,
+                        },
+                    )?;
+                    continue;
+                }
                 let result =
                     database.execute_with_as_cancellable(session, &sql, &parameters, &token);
                 // The worker is released before the rows are written, so a

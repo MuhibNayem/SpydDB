@@ -25,7 +25,8 @@ use sonic_core::config::{Environment, SonicConfig};
 use sonic_core::{SonicError, SonicResult};
 
 use crate::{
-    ClientIdentity, IdentityConfig, ScramIdentity, ServerConfig, TenantQuota, WorkloadQuota,
+    ClientIdentity, IdentityConfig, ReplicaRole, ScramIdentity, ServerConfig, TenantQuota,
+    WorkloadQuota,
 };
 
 /// One node of a Raft cluster, as its configuration file describes it.
@@ -300,6 +301,14 @@ pub struct ServerFileConfig {
     /// Optional loopback address for health and metrics.
     #[serde(default)]
     pub metrics_bind: Option<String>,
+    /// This server's replication role, when it serves a copy of another
+    /// server's data.
+    ///
+    /// A standalone server omits the section. With it, reads that opt in with
+    /// `consistency eventual` are answered locally and writes are refused with
+    /// the primary's address.
+    #[serde(default)]
+    pub replica: Option<ReplicaRole>,
     /// Optional OTLP/HTTP collector base address.
     #[serde(default)]
     pub otlp_endpoint: Option<String>,
@@ -489,6 +498,7 @@ impl Default for ServerFileConfig {
             bind_address: default_bind(),
             port: default_port(),
             metrics_bind: None,
+            replica: None,
             otlp_endpoint: None,
             max_connections: None,
             wal_archive_dir: None,
@@ -841,6 +851,7 @@ impl ServerFileConfig {
             bind_address: self.bind_address.clone(),
             port: self.port,
             metrics_bind: self.metrics_bind.clone(),
+            replica: self.replica.clone(),
             otlp_endpoint: self.otlp_endpoint.clone(),
             s3: self.s3.clone(),
             kafka_bootstrap: self.kafka_bootstrap.clone(),
@@ -1254,6 +1265,50 @@ fn a_raft_section_that_cannot_work_is_refused_before_anything_is_attached() {
         assert_eq!(loaded.tokens[0].user, "user");
         assert_eq!(loaded.workload_quotas, configuration.workload_quotas);
         assert_eq!(loaded.server_config().metrics_bind, loaded.metrics_bind);
+    }
+
+    #[test]
+    fn a_replica_section_reaches_the_server_as_a_replica_role() {
+        // The routing only matters if a deployment can switch it on, so this
+        // reads a real file rather than building the struct in memory.
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("server.json");
+        let document = serde_json::json!({
+            "bind_address": "127.0.0.1",
+            "port": 5433,
+            "tokens": [{ "token": "a-token-long-enough", "user": "tester" }],
+            "replica": { "primary": "10.0.0.1:5433" }
+        });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let loaded = ServerFileConfig::load(&path).unwrap();
+        let replica = loaded
+            .server_config()
+            .replica
+            .expect("the replica section was dropped");
+        assert_eq!(replica.primary, "10.0.0.1:5433");
+        assert!(replica.role().is_replica());
+        assert!(!replica.role().accepts_writes());
+    }
+
+    #[test]
+    fn a_configuration_without_a_replica_section_is_a_standalone_server() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("server.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "bind_address": "127.0.0.1",
+                "port": 5433,
+                "tokens": [{ "token": "a-token-long-enough", "user": "tester" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = ServerFileConfig::load(&path).unwrap();
+        assert!(
+            loaded.server_config().replica.is_none(),
+            "a configuration with no replica section became a replica"
+        );
     }
 
     #[test]

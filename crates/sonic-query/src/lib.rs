@@ -80,8 +80,8 @@ pub(crate) fn now_micros() -> i64 {
 pub use database::{
     Database, EventTimeCutoff, Limits, MigrationBatch, MigrationCursor, MigrationPolicy,
     PreparedStatement,
-    QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StorageTier, StorageTieringHandle,
-    VersionGcHandle, WalArchiveHandle,
+    QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StatementNeed, StorageTier,
+    StorageTieringHandle, VersionGcHandle, WalArchiveHandle, statement_need,
 };
 pub use encryption::Keyring;
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};

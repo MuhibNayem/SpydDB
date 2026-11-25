@@ -1,14 +1,26 @@
 # Build the standalone SonicDB server in a pinned Rust image.
+#
+# `protoc` is in the build stage because `sonic-server`'s build script compiles
+# `proto/sonicdb/v1/sonicdb.proto` for the gRPC surface. Without it the crate
+# does not build at all, and without the `COPY` of `proto/` the script has
+# nothing to compile — a `Dockerfile` that ships only `crates/` fails at the
+# first gRPC build with a missing-file error rather than a missing-tool one.
 FROM rust:1.89-bookworm AS build
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY proto ./proto
 COPY benches ./benches
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p sonic-server --bin sonic-server \
-    && cp /src/target/release/sonic-server /src/sonic-server
+    cargo build --release --locked -p sonic-server --bin sonic-server --bin sonicdb-operator \
+    && cp /src/target/release/sonic-server /src/sonic-server \
+    && cp /src/target/release/sonicdb-operator /src/sonicdb-operator
 
 FROM debian:bookworm-slim
 
@@ -18,6 +30,7 @@ RUN apt-get update \
     && useradd --system --home-dir /var/lib/sonic --create-home sonic
 
 COPY --from=build /src/sonic-server /usr/local/bin/sonic-server
+COPY --from=build /src/sonicdb-operator /usr/local/bin/sonicdb-operator
 COPY docker/server.json.example /etc/sonic/server.json
 
 RUN mkdir -p /var/lib/sonic /etc/sonic/tls \

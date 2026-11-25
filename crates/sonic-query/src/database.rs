@@ -9798,6 +9798,76 @@ fn written_collection(statement: &Statement) -> Option<&Name> {
     }
 }
 
+/// What a statement needs from the server that receives it.
+///
+/// This is the classification a router uses: a server that is a replica can
+/// answer a read from its own state, but a write or a read that demands the
+/// primary's latest commit has to go elsewhere. It is derived from the same
+/// rules the engine applies — [`written_collection`] decides what a write is —
+/// so a router and the engine cannot disagree about what a statement does.
+///
+/// The consistency level is read from the statement rather than assumed: a
+/// pipeline that says `consistency eventual` is asking for a replica read, and
+/// one that says nothing is asking for the primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementNeed {
+    /// A statement that changes state.
+    Write,
+    /// A read that must reflect the primary's latest committed state.
+    CurrentRead,
+    /// A read that accepts whatever a local replica has applied.
+    EventualRead,
+}
+
+/// Classify a parsed statement.
+///
+/// An unparseable statement is a [`StatementNeed::Write`]: refusing to route
+/// something the server does not understand is safe on every role, while
+/// treating it as a read would answer a typo from stale state on a replica.
+pub fn statement_need(statement: &crate::ast::Statement) -> StatementNeed {
+    use crate::ast::{OperationKind, StatementKind};
+
+    // Anything that changes the catalog or the data is a write.
+    if written_collection(statement).is_some() {
+        return StatementNeed::Write;
+    }
+    let StatementKind::Query(query) = &statement.kind else {
+        // `explain` and the system source read; every other statement kind
+        // creates, drops or maintains something.
+        return match &statement.kind {
+            StatementKind::Query(_) => StatementNeed::CurrentRead,
+            StatementKind::Explain { .. } => StatementNeed::CurrentRead,
+            _ => StatementNeed::Write,
+        };
+    };
+    // A pipeline that writes is a write even though its source is a collection.
+    let writes = query.operations.iter().any(|operation| {
+        matches!(
+            operation.kind,
+            OperationKind::Insert { .. }
+                | OperationKind::Upsert { .. }
+                | OperationKind::Set(_)
+                | OperationKind::Delete
+        )
+    });
+    if writes {
+        return StatementNeed::Write;
+    }
+    // `consistency eventual` is the statement asking to be answered from a
+    // replica. Any other level, or none, wants the primary.
+    let eventual = query.operations.iter().any(|operation| {
+        matches!(
+            operation.kind,
+            OperationKind::Consistency(crate::ast::ConsistencyLevel::Eventual)
+        )
+    });
+    if eventual {
+        StatementNeed::EventualRead
+    } else {
+        StatementNeed::CurrentRead
+    }
+}
+
 /// The number of threads that one scan may use, from the configured cap.
 ///
 /// Zero asks for one thread per available core, bounded by the executor's
