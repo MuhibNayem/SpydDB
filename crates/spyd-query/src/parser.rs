@@ -778,10 +778,18 @@ impl Parser<'_> {
     }
 
     fn ddl_follows(&self) -> bool {
+        let or_replace =
+            self.peek_at(1).kind == TokenKind::Keyword(Keyword::Or) && self.word_at(2, "replace");
+        if or_replace {
+            return self.word_at(3, "procedure")
+                || self.word_at(3, "function")
+                || self.word_at(3, "aggregate");
+        }
         self.word_at(1, "view")
             || self.word_at(1, "external")
             || self.word_at(1, "function")
             || self.word_at(1, "procedure")
+            || self.word_at(1, "aggregate")
             || self.word_at(1, "type")
             || self.word_at(1, "trigger")
             || self.word_at(1, "sequence")
@@ -831,7 +839,233 @@ impl Parser<'_> {
         Ok(StatementKind::CallProcedure { name, arguments })
     }
 
-    fn procedure_definition(&mut self) -> SpydResult<StatementKind> {
+    fn eat_arrow(&mut self) -> bool {
+        if self.at(&TokenKind::Minus)
+            && self.peek_at(1).kind == TokenKind::Greater
+            && self.peek().span.end == self.peek_at(1).span.start
+        {
+            self.advance();
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn function_definition(&mut self, or_replace: bool) -> SpydResult<StatementKind> {
+        let name = self.object_name("the name of the function")?;
+        let mut parameters = Vec::new();
+        if self.eat(&TokenKind::LeftParen) {
+            if !self.at(&TokenKind::RightParen) {
+                loop {
+                    let start = self.peek().span;
+                    let has_named_param =
+                        matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+                            && self.peek_at(2).kind == TokenKind::Colon;
+                    let mode = if has_named_param && self.eat_word("inout") {
+                        crate::catalog::ParameterMode::InOut
+                    } else if has_named_param && self.eat_word("out") {
+                        crate::catalog::ParameterMode::Out
+                    } else {
+                        if has_named_param {
+                            let _ = self.eat_keyword(Keyword::In);
+                        }
+                        crate::catalog::ParameterMode::In
+                    };
+                    let parameter = self.name("the name of a parameter")?;
+                    self.expect(&TokenKind::Colon, "`:` and the type of the parameter")?;
+                    let data_type = self.type_name()?;
+                    parameters.push(ProcedureParameterDefinition {
+                        mode,
+                        name: parameter,
+                        data_type,
+                        span: self.since(start),
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RightParen, "`,` or `)`")?;
+        }
+        let return_def = if self.eat_arrow() || self.eat_word("returns") {
+            if self.at_word("table") && self.peek_at(1).kind == TokenKind::LeftParen {
+                self.advance();
+                self.advance();
+                let mut columns = Vec::new();
+                while !self.at(&TokenKind::RightParen) {
+                    let col_start = self.peek().span;
+                    let col_name = self.name("a column name")?;
+                    self.expect(&TokenKind::Colon, "`:`")?;
+                    let data_type = self.type_name()?;
+                    columns.push(crate::ast::TypeFieldDefinition {
+                        name: col_name,
+                        data_type,
+                        span: self.since(col_start),
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RightParen, "`)` after table columns")?;
+                crate::ast::FunctionReturnDef::Table(columns)
+            } else {
+                crate::ast::FunctionReturnDef::Scalar(Some(self.type_name()?))
+            }
+        } else {
+            crate::ast::FunctionReturnDef::Scalar(None)
+        };
+        let mut language = crate::catalog::FunctionLanguage::Spydql;
+        let mut wasm_export: Option<String> = None;
+        loop {
+            if self.eat_word("language") {
+                let lang_span = self.peek().span;
+                let word = self.word("function language (`spydql`, `sql`, `plpgsql`, or `wasm`)")?;
+                language = match word.to_ascii_lowercase().as_str() {
+                    "spydql" => crate::catalog::FunctionLanguage::Spydql,
+                    "sql" => crate::catalog::FunctionLanguage::Sql,
+                    "plpgsql" => crate::catalog::FunctionLanguage::Plpgsql,
+                    "wasm" => crate::catalog::FunctionLanguage::Wasm,
+                    _ => {
+                        return Err(self.error_at(
+                            lang_span,
+                            format!("unsupported function language `{word}`"),
+                        ));
+                    }
+                };
+            } else if self.eat_word("entry") || self.eat_word("export") {
+                match self.kind().clone() {
+                    TokenKind::String(text) => {
+                        self.advance();
+                        wasm_export = Some(text);
+                    }
+                    TokenKind::Identifier { name, .. } => {
+                        self.advance();
+                        wasm_export = Some(name);
+                    }
+                    _ => return self.unexpected("export function name string"),
+                }
+            } else {
+                break;
+            }
+        }
+        self.expect_keyword(Keyword::As)?;
+        let source = if language == crate::catalog::FunctionLanguage::Wasm {
+            match self.kind().clone() {
+                TokenKind::String(payload) => {
+                    self.advance();
+                    payload
+                }
+                _ => return self.unexpected("WebAssembly module payload string"),
+            }
+        } else if matches!(return_def, crate::ast::FunctionReturnDef::Table(_))
+            || self.at(&TokenKind::LeftBrace)
+            || self.at_word("let")
+            || self.at_word("return")
+            || self.at_word("while")
+            || self.at_word("repeat")
+            || (self.at_word("if") && self.peek_at(1).kind != TokenKind::Pipe)
+        {
+            let body = self.procedure_body()?;
+            self.source
+                .get(body.span.start..body.span.end)
+                .ok_or_else(|| self.error_at(body.span, "the function source is out of range"))?
+                .to_owned()
+        } else {
+            let expression = self.expression()?;
+            self.source
+                .get(expression.span.start..expression.span.end)
+                .ok_or_else(|| {
+                    self.error_at(expression.span, "the function source is out of range")
+                })?
+                .to_owned()
+        };
+        Ok(StatementKind::CreateFunction {
+            name,
+            parameters,
+            return_def,
+            language,
+            wasm_export,
+            or_replace,
+            source,
+        })
+    }
+
+    fn aggregate_definition(&mut self, or_replace: bool) -> SpydResult<StatementKind> {
+        let name = self.object_name("the name of the aggregate")?;
+        self.expect(&TokenKind::LeftParen, "`(` and the input type")?;
+        let input_type = self.type_name()?;
+        self.expect(&TokenKind::RightParen, "`)` after the input type")?;
+        self.expect_word("state")?;
+        let state_type = self.type_name()?;
+        let _ = self.eat(&TokenKind::Comma);
+        let return_type = if self.eat_arrow() || self.eat_word("returns") {
+            let ty = self.type_name()?;
+            let _ = self.eat(&TokenKind::Comma);
+            Some(ty)
+        } else {
+            None
+        };
+        let mut init_source = None;
+        let mut step_source = None;
+        let mut combine_source = None;
+        let mut final_source = None;
+        loop {
+            if self.eat_word("init") {
+                let expr = self.expression()?;
+                let s = self
+                    .source
+                    .get(expr.span.start..expr.span.end)
+                    .ok_or_else(|| self.error_at(expr.span, "init expression out of range"))?
+                    .to_owned();
+                init_source = Some(s);
+            } else if self.eat_word("step") {
+                let expr = self.expression()?;
+                let s = self
+                    .source
+                    .get(expr.span.start..expr.span.end)
+                    .ok_or_else(|| self.error_at(expr.span, "step expression out of range"))?
+                    .to_owned();
+                step_source = Some(s);
+            } else if self.eat_word("combine") {
+                let expr = self.expression()?;
+                let s = self
+                    .source
+                    .get(expr.span.start..expr.span.end)
+                    .ok_or_else(|| self.error_at(expr.span, "combine expression out of range"))?
+                    .to_owned();
+                combine_source = Some(s);
+            } else if self.eat_word("final") {
+                let expr = self.expression()?;
+                let s = self
+                    .source
+                    .get(expr.span.start..expr.span.end)
+                    .ok_or_else(|| self.error_at(expr.span, "final expression out of range"))?
+                    .to_owned();
+                final_source = Some(s);
+            } else {
+                break;
+            }
+            let _ = self.eat(&TokenKind::Comma);
+        }
+        let init_source = init_source
+            .ok_or_else(|| self.error_at(name.span, "aggregate definition requires `init <expr>`"))?;
+        let step_source = step_source
+            .ok_or_else(|| self.error_at(name.span, "aggregate definition requires `step <expr>`"))?;
+        Ok(StatementKind::CreateAggregate {
+            name,
+            input_type,
+            state_type,
+            return_type,
+            init_source,
+            step_source,
+            combine_source,
+            final_source,
+            or_replace,
+        })
+    }
+
+    fn procedure_definition(&mut self, or_replace: bool) -> SpydResult<StatementKind> {
         let name = self.object_name("the name of the procedure")?;
         self.expect(
             &TokenKind::LeftParen,
@@ -841,10 +1075,23 @@ impl Parser<'_> {
         if !self.at(&TokenKind::RightParen) {
             loop {
                 let start = self.peek().span;
+                let has_named_param = matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+                    && self.peek_at(2).kind == TokenKind::Colon;
+                let mode = if has_named_param && self.eat_word("inout") {
+                    crate::catalog::ParameterMode::InOut
+                } else if has_named_param && self.eat_word("out") {
+                    crate::catalog::ParameterMode::Out
+                } else {
+                    if has_named_param {
+                        let _ = self.eat_keyword(Keyword::In);
+                    }
+                    crate::catalog::ParameterMode::In
+                };
                 let parameter = self.name("the name of a parameter")?;
                 self.expect(&TokenKind::Colon, "`:` and the type of the parameter")?;
                 let data_type = self.type_name()?;
                 parameters.push(ProcedureParameterDefinition {
+                    mode,
                     name: parameter,
                     data_type,
                     span: self.since(start),
@@ -877,14 +1124,366 @@ impl Parser<'_> {
             name,
             parameters,
             security,
+            or_replace,
             source,
         })
+    }
+
+    fn at_procedure_block_statement(&self) -> bool {
+        self.at(&TokenKind::LeftBrace)
+            || (self.at_word("if") && self.peek_at(1).kind != TokenKind::Pipe)
+            || self.at_keyword(Keyword::Case)
+            || (self.at_word("try") && self.peek_at(1).kind == TokenKind::LeftBrace)
+            || (self.at_word("cursor")
+                && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+                && self.peek_at(2).kind == TokenKind::Assign)
+            || (self.at_word("fetch")
+                && (self.word_at(1, "cursor") || self.word_at(1, "from")))
+            || (self.at_word("close") && self.word_at(1, "cursor"))
+            || (self.at_word("return") && self.peek_at(1).kind != TokenKind::Pipe)
+            || (self.at_word("raise") && self.peek_at(1).kind != TokenKind::Pipe)
+            || (self.at_word("savepoint")
+                && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. }))
+            || (self.at_word("rollback") && self.word_at(1, "to"))
+            || (self.at_word("release")
+                && (self.word_at(1, "savepoint")
+                    || matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })))
+            || self.at_procedure_call()
+            || (self.at_word("break") && self.peek_at(1).kind != TokenKind::Pipe)
+            || (self.at_word("continue") && self.peek_at(1).kind != TokenKind::Pipe)
+            || (self.at_word("let") && matches!(self.peek_at(2).kind, TokenKind::Colon))
+            || (self.at_word("for")
+                && self.peek_at(2).kind == TokenKind::Keyword(Keyword::In)
+                && self.word_at(3, "cursor"))
+            || self.at_word("select_into")
+    }
+
+    fn procedure_block(&mut self) -> SpydResult<Vec<ProcedureStatement>> {
+        self.expect(&TokenKind::LeftBrace, "`{` and procedural statements")?;
+        let mut statements = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at(&TokenKind::End) {
+            statements.push(self.procedure_statement()?);
+            let _ = self.eat(&TokenKind::Semicolon);
+        }
+        self.expect(&TokenKind::RightBrace, "`}` after procedural block")?;
+        Ok(statements)
+    }
+
+    fn procedure_statement(&mut self) -> SpydResult<ProcedureStatement> {
+        let start = self.peek().span;
+        if self.at_word("let") && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. }) {
+            self.advance();
+            let name = self.name("the name of a variable")?;
+            let data_type = if self.eat(&TokenKind::Colon) {
+                Some(self.type_name()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Assign, "`=` and the variable expression")?;
+            let expression = self.expression()?;
+            let span = start.to(expression.span);
+            return Ok(ProcedureStatement::Let {
+                name,
+                data_type,
+                expression,
+                span,
+            });
+        }
+        if self.at_keyword(Keyword::Set)
+            && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+            && self.peek_at(2).kind == TokenKind::Assign
+        {
+            self.advance();
+            let variable = self.name("the name of the variable")?;
+            self.expect(&TokenKind::Assign, "`=`")?;
+            let expression = self.expression()?;
+            let span = start.to(expression.span);
+            return Ok(ProcedureStatement::Set {
+                variable,
+                expression,
+                span,
+            });
+        }
+        if self.at_word("cursor")
+            && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
+            && self.peek_at(2).kind == TokenKind::Assign
+        {
+            self.advance();
+            let name = self.name("the cursor name")?;
+            self.expect(&TokenKind::Assign, "`=` and the cursor query")?;
+            let query = self.query()?;
+            let span = start.to(query.span);
+            return Ok(ProcedureStatement::DeclareCursor { name, query, span });
+        }
+        if self.at_word("fetch") && (self.word_at(1, "cursor") || self.word_at(1, "from")) {
+            self.advance();
+            let _ = self.eat_word("from");
+            self.expect_word("cursor")?;
+            let cursor = self.name("the cursor name")?;
+            self.expect_word("into")?;
+            let variable = self.name("the target variable")?;
+            return Ok(ProcedureStatement::FetchCursor {
+                cursor,
+                variable,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("close") && self.word_at(1, "cursor") {
+            self.advance();
+            self.advance();
+            let cursor = self.name("the cursor name")?;
+            return Ok(ProcedureStatement::CloseCursor {
+                cursor,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("try") && self.peek_at(1).kind == TokenKind::LeftBrace {
+            self.advance();
+            let try_body = self.procedure_block()?;
+            self.expect_word("catch")?;
+            let error_variable = if !self.at(&TokenKind::LeftBrace) {
+                Some(self.name("the exception variable name")?)
+            } else {
+                None
+            };
+            let catch_body = self.procedure_block()?;
+            return Ok(ProcedureStatement::TryCatch {
+                try_body,
+                error_variable,
+                catch_body,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("savepoint") {
+            self.advance();
+            let name = self.name("the savepoint name")?;
+            return Ok(ProcedureStatement::Savepoint {
+                name,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("rollback") && self.word_at(1, "to") {
+            self.advance();
+            self.advance();
+            let _ = self.eat_word("savepoint");
+            let name = self.name("the savepoint name")?;
+            return Ok(ProcedureStatement::RollbackToSavepoint {
+                name,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("release") {
+            self.advance();
+            let _ = self.eat_word("savepoint");
+            let name = self.name("the savepoint name")?;
+            return Ok(ProcedureStatement::ReleaseSavepoint {
+                name,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("if") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            let mut branches = Vec::new();
+            let cond = self.expression()?;
+            let body = self.procedure_block()?;
+            branches.push((cond, body));
+            let mut otherwise = None;
+            while self.eat_keyword(Keyword::Else) {
+                if self.eat_word("if") {
+                    let cond = self.expression()?;
+                    let body = self.procedure_block()?;
+                    branches.push((cond, body));
+                } else {
+                    otherwise = Some(self.procedure_block()?);
+                    break;
+                }
+            }
+            return Ok(ProcedureStatement::If {
+                branches,
+                otherwise,
+                span: self.since(start),
+            });
+        }
+        if self.at_keyword(Keyword::Case) {
+            self.advance();
+            let subject = if !self.at(&TokenKind::LeftBrace) && !self.at_keyword(Keyword::When) {
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::LeftBrace, "`{` and `when` branches")?;
+            let mut branches = Vec::new();
+            let mut otherwise = None;
+            while self.eat_keyword(Keyword::When) {
+                let cond = self.expression()?;
+                let body = self.procedure_block()?;
+                branches.push((cond, body));
+            }
+            if self.eat_keyword(Keyword::Else) {
+                otherwise = Some(self.procedure_block()?);
+            }
+            self.expect(&TokenKind::RightBrace, "`}` after case statement")?;
+            return Ok(ProcedureStatement::Case {
+                subject,
+                branches,
+                otherwise,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("while") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            let condition = self.expression()?;
+            let body = self.procedure_block()?;
+            return Ok(ProcedureStatement::While {
+                condition,
+                body,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("repeat") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            let count = self.expression()?;
+            let body = self.procedure_block()?;
+            return Ok(ProcedureStatement::Repeat {
+                count,
+                body,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("for") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            let variable = self.name("the loop variable")?;
+            self.expect_keyword(Keyword::In)?;
+            if self.eat_word("cursor") {
+                let cursor = self.name("the cursor name")?;
+                let body = self.procedure_block()?;
+                return Ok(ProcedureStatement::ForCursor {
+                    variable,
+                    cursor,
+                    body,
+                    span: self.since(start),
+                });
+            }
+            self.expect(&TokenKind::LeftParen, "`(` or `cursor`")?;
+            let source = self.query()?;
+            self.expect(&TokenKind::RightParen, "`)` after the for source")?;
+            let body = self.procedure_block()?;
+            return Ok(ProcedureStatement::ForQuery {
+                variable,
+                source,
+                body,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("return") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            if self.eat_word("next") {
+                let mut expressions = Vec::new();
+                if self.eat(&TokenKind::LeftParen) {
+                    if !self.at(&TokenKind::RightParen) {
+                        loop {
+                            expressions.push(self.expression()?);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&TokenKind::RightParen, "`)`")?;
+                } else {
+                    loop {
+                        expressions.push(self.expression()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                return Ok(ProcedureStatement::ReturnNext {
+                    expressions,
+                    span: self.since(start),
+                });
+            }
+            if self.eat_word("query") {
+                let query = self.query()?;
+                return Ok(ProcedureStatement::ReturnQuery {
+                    query,
+                    span: self.since(start),
+                });
+            }
+            let expression = if self.at(&TokenKind::Semicolon)
+                || self.at(&TokenKind::RightBrace)
+                || self.at(&TokenKind::End)
+            {
+                None
+            } else {
+                Some(self.expression()?)
+            };
+            return Ok(ProcedureStatement::Return {
+                expression,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("raise") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            let message = self.expression()?;
+            return Ok(ProcedureStatement::Raise {
+                message,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("break") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            return Ok(ProcedureStatement::Break(self.since(start)));
+        }
+        if self.at_word("continue") && self.peek_at(1).kind != TokenKind::Pipe {
+            self.advance();
+            return Ok(ProcedureStatement::Continue(self.since(start)));
+        }
+        if self.at_procedure_call() {
+            let StatementKind::CallProcedure { name, arguments } = self.call_procedure()? else {
+                unreachable!()
+            };
+            return Ok(ProcedureStatement::Call {
+                name,
+                arguments,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("transaction") && self.peek_at(1).kind == TokenKind::LeftBrace {
+            self.advance();
+            let statements = self.procedure_block()?;
+            return Ok(ProcedureStatement::Transaction {
+                statements,
+                span: self.since(start),
+            });
+        }
+        if self.at_word("select_into") {
+            self.advance();
+            let strict = self.eat_word("strict");
+            self.expect(&TokenKind::LeftParen, "`(` and target variables")?;
+            let mut variables = Vec::new();
+            loop {
+                variables.push(self.name("target variable")?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightParen, "`)`")?;
+            self.expect_keyword(Keyword::As)?;
+            let query = self.query()?;
+            return Ok(ProcedureStatement::SelectInto {
+                variables,
+                query,
+                strict,
+                span: self.since(start),
+            });
+        }
+        Ok(ProcedureStatement::Query(self.query()?))
     }
 
     fn procedure_body(&mut self) -> SpydResult<ProcedureBody> {
         let start = self.peek().span;
         let mut variables = Vec::new();
-        while self.at_word("let") {
+        while self.at_word("let") && !matches!(self.peek_at(2).kind, TokenKind::Colon) {
             let variable_start = self.peek().span;
             self.advance();
             let name = self.name("the name of a variable")?;
@@ -901,7 +1500,26 @@ impl Parser<'_> {
                 span,
             });
         }
-        let kind = if self.at_word("repeat") {
+        let kind = if self.at_procedure_block_statement() {
+            let block_start = self.peek().span;
+            let statements = if self.at(&TokenKind::LeftBrace) {
+                self.procedure_block()?
+            } else {
+                let mut stmts = Vec::new();
+                while !self.at(&TokenKind::End) {
+                    stmts.push(self.procedure_statement()?);
+                    let _ = self.eat(&TokenKind::Semicolon);
+                }
+                stmts
+            };
+            if statements.is_empty() {
+                return Err(self.error_at(block_start, "a procedure block needs at least one statement"));
+            }
+            ProcedureBodyKind::Block {
+                statements,
+                span: self.since(block_start),
+            }
+        } else if self.at_word("repeat") {
             let kind_start = self.peek().span;
             self.advance();
             let count = self.expression()?;
@@ -971,15 +1589,9 @@ impl Parser<'_> {
                 "`{` and the statements of the procedure transaction",
             )?;
             let mut statements = Vec::new();
-            loop {
-                if self.at(&TokenKind::RightBrace) {
-                    break;
-                }
-                statements.push(self.query()?);
-                if self.eat(&TokenKind::Semicolon) {
-                    continue;
-                }
-                break;
+            while !self.at(&TokenKind::RightBrace) && !self.at(&TokenKind::End) {
+                statements.push(self.procedure_statement()?);
+                let _ = self.eat(&TokenKind::Semicolon);
             }
             let end = self.expect(
                 &TokenKind::RightBrace,
@@ -1007,6 +1619,28 @@ impl Parser<'_> {
 
     fn create(&mut self) -> SpydResult<StatementKind> {
         self.expect_keyword(Keyword::Create)?;
+        let or_replace = if self.at_keyword(Keyword::Or) && self.word_at(1, "replace") {
+            self.advance();
+            self.advance();
+            true
+        } else {
+            false
+        };
+        if or_replace {
+            if self.at_word("procedure") {
+                self.advance();
+                return self.procedure_definition(true);
+            }
+            if self.at_word("function") {
+                self.advance();
+                return self.function_definition(true);
+            }
+            if self.at_word("aggregate") {
+                self.advance();
+                return self.aggregate_definition(true);
+            }
+            return self.unexpected("`procedure`, `function`, or `aggregate` after `or replace`");
+        }
         match self.kind() {
             TokenKind::Keyword(Keyword::Collection) => {
                 self.advance();
@@ -1048,21 +1682,15 @@ impl Parser<'_> {
             }
             _ if self.at_word("function") => {
                 self.advance();
-                let name = self.object_name("the name of the function")?;
-                self.expect_keyword(Keyword::As)?;
-                let expression = self.expression()?;
-                let source = self
-                    .source
-                    .get(expression.span.start..expression.span.end)
-                    .ok_or_else(|| {
-                        self.error_at(expression.span, "the function source is out of range")
-                    })?
-                    .to_owned();
-                Ok(StatementKind::CreateFunction { name, source })
+                self.function_definition(false)
+            }
+            _ if self.at_word("aggregate") => {
+                self.advance();
+                self.aggregate_definition(false)
             }
             _ if self.at_word("procedure") => {
                 self.advance();
-                self.procedure_definition()
+                self.procedure_definition(false)
             }
             _ if self.at_word("type") => {
                 self.advance();
@@ -1302,8 +1930,30 @@ impl Parser<'_> {
         } else if self.at_word("function") {
             self.advance();
             let if_exists = self.if_exists()?;
+            let name = self.object_name("a function")?;
+            let parameter_types = if self.eat(&TokenKind::LeftParen) {
+                let mut types = Vec::new();
+                if !self.at(&TokenKind::RightParen) {
+                    types.push(self.type_name()?);
+                    while self.eat(&TokenKind::Comma) {
+                        types.push(self.type_name()?);
+                    }
+                }
+                self.expect(&TokenKind::RightParen, "`,` or `)`")?;
+                Some(types)
+            } else {
+                None
+            };
             Ok(StatementKind::DropFunction {
-                name: self.object_name("a function")?,
+                name,
+                parameter_types,
+                if_exists,
+            })
+        } else if self.at_word("aggregate") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            Ok(StatementKind::DropAggregate {
+                name: self.object_name("an aggregate")?,
                 if_exists,
             })
         } else if self.at_word("procedure") {
@@ -2887,7 +3537,24 @@ impl Parser<'_> {
             let token = self.advance();
             return Ok(Source::System(token.span));
         }
-        Ok(Source::Collection(self.object_name("a collection")?))
+        let name = self.object_name("a collection")?;
+        if self.eat(&TokenKind::LeftParen) {
+            let mut arguments = Vec::new();
+            if !self.at(&TokenKind::RightParen) {
+                arguments.push(self.expression()?);
+                while self.eat(&TokenKind::Comma) {
+                    arguments.push(self.expression()?);
+                }
+            }
+            let close =
+                self.expect(&TokenKind::RightParen, "`)` after table function arguments")?;
+            return Ok(Source::TableFunction {
+                span: name.span.to(close.span),
+                name,
+                arguments,
+            });
+        }
+        Ok(Source::Collection(name))
     }
 
     fn projection_list(&mut self, require_alias: bool) -> SpydResult<Vec<Projection>> {
@@ -3753,6 +4420,27 @@ impl Parser<'_> {
     fn member(&mut self, expression: &mut Expression) -> SpydResult<()> {
         let dot = self.advance().span;
         let member = self.word_name("a field")?;
+        if matches!(
+            expression.kind,
+            ExpressionKind::Parameter(_) | ExpressionKind::Index { .. }
+        ) {
+            let operand = std::mem::replace(
+                expression,
+                Expression {
+                    kind: ExpressionKind::Literal(Literal::Null),
+                    span: dot,
+                },
+            );
+            expression.span = operand.span.to(member.span);
+            expression.kind = ExpressionKind::Index {
+                operand: Box::new(operand),
+                index: Box::new(Expression {
+                    kind: ExpressionKind::Literal(Literal::String(member.value)),
+                    span: member.span,
+                }),
+            };
+            return Ok(());
+        }
         let ExpressionKind::Field(path) = &mut expression.kind else {
             return Err(self.error_at(dot, "only a field has members; index a value with `[...]`"));
         };

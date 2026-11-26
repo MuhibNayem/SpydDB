@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="wash-sky" cx="16%" cy="18%" r="54%">
+      <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#eff6ff" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wash-periwinkle" cx="84%" cy="14%" r="48%">
+      <stop offset="0%" stop-color="#e0e7ff" stop-opacity="0.62"/>
+      <stop offset="50%" stop-color="#eef2ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wash-seafoam" cx="80%" cy="84%" r="52%">
+      <stop offset="0%" stop-color="#ccfbf1" stop-opacity="0.56"/>
+      <stop offset="48%" stop-color="#ecfdf5" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="silk-arc-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0"/>
+      <stop offset="48%" stop-color="#93c5fd" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#5eead4" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="silk-arc-indigo" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#a5b4fc" stop-opacity="0"/>
+      <stop offset="52%" stop-color="#a5b4fc" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#93c5fd" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="calm-dot-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="0.9" fill="#64748b" fill-opacity="0.13"/>
+    </pattern>
+    <radialGradient id="grid-fade" cx="50%" cy="48%" r="58%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="72%" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="dot-field-mask">
+      <rect width="1440" height="900" fill="url(#grid-fade)"/>
+    </mask>
+  </defs>
+
+  <rect width="1440" height="900" fill="#f7faff"/>
+  <rect width="1440" height="900" fill="url(#wash-sky)"/>
+  <rect width="1440" height="900" fill="url(#wash-periwinkle)"/>
+  <rect width="1440" height="900" fill="url(#wash-seafoam)"/>
+  <rect width="1440" height="900" fill="url(#calm-dot-grid)" mask="url(#dot-field-mask)"/>
+
+  <g fill="none" stroke-linecap="round">
+    <path d="M-80 680 C 260 540, 560 760, 940 520 S 1320 260, 1520 330" stroke="url(#silk-arc-blue)" stroke-width="1.6"/>
+    <path d="M-60 240 C 300 380, 620 130, 980 280 S 1300 540, 1520 470" stroke="url(#silk-arc-indigo)" stroke-width="1.4"/>
+    <path d="M220 -40 C 380 240, 310 540, 540 940" stroke="url(#silk-arc-blue)" stroke-width="1.3"/>
+  </g>
+
+  <g stroke="#93c5fd" stroke-opacity="0.22" fill="none">
+    <circle cx="240" cy="210" r="170" stroke-dasharray="4 8"/>
+    <circle cx="1210" cy="690" r="220" stroke-dasharray="3 9"/>
+  </g>
+</svg>

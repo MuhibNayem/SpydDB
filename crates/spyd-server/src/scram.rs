@@ -156,6 +156,36 @@ impl ScramVerifier {
     pub fn salt_and_iterations(&self) -> (&str, u32) {
         (&self.salt, self.iterations)
     }
+
+    /// Verify a plaintext password against this SCRAM verifier in constant time.
+    ///
+    /// Used by the HTTP `/v1/auth/login` endpoint; fails closed on malformed
+    /// salt/key material or iteration counts outside `[4_096, 1_000_000]`.
+    pub fn verify_password(&self, password: &str) -> bool {
+        if self.iterations < 4_096 || self.iterations > 1_000_000 {
+            return false;
+        }
+        let Ok(salt) = BASE64.decode(&self.salt) else {
+            return false;
+        };
+        if salt.len() < 16 {
+            return false;
+        }
+        let Ok(stored_key) = BASE64.decode(&self.stored_key) else {
+            return false;
+        };
+        if stored_key.len() != 32 {
+            return false;
+        }
+        let salted = pbkdf2(password.as_bytes(), &salt, self.iterations);
+        let client_key = hmac(&salted, b"Client Key");
+        let digest = Sha256::digest(client_key);
+        let mut diff = 0u8;
+        for (a, b) in digest.as_slice().iter().zip(stored_key.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
 }
 
 /// A SCRAM principal and the engine session it selects.
@@ -266,5 +296,26 @@ mod tests {
     fn a_weak_iteration_or_short_salt_is_refused() {
         assert!(ScramVerifier::from_password("pencil", b"short", 4096).is_err());
         assert!(ScramVerifier::from_password("pencil", b"0123456789abcdef", 100).is_err());
+    }
+
+    #[test]
+    fn verify_password_accepts_match_and_fails_closed_on_invalid_input() {
+        let verifier =
+            ScramVerifier::from_password("s3cr3t-pass", b"0123456789abcdef", 4096).unwrap();
+        assert!(verifier.verify_password("s3cr3t-pass"));
+        assert!(!verifier.verify_password("wrong-pass"));
+        assert!(!verifier.verify_password(""));
+
+        let mut bad_iter = verifier.clone();
+        bad_iter.iterations = 100;
+        assert!(!bad_iter.verify_password("s3cr3t-pass"));
+
+        let mut bad_salt = verifier.clone();
+        bad_salt.salt = "not!valid!base64".to_owned();
+        assert!(!bad_salt.verify_password("s3cr3t-pass"));
+
+        let mut short_key = verifier.clone();
+        short_key.stored_key = BASE64.encode(b"too-short");
+        assert!(!short_key.verify_password("s3cr3t-pass"));
     }
 }

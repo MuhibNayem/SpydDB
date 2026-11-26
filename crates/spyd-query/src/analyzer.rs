@@ -65,6 +65,32 @@ impl Parameters {
     }
 }
 
+/// Bound function metadata passed from semantic analysis to the catalog executor.
+#[derive(Debug, Clone)]
+pub struct BoundFunctionDef {
+    pub name: Name,
+    pub parameters: Vec<crate::catalog::ProcedureParameter>,
+    pub return_type: Option<DataType>,
+    pub return_kind: crate::catalog::FunctionReturnKind,
+    pub language: crate::catalog::FunctionLanguage,
+    pub source: String,
+    pub wasm_bytes: Option<Vec<u8>>,
+    pub wasm_export: Option<String>,
+}
+
+/// Bound custom aggregate metadata passed from semantic analysis to the catalog executor.
+#[derive(Debug, Clone)]
+pub struct BoundAggregateDef {
+    pub name: Name,
+    pub input_type: DataType,
+    pub state_type: DataType,
+    pub return_type: DataType,
+    pub init_source: String,
+    pub step_source: String,
+    pub combine_source: Option<String>,
+    pub final_source: Option<String>,
+}
+
 /// A statement, analyzed.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -228,10 +254,19 @@ pub enum Bound {
         if_exists: bool,
     },
     CreateFunction {
-        name: Name,
-        source: String,
+        function: BoundFunctionDef,
+        or_replace: bool,
     },
     DropFunction {
+        name: Name,
+        parameter_types: Option<Vec<DataType>>,
+        if_exists: bool,
+    },
+    CreateAggregate {
+        aggregate: BoundAggregateDef,
+        or_replace: bool,
+    },
+    DropAggregate {
         name: Name,
         if_exists: bool,
     },
@@ -245,6 +280,7 @@ pub enum Bound {
         parameters: Vec<crate::catalog::ProcedureParameter>,
         source: String,
         security: ProcedureSecurity,
+        or_replace: bool,
         /// The columns that the body produced when the procedure was defined.
         columns: Vec<StoredColumn>,
         /// The analyzed body, for the authorization of the definition.
@@ -255,6 +291,9 @@ pub enum Bound {
         /// The analyzed transaction block, for the authorization of the
         /// definition.
         transaction: Option<ProcedureTransaction>,
+        /// Full procedural statement block, when the body uses procedural
+        /// control flow, cursors, try/catch, savepoints, or void transactions.
+        block: Option<AnalyzedProcedureBlock>,
     },
     /// `call name(...)`: the body, analyzed under the procedure's security
     /// context, and the expressions that bind its parameters by position.
@@ -274,6 +313,9 @@ pub enum Bound {
         while_loop: Option<ProcedureWhileLoop>,
         /// An atomic multi-statement transaction body.
         transaction: Option<ProcedureTransaction>,
+        /// Full procedural statement block, when the procedure uses block
+        /// control flow, cursors, try/catch, savepoints, or void transactions.
+        block: Option<AnalyzedProcedureBlock>,
     },
     DropProcedure {
         name: Name,
@@ -546,6 +588,135 @@ impl ProcedureTransaction {
     }
 }
 
+/// An analyzed expression paired with its own variable/parameter table.
+#[derive(Debug, Clone)]
+pub struct AnalyzedExpr {
+    pub expr: Expr,
+    pub ty: DataType,
+    pub parameters: Parameters,
+}
+
+/// Argument binding for a nested procedure `CALL`, recording `$var` write-back
+/// targets for `OUT` and `INOUT` parameters.
+#[derive(Debug, Clone)]
+pub struct CallArgBinding {
+    pub value: AnalyzedExpr,
+    pub out_target: Option<String>,
+}
+
+/// One analyzed statement in a procedural block.
+#[derive(Debug, Clone)]
+pub enum AnalyzedProcStmt {
+    Let {
+        name: String,
+        data_type: DataType,
+        expression: AnalyzedExpr,
+    },
+    Set {
+        variable: String,
+        data_type: DataType,
+        expression: AnalyzedExpr,
+    },
+    Query {
+        bound: Box<Bound>,
+        parameters: Parameters,
+    },
+    SelectInto {
+        variables: Vec<(String, DataType)>,
+        plan: Plan,
+        parameters: Parameters,
+        strict: bool,
+    },
+    Return {
+        expression: Option<AnalyzedExpr>,
+    },
+    ReturnNext {
+        expressions: Vec<AnalyzedExpr>,
+    },
+    ReturnQuery {
+        plan: Plan,
+        parameters: Parameters,
+    },
+    If {
+        branches: Vec<(AnalyzedExpr, Vec<AnalyzedProcStmt>)>,
+        otherwise: Option<Vec<AnalyzedProcStmt>>,
+    },
+    Case {
+        subject: Option<(AnalyzedExpr, Collation)>,
+        branches: Vec<(AnalyzedExpr, Vec<AnalyzedProcStmt>)>,
+        otherwise: Option<Vec<AnalyzedProcStmt>>,
+    },
+    While {
+        condition: AnalyzedExpr,
+        body: Vec<AnalyzedProcStmt>,
+    },
+    Repeat {
+        count: AnalyzedExpr,
+        body: Vec<AnalyzedProcStmt>,
+    },
+    ForQuery {
+        variable: String,
+        data_type: DataType,
+        source: Plan,
+        parameters: Parameters,
+        body: Vec<AnalyzedProcStmt>,
+    },
+    DeclareCursor {
+        name: String,
+        query: Plan,
+        parameters: Parameters,
+    },
+    ForCursor {
+        variable: String,
+        cursor: String,
+        columns: Vec<StoredColumn>,
+        body: Vec<AnalyzedProcStmt>,
+    },
+    FetchCursor {
+        cursor: String,
+        variable: String,
+        data_type: DataType,
+        columns: Vec<StoredColumn>,
+    },
+    CloseCursor {
+        cursor: String,
+    },
+    TryCatch {
+        try_body: Vec<AnalyzedProcStmt>,
+        error_variable: Option<String>,
+        catch_body: Vec<AnalyzedProcStmt>,
+    },
+    Savepoint(String),
+    RollbackToSavepoint(String),
+    ReleaseSavepoint(String),
+    Call {
+        procedure: crate::catalog::ProcedureSchema,
+        arguments: Vec<CallArgBinding>,
+    },
+    Raise {
+        message: AnalyzedExpr,
+    },
+    Break,
+    Continue,
+    Transaction {
+        statements: Vec<AnalyzedProcStmt>,
+    },
+}
+
+/// Analyzed procedural statement block and variable layout.
+#[derive(Debug, Clone)]
+pub struct AnalyzedProcedureBlock {
+    pub scope_names: Vec<String>,
+    pub statements: Vec<AnalyzedProcStmt>,
+    pub has_writes: bool,
+}
+
+impl AnalyzedProcedureBlock {
+    pub fn has_writes(&self) -> bool {
+        self.has_writes
+    }
+}
+
 /// The analyzed body of a procedure.
 pub(crate) struct ProcedureBodyAnalysis {
     pub plan: Plan,
@@ -559,23 +730,42 @@ pub(crate) struct ProcedureBodyAnalysis {
     pub while_loop: Option<ProcedureWhileLoop>,
     /// An atomic multi-statement transaction body.
     pub transaction: Option<ProcedureTransaction>,
+    /// Full procedural block (control flow, cursors, try/catch, savepoints, void transactions).
+    pub block: Option<AnalyzedProcedureBlock>,
+}
+
+fn empty_void_plan() -> Plan {
+    Plan::Values {
+        columns: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn out_param_plan(parameters: &[ProcedureParameter]) -> Plan {
+    let columns = parameters
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.mode,
+                crate::catalog::ParameterMode::Out | crate::catalog::ParameterMode::InOut
+            )
+        })
+        .map(|p| Column {
+            name: p.name.clone(),
+            qualifier: None,
+            ty: Type::Data(p.data_type.clone()),
+            encrypted: false,
+            collation: Collation::Binary,
+        })
+        .collect();
+    Plan::Values {
+        columns,
+        rows: Vec::new(),
+    }
 }
 
 /// Analyze the body of a procedure under `session`, with its parameters in
 /// scope.
-///
-/// The body is zero or more `let name = expression;` variables followed by a
-/// read-only pipeline, `repeat count { pipeline }`,
-/// `for name in (source) { pipeline }`,
-/// `while condition { set name = expression; ... pipeline }`, or
-/// `transaction { statement; ... final read }`. Variables are evaluated in
-/// declaration order at call time and are named with `$name`, like the
-/// declared parameters. A variable expression may use the declared parameters
-/// and the variables before it; it cannot use subqueries. A repeat body may
-/// also name the 1-based `$iteration`; a for body names the one-column source
-/// row with its loop variable; a while body may assign its variables with
-/// `set`. A transaction block may read and write rows and must end with a
-/// read so its result columns are fixed.
 pub(crate) fn analyze_procedure_body(
     catalog: &Catalog,
     source_text: &str,
@@ -605,6 +795,7 @@ pub(crate) fn analyze_procedure_body(
         let position = combined.len();
         variable_positions.insert(variable.name.value.clone(), (position, data_type.clone()));
         combined.push(ProcedureParameter {
+            mode: crate::catalog::ParameterMode::In,
             name: variable.name.value.clone(),
             data_type,
         });
@@ -621,6 +812,7 @@ pub(crate) fn analyze_procedure_body(
                 ));
             }
             combined.push(ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
                 name: "iteration".to_owned(),
                 data_type: DataType::U64,
             });
@@ -647,12 +839,14 @@ pub(crate) fn analyze_procedure_body(
                 ));
             }
             combined.push(ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
                 name: variable.value.clone(),
                 data_type,
             });
         }
-        crate::ast::ProcedureBodyKind::While { .. } => {}
-        crate::ast::ProcedureBodyKind::Transaction { .. } => {}
+        crate::ast::ProcedureBodyKind::While { .. }
+        | crate::ast::ProcedureBodyKind::Transaction { .. }
+        | crate::ast::ProcedureBodyKind::Block { .. } => {}
     }
     let mut analyzer = Analyzer::new(
         catalog,
@@ -668,9 +862,10 @@ pub(crate) fn analyze_procedure_body(
         let typed = analyzer.expression(&variable.expression, &[])?;
         variables.push((variable.name.value.clone(), typed.expr));
     }
-    let (plan, repeat, for_loop, while_loop, transaction) = match &body.kind {
+    let (plan, repeat, for_loop, while_loop, transaction, block) = match &body.kind {
         crate::ast::ProcedureBodyKind::Query(query) => (
             procedure_query_plan(&mut analyzer, query, source_text, "body of a procedure")?,
+            None,
             None,
             None,
             None,
@@ -680,7 +875,7 @@ pub(crate) fn analyze_procedure_body(
             let count = analyzer.expression(count, &[])?.expr;
             let plan =
                 procedure_query_plan(&mut analyzer, query, source_text, "body of a procedure")?;
-            (plan, Some(count), None, None, None)
+            (plan, Some(count), None, None, None, None)
         }
         crate::ast::ProcedureBodyKind::For {
             variable,
@@ -699,6 +894,7 @@ pub(crate) fn analyze_procedure_body(
                     variable: variable.value.clone(),
                     source: source_plan,
                 }),
+                None,
                 None,
                 None,
             )
@@ -769,48 +965,153 @@ pub(crate) fn analyze_procedure_body(
                     assignments: analyzed,
                 }),
                 None,
+                None,
             )
         }
         crate::ast::ProcedureBodyKind::Transaction { statements, .. } => {
-            let mut analyzed = Vec::with_capacity(statements.len());
-            let mut final_plan = None;
-            for (index, query) in statements.iter().enumerate() {
-                let last = index + 1 == statements.len();
-                let bound = analyzer.query_statement(query)?;
-                match bound {
-                    Bound::Query(plan) => {
-                        if last {
-                            final_plan = Some(plan.clone());
+            let simple_queries: Option<Vec<&Query>> = statements
+                .iter()
+                .map(|stmt| match stmt {
+                    crate::ast::ProcedureStatement::Query(query) => Some(query),
+                    _ => None,
+                })
+                .collect();
+            if let Some(queries) = simple_queries {
+                let mut analyzed = Vec::with_capacity(queries.len());
+                let mut final_plan = None;
+                for (index, query) in queries.iter().enumerate() {
+                    let last = index + 1 == queries.len();
+                    let bound = analyzer.query_statement(query)?;
+                    match bound {
+                        Bound::Query(plan) => {
+                            if last {
+                                final_plan = Some(plan.clone());
+                            }
+                            analyzed.push(ProcedureTransactionStatement::Query(plan));
                         }
-                        analyzed.push(ProcedureTransactionStatement::Query(plan));
-                    }
-                    Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
-                        if last {
+                        Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
+                            analyzed.push(ProcedureTransactionStatement::Write(Box::new(bound)));
+                        }
+                        _ => {
                             return Err(semantic_error(
                                 source_text,
                                 query.span,
-                                "the last statement of a procedure transaction must be a pipeline \
-                                 that only reads",
+                                "a statement of a procedure transaction must read or write rows",
                             ));
                         }
-                        analyzed.push(ProcedureTransactionStatement::Write(Box::new(bound)));
-                    }
-                    _ => {
-                        return Err(semantic_error(
-                            source_text,
-                            query.span,
-                            "a statement of a procedure transaction must read or write rows",
-                        ));
                     }
                 }
+                if let Some(plan) = final_plan {
+                    (
+                        plan,
+                        None,
+                        None,
+                        None,
+                        Some(ProcedureTransaction {
+                            statements: analyzed,
+                        }),
+                        None,
+                    )
+                } else {
+                    // Write-only / void transaction block: route via procedural block executor.
+                    let mut scope = combined.clone();
+                    let mut cursors = HashMap::new();
+                    let mut rep_plan = None;
+                    let mut has_writes = false;
+                    let analyzed_stmts = analyze_proc_stmts(
+                        catalog,
+                        source_text,
+                        session,
+                        tenant,
+                        statements,
+                        &mut scope,
+                        &mut cursors,
+                        &mut rep_plan,
+                        &mut has_writes,
+                    )?;
+                    let plan = rep_plan.unwrap_or_else(|| out_param_plan(parameters));
+                    (
+                        plan,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(AnalyzedProcedureBlock {
+                            scope_names: combined.iter().map(|p| p.name.clone()).collect(),
+                            statements: vec![AnalyzedProcStmt::Transaction {
+                                statements: analyzed_stmts,
+                            }],
+                            has_writes,
+                        }),
+                    )
+                }
+            } else {
+                let mut scope = combined.clone();
+                let mut cursors = HashMap::new();
+                let mut rep_plan = None;
+                let mut has_writes = false;
+                let analyzed_stmts = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    statements,
+                    &mut scope,
+                    &mut cursors,
+                    &mut rep_plan,
+                    &mut has_writes,
+                )?;
+                let plan = rep_plan.unwrap_or_else(|| out_param_plan(parameters));
+                (
+                    plan,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(AnalyzedProcedureBlock {
+                        scope_names: combined.iter().map(|p| p.name.clone()).collect(),
+                        statements: vec![AnalyzedProcStmt::Transaction {
+                            statements: analyzed_stmts,
+                        }],
+                        has_writes,
+                    }),
+                )
             }
+        }
+        crate::ast::ProcedureBodyKind::Block { statements, .. } => {
+            let mut scope = combined.clone();
+            let mut cursors = HashMap::new();
+            let mut rep_plan = None;
+            let mut has_writes = false;
+            let analyzed_stmts = analyze_proc_stmts(
+                catalog,
+                source_text,
+                session,
+                tenant,
+                statements,
+                &mut scope,
+                &mut cursors,
+                &mut rep_plan,
+                &mut has_writes,
+            )?;
+            let plan = rep_plan.unwrap_or_else(|| {
+                let out_p = out_param_plan(parameters);
+                if matches!(&out_p, Plan::Values { columns, .. } if columns.is_empty()) {
+                    empty_void_plan()
+                } else {
+                    out_p
+                }
+            });
             (
-                final_plan.expect("a procedure transaction has a final read"),
+                plan,
                 None,
                 None,
                 None,
-                Some(ProcedureTransaction {
-                    statements: analyzed,
+                None,
+                Some(AnalyzedProcedureBlock {
+                    scope_names: combined.iter().map(|p| p.name.clone()).collect(),
+                    statements: analyzed_stmts,
+                    has_writes,
                 }),
             )
         }
@@ -823,7 +1124,923 @@ pub(crate) fn analyze_procedure_body(
         for_loop,
         while_loop,
         transaction,
+        block,
     })
+}
+
+fn upsert_scope_var(
+    scope: &mut Vec<ProcedureParameter>,
+    name: &str,
+    data_type: DataType,
+    mode: crate::catalog::ParameterMode,
+) {
+    if let Some(existing) = scope.iter_mut().find(|p| p.name == name) {
+        existing.data_type = data_type;
+    } else {
+        scope.push(ProcedureParameter {
+            mode,
+            name: name.to_owned(),
+            data_type,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_proc_expr(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    scope: &[ProcedureParameter],
+    cursors: &HashMap<String, Vec<StoredColumn>>,
+    expression: &Expression,
+) -> SpydResult<AnalyzedExpr> {
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        Some(scope),
+        TriggerScope::None,
+    )
+    .with_record_columns(cursors);
+    let typed = analyzer.expression(expression, &[])?;
+    let ty = match typed.ty {
+        Type::Data(dt) => dt,
+        Type::Null => DataType::Text,
+        Type::Interval => DataType::I64,
+    };
+    Ok(AnalyzedExpr {
+        expr: typed.expr,
+        ty,
+        parameters: analyzer.parameters,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_proc_stmts(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    statements: &[crate::ast::ProcedureStatement],
+    scope: &mut Vec<ProcedureParameter>,
+    cursors: &mut HashMap<String, Vec<StoredColumn>>,
+    rep_plan: &mut Option<Plan>,
+    has_writes: &mut bool,
+) -> SpydResult<Vec<AnalyzedProcStmt>> {
+    use crate::ast::ProcedureStatement as PS;
+    let mut out = Vec::with_capacity(statements.len());
+    for stmt in statements {
+        match stmt {
+            PS::Let {
+                name,
+                data_type,
+                expression,
+                ..
+            } => {
+                let mut analyzer = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let typed = analyzer.expression(expression, &[])?;
+                if contains_subquery(&typed.expr) {
+                    return Err(semantic_error(
+                        source_text,
+                        expression.span,
+                        "a procedure variable cannot use a subquery",
+                    ));
+                }
+                let dt = if let Some(type_name) = data_type {
+                    resolve_type(catalog, type_name, source_text)?
+                } else {
+                    match typed.ty {
+                        Type::Data(ref dt) => dt.clone(),
+                        Type::Null => {
+                            return Err(semantic_error(
+                                source_text,
+                                expression.span,
+                                format!(
+                                    "the procedure variable `{}` has no type; declare its type \
+                                     explicitly or initialize with a typed value",
+                                    name.value
+                                ),
+                            ));
+                        }
+                        Type::Interval => DataType::I64,
+                    }
+                };
+                let expr = analyzer.assignable(typed, &dt, expression.span)?;
+                let parameters = analyzer.parameters;
+                upsert_scope_var(
+                    scope,
+                    &name.value,
+                    dt.clone(),
+                    crate::catalog::ParameterMode::In,
+                );
+                out.push(AnalyzedProcStmt::Let {
+                    name: name.value.clone(),
+                    data_type: dt.clone(),
+                    expression: AnalyzedExpr {
+                        expr,
+                        ty: dt,
+                        parameters,
+                    },
+                });
+            }
+            PS::Set {
+                variable,
+                expression,
+                ..
+            } => {
+                let Some(target) = scope.iter().find(|p| p.name == variable.value).cloned() else {
+                    return Err(semantic_error(
+                        source_text,
+                        variable.span,
+                        format!("the procedure has no variable `{}`", variable.value),
+                    ));
+                };
+                let mut analyzer = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let typed = analyzer.expression(expression, &[])?;
+                if contains_subquery(&typed.expr) {
+                    return Err(semantic_error(
+                        source_text,
+                        expression.span,
+                        "a variable assignment cannot use a subquery",
+                    ));
+                }
+                let expr = analyzer.assignable(typed, &target.data_type, expression.span)?;
+                out.push(AnalyzedProcStmt::Set {
+                    variable: target.name,
+                    data_type: target.data_type.clone(),
+                    expression: AnalyzedExpr {
+                        expr,
+                        ty: target.data_type,
+                        parameters: analyzer.parameters,
+                    },
+                });
+            }
+            PS::Query(query) => {
+                let mut analyzer = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let bound = analyzer.query_statement(query)?;
+                match &bound {
+                    Bound::Query(plan) => {
+                        *rep_plan = Some(plan.clone());
+                    }
+                    Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
+                        *has_writes = true;
+                    }
+                    _ => {
+                        return Err(semantic_error(
+                            source_text,
+                            query.span,
+                            "a procedural statement must read or write rows",
+                        ));
+                    }
+                }
+                out.push(AnalyzedProcStmt::Query {
+                    bound: Box::new(bound),
+                    parameters: analyzer.parameters,
+                });
+            }
+            PS::SelectInto {
+                variables,
+                query,
+                strict,
+                ..
+            } => {
+                let mut analyzer = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let plan =
+                    procedure_query_plan(&mut analyzer, query, source_text, "select_into query")?;
+                let cols = plan.columns();
+                if cols.len() != variables.len() {
+                    return Err(semantic_error(
+                        source_text,
+                        query.span,
+                        format!(
+                            "SELECT INTO lists {} target variable(s) but query returns {} column(s)",
+                            variables.len(),
+                            cols.len()
+                        ),
+                    ));
+                }
+                let mut resolved_vars = Vec::with_capacity(variables.len());
+                for (var, col) in variables.iter().zip(cols) {
+                    let Some(target) = scope.iter().find(|p| p.name == var.value) else {
+                        return Err(semantic_error(
+                            source_text,
+                            var.span,
+                            format!("undeclared variable `{}` in SELECT INTO", var.value),
+                        ));
+                    };
+                    let _ = col;
+                    resolved_vars.push((target.name.clone(), target.data_type.clone()));
+                }
+                out.push(AnalyzedProcStmt::SelectInto {
+                    variables: resolved_vars,
+                    plan,
+                    parameters: analyzer.parameters,
+                    strict: *strict,
+                });
+            }
+            PS::Return { expression, .. } => {
+                let analyzed = match expression {
+                    Some(expr) => Some(analyze_proc_expr(
+                        catalog,
+                        source_text,
+                        session,
+                        tenant,
+                        scope,
+                        cursors,
+                        expr,
+                    )?),
+                    None => None,
+                };
+                out.push(AnalyzedProcStmt::Return {
+                    expression: analyzed,
+                });
+            }
+            PS::ReturnNext { expressions, .. } => {
+                let mut items = Vec::with_capacity(expressions.len());
+                for expr in expressions {
+                    items.push(analyze_proc_expr(
+                        catalog,
+                        source_text,
+                        session,
+                        tenant,
+                        scope,
+                        cursors,
+                        expr,
+                    )?);
+                }
+                out.push(AnalyzedProcStmt::ReturnNext { expressions: items });
+            }
+            PS::ReturnQuery { query, .. } => {
+                let mut analyzer = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let plan =
+                    procedure_query_plan(&mut analyzer, query, source_text, "return query")?;
+                *rep_plan = Some(plan.clone());
+                out.push(AnalyzedProcStmt::ReturnQuery {
+                    plan,
+                    parameters: analyzer.parameters,
+                });
+            }
+            PS::If {
+                branches,
+                otherwise,
+                ..
+            } => {
+                let mut analyzed_branches = Vec::with_capacity(branches.len());
+                for (cond, body) in branches {
+                    let mut cond_analyzer = Analyzer::new(
+                        catalog,
+                        source_text,
+                        session,
+                        None,
+                        tenant,
+                        Some(scope),
+                        TriggerScope::None,
+                    )
+                    .with_record_columns(cursors);
+                    let typed = cond_analyzer.expression(cond, &[])?;
+                    cond_analyzer.expect_bool(&typed, cond.span)?;
+                    let c_expr = AnalyzedExpr {
+                        expr: typed.expr,
+                        ty: DataType::Bool,
+                        parameters: cond_analyzer.parameters,
+                    };
+                    let mut branch_scope = scope.clone();
+                    let a_body = analyze_proc_stmts(
+                        catalog,
+                        source_text,
+                        session,
+                        tenant,
+                        body,
+                        &mut branch_scope,
+                        cursors,
+                        rep_plan,
+                        has_writes,
+                    )?;
+                    analyzed_branches.push((c_expr, a_body));
+                }
+                let a_else = match otherwise {
+                    Some(body) => {
+                        let mut else_scope = scope.clone();
+                        Some(analyze_proc_stmts(
+                            catalog,
+                            source_text,
+                            session,
+                            tenant,
+                            body,
+                            &mut else_scope,
+                            cursors,
+                            rep_plan,
+                            has_writes,
+                        )?)
+                    }
+                    None => None,
+                };
+                out.push(AnalyzedProcStmt::If {
+                    branches: analyzed_branches,
+                    otherwise: a_else,
+                });
+            }
+            PS::Case {
+                subject,
+                branches,
+                otherwise,
+                ..
+            } => {
+                let analyzed_subject = match subject {
+                    Some(expr) => {
+                        let mut sa = Analyzer::new(
+                            catalog,
+                            source_text,
+                            session,
+                            None,
+                            tenant,
+                            Some(scope),
+                            TriggerScope::None,
+                        )
+                        .with_record_columns(cursors);
+                        let typed = sa.expression(expr, &[])?;
+                        let collation = typed.expr.collation();
+                        let ty = match typed.ty {
+                            Type::Data(dt) => dt,
+                            Type::Null => DataType::Text,
+                            Type::Interval => DataType::I64,
+                        };
+                        Some((
+                            AnalyzedExpr {
+                                expr: typed.expr,
+                                ty,
+                                parameters: sa.parameters,
+                            },
+                            collation,
+                        ))
+                    }
+                    None => None,
+                };
+                let mut analyzed_branches = Vec::with_capacity(branches.len());
+                for (cond, body) in branches {
+                    let mut ca = Analyzer::new(
+                        catalog,
+                        source_text,
+                        session,
+                        None,
+                        tenant,
+                        Some(scope),
+                        TriggerScope::None,
+                    );
+                    let typed = ca.expression(cond, &[])?;
+                    if analyzed_subject.is_none() {
+                        ca.expect_bool(&typed, cond.span)?;
+                    }
+                    let ty = match typed.ty {
+                        Type::Data(dt) => dt,
+                        Type::Null => DataType::Text,
+                        Type::Interval => DataType::I64,
+                    };
+                    let c_expr = AnalyzedExpr {
+                        expr: typed.expr,
+                        ty,
+                        parameters: ca.parameters,
+                    };
+                    let mut branch_scope = scope.clone();
+                    let a_body = analyze_proc_stmts(
+                        catalog,
+                        source_text,
+                        session,
+                        tenant,
+                        body,
+                        &mut branch_scope,
+                        cursors,
+                        rep_plan,
+                        has_writes,
+                    )?;
+                    analyzed_branches.push((c_expr, a_body));
+                }
+                let a_else = match otherwise {
+                    Some(body) => {
+                        let mut else_scope = scope.clone();
+                        Some(analyze_proc_stmts(
+                            catalog,
+                            source_text,
+                            session,
+                            tenant,
+                            body,
+                            &mut else_scope,
+                            cursors,
+                            rep_plan,
+                            has_writes,
+                        )?)
+                    }
+                    None => None,
+                };
+                out.push(AnalyzedProcStmt::Case {
+                    subject: analyzed_subject,
+                    branches: analyzed_branches,
+                    otherwise: a_else,
+                });
+            }
+            PS::While {
+                condition, body, ..
+            } => {
+                let mut ca = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let typed = ca.expression(condition, &[])?;
+                ca.expect_bool(&typed, condition.span)?;
+                let c_expr = AnalyzedExpr {
+                    expr: typed.expr,
+                    ty: DataType::Bool,
+                    parameters: ca.parameters,
+                };
+                let mut loop_scope = scope.clone();
+                let a_body = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    body,
+                    &mut loop_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                )?;
+                out.push(AnalyzedProcStmt::While {
+                    condition: c_expr,
+                    body: a_body,
+                });
+            }
+            PS::Repeat { count, body, .. } => {
+                procedure_count_type(catalog, source_text, session, tenant, scope, count)?;
+                let count_expr = analyze_proc_expr(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    scope,
+                    cursors,
+                    count,
+                )?;
+                let mut loop_scope = scope.clone();
+                upsert_scope_var(
+                    &mut loop_scope,
+                    "iteration",
+                    DataType::U64,
+                    crate::catalog::ParameterMode::In,
+                );
+                let a_body = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    body,
+                    &mut loop_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                )?;
+                out.push(AnalyzedProcStmt::Repeat {
+                    count: count_expr,
+                    body: a_body,
+                });
+            }
+            PS::ForQuery {
+                variable,
+                source,
+                body,
+                ..
+            } => {
+                let mut sa = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let source_plan =
+                    procedure_query_plan(&mut sa, source, source_text, "for loop source")?;
+                let sa_params = sa.parameters;
+                let cols = source_plan.columns();
+                let stored_cols: Vec<StoredColumn> = cols
+                    .iter()
+                    .map(|c| StoredColumn {
+                        name: c.name.clone(),
+                        data_type: c.ty.data_type(),
+                        collation: c.collation,
+                    })
+                    .collect();
+                let var_dt = if cols.len() == 1 {
+                    cols[0].ty.data_type()
+                } else {
+                    DataType::Json
+                };
+                let mut loop_scope = scope.clone();
+                upsert_scope_var(
+                    &mut loop_scope,
+                    &variable.value,
+                    var_dt.clone(),
+                    crate::catalog::ParameterMode::In,
+                );
+                let var_key = format!("\0var:{}", variable.value);
+                let prev_rec = if stored_cols.len() > 1 {
+                    cursors.insert(var_key.clone(), stored_cols)
+                } else {
+                    cursors.remove(&var_key)
+                };
+                let a_body = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    body,
+                    &mut loop_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                );
+                if let Some(prev) = prev_rec {
+                    cursors.insert(var_key, prev);
+                } else {
+                    cursors.remove(&var_key);
+                }
+                let a_body = a_body?;
+                out.push(AnalyzedProcStmt::ForQuery {
+                    variable: variable.value.clone(),
+                    data_type: var_dt,
+                    source: source_plan,
+                    parameters: sa_params,
+                    body: a_body,
+                });
+            }
+            PS::DeclareCursor { name, query, .. } => {
+                let mut qa = Analyzer::new(
+                    catalog,
+                    source_text,
+                    session,
+                    None,
+                    tenant,
+                    Some(scope),
+                    TriggerScope::None,
+                )
+                .with_record_columns(cursors);
+                let plan = procedure_query_plan(&mut qa, query, source_text, "cursor query")?;
+                let qa_params = qa.parameters;
+                let cols: Vec<StoredColumn> = plan
+                    .columns()
+                    .iter()
+                    .map(|c| StoredColumn {
+                        name: c.name.clone(),
+                        data_type: c.ty.data_type(),
+                        collation: c.collation,
+                    })
+                    .collect();
+                cursors.insert(name.value.clone(), cols);
+                out.push(AnalyzedProcStmt::DeclareCursor {
+                    name: name.value.clone(),
+                    query: plan,
+                    parameters: qa_params,
+                });
+            }
+            PS::ForCursor {
+                variable,
+                cursor,
+                body,
+                ..
+            } => {
+                let Some(cols) = cursors.get(&cursor.value).cloned() else {
+                    return Err(semantic_error(
+                        source_text,
+                        cursor.span,
+                        format!("there is no declared cursor `{}`", cursor.value),
+                    ));
+                };
+                let var_dt = if cols.len() == 1 {
+                    cols[0].data_type.clone()
+                } else {
+                    DataType::Json
+                };
+                let mut loop_scope = scope.clone();
+                upsert_scope_var(
+                    &mut loop_scope,
+                    &variable.value,
+                    var_dt,
+                    crate::catalog::ParameterMode::In,
+                );
+                let var_key = format!("\0var:{}", variable.value);
+                let prev_rec = if cols.len() > 1 {
+                    cursors.insert(var_key.clone(), cols.clone())
+                } else {
+                    cursors.remove(&var_key)
+                };
+                let a_body = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    body,
+                    &mut loop_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                );
+                if let Some(prev) = prev_rec {
+                    cursors.insert(var_key, prev);
+                } else {
+                    cursors.remove(&var_key);
+                }
+                let a_body = a_body?;
+                out.push(AnalyzedProcStmt::ForCursor {
+                    variable: variable.value.clone(),
+                    cursor: cursor.value.clone(),
+                    columns: cols,
+                    body: a_body,
+                });
+            }
+            PS::FetchCursor {
+                cursor, variable, ..
+            } => {
+                let Some(cols) = cursors.get(&cursor.value).cloned() else {
+                    return Err(semantic_error(
+                        source_text,
+                        cursor.span,
+                        format!("there is no declared cursor `{}`", cursor.value),
+                    ));
+                };
+                let var_dt = if cols.len() == 1 {
+                    cols[0].data_type.clone()
+                } else {
+                    DataType::Json
+                };
+                upsert_scope_var(
+                    scope,
+                    &variable.value,
+                    var_dt.clone(),
+                    crate::catalog::ParameterMode::In,
+                );
+                let var_key = format!("\0var:{}", variable.value);
+                if cols.len() > 1 {
+                    cursors.insert(var_key, cols.clone());
+                } else {
+                    cursors.remove(&var_key);
+                }
+                out.push(AnalyzedProcStmt::FetchCursor {
+                    cursor: cursor.value.clone(),
+                    variable: variable.value.clone(),
+                    data_type: var_dt,
+                    columns: cols,
+                });
+            }
+            PS::CloseCursor { cursor, .. } => {
+                if !cursors.contains_key(&cursor.value) {
+                    return Err(semantic_error(
+                        source_text,
+                        cursor.span,
+                        format!("there is no declared cursor `{}`", cursor.value),
+                    ));
+                }
+                out.push(AnalyzedProcStmt::CloseCursor {
+                    cursor: cursor.value.clone(),
+                });
+            }
+            PS::TryCatch {
+                try_body,
+                error_variable,
+                catch_body,
+                ..
+            } => {
+                let mut try_scope = scope.clone();
+                let a_try = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    try_body,
+                    &mut try_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                )?;
+                let mut catch_scope = scope.clone();
+                let err_name = error_variable.as_ref().map(|n| n.value.clone());
+                if let Some(ref en) = err_name {
+                    upsert_scope_var(
+                        &mut catch_scope,
+                        en,
+                        DataType::Text,
+                        crate::catalog::ParameterMode::In,
+                    );
+                }
+                let a_catch = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    catch_body,
+                    &mut catch_scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                )?;
+                out.push(AnalyzedProcStmt::TryCatch {
+                    try_body: a_try,
+                    error_variable: err_name,
+                    catch_body: a_catch,
+                });
+            }
+            PS::Savepoint { name, .. } => out.push(AnalyzedProcStmt::Savepoint(name.value.clone())),
+            PS::RollbackToSavepoint { name, .. } => {
+                out.push(AnalyzedProcStmt::RollbackToSavepoint(name.value.clone()))
+            }
+            PS::ReleaseSavepoint { name, .. } => {
+                out.push(AnalyzedProcStmt::ReleaseSavepoint(name.value.clone()))
+            }
+            PS::Call {
+                name, arguments, ..
+            } => {
+                let Some(target) = catalog.procedure(name).cloned() else {
+                    return Err(semantic_error(
+                        source_text,
+                        name.span,
+                        format!("there is no procedure `{}`", name.display()),
+                    ));
+                };
+                let max_args = target.parameters.len();
+                let min_args = target
+                    .parameters
+                    .iter()
+                    .rposition(|p| p.mode != crate::catalog::ParameterMode::Out)
+                    .map_or(0, |idx| idx + 1);
+                if arguments.len() < min_args || arguments.len() > max_args {
+                    return Err(semantic_error(
+                        source_text,
+                        name.span,
+                        format!(
+                            "the procedure `{}` expects {}..={} arguments, and this call gives {}",
+                            name.display(),
+                            min_args,
+                            max_args,
+                            arguments.len()
+                        ),
+                    ));
+                }
+                let mut bindings = Vec::with_capacity(target.parameters.len());
+                for (pos, param) in target.parameters.iter().enumerate() {
+                    if let Some(arg_expr) = arguments.get(pos) {
+                        let out_target = if matches!(
+                            param.mode,
+                            crate::catalog::ParameterMode::Out
+                                | crate::catalog::ParameterMode::InOut
+                        ) {
+                            match &arg_expr.kind {
+                                ExpressionKind::Parameter(Parameter::Named(var_name)) => {
+                                    Some(var_name.clone())
+                                }
+                                _ if param.mode == crate::catalog::ParameterMode::InOut => {
+                                    return Err(semantic_error(
+                                        source_text,
+                                        arg_expr.span,
+                                        format!(
+                                            "INOUT parameter `{}` must receive a `$variable`",
+                                            param.name
+                                        ),
+                                    ));
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let val_expr = analyze_proc_expr(
+                            catalog,
+                            source_text,
+                            session,
+                            tenant,
+                            scope,
+                            cursors,
+                            arg_expr,
+                        )?;
+                        let actual_ty = Type::Data(val_expr.ty.clone());
+                        if !procedure_argument_fits(&actual_ty, &param.data_type) {
+                            return Err(semantic_error(
+                                source_text,
+                                arg_expr.span,
+                                format!(
+                                    "argument {} of `{}` is {}, expected {}",
+                                    pos + 1,
+                                    name.display(),
+                                    val_expr.ty,
+                                    param.data_type
+                                ),
+                            ));
+                        }
+                        bindings.push(CallArgBinding {
+                            value: val_expr,
+                            out_target,
+                        });
+                    } else {
+                        bindings.push(CallArgBinding {
+                            value: AnalyzedExpr {
+                                expr: Expr::Literal(Value::Null),
+                                ty: param.data_type.clone(),
+                                parameters: Parameters::default(),
+                            },
+                            out_target: None,
+                        });
+                    }
+                }
+                *has_writes = true;
+                out.push(AnalyzedProcStmt::Call {
+                    procedure: target,
+                    arguments: bindings,
+                });
+            }
+            PS::Raise { message, .. } => {
+                let msg = analyze_proc_expr(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    scope,
+                    cursors,
+                    message,
+                )?;
+                out.push(AnalyzedProcStmt::Raise { message: msg });
+            }
+            PS::Break(_) => out.push(AnalyzedProcStmt::Break),
+            PS::Continue(_) => out.push(AnalyzedProcStmt::Continue),
+            PS::Transaction { statements, .. } => {
+                let inner = analyze_proc_stmts(
+                    catalog,
+                    source_text,
+                    session,
+                    tenant,
+                    statements,
+                    scope,
+                    cursors,
+                    rep_plan,
+                    has_writes,
+                )?;
+                out.push(AnalyzedProcStmt::Transaction { statements: inner });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Analyze a read-only pipeline of a procedure body.
@@ -1295,6 +2512,7 @@ struct Analyzer<'a> {
     /// The parameters of the procedure body being analyzed. `None` for an
     /// ordinary statement; `Some(&[])` for a procedure that takes none.
     procedure_parameters: Option<&'a [ProcedureParameter]>,
+    record_columns: Option<&'a HashMap<String, Vec<StoredColumn>>>,
     /// The inserted row that `new.<field>` names in a row-level trigger body.
     trigger_scope: TriggerScope<'a>,
     /// The session whose values `session.*` resolves to while a policy is
@@ -1400,6 +2618,7 @@ impl<'a> Analyzer<'a> {
             session,
             tenant,
             procedure_parameters,
+            record_columns: None,
             trigger_scope,
             policy_session,
             parameters: Parameters::default(),
@@ -1417,6 +2636,14 @@ impl<'a> Analyzer<'a> {
             defining: Vec::new(),
             writing: false,
         }
+    }
+
+    fn with_record_columns(
+        mut self,
+        record_columns: &'a HashMap<String, Vec<StoredColumn>>,
+    ) -> Self {
+        self.record_columns = Some(record_columns);
+        self
     }
 }
 
@@ -1602,11 +2829,50 @@ impl<'a> Analyzer<'a> {
                 if_exists: *if_exists,
             }),
             StatementKind::NextVal { name } => Ok(Bound::NextVal { name: name.clone() }),
-            StatementKind::CreateFunction { name, source } => Ok(Bound::CreateFunction {
-                name: name.clone(),
-                source: source.clone(),
-            }),
-            StatementKind::DropFunction { name, if_exists } => Ok(Bound::DropFunction {
+            StatementKind::CreateFunction {
+                name,
+                parameters,
+                return_def,
+                language,
+                wasm_export,
+                or_replace,
+                source,
+            } => self.create_function(
+                name,
+                parameters,
+                return_def,
+                *language,
+                wasm_export.as_deref(),
+                *or_replace,
+                source,
+            ),
+            StatementKind::DropFunction {
+                name,
+                parameter_types,
+                if_exists,
+            } => self.drop_function(name, parameter_types.as_deref(), *if_exists),
+            StatementKind::CreateAggregate {
+                name,
+                input_type,
+                state_type,
+                return_type,
+                init_source,
+                step_source,
+                combine_source,
+                final_source,
+                or_replace,
+            } => self.create_aggregate(
+                name,
+                input_type,
+                state_type,
+                return_type.as_ref(),
+                init_source,
+                step_source,
+                combine_source.as_deref(),
+                final_source.as_deref(),
+                *or_replace,
+            ),
+            StatementKind::DropAggregate { name, if_exists } => Ok(Bound::DropAggregate {
                 name: name.clone(),
                 if_exists: *if_exists,
             }),
@@ -1614,8 +2880,9 @@ impl<'a> Analyzer<'a> {
                 name,
                 parameters,
                 security,
+                or_replace,
                 source,
-            } => self.create_procedure(name, parameters, *security, source),
+            } => self.create_procedure(name, parameters, *security, *or_replace, source),
             StatementKind::CallProcedure { name, arguments } => {
                 self.call_procedure(name, arguments)
             }
@@ -2243,12 +3510,374 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    /// Analyze `create procedure name(...) [security definer|invoker] as <source>`.
+    #[allow(clippy::too_many_arguments)]
+    fn create_function(
+        &mut self,
+        name: &Name,
+        parameters: &[crate::ast::ProcedureParameterDefinition],
+        return_def: &crate::ast::FunctionReturnDef,
+        language: crate::catalog::FunctionLanguage,
+        wasm_export: Option<&str>,
+        or_replace: bool,
+        source: &str,
+    ) -> SpydResult<Bound> {
+        let mut resolved_params: Vec<ProcedureParameter> = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            if parameter.mode != crate::catalog::ParameterMode::In {
+                return Err(self.error(
+                    parameter.span,
+                    format!(
+                        "function parameter `{}` cannot use `OUT` or `INOUT`",
+                        parameter.name.value
+                    ),
+                ));
+            }
+            if resolved_params
+                .iter()
+                .any(|known| known.name == parameter.name.value)
+            {
+                return Err(self.error(
+                    parameter.name.span,
+                    format!("the parameter `{}` appears twice", parameter.name.value),
+                ));
+            }
+            let data_type = resolve_type(self.catalog, &parameter.data_type, self.source)?;
+            resolved_params.push(ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: parameter.name.value.clone(),
+                data_type,
+            });
+        }
+        let param_types: Vec<DataType> =
+            resolved_params.iter().map(|p| p.data_type.clone()).collect();
+
+        match return_def {
+            crate::ast::FunctionReturnDef::Table(cols) => {
+                if language == crate::catalog::FunctionLanguage::Wasm {
+                    return Err(self.error(
+                        name.span,
+                        "WebAssembly functions must return a scalar type, not TABLE(...)",
+                    ));
+                }
+                if cols.is_empty() {
+                    return Err(self.error(
+                        name.span,
+                        "table-valued function requires at least one output column",
+                    ));
+                }
+                let mut stored_cols = Vec::with_capacity(cols.len());
+                for col in cols {
+                    if stored_cols
+                        .iter()
+                        .any(|c: &StoredColumn| c.name == col.name.value)
+                    {
+                        return Err(self.error(
+                            col.name.span,
+                            format!("duplicate output column `{}`", col.name.value),
+                        ));
+                    }
+                    let data_type = resolve_type(self.catalog, &col.data_type, self.source)?;
+                    stored_cols.push(StoredColumn {
+                        name: col.name.value.clone(),
+                        data_type,
+                        collation: Collation::Binary,
+                    });
+                }
+                let analyzed = analyze_procedure_body(
+                    self.catalog,
+                    source,
+                    self.session,
+                    self.tenant,
+                    &resolved_params,
+                )?;
+                if analyzed.transaction.is_some() {
+                    return Err(self.error(
+                        name.span,
+                        "table-valued functions cannot contain `transaction {}` blocks",
+                    ));
+                }
+                if let Some(block) = &analyzed.block {
+                    if block.has_writes {
+                        return Err(self.error(
+                            name.span,
+                            "table-valued functions must be read-only",
+                        ));
+                    }
+                    validate_udf_block_stmts(&block.statements, true, source, name.span)?;
+                } else {
+                    let produced = analyzed.plan.columns();
+                    if produced.len() != stored_cols.len() {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "table-valued function `{}` query returns {} column(s), declared {}",
+                                name.display(),
+                                produced.len(),
+                                stored_cols.len()
+                            ),
+                        ));
+                    }
+                }
+                Ok(Bound::CreateFunction {
+                    function: BoundFunctionDef {
+                        name: name.clone(),
+                        parameters: resolved_params,
+                        return_type: None,
+                        return_kind: crate::catalog::FunctionReturnKind::Table(stored_cols),
+                        language,
+                        source: source.to_owned(),
+                        wasm_bytes: None,
+                        wasm_export: None,
+                    },
+                    or_replace,
+                })
+            }
+            crate::ast::FunctionReturnDef::Scalar(ret_opt) => {
+                if language == crate::catalog::FunctionLanguage::Wasm {
+                    let Some(ret_ast) = ret_opt else {
+                        return Err(self.error(
+                            name.span,
+                            "WebAssembly functions must declare an explicit scalar return type (`-> type`)",
+                        ));
+                    };
+                    let ret_ty = resolve_type(self.catalog, ret_ast, self.source)?;
+                    let bytes = crate::wasm_udf::decode_wasm_payload(source)?;
+                    let requested = wasm_export.unwrap_or(&name.value);
+                    let resolved_export = crate::wasm_udf::validate_wasm_module(
+                        &bytes,
+                        requested,
+                        &param_types,
+                        &ret_ty,
+                    )?;
+                    return Ok(Bound::CreateFunction {
+                        function: BoundFunctionDef {
+                            name: name.clone(),
+                            parameters: resolved_params,
+                            return_type: Some(ret_ty),
+                            return_kind: crate::catalog::FunctionReturnKind::Scalar,
+                            language,
+                            source: source.to_owned(),
+                            wasm_bytes: Some(bytes),
+                            wasm_export: Some(resolved_export),
+                        },
+                        or_replace,
+                    });
+                }
+                let ret_ty_opt = ret_opt
+                    .as_ref()
+                    .map(|t| resolve_type(self.catalog, t, self.source))
+                    .transpose()?;
+                let return_type = if is_udf_block_source(source) {
+                    let analyzed = analyze_procedure_body(
+                        self.catalog,
+                        source,
+                        self.session,
+                        self.tenant,
+                        &resolved_params,
+                    )?;
+                    if analyzed.transaction.is_some() {
+                        return Err(self.error(
+                            name.span,
+                            "scalar functions cannot contain `transaction {}` blocks",
+                        ));
+                    }
+                    let Some(block) = &analyzed.block else {
+                        return Err(self.error(
+                            name.span,
+                            "scalar function block must contain statements ending with `return`",
+                        ));
+                    };
+                    if block.has_writes {
+                        return Err(self.error(
+                            name.span,
+                            "scalar functions must be read-only",
+                        ));
+                    }
+                    validate_udf_block_stmts(&block.statements, false, source, name.span)?;
+                    match ret_ty_opt {
+                        Some(dt) => Some(dt),
+                        None => Some(first_return_type(&block.statements).ok_or_else(|| {
+                            self.error(
+                                name.span,
+                                "procedural scalar function must declare `-> type` or contain `return <expr>`",
+                            )
+                        })?),
+                    }
+                } else if resolved_params.is_empty() && ret_ty_opt.is_none() {
+                    // Legacy 0-argument expression function: allow referencing caller's columns.
+                    let _ = crate::parser::parse_expression(source)?;
+                    None
+                } else {
+                    let expr_ast = crate::parser::parse_expression(source)?;
+                    let mut expr_analyzer = Analyzer::new(
+                        self.catalog,
+                        source,
+                        self.session,
+                        None,
+                        self.tenant,
+                        Some(&resolved_params),
+                        TriggerScope::None,
+                    );
+                    let typed = expr_analyzer.expression(&expr_ast, &[])?;
+                    if let Some(ref declared) = ret_ty_opt {
+                        let _ = expr_analyzer.assignable(typed, declared, expr_ast.span)?;
+                        Some(declared.clone())
+                    } else {
+                        Some(match typed.ty {
+                            Type::Data(dt) => dt,
+                            Type::Interval => DataType::I64,
+                            Type::Null => DataType::Text,
+                        })
+                    }
+                };
+                Ok(Bound::CreateFunction {
+                    function: BoundFunctionDef {
+                        name: name.clone(),
+                        parameters: resolved_params,
+                        return_type,
+                        return_kind: crate::catalog::FunctionReturnKind::Scalar,
+                        language,
+                        source: source.to_owned(),
+                        wasm_bytes: None,
+                        wasm_export: None,
+                    },
+                    or_replace,
+                })
+            }
+        }
+    }
+
+    fn drop_function(
+        &self,
+        name: &Name,
+        parameter_types: Option<&[crate::ast::TypeName]>,
+        if_exists: bool,
+    ) -> SpydResult<Bound> {
+        let resolved_types = parameter_types
+            .map(|types| {
+                types
+                    .iter()
+                    .map(|t| resolve_type(self.catalog, t, self.source))
+                    .collect::<SpydResult<Vec<DataType>>>()
+            })
+            .transpose()?;
+        Ok(Bound::DropFunction {
+            name: name.clone(),
+            parameter_types: resolved_types,
+            if_exists,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_aggregate(
+        &self,
+        name: &Name,
+        input_type: &crate::ast::TypeName,
+        state_type: &crate::ast::TypeName,
+        return_type: Option<&crate::ast::TypeName>,
+        init_source: &str,
+        step_source: &str,
+        combine_source: Option<&str>,
+        final_source: Option<&str>,
+        or_replace: bool,
+    ) -> SpydResult<Bound> {
+        let input_dt = resolve_type(self.catalog, input_type, self.source)?;
+        let state_dt = resolve_type(self.catalog, state_type, self.source)?;
+        let return_dt = match return_type {
+            Some(rt) => resolve_type(self.catalog, rt, self.source)?,
+            None => state_dt.clone(),
+        };
+        let _ = compile_uda_expr(
+            self.catalog,
+            init_source,
+            self.session,
+            self.tenant,
+            &[],
+            &state_dt,
+            name.span,
+        )?;
+        let step_params = [
+            ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: "state".to_owned(),
+                data_type: state_dt.clone(),
+            },
+            ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: "value".to_owned(),
+                data_type: input_dt.clone(),
+            },
+        ];
+        let _ = compile_uda_expr(
+            self.catalog,
+            step_source,
+            self.session,
+            self.tenant,
+            &step_params,
+            &state_dt,
+            name.span,
+        )?;
+        if let Some(combine) = combine_source {
+            let combine_params = [
+                ProcedureParameter {
+                    mode: crate::catalog::ParameterMode::In,
+                    name: "left".to_owned(),
+                    data_type: state_dt.clone(),
+                },
+                ProcedureParameter {
+                    mode: crate::catalog::ParameterMode::In,
+                    name: "right".to_owned(),
+                    data_type: state_dt.clone(),
+                },
+            ];
+            let _ = compile_uda_expr(
+                self.catalog,
+                combine,
+                self.session,
+                self.tenant,
+                &combine_params,
+                &state_dt,
+                name.span,
+            )?;
+        }
+        if let Some(final_src) = final_source {
+            let final_params = [ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: "state".to_owned(),
+                data_type: state_dt.clone(),
+            }];
+            let _ = compile_uda_expr(
+                self.catalog,
+                final_src,
+                self.session,
+                self.tenant,
+                &final_params,
+                &return_dt,
+                name.span,
+            )?;
+        }
+        Ok(Bound::CreateAggregate {
+            aggregate: BoundAggregateDef {
+                name: name.clone(),
+                input_type: input_dt,
+                state_type: state_dt,
+                return_type: return_dt,
+                init_source: init_source.to_owned(),
+                step_source: step_source.to_owned(),
+                combine_source: combine_source.map(str::to_owned),
+                final_source: final_source.map(str::to_owned),
+            },
+            or_replace,
+        })
+    }
+
+    /// Analyze `create [or replace] procedure name(...) [security definer|invoker] as <source>`.
     fn create_procedure(
         &mut self,
         name: &Name,
         parameters: &[crate::ast::ProcedureParameterDefinition],
         security: AstProcedureSecurity,
+        or_replace: bool,
         source: &str,
     ) -> SpydResult<Bound> {
         let security = match security {
@@ -2268,14 +3897,34 @@ impl<'a> Analyzer<'a> {
             }
             let data_type = resolve_type(self.catalog, &parameter.data_type, self.source)?;
             resolved.push(ProcedureParameter {
+                mode: parameter.mode,
                 name: parameter.name.value.clone(),
                 data_type,
             });
         }
+        // Register the new procedure signature in a transient scratch catalog so
+        // self-recursive `CALL self(...)` resolves cleanly during analysis.
+        let scratch_catalog = if let Ok(change) = self.catalog.create_procedure(
+            name,
+            resolved.clone(),
+            source,
+            Vec::new(),
+            "system",
+            ProcedureSecurity::Invoker,
+            None,
+            true,
+            self.source,
+        ) {
+            Some(change.catalog)
+        } else {
+            None
+        };
+        let analysis_catalog = scratch_catalog.as_ref().unwrap_or(self.catalog);
         let analyzed =
-            analyze_procedure_body(self.catalog, source, self.session, self.tenant, &resolved)?;
+            analyze_procedure_body(analysis_catalog, source, self.session, self.tenant, &resolved)?;
         let for_source = analyzed.for_loop.map(|for_loop| for_loop.source);
         let transaction = analyzed.transaction;
+        let block = analyzed.block;
         let plan = analyzed.plan;
         let columns: Vec<StoredColumn> = plan
             .columns()
@@ -2291,19 +3940,16 @@ impl<'a> Analyzer<'a> {
             parameters: resolved,
             source: source.to_owned(),
             security,
+            or_replace,
             columns,
             plan,
             for_source,
             transaction,
+            block,
         })
     }
 
     /// Analyze `call name(argument, ...)`.
-    ///
-    /// The arguments are evaluated in the caller's context and bound to the
-    /// declared parameters by position. An invoker body is analyzed under the
-    /// caller's security context. A definer body is analyzed under the
-    /// context captured when it was defined, with the caller's tenant.
     fn call_procedure(&mut self, name: &Name, arguments: &[Expression]) -> SpydResult<Bound> {
         let Some(procedure) = self.catalog.procedure(name).cloned() else {
             let schema = name.schema_name().unwrap_or(crate::catalog::DEFAULT_SCHEMA);
@@ -2326,7 +3972,13 @@ impl<'a> Analyzer<'a> {
                 ),
             ));
         };
-        if arguments.len() != procedure.parameters.len() {
+        let max_args = procedure.parameters.len();
+        let min_args = procedure
+            .parameters
+            .iter()
+            .rposition(|p| p.mode != crate::catalog::ParameterMode::Out)
+            .map_or(0, |idx| idx + 1);
+        if arguments.len() < min_args || arguments.len() > max_args {
             return Err(self.error(
                 name.span,
                 format!(
@@ -2337,10 +3989,12 @@ impl<'a> Analyzer<'a> {
                 ),
             ));
         }
-        let mut bound = Vec::with_capacity(arguments.len());
-        for (position, (argument, parameter)) in
-            arguments.iter().zip(&procedure.parameters).enumerate()
-        {
+        let mut bound = Vec::with_capacity(procedure.parameters.len());
+        for (position, parameter) in procedure.parameters.iter().enumerate() {
+            let Some(argument) = arguments.get(position) else {
+                bound.push(Expr::Literal(Value::Null));
+                continue;
+            };
             let typed = self.expression(argument, &[])?;
             if contains_subquery(&typed.expr) {
                 return Err(self.error(
@@ -2377,6 +4031,7 @@ impl<'a> Analyzer<'a> {
             for_loop,
             while_loop,
             transaction,
+            block,
         } = analyze_procedure_body(
             self.catalog,
             &procedure.source,
@@ -2384,7 +4039,9 @@ impl<'a> Analyzer<'a> {
             self.tenant,
             &procedure.parameters,
         )?;
-        self.check_frozen_columns(name, "procedure", &procedure.columns, &plan)?;
+        if block.is_none() {
+            self.check_frozen_columns(name, "procedure", &procedure.columns, &plan)?;
+        }
         Ok(Bound::CallProcedure {
             procedure,
             arguments: bound,
@@ -2395,6 +4052,7 @@ impl<'a> Analyzer<'a> {
             for_loop,
             while_loop,
             transaction,
+            block,
         })
     }
 
@@ -3330,11 +4988,180 @@ impl<'a> Analyzer<'a> {
                 expression.kind = ExpressionKind::Field(vec![Name::new(column, expression.span)]);
                 return Ok(());
             }
+            if let Some(uda_schema) = self.catalog.aggregate(name).cloned() {
+                if inside {
+                    return Err(self.error(
+                        expression.span,
+                        "an aggregate cannot hold another aggregate",
+                    ));
+                }
+                let (aggregate, ty) = self.user_aggregate_call(
+                    &uda_schema,
+                    arguments,
+                    *distinct,
+                    *star,
+                    input,
+                    expression.span,
+                )?;
+                let column = format!("\u{0}aggregate{}", lifted.len());
+                lifted.push(aggregate);
+                hidden.push(Column {
+                    name: column.clone(),
+                    qualifier: None,
+                    encrypted: false,
+                    collation: Collation::Binary,
+                    ty,
+                });
+                expression.kind = ExpressionKind::Field(vec![Name::new(column, expression.span)]);
+                return Ok(());
+            }
         }
         for child in expression.children_mut() {
             self.lift_aggregates(child, input, lifted, hidden, inside)?;
         }
         Ok(())
+    }
+
+    fn user_aggregate_call(
+        &mut self,
+        uda: &crate::catalog::AggregateSchema,
+        arguments: &[Expression],
+        distinct: bool,
+        star: bool,
+        input: &[Column],
+        span: Span,
+    ) -> SpydResult<(crate::plan::Aggregate, Type)> {
+        if star {
+            return Err(self.error(
+                span,
+                format!("`{}(*)` is not valid for a user-defined aggregate", uda.name),
+            ));
+        }
+        let [arg_ast] = arguments else {
+            return Err(self.error(
+                span,
+                format!("user aggregate `{}` takes 1 argument", uda.name),
+            ));
+        };
+        let mut arg_copy = arg_ast.clone();
+        let (mut scratch, mut columns) = (Vec::new(), Vec::new());
+        self.lift_aggregates(&mut arg_copy, input, &mut scratch, &mut columns, true)?;
+        let typed = self.expression(&arg_copy, input)?;
+        if uses_encrypted(&typed.expr, input) {
+            return Err(self.error(
+                span,
+                "an encrypted field cannot be passed to a user-defined aggregate",
+            ));
+        }
+        let arg_expr = if matches!(typed.ty, Type::Null) {
+            typed.expr
+        } else {
+            let arg_dt = typed.ty.data_type();
+            if arg_dt == uda.input_type {
+                typed.expr
+            } else {
+                self.assignable(typed, &uda.input_type, arg_ast.span)?
+            }
+        };
+
+        let init = compile_uda_expr(
+            self.catalog,
+            &uda.init_source,
+            self.session,
+            self.tenant,
+            &[],
+            &uda.state_type,
+            span,
+        )?;
+        let step_params = [
+            ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: "state".to_owned(),
+                data_type: uda.state_type.clone(),
+            },
+            ProcedureParameter {
+                mode: crate::catalog::ParameterMode::In,
+                name: "value".to_owned(),
+                data_type: uda.input_type.clone(),
+            },
+        ];
+        let step = compile_uda_expr(
+            self.catalog,
+            &uda.step_source,
+            self.session,
+            self.tenant,
+            &step_params,
+            &uda.state_type,
+            span,
+        )?;
+        let combine = uda
+            .combine_source
+            .as_ref()
+            .map(|src| {
+                let combine_params = [
+                    ProcedureParameter {
+                        mode: crate::catalog::ParameterMode::In,
+                        name: "left".to_owned(),
+                        data_type: uda.state_type.clone(),
+                    },
+                    ProcedureParameter {
+                        mode: crate::catalog::ParameterMode::In,
+                        name: "right".to_owned(),
+                        data_type: uda.state_type.clone(),
+                    },
+                ];
+                compile_uda_expr(
+                    self.catalog,
+                    src,
+                    self.session,
+                    self.tenant,
+                    &combine_params,
+                    &uda.state_type,
+                    span,
+                )
+            })
+            .transpose()?;
+        let finalize = uda
+            .final_source
+            .as_ref()
+            .map(|src| {
+                let final_params = [ProcedureParameter {
+                    mode: crate::catalog::ParameterMode::In,
+                    name: "state".to_owned(),
+                    data_type: uda.state_type.clone(),
+                }];
+                compile_uda_expr(
+                    self.catalog,
+                    src,
+                    self.session,
+                    self.tenant,
+                    &final_params,
+                    &uda.return_type,
+                    span,
+                )
+            })
+            .transpose()?;
+
+        let compiled = Arc::new(crate::udf_exec::CompiledUserAggregate {
+            name: uda.name.clone(),
+            input_type: uda.input_type.clone(),
+            state_type: uda.state_type.clone(),
+            return_type: uda.return_type.clone(),
+            init,
+            step,
+            combine,
+            finalize,
+        });
+        Ok((
+            crate::plan::Aggregate {
+                kind: crate::plan::AggregateKind::UserDefined,
+                argument: Some(arg_expr),
+                distinct,
+                output: uda.return_type.clone(),
+                user_defined: Some(compiled),
+            },
+            Type::Data(uda.return_type.clone()),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3479,6 +5306,9 @@ impl<'a> Analyzer<'a> {
                 }
                 (DataType::F64, Type::Data(DataType::F64))
             }
+            K::UserDefined => {
+                unreachable!("user-defined aggregates route through Analyzer::user_aggregate_call")
+            }
         };
         Ok((
             crate::plan::Aggregate {
@@ -3486,6 +5316,7 @@ impl<'a> Analyzer<'a> {
                 argument: argument.map(|typed| typed.expr),
                 distinct,
                 output,
+                user_defined: None,
             },
             ty,
         ))
@@ -4244,6 +6075,97 @@ impl<'a> Analyzer<'a> {
                 self.secure_scan(scan_of(collection))
             }
             Source::Subquery(query) => self.pipeline(query),
+            Source::TableFunction {
+                name,
+                arguments,
+                span,
+            } => {
+                let mut arg_typed = Vec::with_capacity(arguments.len());
+                let mut arg_types = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    let t = self.expression(arg, &[])?;
+                    let opt_dt = match &t.ty {
+                        Type::Null => None,
+                        Type::Interval => Some(DataType::I64),
+                        Type::Data(dt) => Some(dt.clone()),
+                    };
+                    arg_types.push(opt_dt);
+                    arg_typed.push(t);
+                }
+                let Some(function) = self
+                    .catalog
+                    .resolve_function(name, &arg_types, self.source, *span)?
+                    .cloned()
+                else {
+                    return Err(self.error(
+                        *span,
+                        format!("there is no table-valued function `{}`", name.display()),
+                    ));
+                };
+                let crate::catalog::FunctionReturnKind::Table(ref declared_cols) =
+                    function.return_kind
+                else {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "`{}` is a scalar function, not a table-valued function",
+                            function.display()
+                        ),
+                    ));
+                };
+                let columns: Vec<Column> = declared_cols
+                    .iter()
+                    .map(|col| Column {
+                        name: col.name.clone(),
+                        qualifier: Some(function.name.clone()),
+                        ty: Type::Data(col.data_type.clone()),
+                        encrypted: false,
+                        collation: col.collation,
+                    })
+                    .collect();
+                let coerced_args: Vec<Expr> = arg_typed
+                    .into_iter()
+                    .zip(&function.parameters)
+                    .map(|(typed, param)| match &typed.ty {
+                        Type::Data(dt) if dt == &param.data_type => typed.expr,
+                        _ => Expr::Cast {
+                            operand: Box::new(typed.expr),
+                            target: param.data_type.clone(),
+                        },
+                    })
+                    .collect();
+                let analyzed = analyze_procedure_body(
+                    self.catalog,
+                    &function.source,
+                    self.session,
+                    self.tenant,
+                    &function.parameters,
+                )?;
+                let body = if let Some(block) = analyzed.block {
+                    crate::udf_exec::TableFunctionBody::Block {
+                        block,
+                        parameters: function.parameters.clone(),
+                        columns: columns.clone(),
+                    }
+                } else {
+                    crate::udf_exec::TableFunctionBody::Query {
+                        plan: Box::new(analyzed.plan),
+                        parameters: analyzed.parameters,
+                        declared_params: function
+                            .parameters
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect(),
+                        columns: columns.clone(),
+                    }
+                };
+                Ok(Plan::TableFunction {
+                    name: function.signature_display(),
+                    columns,
+                    arguments: coerced_args,
+                    body: Arc::new(body),
+                })
+            }
             Source::System(span) => Err(self.error(
                 *span,
                 "`system` reports through `stats` or `queries`, as in system | stats wal",
@@ -6113,6 +8035,42 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Index { operand, index } => {
                 let typed = self.expression(operand, columns)?;
+                if matches!(typed.ty, Type::Data(DataType::Json))
+                    && let ExpressionKind::Literal(Literal::String(key)) = &index.kind
+                    && let Some(param_name) = match &operand.kind {
+                        ExpressionKind::Parameter(Parameter::Named(name)) => Some(name.as_str()),
+                        ExpressionKind::Parameter(Parameter::Positional(pos)) => self
+                            .procedure_parameters
+                            .and_then(|params| params.get(pos.saturating_sub(1) as usize))
+                            .map(|p| p.name.as_str()),
+                        _ => None,
+                    }
+                    && let Some(cols) = self
+                        .record_columns
+                        .and_then(|map| map.get(&format!("\0var:{param_name}")))
+                {
+                    let Some(field) = cols.iter().find(|c| c.name == *key) else {
+                        return Err(self.error(
+                            index.span,
+                            format!("the record variable `${param_name}` has no column `{key}`"),
+                        ));
+                    };
+                    let index_expr = self.expression(index, columns)?;
+                    let inner = Expr::Member {
+                        operand: Box::new(typed.expr),
+                        member: Member::Index(Box::new(index_expr.expr)),
+                    };
+                    let result_dt = field.data_type.clone();
+                    let expr = if result_dt == DataType::Json {
+                        inner
+                    } else {
+                        Expr::Cast {
+                            operand: Box::new(inner),
+                            target: result_dt.clone(),
+                        }
+                    };
+                    return Ok(Typed::new(expr, Type::Data(result_dt)));
+                }
                 let result = match &typed.ty {
                     Type::Data(DataType::Json) => Type::Data(DataType::Json),
                     Type::Data(DataType::Array { element }) => Type::Data((**element).clone()),
@@ -6614,10 +8572,23 @@ impl<'a> Analyzer<'a> {
                 format!("`{}` takes neither `distinct` nor `*`", name.display()),
             ));
         }
-        if !arguments.is_empty() {
-            return Err(self.error(span, format!("`{}` takes no argument", name.display())));
+        let mut arg_typed = Vec::with_capacity(arguments.len());
+        let mut arg_types = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            let t = self.expression(arg, columns)?;
+            let opt_dt = match &t.ty {
+                Type::Null => None,
+                Type::Interval => Some(DataType::I64),
+                Type::Data(dt) => Some(dt.clone()),
+            };
+            arg_types.push(opt_dt);
+            arg_typed.push(t);
         }
-        let Some(function) = self.catalog.function(name) else {
+        let Some(function) = self
+            .catalog
+            .resolve_function(name, &arg_types, self.source, span)?
+            .cloned()
+        else {
             let schema = name.schema_name().unwrap_or(crate::catalog::DEFAULT_SCHEMA);
             let mut known: Vec<String> = self
                 .catalog
@@ -6628,6 +8599,7 @@ impl<'a> Analyzer<'a> {
                 .map(|function| function.name.clone())
                 .collect();
             known.sort();
+            known.dedup();
             return Err(self.error(
                 span,
                 format!(
@@ -6638,21 +8610,124 @@ impl<'a> Analyzer<'a> {
                 ),
             ));
         };
-        let called = function.display();
-        let body = function.source.clone();
-        if self.function_stack.iter().any(|name| name == &called) {
+        if matches!(
+            function.return_kind,
+            crate::catalog::FunctionReturnKind::Table(_)
+        ) {
+            return Err(self.error(
+                span,
+                format!(
+                    "table-valued function `{}` cannot be called in a scalar expression; use it as a pipeline source",
+                    function.display()
+                ),
+            ));
+        }
+        let called = function.signature_display();
+        if self.function_stack.iter().any(|known| known == &called) {
             return Err(self.error(span, format!("the function `{called}` refers to itself")));
         }
-        let expression = crate::parser::parse_expression(&body)?;
-        let procedure_parameters = self.procedure_parameters.take();
-        let trigger_scope = self.trigger_scope;
-        self.trigger_scope = TriggerScope::None;
-        self.function_stack.push(called);
-        let typed = self.expression(&expression, columns);
-        self.function_stack.pop();
-        self.procedure_parameters = procedure_parameters;
-        self.trigger_scope = trigger_scope;
-        typed
+
+        // Preserve legacy 0-arg column-referencing expression function expansion.
+        if function.parameters.is_empty()
+            && function.return_type.is_none()
+            && function.language != crate::catalog::FunctionLanguage::Wasm
+            && !is_udf_block_source(&function.source)
+        {
+            let expression = crate::parser::parse_expression(&function.source)?;
+            let procedure_parameters = self.procedure_parameters.take();
+            let trigger_scope = self.trigger_scope;
+            self.trigger_scope = TriggerScope::None;
+            self.function_stack.push(called);
+            let typed = self.expression(&expression, columns);
+            self.function_stack.pop();
+            self.procedure_parameters = procedure_parameters;
+            self.trigger_scope = trigger_scope;
+            return typed;
+        }
+
+        let return_type = function.return_type.clone().ok_or_else(|| {
+            self.error(
+                span,
+                format!("scalar function `{}` has no return type", function.display()),
+            )
+        })?;
+        let coerced_args: Vec<Expr> = arg_typed
+            .into_iter()
+            .zip(&function.parameters)
+            .map(|(typed, param)| match &typed.ty {
+                Type::Data(dt) if dt == &param.data_type => typed.expr,
+                _ => Expr::Cast {
+                    operand: Box::new(typed.expr),
+                    target: param.data_type.clone(),
+                },
+            })
+            .collect();
+
+        let body = if function.language == crate::catalog::FunctionLanguage::Wasm {
+            let bytes = function.wasm_bytes.as_ref().ok_or_else(|| {
+                self.error(
+                    span,
+                    format!("WASM function `{}` has no bytecode", function.display()),
+                )
+            })?;
+            let export = function
+                .wasm_export
+                .as_deref()
+                .unwrap_or(&function.name)
+                .to_owned();
+            crate::udf_exec::UserScalarBody::Wasm {
+                bytes: Arc::from(bytes.as_slice()),
+                export,
+                return_type: return_type.clone(),
+            }
+        } else if is_udf_block_source(&function.source) {
+            self.function_stack.push(called.clone());
+            let analyzed = analyze_procedure_body(
+                self.catalog,
+                &function.source,
+                self.session,
+                self.tenant,
+                &function.parameters,
+            );
+            self.function_stack.pop();
+            let analyzed = analyzed?;
+            let block = analyzed.block.ok_or_else(|| {
+                self.error(span, format!("function `{called}` has no executable block"))
+            })?;
+            crate::udf_exec::UserScalarBody::Block {
+                block,
+                parameters: function.parameters.clone(),
+                return_type: return_type.clone(),
+            }
+        } else {
+            let expr_ast = crate::parser::parse_expression(&function.source)?;
+            let mut sub = Analyzer::new(
+                self.catalog,
+                &function.source,
+                self.session,
+                None,
+                self.tenant,
+                Some(&function.parameters),
+                TriggerScope::None,
+            );
+            sub.function_stack = self.function_stack.clone();
+            sub.function_stack.push(called);
+            let mut typed = sub.expression(&expr_ast, &[])?;
+            remap_expr_params(&mut typed.expr, &sub.parameters, &function.parameters);
+            crate::udf_exec::UserScalarBody::Expr {
+                expr: Box::new(typed.expr),
+                param_count: function.parameters.len(),
+                return_type: return_type.clone(),
+            }
+        };
+        Ok(Typed::new(
+            Expr::UserScalarCall {
+                name: function.signature_display(),
+                body: Arc::new(body),
+                arguments: coerced_args,
+            },
+            Type::Data(return_type),
+        ))
     }
 
     /// A note about a schema that the database does not hold, for an error
@@ -6691,7 +8766,8 @@ impl<'a> Analyzer<'a> {
         if matches!(
             word.as_str(),
             "count" | "sum" | "avg" | "min" | "max" | "approx_count_distinct" | "approx_percentile"
-        ) {
+        ) || self.catalog.aggregate(name).is_some()
+        {
             return Err(self.error(
                 span,
                 format!("`{word}` adds up many rows; it belongs in `agg`, as in | agg {word}(...)"),
@@ -6706,7 +8782,7 @@ impl<'a> Analyzer<'a> {
         // missing feature, so the call is refused before the grouping runs.
         // A user-defined function of the same name is still callable.
         if matches!(word.as_str(), "grouping" | "grouping_id")
-            && self.catalog.function(name).is_none()
+            && self.catalog.functions_named(name).is_empty()
         {
             return Err(self.error(
                 span,
@@ -7629,7 +9705,7 @@ impl<'a> Analyzer<'a> {
                 let unit = time_unit(&word).expect("a unit");
                 (Function::Truncate(unit), Type::Data(DataType::Timestamp))
             }
-            _ if self.catalog.function(name).is_some() => {
+            _ if !self.catalog.functions_named(name).is_empty() => {
                 return self.user_function(name, arguments, distinct, star, columns, span);
             }
             _ => {
@@ -7929,11 +10005,224 @@ fn column_ref(columns: &[Column], position: usize) -> Expr {
     }
 }
 
+/// Analyze a standalone scalar expression string into `Expr` + `DataType`
+/// (used for FROM-less SQL `SELECT my_udf(...)`).
+pub(crate) fn analyze_scalar_expression(
+    catalog: &Catalog,
+    source_text: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+) -> SpydResult<(Expr, DataType)> {
+    let ast_expr = crate::parser::parse_expression(source_text)?;
+    let mut analyzer = Analyzer::new(
+        catalog,
+        source_text,
+        session,
+        None,
+        tenant,
+        None,
+        TriggerScope::None,
+    );
+    let typed = analyzer.expression(&ast_expr, &[])?;
+    let dt = match typed.ty {
+        Type::Data(dt) => dt,
+        Type::Interval => DataType::I64,
+        Type::Null => DataType::Text,
+    };
+    Ok((typed.expr, dt))
+}
+
+fn is_udf_block_source(source: &str) -> bool {
+    let s = source.trim_start();
+    if s.starts_with('{') {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    ["let", "return", "while", "repeat", "for", "if"]
+        .iter()
+        .any(|kw| {
+            lower.starts_with(kw)
+                && lower
+                    .as_bytes()
+                    .get(kw.len())
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        })
+}
+
+fn validate_udf_block_stmts(
+    stmts: &[AnalyzedProcStmt],
+    allow_table_yield: bool,
+    source: &str,
+    span: Span,
+) -> SpydResult<()> {
+    for stmt in stmts {
+        match stmt {
+            AnalyzedProcStmt::Let { .. }
+            | AnalyzedProcStmt::Set { .. }
+            | AnalyzedProcStmt::Return { .. }
+            | AnalyzedProcStmt::Raise { .. }
+            | AnalyzedProcStmt::Break
+            | AnalyzedProcStmt::Continue => {}
+            AnalyzedProcStmt::If {
+                branches,
+                otherwise,
+            } => {
+                for (_, body) in branches {
+                    validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+                }
+                if let Some(body) = otherwise {
+                    validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+                }
+            }
+            AnalyzedProcStmt::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, body) in branches {
+                    validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+                }
+                if let Some(body) = otherwise {
+                    validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+                }
+            }
+            AnalyzedProcStmt::While { body, .. } | AnalyzedProcStmt::Repeat { body, .. } => {
+                validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+            }
+            AnalyzedProcStmt::ReturnNext { .. }
+            | AnalyzedProcStmt::ReturnQuery { .. }
+            | AnalyzedProcStmt::SelectInto { .. }
+            | AnalyzedProcStmt::DeclareCursor { .. }
+            | AnalyzedProcStmt::FetchCursor { .. }
+            | AnalyzedProcStmt::CloseCursor { .. } => {
+                if !allow_table_yield {
+                    return Err(semantic_error(
+                        source,
+                        span,
+                        "cursors, queries, and RETURN NEXT/QUERY are only allowed inside table-valued functions or procedures",
+                    ));
+                }
+            }
+            AnalyzedProcStmt::ForQuery { body, .. } | AnalyzedProcStmt::ForCursor { body, .. } => {
+                if !allow_table_yield {
+                    return Err(semantic_error(
+                        source,
+                        span,
+                        "query/cursor loops are only allowed inside table-valued functions or procedures",
+                    ));
+                }
+                validate_udf_block_stmts(body, allow_table_yield, source, span)?;
+            }
+            AnalyzedProcStmt::Query { .. }
+            | AnalyzedProcStmt::TryCatch { .. }
+            | AnalyzedProcStmt::Savepoint(_)
+            | AnalyzedProcStmt::RollbackToSavepoint(_)
+            | AnalyzedProcStmt::ReleaseSavepoint(_)
+            | AnalyzedProcStmt::Call { .. }
+            | AnalyzedProcStmt::Transaction { .. } => {
+                return Err(semantic_error(
+                    source,
+                    span,
+                    "writes, savepoints, transactions, and nested CALL statements are not allowed inside functions",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn first_return_type(stmts: &[AnalyzedProcStmt]) -> Option<DataType> {
+    for stmt in stmts {
+        match stmt {
+            AnalyzedProcStmt::Return {
+                expression: Some(expr),
+            } => return Some(expr.ty.clone()),
+            AnalyzedProcStmt::If {
+                branches,
+                otherwise,
+            }
+            | AnalyzedProcStmt::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, body) in branches {
+                    if let Some(dt) = first_return_type(body) {
+                        return Some(dt);
+                    }
+                }
+                if let Some(body) = otherwise
+                    && let Some(dt) = first_return_type(body)
+                {
+                    return Some(dt);
+                }
+            }
+            AnalyzedProcStmt::While { body, .. } | AnalyzedProcStmt::Repeat { body, .. } => {
+                if let Some(dt) = first_return_type(body) {
+                    return Some(dt);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn remap_expr_params(expr: &mut Expr, collected: &Parameters, declared: &[ProcedureParameter]) {
+    if collected.positional > 0 || collected.named.is_empty() {
+        return;
+    }
+    let mapping: Vec<usize> = collected
+        .named
+        .iter()
+        .map(|name| {
+            declared
+                .iter()
+                .position(|p| p.name == *name)
+                .unwrap_or(0)
+        })
+        .collect();
+    expr.visit_mut(&mut |node| {
+        if let Expr::Parameter(idx) = node
+            && let Some(&mapped) = mapping.get(*idx)
+        {
+            *idx = mapped;
+        }
+    });
+}
+
+fn compile_uda_expr(
+    catalog: &Catalog,
+    expr_source: &str,
+    session: Option<&Session>,
+    tenant: Option<u64>,
+    params: &[ProcedureParameter],
+    expected: &DataType,
+    span: Span,
+) -> SpydResult<Expr> {
+    let expr_ast = crate::parser::parse_expression(expr_source)?;
+    let mut analyzer = Analyzer::new(
+        catalog,
+        expr_source,
+        session,
+        None,
+        tenant,
+        Some(params),
+        TriggerScope::None,
+    );
+    let typed = analyzer.expression(&expr_ast, &[])?;
+    let mut expr = analyzer.assignable(typed, expected, expr_ast.span)?;
+    remap_expr_params(&mut expr, &analyzer.parameters, params);
+    let _ = span;
+    Ok(expr)
+}
+
 /// The span of the text that a source came from, for an error.
 fn source_span(source: &Source) -> Span {
     match source {
         Source::Collection(name) => name.span,
         Source::Subquery(query) => query.span,
+        Source::TableFunction { span, .. } => *span,
         Source::System(span) => *span,
     }
 }
@@ -7956,6 +10245,9 @@ fn source_reads_name(source: &Source, name: &str) -> bool {
     match source {
         Source::Collection(collection) => collection.value == name,
         Source::Subquery(query) => reads_name(query, name),
+        Source::TableFunction { arguments, .. } => arguments
+            .iter()
+            .any(|argument| expression_reads_name(argument, name)),
         Source::System(_) => false,
     }
 }

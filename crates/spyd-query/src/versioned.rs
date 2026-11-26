@@ -11,7 +11,7 @@
 //! batch. A transaction commit also checks that every key it wrote still has
 //! no version newer than its snapshot; that is the write-write conflict test.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use spyd_core::error::QueryError;
 use spyd_core::{SpydError, SpydResult};
 use spyd_storage::{BatchOperation, ScanBatch};
 
-use crate::catalog::DATA_NAMESPACE;
+use crate::catalog::{CATALOG_NAMESPACE, DATA_NAMESPACE};
 use crate::store::Store;
 
 const MAGIC: &[u8; 4] = b"MVCC";
@@ -48,10 +48,76 @@ const CHUNK_BYTES: usize = 4_096;
 /// Largest value that a single version may store out of line.
 pub(crate) const MAX_CHUNKED_VALUE: usize = 64 * 1024 * 1024;
 
+/// What one prepared distributed transaction holds until it is decided.
+///
+/// A participant validates the footprint when it prepares and then keeps it
+/// locked, so the commit it promised cannot fail afterwards: no other commit
+/// may write a key the transaction wrote or read, write into a range it
+/// scanned, or change the catalog under a transaction that changes the
+/// catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreparedFootprint {
+    pub(crate) writes: HashSet<Vec<u8>>,
+    pub(crate) reads: HashSet<Vec<u8>>,
+    pub(crate) ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) catalog: bool,
+}
+
+impl PreparedFootprint {
+    /// Whether a foreign write of `key` would invalidate this transaction.
+    fn guards(&self, key: &[u8]) -> bool {
+        self.writes.contains(key)
+            || self.reads.contains(key)
+            || self
+                .ranges
+                .iter()
+                .any(|(start, end)| in_range(key, start, end.as_deref()))
+    }
+
+    /// Whether two prepared transactions could not both commit.
+    fn overlaps(&self, other: &PreparedFootprint) -> bool {
+        (self.catalog && other.catalog)
+            || self.writes.iter().any(|key| other.guards(key))
+            || other.writes.iter().any(|key| self.guards(key))
+    }
+}
+
+fn in_range(key: &[u8], start: &[u8], end: Option<&[u8]>) -> bool {
+    key >= start && end.is_none_or(|end| key < end)
+}
+
+/// The footprints of every prepared distributed transaction, by transaction.
+#[derive(Debug, Default)]
+pub(crate) struct PreparedLocks {
+    holders: HashMap<u64, PreparedFootprint>,
+}
+
+impl PreparedLocks {
+    /// The prepared transaction, other than `owner`, that a write of `key`
+    /// would break.
+    fn write_holder(&self, key: &[u8], owner: Option<u64>) -> Option<u64> {
+        self.holders
+            .iter()
+            .find(|(transaction, footprint)| Some(**transaction) != owner && footprint.guards(key))
+            .map(|(transaction, _)| *transaction)
+    }
+
+    /// The prepared transaction, other than `owner`, that holds the catalog.
+    fn catalog_holder(&self, owner: Option<u64>) -> Option<u64> {
+        self.holders
+            .iter()
+            .find(|(transaction, footprint)| Some(**transaction) != owner && footprint.catalog)
+            .map(|(transaction, _)| *transaction)
+    }
+}
+
 /// The durable allocator for commit sequence numbers.
 pub(crate) struct CommitClock {
     next: Mutex<u64>,
     floor: Mutex<u64>,
+    /// Footprints of prepared distributed transactions. It is read or changed
+    /// only while `next` is held, so it is ordered with every commit.
+    prepared: Mutex<PreparedLocks>,
 }
 
 impl CommitClock {
@@ -81,6 +147,7 @@ impl CommitClock {
         Ok(CommitClock {
             next: Mutex::new(next.max(1)),
             floor: Mutex::new(floor),
+            prepared: Mutex::new(PreparedLocks::default()),
         })
     }
 
@@ -99,6 +166,19 @@ impl CommitClock {
 
     pub(crate) fn floor(&self) -> u64 {
         *self.floor.lock()
+    }
+
+    /// How many distributed transactions are prepared and undecided here.
+    pub(crate) fn prepared_count(&self) -> usize {
+        let _next = self.next.lock();
+        self.prepared.lock().holders.len()
+    }
+
+    /// Register a footprint that was validated before a restart. Used when a
+    /// database reopens with prepared intents still stored, before it serves.
+    pub(crate) fn restore_prepared(&self, transaction: u64, footprint: PreparedFootprint) {
+        let _next = self.next.lock();
+        self.prepared.lock().holders.insert(transaction, footprint);
     }
 
     pub(crate) fn advance_floor(&self, floor: u64) {
@@ -692,6 +772,25 @@ impl<'a> VersionedStore<'a> {
         reads: &[Vec<u8>],
         extra: impl FnOnce(u64) -> SpydResult<Vec<BatchOperation>>,
     ) -> SpydResult<u64> {
+        self.commit_as(operations, conflict_snapshot, reads, extra, None)
+    }
+
+    /// Commit on behalf of `owner`, a prepared distributed transaction, or of
+    /// nobody. A commit may not touch what another prepared transaction holds;
+    /// the owner's own commit releases its footprint in the same critical
+    /// section that makes the batch durable.
+    pub(crate) fn commit_as(
+        &self,
+        operations: &[BatchOperation],
+        conflict_snapshot: Option<u64>,
+        reads: &[Vec<u8>],
+        extra: impl FnOnce(u64) -> SpydResult<Vec<BatchOperation>>,
+        owner: Option<u64>,
+    ) -> SpydResult<u64> {
+        // Hold the commit-clock lock across both read-set conflict validation
+        // and write-set batch application so a concurrent commit cannot race
+        // between validation and sequence assignment (TOCTOU).
+        let mut next = self.clock.next.lock();
         if let Some(snapshot) = conflict_snapshot {
             for key in reads {
                 if !is_data(key) {
@@ -700,11 +799,28 @@ impl<'a> VersionedStore<'a> {
                 self.check_conflict(key, Some(snapshot))?;
             }
         }
-        let mut next = self.clock.next.lock();
         let sequence = *next;
         let commit_time = crate::database::now_micros();
         let mut all = operations.to_vec();
         all.extend(extra(sequence)?);
+        {
+            let locks = self.clock.prepared.lock();
+            if !locks.holders.is_empty() {
+                for operation in &all {
+                    let key = operation_key(operation);
+                    let holder = if is_data(key) {
+                        locks.write_holder(key, owner)
+                    } else if key.first() == Some(&CATALOG_NAMESPACE) {
+                        locks.catalog_holder(owner)
+                    } else {
+                        None
+                    };
+                    if let Some(holder) = holder {
+                        return Err(prepared_conflict(holder));
+                    }
+                }
+            }
+        }
         let mut batch = Vec::with_capacity(all.len() + 1);
         for operation in &all {
             match operation {
@@ -758,7 +874,89 @@ impl<'a> VersionedStore<'a> {
         });
         self.base.write_batch(&batch)?;
         *next = sequence.saturating_add(1);
+        if let Some(owner) = owner {
+            self.clock.prepared.lock().holders.remove(&owner);
+        }
         Ok(sequence)
+    }
+
+    /// Validate a distributed transaction's footprint, persist its intent,
+    /// and lock the footprint, as one step ordered with every commit.
+    ///
+    /// The footprint is checked against `snapshot` exactly as its commit
+    /// would check it, and against every other prepared transaction. Once
+    /// this returns, the commit cannot fail on a conflict: nothing else may
+    /// commit into the footprint until the transaction is decided.
+    pub(crate) fn prepare(
+        &self,
+        transaction: u64,
+        footprint: PreparedFootprint,
+        snapshot: u64,
+        persist: &[BatchOperation],
+    ) -> SpydResult<()> {
+        let _next = self.clock.next.lock();
+        let mut locks = self.clock.prepared.lock();
+        if let Some(existing) = locks.holders.get(&transaction) {
+            if *existing == footprint {
+                return Ok(());
+            }
+            return Err(SpydError::InvalidArgument(format!(
+                "the distributed transaction {transaction} is already prepared with a different \
+                 footprint"
+            )));
+        }
+        if let Some((holder, _)) = locks
+            .holders
+            .iter()
+            .find(|(_, other)| other.overlaps(&footprint))
+        {
+            return Err(prepared_conflict(*holder));
+        }
+        for key in footprint.writes.iter().chain(footprint.reads.iter()) {
+            if is_data(key) {
+                self.check_conflict(key, Some(snapshot))?;
+            }
+        }
+        for (start, end) in &footprint.ranges {
+            self.check_range_conflict(start, end.as_deref(), snapshot)?;
+        }
+        self.base.write_batch(persist)?;
+        locks.holders.insert(transaction, footprint);
+        Ok(())
+    }
+
+    /// Write `operations` (the abort record and the removal of the intent)
+    /// and release the footprint of `transaction` in one critical section.
+    pub(crate) fn release(&self, transaction: u64, operations: &[BatchOperation]) -> SpydResult<()> {
+        let _next = self.clock.next.lock();
+        self.base.write_batch(operations)?;
+        self.clock.prepared.lock().holders.remove(&transaction);
+        Ok(())
+    }
+
+    /// Fail if any key in `[start, end)` was committed after `snapshot`: a
+    /// scan the transaction made would then see a different set of rows.
+    fn check_range_conflict(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        snapshot: u64,
+    ) -> SpydResult<()> {
+        let mut next = Some(start.to_vec());
+        while let Some(from) = next {
+            let batch = self.base.scan_batch(&from, end, 256)?;
+            next = batch.resume;
+            for (key, raw) in batch.entries {
+                if is_data(&key) && latest_sequence(&raw)?.is_some_and(|latest| latest > snapshot) {
+                    return Err(QueryError::SerializationConflict(
+                        "a range the distributed transaction scanned changed after its snapshot"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_conflict(&self, key: &[u8], snapshot: Option<u64>) -> SpydResult<()> {
@@ -909,6 +1107,20 @@ impl Store for VersionedStore<'_> {
 
 fn is_data(key: &[u8]) -> bool {
     key.first() == Some(&DATA_NAMESPACE)
+}
+
+fn operation_key(operation: &BatchOperation) -> &[u8] {
+    match operation {
+        BatchOperation::Put { key, .. } | BatchOperation::Delete { key } => key,
+    }
+}
+
+fn prepared_conflict(holder: u64) -> SpydError {
+    QueryError::SerializationConflict(format!(
+        "the write touches data held by the prepared distributed transaction {holder}; retry \
+         after it is decided"
+    ))
+    .into()
 }
 
 /// A read view for point-in-time restore. Unlike [`VersionedStore`], it can

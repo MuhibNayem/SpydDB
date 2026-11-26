@@ -27,13 +27,17 @@
 //!   re-derived at request time; the engine still refuses a role that does not
 //!   exist in the catalog.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use spyd_core::types::datum::Value;
 
 use crate::{ClientIdentity, MintedConfig};
+
+const MAX_REVOKED_TOKENS: usize = 16_384;
 
 /// The claims a minted token carries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +87,7 @@ pub(crate) struct TokenSigner {
     current: SigningKey,
     audience: String,
     lifetime: std::time::Duration,
+    revoked: Mutex<HashMap<String, u64>>,
 }
 
 impl std::fmt::Debug for TokenSigner {
@@ -136,6 +141,22 @@ impl TokenSigner {
             },
             audience: configuration.audience.clone(),
             lifetime,
+            revoked: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Build a runtime signer with an ephemeral key when password authentication
+    /// needs session tokens and `identity.minted` is not explicitly configured.
+    pub(crate) fn ephemeral(audience: &str) -> Result<TokenSigner, String> {
+        let audience = if audience.is_empty() {
+            "spyddb".to_owned()
+        } else {
+            audience.to_owned()
+        };
+        TokenSigner::build(&MintedConfig {
+            audience,
+            key_file: None,
+            lifetime_secs: 3600,
         })
     }
 
@@ -233,11 +254,7 @@ impl TokenSigner {
         .map_err(|_| "the session token cannot be signed".to_owned())
     }
 
-    /// Verify a minted token and turn it into an identity.
-    ///
-    /// The token is only considered if its `kid` is the current key and its
-    /// signature, issuer, audience, and expiry verify.
-    pub(crate) fn verify(&self, token: &str) -> Option<ClientIdentity> {
+    fn decode_claims(&self, token: &str) -> Option<MintedClaims> {
         if token.len() > 16 * 1024 {
             return None;
         }
@@ -251,17 +268,31 @@ impl TokenSigner {
         if header.kid.as_deref() != Some(self.current.kid.as_str()) {
             return None;
         }
-        let secret = self.current.secret.clone();
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_required_spec_claims(&["exp", "aud", "iss"]);
         validation.set_audience(&[self.audience.as_str()]);
         validation.set_issuer(&["spyddb"]);
         validation.leeway = 0;
         validation.validate_nbf = false;
-        let data =
-            decode::<MintedClaims>(token, &DecodingKey::from_secret(&secret), &validation).ok()?;
-        let claims = data.claims;
+        let data = decode::<MintedClaims>(
+            token,
+            &DecodingKey::from_secret(&self.current.secret),
+            &validation,
+        )
+        .ok()?;
+        Some(data.claims)
+    }
+
+    /// Verify a minted token and turn it into an identity.
+    ///
+    /// The token is only considered if its `kid` is the current key, it has not
+    /// been revoked, and its signature, issuer, audience, and expiry verify.
+    pub(crate) fn verify(&self, token: &str) -> Option<ClientIdentity> {
+        let claims = self.decode_claims(token)?;
         if claims.sub.is_empty() {
+            return None;
+        }
+        if self.revoked.lock().contains_key(&claims.jti) {
             return None;
         }
         Some(ClientIdentity {
@@ -271,6 +302,26 @@ impl TokenSigner {
             tenant: claims.tenant,
             attributes: claims.attributes,
         })
+    }
+
+    /// Revoke a minted session token until its expiration timestamp.
+    pub(crate) fn revoke(&self, token: &str) -> bool {
+        let Some(claims) = self.decode_claims(token) else {
+            return false;
+        };
+        let now = unix_now().unwrap_or(0);
+        let mut revoked = self.revoked.lock();
+        revoked.retain(|_, exp| *exp > now);
+        if revoked.len() >= MAX_REVOKED_TOKENS
+            && let Some(oldest_jti) = revoked
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(jti, _)| jti.clone())
+        {
+            revoked.remove(&oldest_jti);
+        }
+        revoked.insert(claims.jti, claims.exp);
+        true
     }
 }
 
@@ -425,6 +476,24 @@ mod tests {
             &EncodingKey::from_secret(&signer.current.secret),
         )
         .unwrap();
+        assert!(signer.verify(&token).is_none());
+    }
+
+    #[test]
+    fn a_revoked_token_is_refused() {
+        let signer = signer();
+        let token = signer
+            .mint(
+                "alice",
+                &["admin".to_owned()],
+                None,
+                &std::collections::BTreeMap::new(),
+                "scram",
+            )
+            .unwrap();
+        assert!(signer.verify(&token).is_some());
+        assert!(!signer.revoke("not-a-valid-token"));
+        assert!(signer.revoke(&token));
         assert!(signer.verify(&token).is_none());
     }
 }

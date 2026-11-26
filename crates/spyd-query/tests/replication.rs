@@ -759,9 +759,16 @@ fn truncated_wal_archive_fails_without_mutating_live_replica() {
         .collect();
     segment_files.sort_by(|a, b| a.0.cmp(&b.0));
     let last_seg = &segment_files.last().unwrap().1;
+    // Segments are zero-filled ahead of the writer, so the last record ends
+    // well before the end of the file; damage its final bytes, which is what
+    // a torn copy of it leaves.
     let mut bytes = std::fs::read(last_seg).unwrap();
-    let truncate_len = bytes.len().saturating_sub(8);
-    bytes.truncate(truncate_len);
+    let mut end = spyd_storage::wal::segment::SEGMENT_HEADER_SIZE;
+    let mut reader = spyd_storage::wal::segment::SegmentReader::open(last_seg).unwrap();
+    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap() {
+        end += frame.len();
+    }
+    bytes[end - 8..end].fill(0);
     std::fs::write(last_seg, &bytes).unwrap();
 
     let result = replica.apply_wal_archive(&wal_dir, first, second, &config(replica_directory.path()));

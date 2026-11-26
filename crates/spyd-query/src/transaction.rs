@@ -1,37 +1,28 @@
-//! Snapshot transactions with a private write overlay.
+//! Concurrent MVCC snapshot transactions with a private write overlay and
+//! serializable SSI validation.
 //!
-//! A transaction holds the store's single-writer isolation lock. Other
-//! statements wait, so the base store is frozen for the life of the
-//! transaction and every read is a consistent snapshot. Writes enter an
-//! in-memory overlay; the query executor and the writer consult the overlay
-//! first, which gives read-your-writes without exposing uncommitted data to
-//! another session. Commit turns the overlay into one atomic storage batch;
-//! rollback drops it. A crash before commit therefore leaves the base store
-//! untouched.
+//! Multiple snapshot transactions execute concurrently without holding a
+//! global writer lock during their lifetime. Reads observe a consistent MVCC
+//! snapshot merged with the transaction's own overlay writes (read-your-writes).
+//! Reads, range scans, and writes are tracked locally in the overlay during
+//! execution with zero contention on the shared serialization graph, and
+//! validated atomically against the SSI serialization graph and commit clock at
+//! commit time.
 //!
 //! Catalog changes use the same overlay. A transaction reads a private clone
 //! of the catalog, DDL writes catalog entries into the overlay, and commit
-//! installs the new catalog only after the one atomic data batch succeeds. A
-//! catalog generation captured at begin detects a schema change committed by
-//! another transaction; that transaction aborts rather than merging two
-//! catalog histories. A failed statement poisons the transaction, so a partial
-//! DDL sequence can never commit. Full SSI serialisation-graph tracking is
-//! still the next layer.
+//! installs the new catalog only after the atomic data batch succeeds. A
+//! catalog generation captured at begin detects a conflicting schema change.
 //!
-//! Savepoints snapshot the overlay's writes, the private catalog, pending
-//! reclaims, and the serialization graph's write set. Rolling back to a
-//! savepoint restores them; reads collected after the savepoint stay recorded,
-//! which can only add a conservative serialization dependency. A rollback to a
-//! savepoint also recovers a transaction that a failed statement poisoned.
-//! A procedure call runs inside an internal savepoint: its failure restores
-//! the call's writes, while every other failed statement still poisons the
-//! transaction.
+//! Savepoints snapshot the overlay's writes, the private catalog, and pending
+//! reclaims. Rolling back to a savepoint restores them; reads and scanned ranges
+//! collected after the savepoint stay recorded conservatively.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLockReadGuard};
-use spyd_core::{SpydError, SpydResult};
+use spyd_core::SpydResult;
 use spyd_core::error::QueryError;
 use spyd_core::types::datum::Value;
 use spyd_storage::{BatchOperation, ScanBatch};
@@ -43,11 +34,16 @@ use crate::security::Session;
 use crate::store::Store;
 use crate::versioned::{CommitClock, VersionedStore};
 
+/// Key ranges a transaction scanned, as `[start, end)`.
+pub(crate) type ScannedRanges = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
 /// A private write set laid over the base store.
 struct OverlayState {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     reads: HashSet<Vec<u8>>,
+    ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     bytes: usize,
+    overlay_savepoints: Vec<(String, OverlaySnapshot)>,
 }
 
 pub(crate) struct Overlay<'a> {
@@ -56,8 +52,38 @@ pub(crate) struct Overlay<'a> {
     snapshot: u64,
     state: Mutex<OverlayState>,
     max_bytes: usize,
-    serialization: &'a crate::serialization::SerializationGraph,
-    id: u64,
+}
+
+/// Extracted write/read sets ready for atomic commit-time SSI validation.
+pub(crate) struct OverlayCommit<'a> {
+    base: &'a dyn Store,
+    clock: &'a CommitClock,
+    snapshot: u64,
+    operations: Vec<BatchOperation>,
+    reads_vec: Vec<Vec<u8>>,
+    pub(crate) reads: HashSet<Vec<u8>>,
+    pub(crate) ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) writes: HashSet<Vec<u8>>,
+}
+
+impl OverlayCommit<'_> {
+    pub(crate) fn commit_with_image(
+        &self,
+        catalog: Option<&crate::catalog::Catalog>,
+    ) -> SpydResult<u64> {
+        if self.operations.is_empty() {
+            return Ok(self.clock.current());
+        }
+        VersionedStore::new(self.base, self.clock, self.snapshot).commit_with_extra(
+            &self.operations,
+            Some(self.snapshot),
+            &self.reads_vec,
+            |sequence| match catalog {
+                Some(catalog) => crate::catalog_image::operations(catalog, sequence),
+                None => Ok(Vec::new()),
+            },
+        )
+    }
 }
 
 /// The write state of an overlay at a savepoint.
@@ -73,8 +99,8 @@ impl<'a> Overlay<'a> {
         clock: &'a CommitClock,
         snapshot: u64,
         max_bytes: usize,
-        serialization: &'a crate::serialization::SerializationGraph,
-        id: u64,
+        _serialization: &'a crate::serialization::SerializationGraph,
+        _id: u64,
     ) -> Overlay<'a> {
         Overlay {
             base,
@@ -83,11 +109,11 @@ impl<'a> Overlay<'a> {
             state: Mutex::new(OverlayState {
                 writes: BTreeMap::new(),
                 reads: HashSet::new(),
+                ranges: Vec::new(),
                 bytes: 0,
+                overlay_savepoints: Vec::new(),
             }),
             max_bytes,
-            serialization,
-            id,
         }
     }
 
@@ -99,22 +125,23 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    /// Restore the writes of a savepoint. Reads stay recorded: keeping a read
-    /// that a rolled-back statement made can only add a conservative
-    /// serialization dependency.
+    /// Restore the writes of a savepoint. Reads and ranges stay recorded:
+    /// keeping a read that a rolled-back statement made can only add a
+    /// conservative serialization dependency.
     fn restore(&self, snapshot: &OverlaySnapshot) {
         let mut state = self.state.lock();
         state.writes = snapshot.writes.clone();
         state.bytes = snapshot.bytes;
     }
 
-    /// Commit the overlay and, when the catalog changed, write the catalog
-    /// image whose keys carry the exact commit sequence assigned to the batch.
-    pub(crate) fn commit_with_image(
-        self,
-        catalog: Option<&crate::catalog::Catalog>,
-    ) -> SpydResult<u64> {
+    pub(crate) fn into_commit_parts(self) -> OverlayCommit<'a> {
         let state = self.state.into_inner();
+        let writes: HashSet<Vec<u8>> = state
+            .writes
+            .keys()
+            .filter(|key| key.first() == Some(&DATA_NAMESPACE))
+            .cloned()
+            .collect();
         let operations: Vec<BatchOperation> = state
             .writes
             .into_iter()
@@ -123,19 +150,17 @@ impl<'a> Overlay<'a> {
                 None => BatchOperation::Delete { key },
             })
             .collect();
-        if operations.is_empty() {
-            return Ok(self.clock.current());
+        let reads_vec: Vec<Vec<u8>> = state.reads.iter().cloned().collect();
+        OverlayCommit {
+            base: self.base,
+            clock: self.clock,
+            snapshot: self.snapshot,
+            operations,
+            reads_vec,
+            reads: state.reads,
+            ranges: state.ranges,
+            writes,
         }
-        let reads: Vec<Vec<u8>> = state.reads.into_iter().collect();
-        VersionedStore::new(self.base, self.clock, self.snapshot).commit_with_extra(
-            &operations,
-            Some(self.snapshot),
-            &reads,
-            |sequence| match catalog {
-                Some(catalog) => crate::catalog_image::operations(catalog, sequence),
-                None => Ok(Vec::new()),
-            },
-        )
     }
 
     pub(crate) fn has_writes(&self) -> bool {
@@ -147,9 +172,9 @@ impl<'a> Overlay<'a> {
         self.snapshot
     }
 
-    /// Take the write set and the read set, as the operations a commit would
-    /// write and the keys it would conflict-check against.
-    pub(crate) fn into_writes(self) -> (Vec<BatchOperation>, Vec<Vec<u8>>) {
+    /// Take the write set, the read set, and the scanned ranges: what a
+    /// commit would write and what it must be protected against.
+    pub(crate) fn into_writes(self) -> (Vec<BatchOperation>, Vec<Vec<u8>>, ScannedRanges) {
         let state = self.state.into_inner();
         let operations: Vec<BatchOperation> = state
             .writes
@@ -159,7 +184,7 @@ impl<'a> Overlay<'a> {
                 None => BatchOperation::Delete { key },
             })
             .collect();
-        (operations, state.reads.into_iter().collect())
+        (operations, state.reads.into_iter().collect(), state.ranges)
     }
 
     fn read_view(&self) -> VersionedStore<'a> {
@@ -175,24 +200,27 @@ impl Store for Overlay<'_> {
         let value = self.read_view().get(key)?;
         if key.first() == Some(&DATA_NAMESPACE) {
             self.state.lock().reads.insert(key.to_vec());
-            self.serialization.read(self.id, key);
         }
         Ok(value)
     }
 
     fn scan_batch(&self, start: &[u8], end: Option<&[u8]>, limit: usize) -> SpydResult<ScanBatch> {
         let limit = limit.max(1);
-        if start.first() == Some(&DATA_NAMESPACE) {
-            self.serialization.read_range(self.id, start, end);
-        }
-        let overlay: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
-            .state
-            .lock()
-            .writes
-            .range(start.to_vec()..)
-            .take_while(|(key, _)| end.is_none_or(|end| key.as_slice() < end))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let overlay: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+            let mut state = self.state.lock();
+            if start.first() == Some(&DATA_NAMESPACE) {
+                let range = (start.to_vec(), end.map(Vec::from));
+                if !state.ranges.contains(&range) {
+                    state.ranges.push(range);
+                }
+            }
+            state
+                .writes
+                .range(start.to_vec()..)
+                .take_while(|(key, _)| end.is_none_or(|end| key.as_slice() < end))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
         let base = self
             .read_view()
             .scan_batch(start, end, limit.saturating_add(overlay.len()))?;
@@ -201,7 +229,6 @@ impl Store for Overlay<'_> {
             for (key, _) in &base.entries {
                 if key.first() == Some(&DATA_NAMESPACE) {
                     state.reads.insert(key.clone());
-                    self.serialization.read(self.id, key);
                 }
             }
         }
@@ -251,11 +278,47 @@ impl Store for Overlay<'_> {
                 .into());
             }
             state.bytes += added;
-            if key.first() == Some(&DATA_NAMESPACE) {
-                self.serialization.write(self.id, key);
-            }
             state.writes.insert(key.clone(), value.cloned());
         }
+        Ok(())
+    }
+
+    fn overlay_savepoint(&self, name: &str) -> SpydResult<bool> {
+        if name.is_empty() {
+            return Err(spyd_core::SpydError::InvalidArgument(
+                "a savepoint needs a name".to_owned(),
+            ));
+        }
+        let mut state = self.state.lock();
+        let snap = OverlaySnapshot {
+            writes: state.writes.clone(),
+            bytes: state.bytes,
+        };
+        if let Some(pos) = state.overlay_savepoints.iter().position(|(n, _)| n == name) {
+            state.overlay_savepoints.truncate(pos);
+        }
+        state.overlay_savepoints.push((name.to_owned(), snap));
+        Ok(true)
+    }
+
+    fn overlay_rollback_to(&self, name: &str) -> SpydResult<()> {
+        let mut state = self.state.lock();
+        let Some(pos) = state.overlay_savepoints.iter().position(|(n, _)| n == name) else {
+            return Err(QueryError::TypeError(format!("there is no savepoint `{name}`")).into());
+        };
+        let snap = state.overlay_savepoints[pos].1.clone();
+        state.writes = snap.writes;
+        state.bytes = snap.bytes;
+        state.overlay_savepoints.truncate(pos + 1);
+        Ok(())
+    }
+
+    fn overlay_release_savepoint(&self, name: &str) -> SpydResult<()> {
+        let mut state = self.state.lock();
+        let Some(pos) = state.overlay_savepoints.iter().position(|(n, _)| n == name) else {
+            return Err(QueryError::TypeError(format!("there is no savepoint `{name}`")).into());
+        };
+        state.overlay_savepoints.truncate(pos);
         Ok(())
     }
 }
@@ -284,7 +347,6 @@ struct Savepoint {
     catalog: crate::catalog::Catalog,
     pending_len: usize,
     catalog_changed: bool,
-    graph_writes: HashSet<Vec<u8>>,
 }
 
 /// Removes an unfinished transaction from the graph when it is dropped.
@@ -608,7 +670,6 @@ impl<'a> Transaction<'a> {
             catalog: self.catalog.clone(),
             pending_len: self.pending.len(),
             catalog_changed: self.catalog_changed,
-            graph_writes: self.database.serialization.writes(self.graph.id),
         });
         Ok(())
     }
@@ -626,14 +687,10 @@ impl<'a> Transaction<'a> {
         let catalog = self.savepoints[index].catalog.clone();
         let pending_len = self.savepoints[index].pending_len;
         let catalog_changed = self.savepoints[index].catalog_changed;
-        let graph_writes = self.savepoints[index].graph_writes.clone();
         self.overlay.restore(&overlay);
         self.catalog = catalog;
         self.pending.truncate(pending_len);
         self.catalog_changed = catalog_changed;
-        self.database
-            .serialization
-            .restore_writes(self.graph.id, graph_writes);
         self.savepoints.truncate(index + 1);
         self.failed = false;
         Ok(())
@@ -697,12 +754,8 @@ impl<'a> Transaction<'a> {
         database.finish_replica(&replica, result)
     }
 
-    /// Turn the write set into a prepared intent, and abandon the transaction.
-    ///
-    /// Nothing is applied: a distributed commit writes the intent durably,
-    /// records a decision, and only then applies every participant's intent. A
-    /// transaction that changed the catalog is refused, because a schema change
-    /// across two databases cannot be undone by a delete.
+    /// Turn the write set (including transactional DDL catalog changes) into a
+    /// prepared intent, and abandon the local transaction handle.
     pub fn into_prepared(
         mut self,
         participant: &str,
@@ -714,15 +767,14 @@ impl<'a> Transaction<'a> {
             .into());
         }
         self.check_replica_epoch()?;
-        if self.catalog_changed {
-            return Err(SpydError::InvalidArgument(
-                "a distributed transaction cannot change a schema; a schema change across two \
-                 databases cannot be undone by a delete"
-                    .to_owned(),
-            ));
-        }
+        let catalog_snapshot = if self.catalog_changed {
+            let entries = self.catalog.snapshot_entries()?;
+            Some(crate::distributed::encode_catalog_snapshot(&entries)?)
+        } else {
+            None
+        };
         let snapshot = self.overlay.snapshot_sequence();
-        let (operations, reads) = self.overlay.into_writes();
+        let (operations, reads, ranges) = self.overlay.into_writes();
         self.graph.done = true;
         self.database.abort_transaction(self.graph.id);
         Ok(crate::distributed::PreparedIntent {
@@ -730,7 +782,22 @@ impl<'a> Transaction<'a> {
             operations,
             reads,
             snapshot,
+            catalog_changed: self.catalog_changed,
+            base_catalog_generation: self.base_generation,
+            catalog_snapshot,
+            ranges,
+            origin: crate::distributed::IntentOrigin::Local,
         })
+    }
+
+    /// The catalog visible within this transaction (including uncommitted DDL).
+    pub fn catalog(&self) -> &crate::catalog::Catalog {
+        &self.catalog
+    }
+
+    /// The MVCC commit sequence snapshot captured when this transaction began.
+    pub fn snapshot_sequence(&self) -> u64 {
+        self.overlay.snapshot_sequence()
     }
 
     /// Discard the transaction.

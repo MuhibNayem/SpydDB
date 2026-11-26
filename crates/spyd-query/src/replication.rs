@@ -716,3 +716,390 @@ fn rebuild_at(
         }
     }
 }
+
+/// Storage key under namespace `0x04` holding durable replica fencing & lease state.
+pub const FENCING_STATE_KEY: &[u8] = &[0x04, 0x05];
+const FENCING_MAGIC: &[u8; 8] = b"SPYDFNC1";
+const FENCING_VERSION: u32 = 1;
+
+fn fencing_now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}
+
+/// Current replication role persisted on this node.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaRole {
+    #[default]
+    Primary,
+    Standby,
+    Fenced,
+}
+
+impl<'de> serde::Deserialize<'de> for ReplicaRole {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "primary" => Ok(Self::Primary),
+            "standby" => Ok(Self::Standby),
+            "fenced" => Ok(Self::Fenced),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["primary", "standby", "fenced"],
+            )),
+        }
+    }
+}
+
+/// Durable epoch-fenced replication state and primary lease metadata.
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct FencingState {
+    pub role: ReplicaRole,
+    pub fencing_epoch: u64,
+    pub primary_node_id: String,
+    pub lease_until_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fenced_by: Option<String>,
+    #[serde(default)]
+    pub updated_us: i64,
+}
+
+impl Default for FencingState {
+    fn default() -> Self {
+        Self {
+            role: ReplicaRole::Primary,
+            fencing_epoch: 1,
+            primary_node_id: "local".to_owned(),
+            lease_until_us: 0,
+            fenced_by: None,
+            updated_us: 0,
+        }
+    }
+}
+
+/// Read and verify the CRC32C-protected fencing state from `engine`.
+pub fn load_fencing_state(engine: &spyd_storage::StorageEngine) -> SpydResult<FencingState> {
+    let Some(raw) = engine.get(FENCING_STATE_KEY)? else {
+        return Ok(FencingState::default());
+    };
+    if raw.len() < 16 || &raw[..8] != FENCING_MAGIC {
+        return Err(SpydError::Corruption(
+            "fencing state header invalid or corrupted".to_owned(),
+        ));
+    }
+    let ver = u32::from_le_bytes(raw[8..12].try_into().expect("four bytes"));
+    if ver != FENCING_VERSION {
+        return Err(SpydError::Corruption(format!(
+            "unsupported fencing state version {ver}"
+        )));
+    }
+    let expected_crc = u32::from_le_bytes(raw[12..16].try_into().expect("four bytes"));
+    let payload = &raw[16..];
+    let actual_crc = crc32c::crc32c(payload);
+    if actual_crc != expected_crc {
+        return Err(SpydError::Corruption(
+            "fencing state CRC mismatch".to_owned(),
+        ));
+    }
+    serde_json::from_slice(payload)
+        .map_err(|e| SpydError::Corruption(format!("corrupt fencing state JSON: {e}")))
+}
+
+/// Persist the CRC32C-protected fencing state atomically via WAL.
+pub fn save_fencing_state(
+    engine: &spyd_storage::StorageEngine,
+    state: &FencingState,
+) -> SpydResult<()> {
+    let payload = serde_json::to_vec(state)
+        .map_err(|e| SpydError::Internal(format!("serialize fencing state: {e}")))?;
+    let crc = crc32c::crc32c(&payload);
+    let mut buf = Vec::with_capacity(16 + payload.len());
+    buf.extend_from_slice(FENCING_MAGIC);
+    buf.extend_from_slice(&FENCING_VERSION.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    engine.put(FENCING_STATE_KEY, &buf)
+}
+
+/// Fence the local node at `new_epoch`, refusing epoch downgrades.
+pub fn fence_local_node(
+    engine: &spyd_storage::StorageEngine,
+    new_epoch: u64,
+    fenced_by: &str,
+) -> SpydResult<FencingState> {
+    let cur = load_fencing_state(engine)?;
+    if new_epoch < cur.fencing_epoch {
+        return Err(SpydError::InvalidArgument(format!(
+            "stale_epoch: incoming fencing epoch {new_epoch} is below current {}",
+            cur.fencing_epoch
+        )));
+    }
+    let next = FencingState {
+        role: ReplicaRole::Fenced,
+        fencing_epoch: new_epoch,
+        primary_node_id: cur.primary_node_id,
+        lease_until_us: 0,
+        fenced_by: Some(fenced_by.to_owned()),
+        updated_us: fencing_now_us(),
+    };
+    save_fencing_state(engine, &next)?;
+    Ok(next)
+}
+
+/// Renew the active primary's lease TTL (in milliseconds). Refused when fenced.
+pub fn renew_primary_lease(
+    engine: &spyd_storage::StorageEngine,
+    node_id: &str,
+    lease_ttl_ms: u64,
+) -> SpydResult<FencingState> {
+    let cur = load_fencing_state(engine)?;
+    if cur.role == ReplicaRole::Fenced {
+        return Err(SpydError::Replication {
+            message: "primary_fenced: fenced node cannot renew primary lease".to_owned(),
+            outcome_unknown: false,
+        });
+    }
+    let now = fencing_now_us();
+    let ttl_us = i64::try_from(lease_ttl_ms.saturating_mul(1_000)).unwrap_or(i64::MAX / 2);
+    let next = FencingState {
+        role: ReplicaRole::Primary,
+        fencing_epoch: cur.fencing_epoch.max(1),
+        primary_node_id: node_id.to_owned(),
+        lease_until_us: now.saturating_add(ttl_us),
+        fenced_by: None,
+        updated_us: now,
+    };
+    save_fencing_state(engine, &next)?;
+    Ok(next)
+}
+
+/// Promote a standby replica to primary with automatic split-brain fencing.
+///
+/// Actively invokes `fence_old_primary(new_epoch)` first. If active fencing fails
+/// (e.g. network partition / dead host), promotion is REFUSED (`split_brain_risk`)
+/// unless the old primary's lease has strictly expired (`now_us > lease_until_us`).
+pub fn promote_replica_fenced<F>(
+    engine: &spyd_storage::StorageEngine,
+    new_primary_id: &str,
+    lease_ttl_ms: u64,
+    observed_primary_epoch: u64,
+    observed_primary_lease_until_us: Option<i64>,
+    fence_old_primary: F,
+) -> SpydResult<FencingState>
+where
+    F: FnOnce(u64) -> SpydResult<()>,
+{
+    let cur = load_fencing_state(engine)?;
+    let new_epoch = cur
+        .fencing_epoch
+        .max(observed_primary_epoch)
+        .saturating_add(1)
+        .max(1);
+    let active_fenced = fence_old_primary(new_epoch).is_ok();
+    let now = fencing_now_us();
+    let lease_until = observed_primary_lease_until_us.unwrap_or(cur.lease_until_us);
+    if !active_fenced && lease_until > now {
+        return Err(SpydError::Replication {
+            message: format!(
+                "split_brain_risk: old primary could not be fenced and its lease remains valid for {} ms",
+                (lease_until - now) / 1_000
+            ),
+            outcome_unknown: false,
+        });
+    }
+    let ttl_us = i64::try_from(lease_ttl_ms.saturating_mul(1_000)).unwrap_or(i64::MAX / 2);
+    let next = FencingState {
+        role: ReplicaRole::Primary,
+        fencing_epoch: new_epoch,
+        primary_node_id: new_primary_id.to_owned(),
+        lease_until_us: now.saturating_add(ttl_us),
+        fenced_by: None,
+        updated_us: now,
+    };
+    save_fencing_state(engine, &next)?;
+    Ok(next)
+}
+
+/// Network transport abstraction pulling serialized WAL batches from a remote primary.
+pub trait WalStreamSource: Send + Sync {
+    fn fetch_batch(
+        &self,
+        from_lsn_exclusive: u64,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> SpydResult<spyd_storage::WalStreamBatch>;
+}
+
+/// Progress and health snapshot for [`StreamingReplicaFollower`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct StreamingFollowerStatus {
+    pub primary_url: String,
+    pub applied_lsn: u64,
+    pub primary_head_lsn: u64,
+    pub lag_lsn: u64,
+    pub batches_applied: u64,
+    pub frames_applied: u64,
+    pub consecutive_failures: u32,
+    pub stalled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Continuous network WAL follower pulling live frames over a [`WalStreamSource`]
+/// without shared filesystems.
+pub struct StreamingReplicaFollower {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    applied: Arc<std::sync::atomic::AtomicU64>,
+    status: Arc<Mutex<StreamingFollowerStatus>>,
+}
+
+impl StreamingReplicaFollower {
+    /// Start background WAL streaming from `source` into `database`.
+    pub fn start(
+        database: Arc<Database>,
+        primary_url: String,
+        source: Arc<dyn WalStreamSource>,
+        interval: Duration,
+        policy: FollowerPolicy,
+    ) -> SpydResult<Self> {
+        if interval.is_zero() {
+            return Err(SpydError::InvalidArgument(
+                "the streaming follow interval must be positive".to_owned(),
+            ));
+        }
+        let initial_lsn = database.replica_applied_lsn().unwrap_or(0);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied = Arc::new(std::sync::atomic::AtomicU64::new(initial_lsn));
+        let status = Arc::new(Mutex::new(StreamingFollowerStatus {
+            primary_url,
+            applied_lsn: initial_lsn,
+            primary_head_lsn: initial_lsn,
+            lag_lsn: 0,
+            batches_applied: 0,
+            frames_applied: 0,
+            consecutive_failures: 0,
+            stalled: false,
+            last_error: None,
+        }));
+        let t_stop = Arc::clone(&stop);
+        let t_applied = Arc::clone(&applied);
+        let t_status = Arc::clone(&status);
+        let max_backoff = policy.max_backoff.max(interval);
+        let thread = std::thread::Builder::new()
+            .name("spyddb-wal-stream-follower".to_owned())
+            .spawn(move || {
+                let mut from = initial_lsn;
+                let mut consecutive_failures = 0u32;
+                let mut next_wait = Duration::from_millis(1);
+                while !t_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::park_timeout(next_wait);
+                    if t_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let step = source.fetch_batch(from, 512, 4 * 1024 * 1024).and_then(|batch| {
+                        if batch.gap_exceeded {
+                            return Err(SpydError::Internal(format!(
+                                "streaming WAL gap exceeded after LSN {from} (primary earliest {})",
+                                batch.first_lsn
+                            )));
+                        }
+                        if batch.frames.is_empty() {
+                            return Ok((from, batch.primary_head_lsn, 0u64));
+                        }
+                        match database.apply_wal_frames(from, &batch.frames)? {
+                            spyd_storage::WalReplayOutcome::Applied {
+                                records_applied,
+                                last_lsn,
+                            } => Ok((last_lsn, batch.primary_head_lsn.max(last_lsn), records_applied)),
+                            spyd_storage::WalReplayOutcome::GapExceeded {
+                                expected_lsn,
+                                ..
+                            } => Err(SpydError::Internal(format!(
+                                "streaming WAL gap exceeded at LSN {expected_lsn}"
+                            ))),
+                        }
+                    });
+                    match step {
+                        Ok((new_lsn, head_lsn, count)) => {
+                            consecutive_failures = 0;
+                            if count > 0 {
+                                from = new_lsn;
+                                t_applied.store(new_lsn, std::sync::atomic::Ordering::Release);
+                                next_wait = Duration::from_millis(5);
+                            } else {
+                                next_wait = interval;
+                            }
+                            let mut st = t_status.lock();
+                            st.applied_lsn = from;
+                            st.primary_head_lsn = st.primary_head_lsn.max(head_lsn).max(from);
+                            st.lag_lsn = st.primary_head_lsn.saturating_sub(from);
+                            st.consecutive_failures = 0;
+                            st.stalled = false;
+                            st.last_error = None;
+                            if count > 0 {
+                                st.batches_applied = st.batches_applied.saturating_add(1);
+                                st.frames_applied = st.frames_applied.saturating_add(count);
+                            }
+                        }
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let tripped = policy.max_consecutive_failures > 0
+                                && consecutive_failures >= policy.max_consecutive_failures;
+                            {
+                                let mut st = t_status.lock();
+                                st.consecutive_failures = consecutive_failures;
+                                st.stalled = tripped;
+                                st.last_error = Some(err.to_string());
+                            }
+                            if tripped {
+                                while !t_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                    std::thread::park();
+                                }
+                                break;
+                            }
+                            let shift = consecutive_failures.saturating_sub(1).min(20);
+                            next_wait = interval.saturating_mul(1u32 << shift).min(max_backoff);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| SpydError::Internal(format!("wal stream follower failed to start: {e}")))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+            applied,
+            status,
+        })
+    }
+
+    /// Last primary LSN applied by this streaming follower.
+    pub fn applied_lsn(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Snapshot of current streaming progress and lag.
+    pub fn status(&self) -> StreamingFollowerStatus {
+        self.status.lock().clone()
+    }
+
+    /// Stop the streaming follower thread cleanly.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for StreamingReplicaFollower {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

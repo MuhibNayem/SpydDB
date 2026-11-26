@@ -78,15 +78,31 @@ fn run() -> SpydResult<()> {
     }
     if arguments.print_bootstrap_digest {
         let engine = configuration.engine_config();
+        // The image as it is: a replicated store is never seeded before its
+        // group starts (the leader creates the bootstrap role afterwards),
+        // so fresh voters all share the empty image.
         let database = Database::open(&engine)?;
-        if let Some(role) = &configuration.bootstrap_role {
-            bootstrap(&database, role)?;
-        }
         let digest: String = spyd_raft::state_digest(database.engine())?
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         println!("{digest}");
+        // Each replicated group database starts from its own empty image.
+        if let Some(raft) = &configuration.raft {
+            for group in &raft.groups {
+                let directory = tempfile_directory(&engine, &group.database)?;
+                let mut group_engine = engine.clone();
+                group_engine.storage.data_dir = directory.clone();
+                let group_database = Database::open(&group_engine)?;
+                let digest: String = spyd_raft::state_digest(group_database.engine())?
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                drop(group_database);
+                let _ = std::fs::remove_dir_all(&directory);
+                println!("group {} {} {digest}", group.group_id, group.database);
+            }
+        }
         return Ok(());
     }
     spyd_server::harden_process_before_open()?;
@@ -102,23 +118,39 @@ fn run() -> SpydResult<()> {
             quota.max_result_rows,
         );
     }
-    if let Some(role) = &configuration.bootstrap_role {
+    // A standalone store is seeded now. A replicated one is not: a write
+    // before its group starts would make each voter's image different (every
+    // version carries its commit time), so the leader seeds it once replication
+    // runs, and the write reaches every voter through the log.
+    if configuration.raft.is_none()
+        && let Some(role) = &configuration.bootstrap_role
+    {
         bootstrap(&database, role)?;
     }
     // Replication, when this node says it is one of a cluster. It is started
     // before background maintenance tasks and the listener so that no local
     // background writer (such as version GC) can mutate the store before the
     // bootstrap digest check and so every write is committed through consensus.
-    let _replication = match &configuration.raft {
+    // Every replicated group database is opened before any group starts, so
+    // the whole node joins its groups at once over one peer transport.
+    let replication = match &configuration.raft {
         Some(files) => {
-            let node = files.start(&database)?;
+            let mut groups = Vec::with_capacity(files.groups.len());
+            for group in files.groups.iter().filter(|group| group.voters.contains(&files.id)) {
+                let mut group_engine = engine.clone();
+                group_engine.storage.data_dir = engine.storage.data_dir.join("groups").join(&group.database);
+                let group_database = Database::open(&group_engine)?;
+                groups.push((group.database.clone(), Arc::new(group_database)));
+            }
+            let cluster = files.start_replication(&database, &groups)?;
             println!(
-                "replication node {} of cluster {} on {}",
+                "replication node {} of cluster {} on {} ({} group(s) besides the main database)",
                 files.id,
                 files.cluster_id,
-                files.peer_bind
+                files.peer_bind,
+                groups.len()
             );
-            Some(node)
+            Some(Arc::new(cluster))
         }
         None => None,
     };
@@ -171,7 +203,25 @@ fn run() -> SpydResult<()> {
         .map(|seconds| database.start_stream_jobs(Duration::from_secs(seconds)))
         .transpose()?;
     let secure_http = engine.network.tls_enabled;
-    let server = Server::start(Arc::clone(&database), engine, configuration.server_config())?;
+    let bootstrap_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let (Some(cluster), Some(role)) = (&replication, &configuration.bootstrap_role) {
+        let mut targets = vec![Arc::clone(&database)];
+        targets.extend(cluster.group_databases().into_iter().map(|(_, db)| db));
+        for target in targets {
+            spawn_replicated_bootstrap(target, role.clone(), Arc::clone(&bootstrap_stop))?;
+        }
+    }
+    let mut databases = spyd_server::Databases::new("spyddb", Arc::clone(&database));
+    if let Some(cluster) = &replication {
+        for (name, group_database) in cluster.group_databases() {
+            databases = databases.with(name, group_database);
+        }
+    }
+    let server =
+        Server::start_with_databases(databases, engine, configuration.server_config())?;
+    if let Some(cluster) = &replication {
+        server.attach_replication(Arc::clone(cluster));
+    }
     println!("SpydWire listening on {}", server.address());
     if let Some(address) = server.pgwire_address() {
         println!("PostgreSQL wire listening on {address}");
@@ -192,7 +242,59 @@ fn run() -> SpydResult<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     server.shutdown();
+    bootstrap_stop.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(cluster) = &replication {
+        cluster.shutdown();
+    }
     Ok(())
+}
+
+/// Create `role` on a replicated database once this node can write it.
+///
+/// Only the group leader passes the quorum barrier, so the role is written by
+/// one node, through the log, and reaches every voter. A follower keeps
+/// waiting until the replicated role is visible to it or the server stops.
+fn spawn_replicated_bootstrap(
+    database: Arc<Database>,
+    role: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> SpydResult<()> {
+    std::thread::Builder::new()
+        .name("spyd-bootstrap-role".to_owned())
+        .spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                if database.engine().replication_read_barrier().is_ok() {
+                    match bootstrap(&database, &role) {
+                        Ok(()) => return,
+                        Err(error) => eprintln!("the bootstrap role cannot be created yet: {error}"),
+                    }
+                } else if database.catalog().security().roles.contains_key(role.as_str()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| {
+            spyd_core::SpydError::Internal(format!("the bootstrap worker cannot start: {error}"))
+        })
+}
+
+/// A scratch directory for computing a group's bootstrap digest.
+fn tempfile_directory(
+    engine: &spyd_core::config::SpydConfig,
+    name: &str,
+) -> spyd_core::SpydResult<std::path::PathBuf> {
+    let directory = engine
+        .storage
+        .data_dir
+        .join(".bootstrap-digest")
+        .join(format!("{name}-{}", std::process::id()));
+    if directory.exists() {
+        std::fs::remove_dir_all(&directory)?;
+    }
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 /// Block until the operating system asks this process to stop.

@@ -288,7 +288,7 @@ impl ChangeLog {
     }
 
     /// The current status of the log.
-    pub(crate) fn status(&self) -> LogStatus {
+    pub fn status(&self) -> LogStatus {
         let manifest = self.state.lock();
         let bytes = manifest.segments.iter().map(|segment| segment.bytes).sum();
         LogStatus {
@@ -445,7 +445,7 @@ impl ChangeLog {
 
     /// Read the changes after `after`, up to `limit`, as the slot named
     /// `slot` sees them.
-    pub(crate) fn read_after(&self, after: u64, limit: usize) -> SpydResult<Vec<Change>> {
+    pub fn read_after(&self, after: u64, limit: usize) -> SpydResult<Vec<Change>> {
         if limit == 0 {
             return Ok(Vec::new());
         }

@@ -7,10 +7,26 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/spyddb/v1/spyddb.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/common/v1/common.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/resource/v1/resource.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/trace/v1/trace.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/metrics/v1/metrics.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/logs/v1/logs.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/collector/trace/v1/trace_service.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto");
+    println!("cargo:rerun-if-changed=proto/opentelemetry/proto/collector/logs/v1/logs_service.proto");
     println!("cargo:rerun-if-changed=build.rs");
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&["proto/spyddb/v1/spyddb.proto"], &["proto"])?;
+        .compile_protos(
+            &[
+                "proto/spyddb/v1/spyddb.proto",
+                "proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+                "proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
+                "proto/opentelemetry/proto/collector/logs/v1/logs_service.proto",
+            ],
+            &["proto"],
+        )?;
     Ok(())
 }

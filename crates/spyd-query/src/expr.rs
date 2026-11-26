@@ -531,6 +531,12 @@ pub enum Expr {
         id: u32,
         correlated: bool,
     },
+    /// Call to a typed/procedural/WebAssembly user-defined scalar function.
+    UserScalarCall {
+        name: String,
+        body: Arc<crate::udf_exec::UserScalarBody>,
+        arguments: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +582,7 @@ impl Expr {
                     | Expr::InSubquery { .. }
                     | Expr::Exists { .. }
                     | Expr::Scalar { .. }
+                    | Expr::UserScalarCall { .. }
             ) {
                 constant = false;
             }
@@ -617,7 +624,7 @@ impl Expr {
             Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
                 operands.iter().for_each(|operand| operand.visit(visit));
             }
-            Expr::Call { arguments, .. } => {
+            Expr::Call { arguments, .. } | Expr::UserScalarCall { arguments, .. } => {
                 arguments.iter().for_each(|argument| argument.visit(visit))
             }
             Expr::Compare { left, right, .. }
@@ -713,7 +720,9 @@ impl Expr {
             Expr::And(operands) | Expr::Or(operands) | Expr::Array(operands) => {
                 children.extend(operands.iter_mut())
             }
-            Expr::Call { arguments, .. } => children.extend(arguments.iter_mut()),
+            Expr::Call { arguments, .. } | Expr::UserScalarCall { arguments, .. } => {
+                children.extend(arguments.iter_mut())
+            }
             Expr::Compare { left, right, .. }
             | Expr::Arithmetic { left, right, .. }
             | Expr::Between2Instants { left, right } => {
@@ -790,7 +799,7 @@ impl Expr {
                     .iter_mut()
                     .for_each(|operand| operand.visit_mut(visit));
             }
-            Expr::Call { arguments, .. } => {
+            Expr::Call { arguments, .. } | Expr::UserScalarCall { arguments, .. } => {
                 arguments
                     .iter_mut()
                     .for_each(|argument| argument.visit_mut(visit));
@@ -1254,6 +1263,15 @@ impl Expr {
                     )
                 })?;
                 subqueries.value(*id, plan, context.outer, row)?
+            }
+            Expr::UserScalarCall {
+                body, arguments, ..
+            } => {
+                let mut arg_values = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    arg_values.push(arg.eval(row, context)?);
+                }
+                crate::udf_exec::eval_user_scalar(body, &arg_values, context.now)?
             }
         })
     }

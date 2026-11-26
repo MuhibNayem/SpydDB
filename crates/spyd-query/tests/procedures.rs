@@ -1347,13 +1347,17 @@ fn a_procedure_transaction_writes_and_returns_the_final_read() {
         vec![vec![Value::U64(2), Value::U64(77)]]
     );
 
-    let final_write = error(
+    run(
         &database,
         "create procedure final_write() as \
          transaction { write_items | where id == 1 | delete; }",
     );
-    assert!(final_write.contains("last statement"), "{final_write}");
-    assert!(final_write.contains("only reads"), "{final_write}");
+    run(&database, "call final_write()");
+    assert_eq!(
+        run(&database, "write_items | pick id, value | sort id").rows,
+        vec![vec![Value::U64(2), Value::U64(77)]]
+    );
+    run(&database, "write_items | insert [{ id: 1, value: 99 }]");
     let empty = error(
         &database,
         "create procedure empty_transaction() as transaction {}",

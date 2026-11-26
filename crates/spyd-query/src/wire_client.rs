@@ -70,6 +70,47 @@ impl WireClient {
         }
     }
 
+    /// Ask a participant which decision it holds for `transaction`, if any.
+    ///
+    /// An empty `Decide` record is the question; the answer is a one-row
+    /// result naming the decision, or `Decided` when there is none.
+    pub(crate) fn query_decision(
+        participant: &RemoteParticipant,
+        transaction: u64,
+    ) -> SpydResult<Option<crate::distributed::Decision>> {
+        let response = exchange(
+            participant,
+            &Request::Decide {
+                transaction,
+                record: String::new(),
+            },
+        )?;
+        match response {
+            Response::Decided { .. } => Ok(None),
+            Response::Result { rows, .. } => {
+                let answer = rows.first().and_then(|row| row.first()).map(ToString::to_string);
+                match answer.as_deref() {
+                    Some("commit") => Ok(Some(crate::distributed::Decision::Commit)),
+                    Some("abort") => Ok(Some(crate::distributed::Decision::Abort {
+                        reason: format!("`{}` holds an abort decision", participant.name),
+                    })),
+                    _ => Err(unexpected(participant, "a decision", &Response::Result {
+                        id: 0,
+                        columns: Vec::new(),
+                        rows,
+                        affected: 0,
+                        message: None,
+                    })),
+                }
+            }
+            Response::Error { message, .. } => Err(SpydError::Replication {
+                message: format!("`{}` could not report the decision: {message}", participant.name),
+                outcome_unknown: true,
+            }),
+            other => Err(unexpected(participant, "a decision", &other)),
+        }
+    }
+
     /// Record an abort, which drops the intent.
     pub(crate) fn decide_abort(
         participant: &RemoteParticipant,
@@ -84,26 +125,6 @@ impl WireClient {
             },
         };
         Self::decide(participant, transaction, &record.encode())
-    }
-
-    /// Tell a participant to drop the intent it holds, because the transaction
-    /// aborted.
-    pub(crate) fn discard_prepared(
-        participant: &RemoteParticipant,
-        transaction: u64,
-    ) -> SpydResult<()> {
-        let response = exchange(participant, &Request::DiscardPrepared { transaction })?;
-        match response {
-            Response::Applied { .. } => Ok(()),
-            Response::Error { message, .. } => Err(SpydError::Replication {
-                message: format!(
-                    "`{}` could not drop the intent: {message}",
-                    participant.name
-                ),
-                outcome_unknown: false,
-            }),
-            other => Err(unexpected(participant, "discarded", &other)),
-        }
     }
 
     /// Tell a participant to apply the intent it holds.

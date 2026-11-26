@@ -1,7 +1,63 @@
 //! Leadership/session boundaries for query execution. Storage remains the
 //! authoritative state machine; caches never outlive a recovered epoch.
 use super::*;
-use parking_lot::ReentrantMutexGuard;
+use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+thread_local! {
+    static LOCK_DEPTH: RefCell<HashMap<usize, (usize, usize)>> = RefCell::new(HashMap::new());
+}
+
+fn db_key(db: &Database) -> usize {
+    db as *const Database as usize
+}
+
+pub(crate) enum ReplicaLock<'a> {
+    Shared {
+        key: usize,
+        _guard: RwLockReadGuard<'a, ()>,
+    },
+    Exclusive {
+        key: usize,
+        _guard: RwLockWriteGuard<'a, ()>,
+    },
+    ReentrantRead {
+        key: usize,
+    },
+    ReentrantWrite {
+        key: usize,
+    },
+}
+
+impl Drop for ReplicaLock<'_> {
+    fn drop(&mut self) {
+        match *self {
+            ReplicaLock::Shared { key, .. } | ReplicaLock::ReentrantRead { key } => {
+                LOCK_DEPTH.with(|map| {
+                    let mut map = map.borrow_mut();
+                    if let Some((reads, writes)) = map.get_mut(&key) {
+                        *reads = reads.saturating_sub(1);
+                        if *reads == 0 && *writes == 0 {
+                            map.remove(&key);
+                        }
+                    }
+                });
+            }
+            ReplicaLock::Exclusive { key, .. } | ReplicaLock::ReentrantWrite { key } => {
+                LOCK_DEPTH.with(|map| {
+                    let mut map = map.borrow_mut();
+                    if let Some((reads, writes)) = map.get_mut(&key) {
+                        *writes = writes.saturating_sub(1);
+                        if *reads == 0 && *writes == 0 {
+                            map.remove(&key);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
 
 pub(crate) struct ReplicaExecution<'a> {
     database: &'a Database,
@@ -9,7 +65,7 @@ pub(crate) struct ReplicaExecution<'a> {
     fault: u64,
     writes: u64,
     _scope: spyd_storage::ReplicationTermScope,
-    _lock: ReentrantMutexGuard<'a, ()>,
+    _lock: ReplicaLock<'a>,
 }
 impl ReplicaExecution<'_> {
     fn finish(&self) -> SpydResult<()> {
@@ -45,7 +101,7 @@ impl Database {
     /// that also fence their writes and validate successful completion.
     pub fn synchronize_replication(&self) -> SpydResult<()> {
         let _backup = self.backup_lock.read_recursive();
-        let replica = self.enter_replica()?;
+        let replica = self.enter_replica_read()?;
         self.finish_replica(&replica, Ok(()))
     }
 
@@ -56,18 +112,135 @@ impl Database {
         Ok(self.replica_epoch())
     }
 
+    fn lock_write(&self) -> SpydResult<ReplicaLock<'_>> {
+        let key = db_key(self);
+        let (reads, writes) = LOCK_DEPTH.with(|map| {
+            map.borrow().get(&key).copied().unwrap_or((0, 0))
+        });
+        if writes > 0 {
+            LOCK_DEPTH.with(|map| {
+                let mut map = map.borrow_mut();
+                map.entry(key).or_insert((0, 0)).1 += 1;
+            });
+            return Ok(ReplicaLock::ReentrantWrite { key });
+        }
+        if reads > 0 {
+            return Err(QueryError::SerializationConflict(
+                "cannot start an exclusive replicated operation inside a read callback".to_owned(),
+            )
+            .into());
+        }
+        let guard = self.replica_execution.write();
+        LOCK_DEPTH.with(|map| {
+            map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
+        });
+        Ok(ReplicaLock::Exclusive {
+            key,
+            _guard: guard,
+        })
+    }
+
+    fn try_lock_write(&self) -> Option<ReplicaLock<'_>> {
+        let key = db_key(self);
+        let (reads, writes) = LOCK_DEPTH.with(|map| {
+            map.borrow().get(&key).copied().unwrap_or((0, 0))
+        });
+        if writes > 0 {
+            LOCK_DEPTH.with(|map| {
+                map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
+            });
+            return Some(ReplicaLock::ReentrantWrite { key });
+        }
+        if reads > 0 {
+            return None;
+        }
+        let guard = self.replica_execution.try_write()?;
+        LOCK_DEPTH.with(|map| {
+            map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
+        });
+        Some(ReplicaLock::Exclusive {
+            key,
+            _guard: guard,
+        })
+    }
+
+    fn lock_read(&self) -> ReplicaLock<'_> {
+        let key = db_key(self);
+        let (reads, writes) = LOCK_DEPTH.with(|map| {
+            map.borrow().get(&key).copied().unwrap_or((0, 0))
+        });
+        if writes > 0 || reads > 0 {
+            LOCK_DEPTH.with(|map| {
+                map.borrow_mut().entry(key).or_insert((0, 0)).0 += 1;
+            });
+            return ReplicaLock::ReentrantRead { key };
+        }
+        let guard = self.replica_execution.read_recursive();
+        LOCK_DEPTH.with(|map| {
+            map.borrow_mut().entry(key).or_insert((0, 0)).0 += 1;
+        });
+        ReplicaLock::Shared {
+            key,
+            _guard: guard,
+        }
+    }
+
+    /// Exclusive replication scope used by writes, DDL, transactions, and recovery.
+    ///
     /// The caller already holds a backup read or write guard (a transaction
     /// keeps its read guard for its lifetime). Never invert this lock order.
     pub(crate) fn enter_replica(&self) -> SpydResult<Option<ReplicaExecution<'_>>> {
         if !self.engine.replication_required() {
             return Ok(None);
         }
-        self.synchronize_replica_guard(self.replica_execution.lock())
-            .map(Some)
+        let lock = self.lock_write()?;
+        self.synchronize_replica_guard(lock).map(Some)
+    }
+
+    /// Concurrent read-only replication scope. Runs parallel quorum `ReadIndex`
+    /// barriers and concurrent execution once `term`, `fault`, clock, and recovery
+    /// state match; falls back cleanly to exclusive synchronization on drift.
+    pub(crate) fn enter_replica_read(&self) -> SpydResult<Option<ReplicaExecution<'_>>> {
+        if !self.engine.replication_required() {
+            return Ok(None);
+        }
+        let term = self.engine.replication_read_barrier()?;
+        let fault = self.engine.replication_fault_epoch();
+        let physical = CommitClock::load(&self.engine)?;
+        if term == self.replica_term.load(Ordering::Acquire)
+            && fault == self.replica_fault.load(Ordering::Acquire)
+            && physical.current() == self.clock.current()
+            && physical.floor() == self.clock.floor()
+            && !self.replica_recovery_pending.load(Ordering::Acquire)
+        {
+            let lock = self.lock_read();
+            let physical_after = CommitClock::load(&self.engine)?;
+            if term == self.replica_term.load(Ordering::Acquire)
+                && fault == self.replica_fault.load(Ordering::Acquire)
+                && physical_after.current() == self.clock.current()
+                && physical_after.floor() == self.clock.floor()
+                && !self.replica_recovery_pending.load(Ordering::Acquire)
+            {
+                let scope = self.engine.replication_term_scope(term);
+                return Ok(Some(ReplicaExecution {
+                    database: self,
+                    term,
+                    fault,
+                    writes: self.engine.replication_write_epoch(),
+                    _scope: scope,
+                    _lock: lock,
+                }));
+            }
+            drop(lock);
+        }
+        self.enter_replica()
     }
 
     pub(crate) fn try_enter_replica(&self) -> SpydResult<Option<ReplicaExecution<'_>>> {
-        let Some(lock) = self.replica_execution.try_lock() else {
+        if !self.engine.replication_required() {
+            return Ok(None);
+        }
+        let Some(lock) = self.try_lock_write() else {
             return Ok(None);
         };
         self.synchronize_replica_guard(lock).map(Some)
@@ -75,7 +248,7 @@ impl Database {
 
     fn synchronize_replica_guard<'a>(
         &'a self,
-        lock: ReentrantMutexGuard<'a, ()>,
+        lock: ReplicaLock<'a>,
     ) -> SpydResult<ReplicaExecution<'a>> {
         let term = self.engine.replication_read_barrier()?;
         let fault = self.engine.replication_fault_epoch();
@@ -85,7 +258,7 @@ impl Database {
             || physical.current() != self.clock.current()
             || physical.floor() != self.clock.floor()
         {
-            let _catalog = self.catalog_lock.lock();
+            let _catalog = self.catalog_lock.write();
             let (start, end) = Catalog::key_range();
             let entries = self
                 .engine

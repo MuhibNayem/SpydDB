@@ -5,7 +5,7 @@
 //! server/session queries every driver sends, and returns a PostgreSQL SQLSTATE
 //! for anything it cannot translate safely.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::catalog::{Catalog, DEFAULT_SCHEMA};
 use crate::database::Database;
@@ -182,6 +182,61 @@ pub fn translate(
     database
         .synchronize_replication()
         .map_err(|error| SqlError::new("57P03", error.to_string()))?;
+    let chunks = split_sql_statements(sql);
+    let catalog = database.catalog();
+    if chunks.iter().any(|c| is_pg_custom_ddl_stmt(c)) {
+        let mut commands = Vec::with_capacity(chunks.len());
+        let mut search_session = session.clone();
+        for chunk in chunks {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_pg_create_procedure_stmt(trimmed) {
+                let command = translate_create_procedure_sql(&search_session, &catalog, trimmed)?;
+                commands.push(command);
+                continue;
+            }
+            if is_pg_create_function_stmt(trimmed) {
+                let command = translate_create_function_sql(&search_session, &catalog, trimmed)?;
+                commands.push(command);
+                continue;
+            }
+            if is_pg_create_aggregate_stmt(trimmed) {
+                let command = translate_create_aggregate_sql(trimmed)?;
+                commands.push(command);
+                continue;
+            }
+            if is_pg_drop_function_or_aggregate_stmt(trimmed) {
+                let command = translate_drop_function_or_aggregate_sql(trimmed)?;
+                commands.push(command);
+                continue;
+            }
+            match Parser::parse_sql(&PostgreSqlDialect {}, trimmed) {
+                Ok(stmts) => {
+                    for stmt in stmts {
+                        let command = translate_statement(&search_session, &catalog, stmt)?;
+                        apply_session_command(&mut search_session, &command);
+                        commands.push(command);
+                    }
+                }
+                Err(postgres_error) => match crate::parser::parse_statement(trimmed) {
+                    Ok(_) => commands.push(Command::Spyd(trimmed.trim_end_matches(';').to_owned())),
+                    Err(_) => {
+                        return Err(SqlError::new(
+                            "42601",
+                            format!("syntax error: {postgres_error}"),
+                        ));
+                    }
+                },
+            }
+        }
+        if commands.is_empty() {
+            commands.push(Command::Empty("EMPTY"));
+        }
+        return Ok(commands);
+    }
+
     let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
         Ok(statements) => statements,
         Err(postgres_error) => {
@@ -199,46 +254,49 @@ pub fn translate(
             };
         }
     };
-    let catalog = database.catalog();
     let mut commands = Vec::with_capacity(statements.len());
     let mut search_session = session.clone();
     for statement in statements {
         let command = translate_statement(&search_session, &catalog, statement)?;
-        match &command {
-            Command::SetSearchPath(path) => {
-                search_session = search_session.clone().with_search_path(path.clone());
-            }
-            Command::Begin {
-                isolation: Some(level),
-            }
-            | Command::SetTransaction {
-                isolation: level,
-                session: false,
-            } => {
-                search_session = search_session
-                    .clone()
-                    .with_transaction_isolation(level.as_str());
-            }
-            Command::SetTransaction {
-                isolation: level,
-                session: true,
-            } => {
-                search_session = search_session
-                    .clone()
-                    .with_default_transaction_isolation(level.as_str());
-            }
-            Command::Commit | Command::Rollback => {
-                let default = search_session.default_transaction_isolation().to_owned();
-                search_session = search_session.clone().with_transaction_isolation(default);
-            }
-            _ => {}
-        }
+        apply_session_command(&mut search_session, &command);
         commands.push(command);
     }
     if commands.is_empty() {
         commands.push(Command::Empty("EMPTY"));
     }
     Ok(commands)
+}
+
+fn apply_session_command(search_session: &mut Session, command: &Command) {
+    match command {
+        Command::SetSearchPath(path) => {
+            *search_session = search_session.clone().with_search_path(path.clone());
+        }
+        Command::Begin {
+            isolation: Some(level),
+        }
+        | Command::SetTransaction {
+            isolation: level,
+            session: false,
+        } => {
+            *search_session = search_session
+                .clone()
+                .with_transaction_isolation(level.as_str());
+        }
+        Command::SetTransaction {
+            isolation: level,
+            session: true,
+        } => {
+            *search_session = search_session
+                .clone()
+                .with_default_transaction_isolation(level.as_str());
+        }
+        Command::Commit | Command::Rollback => {
+            let default = search_session.default_transaction_isolation().to_owned();
+            *search_session = search_session.clone().with_transaction_isolation(default);
+        }
+        _ => {}
+    }
 }
 
 fn translate_statement(
@@ -248,6 +306,22 @@ fn translate_statement(
 ) -> Result<Command, SqlError> {
     match statement {
         Statement::Query(query) => translate_query(session, catalog, &query),
+        Statement::Call(function) => translate_call(&function),
+        Statement::DropProcedure {
+            if_exists,
+            proc_desc,
+            ..
+        } => {
+            if proc_desc.len() != 1 {
+                return Err(SqlError::unsupported("DROP PROCEDURE of several procedures"));
+            }
+            let name = relation_name(&proc_desc[0].name)?;
+            Ok(Command::Spyd(format!(
+                "drop procedure {}{}",
+                if if_exists { "if exists " } else { "" },
+                name
+            )))
+        }
         Statement::Insert(insert) => translate_insert(session, catalog, &insert),
         Statement::Update(update) => translate_update(session, catalog, &update),
         Statement::Delete(delete) => translate_delete(session, catalog, &delete),
@@ -465,6 +539,15 @@ fn translate_query(
     catalog: &Catalog,
     query: &Query,
 ) -> Result<Command, SqlError> {
+    translate_query_with_vars(session, catalog, query, &HashSet::new())
+}
+
+fn translate_query_with_vars(
+    session: &Session,
+    catalog: &Catalog,
+    query: &Query,
+    vars: &HashSet<String>,
+) -> Result<Command, SqlError> {
     if query.with.is_some() || query.fetch.is_some() || !query.locks.is_empty() {
         return Err(SqlError::unsupported("WITH, FETCH, or locking"));
     }
@@ -482,7 +565,7 @@ fn translate_query(
         return Ok(Command::Catalog(query.to_string()));
     }
 
-    let mut context = Context::new();
+    let mut context = Context::with_vars(vars);
     let mut source = context.source(select, session, catalog)?;
     if let Some(selection) = &select.selection {
         source.push_str(" | where ");
@@ -496,7 +579,7 @@ fn translate_query(
         || select
             .projection
             .iter()
-            .any(|item| item_expr(item).is_some_and(has_aggregate));
+            .any(|item| item_expr(item).is_some_and(|expr| has_aggregate(expr, catalog)));
     // Keep source columns available to ORDER BY in a non-aggregate SELECT;
     // the final projection must not erase a non-selected sort expression.
     let deferred_projection = !aggregate && select.distinct.is_none() && query.order_by.is_some();
@@ -511,7 +594,7 @@ fn translate_query(
             let Some(expr) = item_expr(item) else {
                 return Err(SqlError::unsupported("wildcard beside an aggregate"));
             };
-            if !has_aggregate(expr) {
+            if !has_aggregate(expr, catalog) {
                 continue;
             }
             if written > 0 {
@@ -532,7 +615,7 @@ fn translate_query(
             source.push_str(" | where ");
             source.push_str(&context.expr(having)?);
         }
-        if projection_order_needs_pick(select) {
+        if projection_order_needs_pick(select, catalog) {
             source.push_str(" | pick ");
             source.push_str(&context.projection_list(&select.projection)?);
         }
@@ -647,16 +730,16 @@ fn aggregate_name(expr: &Expr) -> String {
     }
 }
 
-fn has_aggregate(expr: &Expr) -> bool {
+fn has_aggregate(expr: &Expr, catalog: &Catalog) -> bool {
     let mut found = false;
     walk_expr(expr, &mut |expr| {
-        if let Expr::Function(function) = expr
-            && matches!(
-                object_name(&function.name).to_ascii_lowercase().as_str(),
-                "count" | "sum" | "avg" | "min" | "max"
-            )
-        {
-            found = true;
+        if let Expr::Function(function) = expr {
+            let fn_name = object_name(&function.name).to_ascii_lowercase();
+            if matches!(fn_name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+                || catalog.has_aggregate_name(&fn_name)
+            {
+                found = true;
+            }
         }
     });
     found
@@ -739,14 +822,14 @@ fn arg_expr(arg: &FunctionArg) -> Option<&Expr> {
     }
 }
 
-fn projection_order_needs_pick(select: &Select) -> bool {
+fn projection_order_needs_pick(select: &Select, catalog: &Catalog) -> bool {
     let group = match &select.group_by {
         GroupByExpr::Expressions(group, _) => group,
         GroupByExpr::All(_) => return true,
     };
     select.projection.iter().any(|item| {
         item_expr(item).is_some_and(|expr| {
-            !has_aggregate(expr)
+            !has_aggregate(expr, catalog)
                 && !group
                     .iter()
                     .any(|group| group.to_string() == expr.to_string())
@@ -758,6 +841,7 @@ struct Context {
     aliases: HashMap<String, String>,
     base_alias: Option<String>,
     joins: bool,
+    vars: HashSet<String>,
 }
 
 impl Context {
@@ -766,7 +850,76 @@ impl Context {
             aliases: HashMap::new(),
             base_alias: None,
             joins: false,
+            vars: HashSet::new(),
         }
+    }
+
+    fn with_vars(vars: &HashSet<String>) -> Context {
+        Context {
+            aliases: HashMap::new(),
+            base_alias: None,
+            joins: false,
+            vars: vars.clone(),
+        }
+    }
+
+    fn table_factor_source(
+        &mut self,
+        factor: &TableFactor,
+        session: &Session,
+        catalog: &Catalog,
+        unsupported_msg: &'static str,
+    ) -> Result<(String, Option<String>, String), SqlError> {
+        match factor {
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => {
+                let relation = resolve_relation(session, catalog, name)?;
+                let alias_name = alias.as_ref().map(|a| a.name.value.clone());
+                let fallback_name = object_name(name);
+                Ok((relation, alias_name, fallback_name))
+            }
+            TableFactor::Table {
+                name,
+                alias,
+                args: Some(tf_args),
+                ..
+            } => {
+                let fn_name = object_name(name);
+                let formatted = self.format_tvf_call(&fn_name, &tf_args.args)?;
+                let alias_name = alias.as_ref().map(|a| a.name.value.clone());
+                Ok((formatted, alias_name, fn_name))
+            }
+            TableFactor::Function {
+                name, args, alias, ..
+            } => {
+                let fn_name = object_name(name);
+                let formatted = self.format_tvf_call(&fn_name, args)?;
+                let alias_name = alias.as_ref().map(|a| a.name.value.clone());
+                Ok((formatted, alias_name, fn_name))
+            }
+            _ => Err(SqlError::unsupported(unsupported_msg)),
+        }
+    }
+
+    fn format_tvf_call(
+        &mut self,
+        fn_name: &str,
+        args: &[FunctionArg],
+    ) -> Result<String, SqlError> {
+        let mut rendered = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    rendered.push(self.expr(expr)?);
+                }
+                _ => return Err(SqlError::unsupported("this table function argument")),
+            }
+        }
+        Ok(format!("{fn_name}({})", rendered.join(", ")))
     }
 
     fn source(
@@ -779,15 +932,18 @@ impl Context {
             return Err(SqlError::unsupported("comma-separated FROM"));
         }
         let table = &select.from[0];
-        let TableFactor::Table { name, alias, .. } = &table.relation else {
-            return Err(SqlError::unsupported("derived tables and table functions"));
-        };
-        let base = resolve_relation(session, catalog, name)?;
+        let (base, base_alias_opt, fallback_name) = self.table_factor_source(
+            &table.relation,
+            session,
+            catalog,
+            "derived tables and non-function FROM sources",
+        )?;
         let mut source = base.clone();
-        if let Some(alias) = alias {
-            self.base_alias = Some(alias.name.value.clone());
-            self.aliases
-                .insert(alias.name.value.clone(), alias.name.value.clone());
+        if let Some(alias) = base_alias_opt {
+            self.base_alias = Some(alias.clone());
+            self.aliases.insert(alias.clone(), alias);
+        } else {
+            self.aliases.insert(fallback_name.clone(), fallback_name);
         }
         self.joins = !table.joins.is_empty();
         for join in &table.joins {
@@ -801,15 +957,16 @@ impl Context {
                 JoinOperator::Anti(c) | JoinOperator::LeftAnti(c) => ("anti_join", c),
                 _ => return Err(SqlError::unsupported("this JOIN kind")),
             };
-            let TableFactor::Table { name, alias, .. } = &join.relation else {
-                return Err(SqlError::unsupported("a non-table join relation"));
-            };
-            let joined = resolve_relation(session, catalog, name)?;
+            let (joined, alias_name, _) = self.table_factor_source(
+                &join.relation,
+                session,
+                catalog,
+                "a non-table join relation",
+            )?;
             source.push_str(" | ");
             source.push_str(keyword);
             source.push(' ');
             source.push_str(&joined);
-            let alias_name = alias.as_ref().map(|alias| alias.name.value.clone());
             if let Some(alias) = &alias_name {
                 self.aliases.insert(alias.clone(), alias.clone());
                 source.push_str(" as ");
@@ -874,7 +1031,13 @@ impl Context {
 
     fn expr(&mut self, expr: &Expr) -> Result<String, SqlError> {
         match expr {
-            Expr::Identifier(identifier) => Ok(quote_ident(&identifier.value)),
+            Expr::Identifier(identifier) => {
+                if self.vars.contains(&identifier.value.to_ascii_lowercase()) {
+                    Ok(format!("${}", identifier.value))
+                } else {
+                    Ok(quote_ident(&identifier.value))
+                }
+            }
             Expr::CompoundIdentifier(parts) => Ok(self.compound(parts)),
             Expr::Value(value) => literal(&value.value),
             Expr::Nested(inner) => Ok(format!("({})", self.expr(inner)?)),
@@ -979,13 +1142,15 @@ impl Context {
                 else_result,
                 ..
             } => {
-                if operand.is_some() {
-                    return Err(SqlError::unsupported("CASE with an operand"));
-                }
+                let subj = operand.as_ref().map(|op| self.expr(op)).transpose()?;
                 let mut out = String::from("case");
                 for arm in conditions {
                     out.push_str(" when ");
-                    out.push_str(&self.expr(&arm.condition)?);
+                    if let Some(ref s) = subj {
+                        out.push_str(&format!("({s} == {})", self.expr(&arm.condition)?));
+                    } else {
+                        out.push_str(&self.expr(&arm.condition)?);
+                    }
                     out.push_str(" then ");
                     out.push_str(&self.expr(&arm.result)?);
                 }
@@ -1046,7 +1211,19 @@ impl Context {
             return String::new();
         };
         if parts.len() == 1 {
+            if self.vars.contains(&last.value.to_ascii_lowercase()) {
+                return format!("${}", last.value);
+            }
             return quote_ident(&last.value);
+        }
+        if self.vars.contains(&parts[0].value.to_ascii_lowercase()) {
+            let mut out = format!("${}", parts[0].value);
+            for part in &parts[1..] {
+                out.push('[');
+                out.push_str(&quote_string(&part.value));
+                out.push(']');
+            }
+            return out;
         }
         let qualifier = &parts[parts.len() - 2].value;
         if !self.joins || self.base_alias.as_deref() == Some(qualifier.as_str()) {
@@ -2522,6 +2699,8 @@ fn constant_select(
 ) -> Result<Command, SqlError> {
     let mut columns = Vec::new();
     let mut row = Vec::new();
+    let mut context = Context::new();
+    let now = crate::now_micros();
     for item in &select.projection {
         let expr = item_expr(item).ok_or_else(|| SqlError::unsupported("SELECT * without FROM"))?;
         let name = projection_alias(item).unwrap_or_else(|| match expr {
@@ -2529,7 +2708,25 @@ fn constant_select(
             Expr::Function(function) => object_name(&function.name),
             _ => "?column?".to_owned(),
         });
-        let value = constant_value(session, catalog, expr)?;
+        let value = match constant_value(session, catalog, expr) {
+            Ok(v) => v,
+            Err(err) if err.code == "0A000" => {
+                let spyd_expr = context.expr(expr)?;
+                let (analyzed, dt) = crate::analyzer::analyze_scalar_expression(
+                    catalog,
+                    &spyd_expr,
+                    Some(session),
+                    session.tenant(),
+                )
+                .map_err(|err| SqlError::new("42883", err.to_string()))?;
+                let val = analyzed
+                    .eval(&[], &crate::expr::Context::new(&[], now))
+                    .map_err(|err| SqlError::new("22000", err.to_string()))?;
+                let _ = dt;
+                val
+            }
+            Err(err) => return Err(err),
+        };
         columns.push(SqlColumn {
             name,
             data_type: value_type(&value),
@@ -3043,6 +3240,15 @@ fn translate_insert(
     catalog: &Catalog,
     insert: &Insert,
 ) -> Result<Command, SqlError> {
+    translate_insert_with_vars(session, catalog, insert, &HashSet::new())
+}
+
+fn translate_insert_with_vars(
+    session: &Session,
+    catalog: &Catalog,
+    insert: &Insert,
+    vars: &HashSet<String>,
+) -> Result<Command, SqlError> {
     let TableObject::TableName(name) = &insert.table else {
         return Err(SqlError::unsupported("INSERT into a non-table"));
     };
@@ -3067,7 +3273,7 @@ fn translate_insert(
                 fields.push(format!(
                     "{}: {}",
                     quote_ident(&field.name),
-                    insert_value(value)?
+                    insert_value_with_vars(value, vars)?
                 ));
             }
         } else {
@@ -3075,7 +3281,7 @@ fn translate_insert(
                 fields.push(format!(
                     "{}: {}",
                     quote_ident(&object_name(column)),
-                    insert_value(value)?
+                    insert_value_with_vars(value, vars)?
                 ));
             }
         }
@@ -3090,19 +3296,26 @@ fn translate_insert(
 }
 
 fn insert_value(expr: &Expr) -> Result<String, SqlError> {
+    insert_value_with_vars(expr, &HashSet::new())
+}
+
+fn insert_value_with_vars(expr: &Expr, vars: &HashSet<String>) -> Result<String, SqlError> {
+    if !vars.is_empty() {
+        return Context::with_vars(vars).expr(expr);
+    }
     match expr {
         Expr::Value(value) => literal(&value.value),
         Expr::Cast {
             expr, data_type, ..
         } => Ok(format!(
             "cast({} as {})",
-            insert_value(expr)?,
+            insert_value_with_vars(expr, vars)?,
             spyd_type(data_type)?
         )),
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => Ok(format!("-{}", insert_value(expr)?)),
+        } => Ok(format!("-{}", insert_value_with_vars(expr, vars)?)),
         other => Err(SqlError::unsupported(format!("insert value {other}"))),
     }
 }
@@ -3136,6 +3349,15 @@ fn translate_update(
     catalog: &Catalog,
     update: &Update,
 ) -> Result<Command, SqlError> {
+    translate_update_with_vars(session, catalog, update, &HashSet::new())
+}
+
+fn translate_update_with_vars(
+    session: &Session,
+    catalog: &Catalog,
+    update: &Update,
+    vars: &HashSet<String>,
+) -> Result<Command, SqlError> {
     let TableFactor::Table { name, .. } = &update.table.relation else {
         return Err(SqlError::unsupported("UPDATE of a non-table"));
     };
@@ -3146,7 +3368,7 @@ fn translate_update(
     let mut source = table.clone();
     if let Some(selection) = &update.selection {
         source.push_str(" | where ");
-        source.push_str(&expression_for(&table, catalog, selection)?);
+        source.push_str(&expression_for_with_vars(&table, catalog, selection, vars)?);
     }
     source.push_str(" | set { ");
     for (index, assignment) in update.assignments.iter().enumerate() {
@@ -3158,7 +3380,12 @@ fn translate_update(
         };
         source.push_str(&quote_ident(&object_name(name)));
         source.push_str(": ");
-        source.push_str(&expression_for(&table, catalog, &assignment.value)?);
+        source.push_str(&expression_for_with_vars(
+            &table,
+            catalog,
+            &assignment.value,
+            vars,
+        )?);
     }
     source.push_str(" }");
     if let Some(returning) = &update.returning {
@@ -3172,6 +3399,15 @@ fn translate_delete(
     session: &Session,
     catalog: &Catalog,
     delete: &Delete,
+) -> Result<Command, SqlError> {
+    translate_delete_with_vars(session, catalog, delete, &HashSet::new())
+}
+
+fn translate_delete_with_vars(
+    session: &Session,
+    catalog: &Catalog,
+    delete: &Delete,
+    vars: &HashSet<String>,
 ) -> Result<Command, SqlError> {
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
@@ -3189,7 +3425,7 @@ fn translate_delete(
     let mut source = table.clone();
     if let Some(selection) = &delete.selection {
         source.push_str(" | where ");
-        source.push_str(&expression_for(&table, catalog, selection)?);
+        source.push_str(&expression_for_with_vars(&table, catalog, selection, vars)?);
     }
     source.push_str(" | delete");
     if let Some(returning) = &delete.returning {
@@ -3199,8 +3435,13 @@ fn translate_delete(
     Ok(Command::Spyd(source))
 }
 
-fn expression_for(table: &str, _catalog: &Catalog, expr: &Expr) -> Result<String, SqlError> {
-    let mut context = Context::new();
+fn expression_for_with_vars(
+    table: &str,
+    _catalog: &Catalog,
+    expr: &Expr,
+    vars: &HashSet<String>,
+) -> Result<String, SqlError> {
+    let mut context = Context::with_vars(vars);
     context.aliases.insert(table.to_owned(), table.to_owned());
     context.expr(expr)
 }
@@ -3306,6 +3547,985 @@ fn translate_alter_table(
         }
         operation => Err(SqlError::unsupported(format!("ALTER TABLE {operation}"))),
     }
+}
+
+pub(crate) fn translate_with_vars(
+    catalog: &Catalog,
+    session: &Session,
+    sql: &str,
+    vars: &HashSet<String>,
+) -> Result<String, SqlError> {
+    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|error| SqlError::new("42601", format!("syntax error: {error}")))?;
+    if stmts.len() != 1 {
+        return Err(SqlError::new(
+            "42601",
+            "expected a single SQL statement inside procedural block",
+        ));
+    }
+    let stmt = stmts.remove(0);
+    let cmd = match stmt {
+        Statement::Query(query) => translate_query_with_vars(session, catalog, &query, vars)?,
+        Statement::Insert(insert) => translate_insert_with_vars(session, catalog, &insert, vars)?,
+        Statement::Update(update) => translate_update_with_vars(session, catalog, &update, vars)?,
+        Statement::Delete(delete) => translate_delete_with_vars(session, catalog, &delete, vars)?,
+        other => translate_statement(session, catalog, other)?,
+    };
+    match cmd {
+        Command::Spyd(spyd) => Ok(spyd),
+        _ => Err(SqlError::unsupported(
+            "statement cannot be translated into a procedural SpydQL operation",
+        )),
+    }
+}
+
+pub(crate) fn translate_expr_with_vars(
+    expr_sql: &str,
+    vars: &HashSet<String>,
+) -> Result<String, SqlError> {
+    let wrapped = format!("SELECT {expr_sql}");
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, &wrapped)
+        .map_err(|error| SqlError::new("42601", format!("expression syntax error: {error}")))?;
+    let Some(Statement::Query(query)) = stmts.into_iter().next() else {
+        return Err(SqlError::new("42601", "expected an SQL expression"));
+    };
+    let SetExpr::Select(select) = *query.body else {
+        return Err(SqlError::new("42601", "expected a scalar SQL expression"));
+    };
+    let [item] = select.projection.as_slice() else {
+        return Err(SqlError::new("42601", "expected one SQL expression"));
+    };
+    let Some(expr) = item_expr(item) else {
+        return Err(SqlError::unsupported("wildcard expression"));
+    };
+    Context::with_vars(vars).expr(expr)
+}
+
+fn translate_call(function: &Function) -> Result<Command, SqlError> {
+    let name = relation_name(&function.name)?;
+    let mut ctx = Context::new();
+    let mut args = Vec::new();
+    for arg in function_args(&function.args) {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            } => args.push(ctx.expr(expr)?),
+            _ => return Err(SqlError::unsupported("this CALL argument")),
+        }
+    }
+    Ok(Command::Spyd(format!("call {name}({})", args.join(", "))))
+}
+
+fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                if let Some(end) = sql[i + 2..].find("*/") {
+                    i = i + 2 + end + 2;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            b'$' => {
+                if let Some((_, close_pos)) = crate::plpgsql::scan_dollar_quote(sql, i) {
+                    i = close_pos;
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b';' if paren == 0 && brace == 0 => {
+                out.push(&sql[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= sql.len() && !sql[start..].trim().is_empty() {
+        out.push(&sql[start..]);
+    }
+    out
+}
+
+fn parse_create_header(raw: &str, keyword: &str) -> Option<(bool, usize)> {
+    let trimmed_offset = raw.len() - raw.trim_start().len();
+    let s = &raw[trimmed_offset..];
+    let lower = s.to_ascii_lowercase();
+    if !crate::plpgsql::starts_with_word(&lower, "create") {
+        return None;
+    }
+    let after_create = s["create".len()..].trim_start();
+    let after_create_off = raw.len() - after_create.len();
+    let after_lower = after_create.to_ascii_lowercase();
+    if crate::plpgsql::starts_with_word(&after_lower, "or") {
+        let after_or = after_create["or".len()..].trim_start();
+        let after_or_lower = after_or.to_ascii_lowercase();
+        if crate::plpgsql::starts_with_word(&after_or_lower, "replace") {
+            let after_rep = after_or["replace".len()..].trim_start();
+            let rep_lower = after_rep.to_ascii_lowercase();
+            if crate::plpgsql::starts_with_word(&rep_lower, keyword) {
+                let after_kw = after_rep[keyword.len()..].trim_start();
+                return Some((true, raw.len() - after_kw.len()));
+            }
+        }
+        return None;
+    }
+    if crate::plpgsql::starts_with_word(&after_lower, keyword) {
+        let after_kw = after_create[keyword.len()..].trim_start();
+        let _ = after_create_off;
+        return Some((false, raw.len() - after_kw.len()));
+    }
+    None
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_pg_create_procedure_stmt(raw: &str) -> bool {
+    let Some((_, name_start)) = parse_create_header(raw, "procedure") else {
+        return false;
+    };
+    let after_kw = &raw[name_start..];
+    let Some(open_p) = after_kw.find('(') else {
+        return false;
+    };
+    let Some(close_p) = find_matching_paren(after_kw, open_p) else {
+        return false;
+    };
+    let params = after_kw[open_p + 1..close_p].trim();
+    let tail = after_kw[close_p + 1..].trim();
+    if !params.is_empty() && !params.contains(':') {
+        return true;
+    }
+    if tail.contains("$$") {
+        return true;
+    }
+    let lower_tail = tail.to_ascii_lowercase();
+    lower_tail.contains("language ")
+        || lower_tail.starts_with("as '")
+        || lower_tail.contains(" as '")
+        || lower_tail.contains(" as $")
+}
+
+fn parse_pg_param_list(raw_params: &str) -> Result<(Vec<String>, Vec<String>), SqlError> {
+    if raw_params.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut param_names = Vec::new();
+    let mut spyd_params = Vec::new();
+    for entry in crate::plpgsql::split_top_level_commas(raw_params) {
+        let mut s = entry.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Strip optional `DEFAULT ...` or `= ...`
+        if let Some(eq) = s.find('=') {
+            s = s[..eq].trim();
+        } else if let Some(def_pos) = s.to_ascii_lowercase().find(" default ") {
+            s = s[..def_pos].trim();
+        }
+        let tokens: Vec<&str> = s.split_whitespace().collect();
+        if tokens.len() < 2 {
+            return Err(SqlError::new(
+                "42601",
+                format!("expected parameter name and type in `{entry}`"),
+            ));
+        }
+        let (mode, name, ty_tokens) = if tokens[0].eq_ignore_ascii_case("in") {
+            ("in ", tokens[1], &tokens[2..])
+        } else if tokens[0].eq_ignore_ascii_case("out") {
+            ("out ", tokens[1], &tokens[2..])
+        } else if tokens[0].eq_ignore_ascii_case("inout") {
+            ("inout ", tokens[1], &tokens[2..])
+        } else {
+            ("", tokens[0], &tokens[1..])
+        };
+        if ty_tokens.is_empty() {
+            return Err(SqlError::new(
+                "42601",
+                format!("missing type for parameter `{name}`"),
+            ));
+        }
+        let clean_name = name.trim_matches('"');
+        let spyd_ty = crate::plpgsql::pg_type_name_to_spyd(&ty_tokens.join(" "))?;
+        param_names.push(clean_name.to_owned());
+        spyd_params.push(format!("{mode}{clean_name}: {spyd_ty}"));
+    }
+    Ok((param_names, spyd_params))
+}
+
+type PgRoutineClauses = (Option<&'static str>, Option<String>, Option<String>);
+
+fn parse_pg_routine_clauses(tail: &str) -> Result<PgRoutineClauses, SqlError> {
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    let mut security: Option<&'static str> = None;
+    let mut language: Option<String> = None;
+    let mut body: Option<String> = None;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &tail[start..i];
+            if word.eq_ignore_ascii_case("security") {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let next_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let next = &tail[next_start..i];
+                if next.eq_ignore_ascii_case("definer") {
+                    security = Some("security definer ");
+                } else if next.eq_ignore_ascii_case("invoker") {
+                    security = Some("security invoker ");
+                } else {
+                    return Err(SqlError::unsupported(format!("SECURITY {next}")));
+                }
+                continue;
+            }
+            if word.eq_ignore_ascii_case("language") {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let next_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                language = Some(tail[next_start..i].to_ascii_lowercase());
+                continue;
+            }
+            if word.eq_ignore_ascii_case("as") {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'$')
+                    && let Some((tag_len, close_pos)) = crate::plpgsql::scan_dollar_quote(tail, i)
+                {
+                    let inner = &tail[i + tag_len..close_pos - tag_len];
+                    body = Some(inner.to_owned());
+                    i = close_pos;
+                    continue;
+                }
+                if bytes.get(i) == Some(&b'\'') {
+                    i += 1;
+                    let mut out = String::new();
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                                out.push('\'');
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            break;
+                        }
+                        let ch = tail[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    body = Some(out);
+                    continue;
+                }
+                return Err(SqlError::new(
+                    "42601",
+                    "expected dollar-quoted $$...$$ or single-quoted body after AS",
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok((security, language, body))
+}
+
+fn translate_create_procedure_sql(
+    session: &Session,
+    catalog: &Catalog,
+    raw: &str,
+) -> Result<Command, SqlError> {
+    let Some((or_replace, name_start)) = parse_create_header(raw, "procedure") else {
+        return Err(SqlError::new("42601", "invalid CREATE PROCEDURE header"));
+    };
+    let after_kw = &raw[name_start..];
+    let open_p = after_kw
+        .find('(')
+        .ok_or_else(|| SqlError::new("42601", "CREATE PROCEDURE missing parameter list"))?;
+    let proc_name_raw = after_kw[..open_p].trim();
+    let proc_name = proc_name_raw
+        .split('.')
+        .map(|part| quote_ident(part.trim().trim_matches('"')))
+        .collect::<Vec<_>>()
+        .join(".");
+    let close_p = find_matching_paren(after_kw, open_p)
+        .ok_or_else(|| SqlError::new("42601", "unterminated CREATE PROCEDURE parameter list"))?;
+    let (param_names, spyd_params) = parse_pg_param_list(&after_kw[open_p + 1..close_p])?;
+    let (security, language, body_opt) = parse_pg_routine_clauses(&after_kw[close_p + 1..])?;
+    let body = body_opt.ok_or_else(|| {
+        SqlError::new("42601", "CREATE PROCEDURE requires an AS $$...$$ body")
+    })?;
+    let lang = language.unwrap_or_else(|| {
+        let lower = body.trim_start().to_ascii_lowercase();
+        if crate::plpgsql::starts_with_word(&lower, "begin")
+            || crate::plpgsql::starts_with_word(&lower, "declare")
+            || lower.starts_with("<<")
+        {
+            "plpgsql".to_owned()
+        } else {
+            "sql".to_owned()
+        }
+    });
+    let compiled_body = match lang.as_str() {
+        "plpgsql" => crate::plpgsql::compile_plpgsql_block(&body, &param_names, catalog, session)?,
+        "sql" => {
+            let vars: HashSet<String> = param_names
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect();
+            let mut stmts_spyd = Vec::new();
+            for chunk in split_sql_statements(&body) {
+                let c = chunk.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                stmts_spyd.push(translate_with_vars(catalog, session, c, &vars)?);
+            }
+            format!("{{ {} }}", stmts_spyd.join("; "))
+        }
+        other => {
+            return Err(SqlError::unsupported(format!(
+                "CREATE PROCEDURE LANGUAGE {other}"
+            )));
+        }
+    };
+    let spyd_ddl = format!(
+        "create {}procedure {}({}) {}as {}",
+        if or_replace { "or replace " } else { "" },
+        proc_name,
+        spyd_params.join(", "),
+        security.unwrap_or(""),
+        compiled_body
+    );
+    Ok(Command::Spyd(spyd_ddl))
+}
+
+fn is_pg_custom_ddl_stmt(raw: &str) -> bool {
+    is_pg_create_procedure_stmt(raw)
+        || is_pg_create_function_stmt(raw)
+        || is_pg_create_aggregate_stmt(raw)
+        || is_pg_drop_function_or_aggregate_stmt(raw)
+}
+
+fn is_pg_create_function_stmt(raw: &str) -> bool {
+    let Some((_, name_start)) = parse_create_header(raw, "function") else {
+        return false;
+    };
+    let after_kw = &raw[name_start..];
+    let Some(open_p) = after_kw.find('(') else {
+        return false;
+    };
+    let before_p = after_kw[..open_p].to_ascii_lowercase();
+    if before_p.contains(" as") || before_p.contains("->") {
+        return false;
+    }
+    let Some(close_p) = find_matching_paren(after_kw, open_p) else {
+        return false;
+    };
+    let params = &after_kw[open_p + 1..close_p];
+    let tail = &after_kw[close_p + 1..];
+    if params.contains(':') || tail.contains("->") {
+        return false;
+    }
+    let lower_tail = tail.to_ascii_lowercase();
+    crate::plpgsql::starts_with_word(lower_tail.trim_start(), "returns")
+        || lower_tail.contains(" returns ")
+        || tail.contains("$$")
+        || lower_tail.contains("language ")
+}
+
+fn is_pg_create_aggregate_stmt(raw: &str) -> bool {
+    let Some((_, name_start)) = parse_create_header(raw, "aggregate") else {
+        return false;
+    };
+    let after_kw = &raw[name_start..];
+    let Some(open_p) = after_kw.find('(') else {
+        return false;
+    };
+    let Some(close_p) = find_matching_paren(after_kw, open_p) else {
+        return false;
+    };
+    after_kw[close_p + 1..].trim_start().starts_with('(')
+}
+
+fn is_pg_drop_function_or_aggregate_stmt(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !crate::plpgsql::starts_with_word(&lower, "drop") {
+        return false;
+    }
+    let rest = trimmed["drop".len()..].trim_start();
+    let rest_lower = rest.to_ascii_lowercase();
+    crate::plpgsql::starts_with_word(&rest_lower, "function")
+        || crate::plpgsql::starts_with_word(&rest_lower, "aggregate")
+}
+
+fn format_qualified_spyd_name(raw: &str) -> String {
+    raw.split('.')
+        .map(|part| quote_ident(part.trim().trim_matches('"')))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn translate_pg_function_return_clause(tail: &str) -> Result<(bool, String, String), SqlError> {
+    let trimmed = tail.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !crate::plpgsql::starts_with_word(&lower, "returns") {
+        return Err(SqlError::new(
+            "42601",
+            "CREATE FUNCTION requires a RETURNS clause",
+        ));
+    }
+    let after_ret = trimmed["returns".len()..].trim_start();
+    let after_ret_lower = after_ret.to_ascii_lowercase();
+    if crate::plpgsql::starts_with_word(&after_ret_lower, "table")
+        && let Some(open_p) = after_ret["table".len()..].find('(')
+        && after_ret["table".len().."table".len() + open_p]
+            .trim()
+            .is_empty()
+    {
+        let abs_open = "table".len() + open_p;
+        let abs_close = find_matching_paren(after_ret, abs_open)
+            .ok_or_else(|| SqlError::new("42601", "unterminated RETURNS TABLE(...) clause"))?;
+        let inner = &after_ret[abs_open + 1..abs_close];
+        let mut cols = Vec::new();
+        for entry in crate::plpgsql::split_top_level_commas(inner) {
+            let parts: Vec<&str> = entry.split_whitespace().collect();
+            if parts.len() < 2 {
+                return Err(SqlError::new(
+                    "42601",
+                    format!("expected column name and type in `{entry}`"),
+                ));
+            }
+            let col_name = quote_ident(parts[0].trim_matches('"'));
+            let spyd_ty = crate::plpgsql::pg_type_name_to_spyd(&parts[1..].join(" "))?;
+            cols.push(format!("{col_name}: {spyd_ty}"));
+        }
+        return Ok((
+            true,
+            format!("table({})", cols.join(", ")),
+            after_ret[abs_close + 1..].to_owned(),
+        ));
+    }
+
+    // Consume return type tokens up to LANGUAGE, AS, ENTRY, EXPORT, SECURITY, IMMUTABLE, STABLE, VOLATILE, STRICT, etc.
+    let bytes = after_ret.as_bytes();
+    let mut i = 0usize;
+    let mut end = after_ret.len();
+    let mut paren = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b if paren == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &after_ret[start..i];
+                if matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "language"
+                        | "as"
+                        | "entry"
+                        | "export"
+                        | "security"
+                        | "immutable"
+                        | "stable"
+                        | "volatile"
+                        | "strict"
+                        | "called"
+                        | "parallel"
+                ) {
+                    end = start;
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let raw_ret_ty = after_ret[..end].trim();
+    if raw_ret_ty.is_empty() {
+        return Err(SqlError::new(
+            "42601",
+            "expected return type after RETURNS",
+        ));
+    }
+    let spyd_ret = crate::plpgsql::pg_type_name_to_spyd(raw_ret_ty)?;
+    Ok((false, spyd_ret, after_ret[end..].to_owned()))
+}
+
+fn extract_wasm_entry_clause(clauses: &str) -> (Option<String>, String) {
+    let bytes = clauses.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) != Some(&b'\'') {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'$'
+            && let Some((_, end)) = crate::plpgsql::scan_dollar_quote(clauses, i)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &clauses[start..i];
+            if word.eq_ignore_ascii_case("entry") || word.eq_ignore_ascii_case("export") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'\'') {
+                    j += 1;
+                    let val_start = j;
+                    while j < bytes.len() && bytes[j] != b'\'' {
+                        j += 1;
+                    }
+                    let sym = clauses[val_start..j].to_owned();
+                    let close_pos = if j < bytes.len() { j + 1 } else { j };
+                    let cleaned = format!("{} {}", &clauses[..start], &clauses[close_pos..]);
+                    return (Some(sym), cleaned);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (None, clauses.to_owned())
+}
+
+fn translate_create_function_sql(
+    session: &Session,
+    catalog: &Catalog,
+    raw: &str,
+) -> Result<Command, SqlError> {
+    let Some((or_replace, name_start)) = parse_create_header(raw, "function") else {
+        return Err(SqlError::new("42601", "invalid CREATE FUNCTION header"));
+    };
+    let after_kw = &raw[name_start..];
+    let open_p = after_kw
+        .find('(')
+        .ok_or_else(|| SqlError::new("42601", "CREATE FUNCTION missing parameter list"))?;
+    let fn_name = format_qualified_spyd_name(after_kw[..open_p].trim());
+    let close_p = find_matching_paren(after_kw, open_p)
+        .ok_or_else(|| SqlError::new("42601", "unterminated CREATE FUNCTION parameter list"))?;
+    let (param_names, spyd_params) = parse_pg_param_list(&after_kw[open_p + 1..close_p])?;
+    let (is_table, ret_spyd, remaining_tail) =
+        translate_pg_function_return_clause(&after_kw[close_p + 1..])?;
+    let (entry_opt, clean_tail) = extract_wasm_entry_clause(&remaining_tail);
+    let (_security, language, body_opt) = parse_pg_routine_clauses(&clean_tail)?;
+    let body = body_opt.ok_or_else(|| {
+        SqlError::new("42601", "CREATE FUNCTION requires an AS $$...$$ body")
+    })?;
+    let lang = language.unwrap_or_else(|| {
+        let lower = body.trim_start().to_ascii_lowercase();
+        if crate::plpgsql::starts_with_word(&lower, "begin")
+            || crate::plpgsql::starts_with_word(&lower, "declare")
+            || lower.starts_with("<<")
+        {
+            "plpgsql".to_owned()
+        } else {
+            "sql".to_owned()
+        }
+    });
+
+    let compiled = match lang.as_str() {
+        "plpgsql" => crate::plpgsql::compile_plpgsql_block(&body, &param_names, catalog, session)?,
+        "sql" => {
+            let vars: HashSet<String> = param_names
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect();
+            let trimmed_body = body.trim().trim_end_matches(';').trim();
+            if is_table {
+                translate_with_vars(catalog, session, trimmed_body, &vars)?
+            } else if let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, trimmed_body)
+                && stmts.len() == 1
+                && let Statement::Query(query) = stmts.remove(0)
+                && let SetExpr::Select(select) = query.body.as_ref()
+                && select.from.is_empty()
+                && select.selection.is_none()
+                && select.projection.len() == 1
+                && let Some(expr) = item_expr(&select.projection[0])
+            {
+                Context::with_vars(&vars).expr(expr)?
+            } else {
+                let expr_src = trimmed_body
+                    .strip_prefix("RETURN ")
+                    .or_else(|| trimmed_body.strip_prefix("return "))
+                    .unwrap_or(trimmed_body);
+                translate_expr_with_vars(expr_src, &vars)?
+            }
+        }
+        "wasm" => {
+            let entry_clause = entry_opt
+                .as_ref()
+                .map_or_else(String::new, |sym| format!(" entry {}", quote_string(sym)));
+            let ddl = format!(
+                "create {}function {}({}) -> {} language wasm{} as {}",
+                if or_replace { "or replace " } else { "" },
+                fn_name,
+                spyd_params.join(", "),
+                ret_spyd,
+                entry_clause,
+                quote_string(body.trim())
+            );
+            return Ok(Command::Spyd(ddl));
+        }
+        other => {
+            return Err(SqlError::unsupported(format!(
+                "CREATE FUNCTION LANGUAGE {other}"
+            )));
+        }
+    };
+
+    let spyd_ddl = format!(
+        "create {}function {}({}) -> {} as {}",
+        if or_replace { "or replace " } else { "" },
+        fn_name,
+        spyd_params.join(", "),
+        ret_spyd,
+        compiled
+    );
+    Ok(Command::Spyd(spyd_ddl))
+}
+
+fn translate_agg_fn_ref(
+    raw_val: &str,
+    default_args: &str,
+    var_names: &[&str],
+) -> Result<String, SqlError> {
+    let trimmed = raw_val.trim();
+    let unquoted = if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let is_bare_fn = !unquoted.is_empty()
+        && unquoted
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if is_bare_fn {
+        return Ok(format!("{unquoted}({default_args})"));
+    }
+    let vars: HashSet<String> = var_names.iter().map(|s| (*s).to_owned()).collect();
+    translate_expr_with_vars(unquoted, &vars)
+}
+
+fn translate_create_aggregate_sql(raw: &str) -> Result<Command, SqlError> {
+    let Some((or_replace, name_start)) = parse_create_header(raw, "aggregate") else {
+        return Err(SqlError::new("42601", "invalid CREATE AGGREGATE header"));
+    };
+    let after_kw = &raw[name_start..];
+    let open_p = after_kw
+        .find('(')
+        .ok_or_else(|| SqlError::new("42601", "CREATE AGGREGATE missing input type"))?;
+    let agg_name = format_qualified_spyd_name(after_kw[..open_p].trim());
+    let close_p = find_matching_paren(after_kw, open_p)
+        .ok_or_else(|| SqlError::new("42601", "unterminated aggregate input type"))?;
+    let in_spyd = crate::plpgsql::pg_type_name_to_spyd(&after_kw[open_p + 1..close_p])?;
+
+    let tail = after_kw[close_p + 1..].trim();
+    let body_open = tail
+        .find('(')
+        .ok_or_else(|| SqlError::new("42601", "CREATE AGGREGATE missing options `(...)`"))?;
+    let body_close = find_matching_paren(tail, body_open)
+        .ok_or_else(|| SqlError::new("42601", "unterminated CREATE AGGREGATE options"))?;
+    let inner = &tail[body_open + 1..body_close];
+
+    let mut stype: Option<String> = None;
+    let mut rettype: Option<String> = None;
+    let mut initcond: Option<String> = None;
+    let mut sfunc: Option<String> = None;
+    let mut combinefunc: Option<String> = None;
+    let mut finalfunc: Option<String> = None;
+
+    for pair in crate::plpgsql::split_top_level_commas(inner) {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(SqlError::new(
+                "42601",
+                format!("invalid CREATE AGGREGATE option `{pair}`"),
+            ));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "stype" | "state" => stype = Some(crate::plpgsql::pg_type_name_to_spyd(val)?),
+            "rettype" | "returns" => rettype = Some(crate::plpgsql::pg_type_name_to_spyd(val)?),
+            "initcond" | "init" => initcond = Some(val.to_owned()),
+            "sfunc" | "step" => {
+                sfunc = Some(translate_agg_fn_ref(val, "$state, $value", &["state", "value"])?)
+            }
+            "combinefunc" | "combine" => {
+                combinefunc = Some(translate_agg_fn_ref(
+                    val,
+                    "$left, $right",
+                    &["left", "right"],
+                )?)
+            }
+            "finalfunc" | "final" => {
+                finalfunc = Some(translate_agg_fn_ref(val, "$state", &["state"])?)
+            }
+            other => {
+                return Err(SqlError::unsupported(format!(
+                    "CREATE AGGREGATE option `{other}`"
+                )));
+            }
+        }
+    }
+    let st_spyd = stype
+        .ok_or_else(|| SqlError::new("42601", "CREATE AGGREGATE requires STYPE = <type>"))?;
+    let step_spyd = sfunc
+        .ok_or_else(|| SqlError::new("42601", "CREATE AGGREGATE requires SFUNC = <expr>"))?;
+    let init_spyd = match initcond {
+        Some(raw_init) => {
+            let stripped = if raw_init.starts_with('\'')
+                && raw_init.ends_with('\'')
+                && raw_init.len() >= 2
+                && st_spyd != "text"
+                && st_spyd != "string"
+            {
+                &raw_init[1..raw_init.len() - 1]
+            } else {
+                raw_init.as_str()
+            };
+            translate_expr_with_vars(stripped, &HashSet::new())?
+        }
+        None => "null".to_owned(),
+    };
+
+    let mut ddl = format!(
+        "create {}aggregate {}({}) state {}",
+        if or_replace { "or replace " } else { "" },
+        agg_name,
+        in_spyd,
+        st_spyd
+    );
+    if let Some(rt) = rettype {
+        ddl.push_str(&format!(" -> {rt}"));
+    }
+    ddl.push_str(&format!(" init {init_spyd} step {step_spyd}"));
+    if let Some(combine) = combinefunc {
+        ddl.push_str(&format!(" combine {combine}"));
+    }
+    if let Some(fin) = finalfunc {
+        ddl.push_str(&format!(" final {fin}"));
+    }
+    Ok(Command::Spyd(ddl))
+}
+
+fn translate_drop_function_or_aggregate_sql(raw: &str) -> Result<Command, SqlError> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    let after_drop = trimmed["drop".len()..].trim_start();
+    let after_drop_lower = after_drop.to_ascii_lowercase();
+    let (kind, rest) = if crate::plpgsql::starts_with_word(&after_drop_lower, "function") {
+        ("function", after_drop["function".len()..].trim_start())
+    } else {
+        ("aggregate", after_drop["aggregate".len()..].trim_start())
+    };
+    let rest_lower = rest.to_ascii_lowercase();
+    let (if_exists, name_and_sig) = if crate::plpgsql::starts_with_word(&rest_lower, "if") {
+        let after_if = rest["if".len()..].trim_start();
+        let after_if_lower = after_if.to_ascii_lowercase();
+        if crate::plpgsql::starts_with_word(&after_if_lower, "exists") {
+            (true, after_if["exists".len()..].trim_start())
+        } else {
+            (false, rest)
+        }
+    } else {
+        (false, rest)
+    };
+    let (raw_name, spyd_sig) = if let Some(open_p) = name_and_sig.find('(') {
+        let close_p = find_matching_paren(name_and_sig, open_p)
+            .ok_or_else(|| SqlError::new("42601", "unterminated parameter list in DROP"))?;
+        let inner = name_and_sig[open_p + 1..close_p].trim();
+        let sig = if kind == "function" {
+            let mut tys = Vec::new();
+            if !inner.is_empty() {
+                for entry in crate::plpgsql::split_top_level_commas(inner) {
+                    let e = entry.trim();
+                    let spyd_ty = if let Ok(ty) = crate::plpgsql::pg_type_name_to_spyd(e) {
+                        ty
+                    } else {
+                        let tokens: Vec<&str> = e.split_whitespace().collect();
+                        if tokens.len() >= 2 {
+                            let start_idx = if tokens[0].eq_ignore_ascii_case("in") {
+                                2
+                            } else {
+                                1
+                            };
+                            if start_idx < tokens.len() {
+                                crate::plpgsql::pg_type_name_to_spyd(&tokens[start_idx..].join(" "))?
+                            } else {
+                                return Err(SqlError::unsupported(format!("type `{e}`")));
+                            }
+                        } else {
+                            return Err(SqlError::unsupported(format!("type `{e}`")));
+                        }
+                    };
+                    tys.push(spyd_ty);
+                }
+            }
+            Some(format!("({})", tys.join(", ")))
+        } else {
+            None
+        };
+        (name_and_sig[..open_p].trim(), sig)
+    } else {
+        (name_and_sig.trim(), None)
+    };
+    let obj_name = format_qualified_spyd_name(raw_name);
+    let mut ddl = format!(
+        "drop {kind} {}{obj_name}",
+        if if_exists { "if exists " } else { "" }
+    );
+    if let Some(sig) = spyd_sig {
+        ddl.push_str(&sig);
+    }
+    Ok(Command::Spyd(ddl))
 }
 
 fn spyd_type(data_type: &DataType) -> Result<String, SqlError> {

@@ -8,6 +8,7 @@ use spyd_storage::{BatchOperation, MAX_BATCH_PAYLOAD, ReplicaApply};
 const HS: &[u8] = &[0x7B, 2];
 const LAST: &[u8] = &[0x7B, 3];
 const CONF: &[u8] = &[0x7B, 4];
+const COMPACT: &[u8] = &[0x7B, 5];
 const CHUNK: usize = 4096;
 
 #[derive(Clone)]
@@ -51,7 +52,27 @@ impl DurableLog {
                 conf
             }
         };
+        let conf_snapshot = conf.clone();
         let memory = MemStorage::new_with_conf_state(conf);
+        let compacted = match apply.get(COMPACT)? {
+            Some(bytes) => {
+                if bytes.len() != 16 {
+                    return Err(fail("invalid compacted snapshot anchor"));
+                }
+                let idx = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
+                let term = u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes"));
+                (idx, term)
+            }
+            None => (0, 0),
+        };
+        if compacted.0 > 0 {
+            let mut snapshot = Snapshot::default();
+            let meta = snapshot.mut_metadata();
+            meta.index = compacted.0;
+            meta.term = compacted.1;
+            meta.set_conf_state(conf_snapshot);
+            memory.wl().apply_snapshot(snapshot).map_err(fail)?;
+        }
         let last = match apply.get(LAST)? {
             None => 0,
             Some(bytes) => u64::from_le_bytes(
@@ -61,13 +82,14 @@ impl DurableLog {
                     .map_err(|_| fail("invalid last index"))?,
             ),
         };
+        let last = last.max(compacted.0);
         let mut log = Self {
             memory,
             apply,
             bytes: 0,
             limit,
         };
-        for index in 1..=last {
+        for index in (compacted.0 + 1)..=last {
             let header = log
                 .apply
                 .get(&entry_key(index))?
@@ -129,16 +151,24 @@ impl DurableLog {
         metadata.index = index;
         metadata.term = term;
         metadata.set_conf_state(conf.clone());
-        let mut core = self.memory.wl();
-        // Every entry the snapshot covers is gone: keeping one would let the log
-        // replay a write the image already holds.
-        core.compact(index.saturating_add(1)).map_err(fail)?;
-        core.apply_snapshot(snapshot).map_err(fail)?;
-        drop(core);
+        let prev_first = self.memory.first_index().unwrap_or(1);
+        let prev_last = self.memory.last_index().unwrap_or(0);
+        // `apply_snapshot` clears in-memory entries and advances snapshot metadata
+        // directly; do NOT call `MemStorage::compact(index + 1)` which panics when
+        // a lagging follower's `last_index` is behind `index`.
+        self.memory.wl().apply_snapshot(snapshot).map_err(fail)?;
+        self.bytes = 0;
+        let mut compact_anchor = Vec::with_capacity(16);
+        compact_anchor.extend_from_slice(&index.to_le_bytes());
+        compact_anchor.extend_from_slice(&term.to_le_bytes());
         self.apply.persist_metadata(&[
             BatchOperation::Put {
                 key: CONF.to_vec(),
                 value: conf.write_to_bytes().map_err(fail)?,
+            },
+            BatchOperation::Put {
+                key: COMPACT.to_vec(),
+                value: compact_anchor,
             },
             BatchOperation::Put {
                 key: HS.to_vec(),
@@ -154,7 +184,88 @@ impl DurableLog {
                 value: index.to_le_bytes().to_vec(),
             },
         ])?;
+        self.delete_entries_range(prev_first, prev_last.min(index))?;
         Ok(())
+    }
+
+    fn delete_entries_range(&self, from: u64, through: u64) -> SpydResult<()> {
+        if from > through {
+            return Ok(());
+        }
+        let mut deletes = Vec::new();
+        for idx in from..=through {
+            if let Some(header) = self.apply.get(&entry_key(idx))?
+                && header.len() == 36
+            {
+                let length =
+                    u32::from_le_bytes(header[32..].try_into().expect("four bytes")) as usize;
+                for chunk in 0..length.div_ceil(CHUNK) {
+                    deletes.push(BatchOperation::Delete {
+                        key: chunk_key(&header[..32], chunk),
+                    });
+                }
+            }
+            deletes.push(BatchOperation::Delete {
+                key: entry_key(idx),
+            });
+        }
+        if !deletes.is_empty() {
+            self.persist_batches(&deletes)?;
+        }
+        Ok(())
+    }
+
+    /// Compact committed and applied log entries up through `compact_through`.
+    ///
+    /// Returns the actual compacted floor index. Once compacted, any lagging
+    /// follower needing an index at or below the floor receives a full state
+    /// snapshot via [`Storage::snapshot`].
+    pub fn compact_log(&mut self, compact_through: u64) -> SpydResult<u64> {
+        let applied = self.apply.applied_index()?;
+        let target = compact_through.min(applied);
+        let first = self.memory.first_index().unwrap_or(1);
+        if target < first || target == 0 {
+            return Ok(first.saturating_sub(1));
+        }
+        let term = self.memory.term(target).map_err(fail)?;
+        let last = self.memory.last_index().unwrap_or(target);
+        let conf = self
+            .memory
+            .initial_state()
+            .map_err(fail)?
+            .conf_state;
+        let tail = if last > target {
+            self.memory
+                .entries(target + 1, last + 1, None, GetEntriesContext::empty(false))
+                .map_err(fail)?
+        } else {
+            Vec::new()
+        };
+        let mut snapshot = Snapshot::default();
+        let meta = snapshot.mut_metadata();
+        meta.index = target;
+        meta.term = term;
+        meta.set_conf_state(conf);
+        let mut compact_anchor = Vec::with_capacity(16);
+        compact_anchor.extend_from_slice(&target.to_le_bytes());
+        compact_anchor.extend_from_slice(&term.to_le_bytes());
+        // Publish the durable compaction floor before removing compacted headers.
+        self.apply.persist_metadata(&[BatchOperation::Put {
+            key: COMPACT.to_vec(),
+            value: compact_anchor,
+        }])?;
+        self.delete_entries_range(first, target)?;
+        let mut remaining_bytes = 0usize;
+        for entry in &tail {
+            remaining_bytes = remaining_bytes.saturating_add(entry.write_to_bytes().map_err(fail)?.len());
+        }
+        self.bytes = remaining_bytes;
+        let mut core = self.memory.wl();
+        core.apply_snapshot(snapshot).map_err(fail)?;
+        if !tail.is_empty() {
+            core.append(&tail).map_err(fail)?;
+        }
+        Ok(target)
     }
 
     /// Record the configuration a committed membership change produced.
@@ -495,5 +606,66 @@ mod tests {
         assert_eq!(log.memory.first_index().unwrap(), 6, "the log compacted");
         assert_eq!(log.memory.last_index().unwrap(), 5);
         assert_eq!(log.voters(), vec![1, 2, 3], "the configuration is the snapshot's");
+    }
+
+    #[test]
+    fn compact_log_survives_restart_and_frees_retention_budget() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = SpydConfig::default();
+        config.storage.data_dir = dir.path().to_path_buf();
+        let engine = StorageEngine::open(&config).unwrap();
+        let mut log = DurableLog::open(
+            engine.replica_apply_handle().unwrap(),
+            &[1, 2, 3],
+            8 * MAX_BATCH_PAYLOAD,
+        )
+        .unwrap();
+        let apply = engine.replica_apply_handle().unwrap();
+        for index in 1..=6u64 {
+            apply
+                .apply_committed(
+                    index,
+                    &[BatchOperation::Put {
+                        key: format!("ck{index}").into_bytes(),
+                        value: format!("cv{index}").into_bytes(),
+                    }],
+                )
+                .unwrap();
+            let entry = Entry {
+                index,
+                term: 2,
+                data: vec![0xAA; 128].into(),
+                ..Default::default()
+            };
+            log.persist(&[entry], None).unwrap();
+        }
+        let hs = HardState {
+            term: 2,
+            vote: 1,
+            commit: 6,
+            ..Default::default()
+        };
+        log.persist(&[], Some(&hs)).unwrap();
+        let before_bytes = log.bytes;
+        assert_eq!(log.compact_log(4).unwrap(), 4);
+        assert!(log.bytes < before_bytes);
+        assert_eq!(log.first_index().unwrap(), 5);
+        assert_eq!(log.last_index().unwrap(), 6);
+        assert_eq!(log.term(4).unwrap(), 2);
+        drop(log);
+        drop(apply);
+        drop(engine);
+
+        let engine = StorageEngine::open(&config).unwrap();
+        let log = DurableLog::open(
+            engine.replica_apply_handle().unwrap(),
+            &[1, 2, 3],
+            8 * MAX_BATCH_PAYLOAD,
+        )
+        .unwrap();
+        assert_eq!(log.first_index().unwrap(), 5);
+        assert_eq!(log.last_index().unwrap(), 6);
+        assert_eq!(log.term(4).unwrap(), 2);
+        assert_eq!(log.term(5).unwrap(), 2);
     }
 }

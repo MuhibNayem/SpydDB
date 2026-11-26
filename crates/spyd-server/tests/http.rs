@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use spyd_core::config::{NetworkConfig, SpydConfig};
 use spyd_query::Database;
-use spyd_server::{ClientIdentity, Databases, Server, ServerConfig};
+use spyd_server::{ClientIdentity, Databases, ScramIdentity, ScramVerifier, Server, ServerConfig};
 use tempfile::TempDir;
 
 fn engine(directory: &Path) -> SpydConfig {
@@ -452,6 +452,14 @@ fn routes_methods_and_headers_are_strict() {
     assert_eq!(method.status, 405);
     assert_eq!(method.header("allow"), Some("POST"));
 
+    let suggest_method = send(
+        address,
+        "GET /v1/suggest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Authorization: Bearer token\r\n\r\n",
+    );
+    assert_eq!(suggest_method.status, 405);
+    assert_eq!(suggest_method.header("allow"), Some("POST"));
+
     let head = send(
         address,
         "HEAD /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -499,7 +507,7 @@ fn cors_is_off_by_default_and_opt_in_when_configured() {
     );
     assert_eq!(
         preflight.header("access-control-allow-methods"),
-        Some("GET, POST, DELETE, OPTIONS")
+        Some("GET, POST, PUT, DELETE, OPTIONS")
     );
 
     let denied = send(
@@ -1156,10 +1164,18 @@ fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
         r#"{"query":"stor","boost":{"title":5.0,"body":1.0},"take":10}"#,
     );
     assert_eq!(partial_prefix.status, 200);
-    let p_hits = partial_prefix.json()["hits"].as_array().unwrap().clone();
+    let p_json = partial_prefix.json();
+    assert_eq!(p_json["facets"]["articles"], 1);
+    let p_hits = p_json["hits"].as_array().unwrap().clone();
     assert_eq!(p_hits.len(), 1);
     assert_eq!(p_hits[0]["id"], "1");
     assert!(p_hits[0]["snippet"].as_str().unwrap().contains("<em>Stor</em>age"));
+    assert!(
+        p_hits[0]["highlights"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("<em>Stor</em>age")
+    );
 
     let partial_infix = post_json(
         addr,
@@ -1168,10 +1184,323 @@ fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
         r#"{"query":"ribut","take":10}"#,
     );
     assert_eq!(partial_infix.status, 200);
-    let i_hits = partial_infix.json()["hits"].as_array().unwrap().clone();
+    let i_json = partial_infix.json();
+    assert_eq!(i_json["facets"]["articles"], 1);
+    let i_hits = i_json["hits"].as_array().unwrap().clone();
     assert_eq!(i_hits.len(), 1);
     assert_eq!(i_hits[0]["id"], "2");
     assert!(i_hits[0]["snippet"].as_str().unwrap().contains("Dist<em>ribut</em>ed"));
+    assert!(
+        i_hits[0]["highlights"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Dist<em>ribut</em>ed")
+    );
+
+    // /v1/suggest enforces auth, bounds, RBAC, and RLS while returning folded completions.
+    assert_eq!(
+        post_json(addr, "/v1/suggest", None, r#"{"prefix":"eng"}"#).status,
+        401
+    );
+    assert_eq!(
+        post_json(
+            addr,
+            "/v1/suggest",
+            Some("alice-token"),
+            r#"{"prefix":"eng","take":999}"#,
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post_json(
+            addr,
+            "/v1/suggest",
+            Some("alice-token"),
+            r#"{"prefix":"eng","collections":["secrets"]}"#,
+        )
+        .status,
+        403
+    );
+    let sug = post_json(
+        addr,
+        "/v1/suggest",
+        Some("alice-token"),
+        r#"{"prefix":"stor","take":5}"#,
+    );
+    assert_eq!(sug.status, 200, "{}", String::from_utf8_lossy(&sug.body));
+    let items = sug.json()["suggestions"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["term"], "storage");
+    assert_eq!(items[0]["collection"], "articles");
+    assert_eq!(items[0]["documents"], 1);
 
     handle.shutdown();
+}
+
+#[test]
+fn studio_assets_session_stats_and_enriched_catalog_enforce_contracts() {
+    let directory = TempDir::new().unwrap();
+    let db = database(directory.path());
+    db.execute("create schema analytics").unwrap();
+    db.execute(
+        "create collection metrics_log { id: u64 primary auto_increment, tag: text default \"ok\", schemaless }",
+    )
+    .unwrap();
+    db.execute("create view high_items as items | where value >= 10")
+        .unwrap();
+    db.execute("policy items_rls on items { filter: value > 0 }")
+        .unwrap();
+
+    let handle = Server::start(
+        db,
+        engine(directory.path()),
+        configuration(vec![
+            identity("reader-tok", "alice", &["reader"]),
+            identity("admin-tok", "root_admin", &["admin"]),
+        ]),
+    )
+    .unwrap();
+    let addr = address(&handle);
+
+    // 1. Studio shell routes (unauthenticated, strict Content-Type & CSP, 405 on POST)
+    for (path, expected_ct) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/studio", "text/html; charset=utf-8"),
+        ("/studio/app.css", "text/css; charset=utf-8"),
+        ("/studio/app.js", "application/javascript; charset=utf-8"),
+        ("/studio/icon.svg", "image/svg+xml"),
+        ("/studio/bg.svg", "image/svg+xml"),
+    ] {
+        let resp = get(addr, path);
+        assert_eq!(resp.status, 200, "GET {path} failed");
+        assert_eq!(resp.header("content-type"), Some(expected_ct));
+        let csp = resp
+            .header("content-security-policy")
+            .expect("Studio asset must send CSP");
+        assert!(csp.contains("script-src 'self'"), "unexpected CSP: {csp}");
+        assert!(!resp.body.is_empty());
+    }
+    let head_root = send(
+        addr,
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(head_root.status, 200);
+    assert!(head_root.body.is_empty());
+    let post_root = send(
+        addr,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(post_root.status, 405);
+    assert_eq!(post_root.header("allow"), Some("GET, HEAD"));
+
+    // Zero innerHTML anywhere in Studio JS bundle
+    let js_resp = get(addr, "/studio/app.js");
+    let js_text = std::str::from_utf8(&js_resp.body).unwrap();
+    assert!(!js_text.contains("innerHTML"));
+
+    // 2. Unauthenticated /v1/auth/providers
+    let providers = get(addr, "/v1/auth/providers");
+    assert_eq!(providers.status, 200);
+    assert_eq!(providers.json()["bearer"], true);
+    assert!(providers.json()["sso"].is_array());
+    assert_eq!(post_json(addr, "/v1/auth/providers", None, "{}").status, 405);
+
+    // 3. /v1/session rejects missing/bad tokens and never echoes the bearer secret
+    assert_eq!(get(addr, "/v1/session").status, 401);
+    assert_eq!(
+        get_in_database(addr, "/v1/session", "spyddb", "wrong-tok").status,
+        401
+    );
+    assert_eq!(
+        post_json(addr, "/v1/session", Some("admin-tok"), "{}").status,
+        405
+    );
+
+    let reader_sess = get_in_database(addr, "/v1/session", "spyddb", "reader-tok");
+    assert_eq!(reader_sess.status, 200);
+    assert_eq!(reader_sess.json()["user"], "alice");
+    assert_eq!(reader_sess.json()["can_manage"], false);
+    assert!(!String::from_utf8_lossy(&reader_sess.body).contains("reader-tok"));
+
+    let admin_sess = get_in_database(addr, "/v1/session", "spyddb", "admin-tok");
+    assert_eq!(admin_sess.status, 200);
+    assert_eq!(admin_sess.json()["user"], "root_admin");
+    assert_eq!(admin_sess.json()["can_manage"], true);
+    assert!(
+        admin_sess.json()["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "spyddb")
+    );
+    assert!(!String::from_utf8_lossy(&admin_sess.body).contains("admin-tok"));
+
+    // 4. /v1/stats requires admin privilege (403 for reader, 200 for admin)
+    assert_eq!(get(addr, "/v1/stats").status, 401);
+    let reader_stats = get_in_database(addr, "/v1/stats", "spyddb", "reader-tok");
+    assert_eq!(reader_stats.status, 403);
+    assert_eq!(reader_stats.json()["error"]["code"], "permission_denied");
+    assert_eq!(
+        post_json(addr, "/v1/stats", Some("admin-tok"), "{}").status,
+        405
+    );
+
+    let admin_stats = get_in_database(addr, "/v1/stats", "spyddb", "admin-tok");
+    assert_eq!(admin_stats.status, 200);
+    let stats_json = admin_stats.json();
+    assert!(stats_json["pool"]["max_workers"].is_u64());
+    assert!(stats_json["pool"]["max_waiting"].is_u64());
+    assert!(stats_json["query_latency_buckets"].is_array());
+
+    // 5. Enriched /v1/catalog populates admin security objects ONLY for managers
+    let reader_cat = get_in_database(addr, "/v1/catalog", "spyddb", "reader-tok").json();
+    assert!(reader_cat["schemas"].as_array().unwrap().len() >= 2);
+    assert!(reader_cat["roles"].as_array().unwrap().is_empty());
+    assert!(reader_cat["policies"].as_array().unwrap().is_empty());
+
+    let admin_cat = get_in_database(addr, "/v1/catalog", "spyddb", "admin-tok").json();
+    assert!(!admin_cat["roles"].as_array().unwrap().is_empty());
+    assert!(!admin_cat["policies"].as_array().unwrap().is_empty());
+    assert!(
+        admin_cat["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "high_items")
+    );
+    let metrics_col = admin_cat["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "metrics_log")
+        .expect("metrics_log present");
+    assert_eq!(metrics_col["schemaless"], true);
+    assert_eq!(metrics_col["schema"], "public");
+    assert_eq!(metrics_col["fields"][1]["layout"], "row");
+
+    handle.shutdown();
+}
+
+#[test]
+fn password_login_mints_session_token_and_logout_revokes_it() {
+    let directory = TempDir::new().unwrap();
+    let mut cfg = configuration(vec![]);
+    cfg.auth_failure_limit = 10;
+    cfg.auth_failure_window = Duration::from_secs(60);
+    cfg.scram.push(ScramIdentity {
+        user: "alice".to_owned(),
+        verifier: ScramVerifier::from_password("s3cr3t-pass", b"0123456789abcdef", 4096).unwrap(),
+        roles: vec!["admin".to_owned()],
+        tenant: Some(42),
+        attributes: Default::default(),
+    });
+    let handle = start(directory.path(), cfg);
+    let addr = address(&handle);
+
+    // 1. /v1/auth/providers advertises password + bearer; GET /v1/auth/login -> 405
+    let providers = get(addr, "/v1/auth/providers");
+    assert_eq!(providers.status, 200);
+    assert_eq!(providers.json()["password"], true);
+    assert_eq!(providers.json()["bearer"], true);
+
+    let bad_method = get(addr, "/v1/auth/login");
+    assert_eq!(bad_method.status, 405);
+    assert_eq!(bad_method.header("allow"), Some("POST"));
+
+    // 2. Wrong password returns 401; 3rd+ failure returns 429; wait - use 2 bad attempts then login!
+    let wrong = post_json(
+        addr,
+        "/v1/auth/login",
+        None,
+        r#"{"username":"alice","password":"wrong"}"#,
+    );
+    assert_eq!(wrong.status, 401);
+    assert_eq!(wrong.json()["error"]["code"], "authentication_failed");
+
+    let unknown_user = post_json(
+        addr,
+        "/v1/auth/login",
+        None,
+        r#"{"username":"nobody","password":"s3cr3t-pass"}"#,
+    );
+    assert_eq!(unknown_user.status, 401);
+    assert_eq!(unknown_user.json()["error"]["code"], "authentication_failed");
+
+    // 3. Correct SCRAM credentials mint a valid session JWT
+    let ok = post_json(
+        addr,
+        "/v1/auth/login",
+        None,
+        r#"{"username":"alice","password":"s3cr3t-pass"}"#,
+    );
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+    let login_json = ok.json();
+    let token = login_json["token"].as_str().unwrap().to_owned();
+    assert!(!token.is_empty());
+    assert_eq!(login_json["user"], "alice");
+    assert_eq!(login_json["roles"], serde_json::json!(["admin"]));
+    assert!(login_json["expires_in"].as_u64().unwrap() >= 60);
+
+    // 4. Minted session token authenticates /v1/session and /v1/query
+    let sess = get_in_database(addr, "/v1/session", "spyddb", &token);
+    assert_eq!(sess.status, 200);
+    assert_eq!(sess.json()["user"], "alice");
+    assert_eq!(sess.json()["tenant"], 42);
+    assert_eq!(sess.json()["can_manage"], true);
+
+    let query_res = post_query(addr, Some(&token), r#"{"sql":"items | count"}"#);
+    assert_eq!(query_res.status, 200);
+    assert_eq!(query_res.json()["rows"], serde_json::json!([[2]]));
+
+    // 5. Logout revokes the minted session token immediately
+    assert_eq!(get(addr, "/v1/auth/logout").status, 401);
+    let get_logout = get_in_database(addr, "/v1/auth/logout", "spyddb", &token);
+    assert_eq!(get_logout.status, 405);
+    assert_eq!(get_logout.header("allow"), Some("POST"));
+
+    let logout = post_json(addr, "/v1/auth/logout", Some(&token), "{}");
+    assert_eq!(logout.status, 200);
+    assert_eq!(logout.json()["revoked"], true);
+
+    assert_eq!(
+        get_in_database(addr, "/v1/session", "spyddb", &token).status,
+        401
+    );
+    handle.shutdown();
+
+    // 6. Repeated wrong attempts hit the peer failure rate limiter (429) on a fresh server
+    let limit_dir = TempDir::new().unwrap();
+    let mut limit_cfg = configuration(vec![]);
+    limit_cfg.auth_failure_limit = 2;
+    limit_cfg.auth_failure_window = Duration::from_secs(60);
+    limit_cfg.scram.push(ScramIdentity {
+        user: "alice".to_owned(),
+        verifier: ScramVerifier::from_password("s3cr3t-pass", b"0123456789abcdef", 4096).unwrap(),
+        roles: vec!["admin".to_owned()],
+        tenant: Some(42),
+        attributes: Default::default(),
+    });
+    let limit_handle = start(limit_dir.path(), limit_cfg);
+    let limit_addr = address(&limit_handle);
+    for _ in 0..2 {
+        let r = post_json(
+            limit_addr,
+            "/v1/auth/login",
+            None,
+            r#"{"username":"alice","password":"bad"}"#,
+        );
+        assert_eq!(r.status, 401);
+    }
+    let throttled = post_json(
+        limit_addr,
+        "/v1/auth/login",
+        None,
+        r#"{"username":"alice","password":"bad"}"#,
+    );
+    assert_eq!(throttled.status, 429);
+    assert_eq!(throttled.json()["error"]["code"], "too_many_attempts");
+    assert!(throttled.header("retry-after").is_some());
+
+    limit_handle.shutdown();
 }

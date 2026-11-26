@@ -42,9 +42,21 @@ pub mod lifecycle;
 mod metrics;
 mod ops;
 mod otlp;
+pub mod otlp_ingest;
+pub(crate) mod outbound;
 mod pgwire;
+pub mod synthetics;
+mod alerting;
+mod apm_api;
+mod cluster;
+mod replication_api;
+mod tx_coordinator;
+pub(crate) mod studio;
 
-pub use config::{ServerFileConfig, TlsFiles};
+pub use config::{
+    GroupReport, RaftFiles, RaftGroupFiles, RaftPeerFiles, ReplicatedGroup, ReplicationCluster,
+    ServerFileConfig, TlsFiles,
+};
 pub use hardening::{drop_remaining_capabilities, harden_process, harden_process_before_open};
 pub use identity::{escape_ldap_filter, map_identity_roles};
 pub use metrics::MetricsSnapshot;
@@ -838,6 +850,30 @@ pub struct ServerConfig {
     /// How often the stream jobs run. Unset disables it.
     #[serde(default)]
     pub stream_job_interval_secs: Option<u64>,
+    /// How often synthetic HTTP/TCP monitors run. Unset disables background execution.
+    #[serde(default)]
+    pub synthetics_interval_secs: Option<u64>,
+    /// How often Cross-Cluster Replication (CCR) syncs remote change streams. Unset disables background execution.
+    #[serde(default)]
+    pub ccr_interval_secs: Option<u64>,
+    /// How often alerting/SLO rules evaluate in the background. Unset disables background evaluation.
+    #[serde(default)]
+    pub alert_eval_interval_secs: Option<u64>,
+    /// How often the distributed-transaction coordinator settles unfinished
+    /// transactions, in milliseconds. Zero turns the worker off.
+    #[serde(default = "default_distributed_tx_recovery_millis")]
+    pub distributed_tx_recovery_millis: u64,
+    /// How long a distributed transaction may stay undecided before recovery
+    /// aborts it, in milliseconds.
+    #[serde(default = "default_distributed_tx_timeout_millis")]
+    pub distributed_tx_timeout_millis: u64,
+    /// How long a finished distributed transaction stays in the coordinator
+    /// log before it is removed, in seconds.
+    #[serde(default = "default_distributed_tx_retention_secs")]
+    pub distributed_tx_retention_secs: u64,
+    /// Tail-based sampling configuration for OTLP trace intake.
+    #[serde(default)]
+    pub tail_sampling: otlp_ingest::TailSamplingPolicy,
     /// Optional OTLP/HTTP collector base address, for example
     /// `http://127.0.0.1:4318`.
     #[serde(default)]
@@ -1110,6 +1146,30 @@ fn default_grpc_max_rows() -> usize {
     65_536
 }
 
+fn default_distributed_tx_recovery_millis() -> u64 {
+    2_000
+}
+
+fn default_distributed_tx_timeout_millis() -> u64 {
+    30_000
+}
+
+fn default_distributed_tx_retention_secs() -> u64 {
+    3_600
+}
+
+impl ServerConfig {
+    /// How long a distributed transaction may stay undecided.
+    pub fn distributed_tx_timeout(&self) -> Duration {
+        Duration::from_millis(self.distributed_tx_timeout_millis.max(1))
+    }
+
+    /// How long a finished distributed transaction is kept.
+    pub fn distributed_tx_retention(&self) -> Duration {
+        Duration::from_secs(self.distributed_tx_retention_secs)
+    }
+}
+
 fn default_max_frame() -> usize {
     DEFAULT_MAX_FRAME_BYTES
 }
@@ -1143,6 +1203,13 @@ impl Default for ServerConfig {
             pipeline_interval_secs: None,
             transform_interval_secs: None,
             stream_job_interval_secs: None,
+            synthetics_interval_secs: None,
+            ccr_interval_secs: None,
+            distributed_tx_recovery_millis: default_distributed_tx_recovery_millis(),
+            distributed_tx_timeout_millis: default_distributed_tx_timeout_millis(),
+            distributed_tx_retention_secs: default_distributed_tx_retention_secs(),
+            alert_eval_interval_secs: None,
+            tail_sampling: otlp_ingest::TailSamplingPolicy::default(),
             idle_suspend_millis: 0,
             idle_sweep_millis: crate::config::default_sweep_millis_public(),
             suspend_default_database: false,
@@ -1182,6 +1249,8 @@ impl Default for ServerConfig {
 /// The listening server. Keeping the handle is what keeps the listener alive.
 pub struct ServerHandle {
     address: SocketAddr,
+    /// Cluster state the listeners share, including the Raft groups.
+    cluster_runtime: Arc<cluster::ClusterRuntimeState>,
     /// The registry of databases the listeners answer from. A follower
     /// publishes into it as it catches up.
     databases: Arc<Databases>,
@@ -1206,6 +1275,11 @@ pub struct ServerHandle {
     pgwire_address: Option<SocketAddr>,
     pgwire_accept: Mutex<Option<JoinHandle<()>>>,
     grpc: Option<grpc::GrpcServer>,
+    /// Shared OTLP tail-based sampler across HTTP and gRPC listeners.
+    otlp_sampler: Arc<otlp_ingest::TailSampler>,
+    /// Stop signal and join handles for background server workers (synthetics, etc.).
+    worker_stop: Arc<AtomicBool>,
+    worker_threads: Mutex<Vec<JoinHandle<()>>>,
     /// The bounded pool every statement runs through, shared by every listener.
     pool: Arc<spyd_query::pool::StatementPool>,
 }
@@ -1415,6 +1489,13 @@ impl Databases {
     /// The database called `name`.
     pub fn get(&self, name: &str) -> Option<Arc<Database>> {
         self.entries.read().get(name).cloned()
+    }
+
+    /// Every registered database name, sorted alphabetically.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.entries.read().keys().cloned().collect();
+        names.sort();
+        names
     }
 
     /// Turn on idle suspend, so a database that nobody reads is closed.
@@ -1791,6 +1872,180 @@ impl Server {
         let address = listener.local_addr().map_err(SpydError::Io)?;
         let metrics_bind = configuration.metrics_bind.clone();
         let otlp_endpoint = configuration.otlp_endpoint.clone();
+        let synthetics_interval = configuration.synthetics_interval_secs;
+        let ccr_interval = configuration.ccr_interval_secs;
+        let alert_interval = configuration.alert_eval_interval_secs;
+        let tail_sampling = configuration.tail_sampling.clone();
+        tail_sampling.validate()?;
+        let otlp_sampler = Arc::new(otlp_ingest::TailSampler::new(tail_sampling));
+        let cluster_lock = Arc::new(Mutex::new(()));
+        let cluster_runtime = Arc::new(cluster::ClusterRuntimeState::default());
+        let alert_lock = Arc::new(Mutex::new(()));
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
+        if let Some(secs) = synthetics_interval {
+            let interval = Duration::from_secs(secs.max(1));
+            let db = Arc::clone(&database);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-synthetics".to_owned())
+                .spawn(move || {
+                    let sys = Session::system();
+                    while !stop.load(Ordering::Acquire) {
+                        let step = Duration::from_millis(200);
+                        let mut waited = Duration::ZERO;
+                        while waited < interval && !stop.load(Ordering::Acquire) {
+                            thread::sleep(step.min(interval.saturating_sub(waited)));
+                            waited += step;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(err) = synthetics::run_monitors(&db, &sys, None) {
+                            tracing::warn!(%err, "background synthetics run failed");
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    SpydError::Internal(format!("synthetics worker cannot start: {error}"))
+                })?;
+            worker_threads.push(handle);
+        }
+        if let Some(secs) = ccr_interval {
+            let interval = Duration::from_secs(secs.max(1));
+            let db = Arc::clone(&database);
+            let lock = Arc::clone(&cluster_lock);
+            let rt = Arc::clone(&cluster_runtime);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-ccr".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let step = Duration::from_millis(200);
+                        let mut waited = Duration::ZERO;
+                        while waited < interval && !stop.load(Ordering::Acquire) {
+                            thread::sleep(step.min(interval.saturating_sub(waited)));
+                            waited += step;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err((code, msg)) = cluster::run_ccr_sync_all(&db, &lock, Some(&rt), None) {
+                            tracing::warn!(code, %msg, "background CCR sync failed");
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    SpydError::Internal(format!("CCR worker cannot start: {error}"))
+                })?;
+            worker_threads.push(handle);
+        }
+        if let Some(secs) = alert_interval {
+            let interval = Duration::from_secs(secs.max(1));
+            let db = Arc::clone(&database);
+            let lock = Arc::clone(&alert_lock);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-alerts".to_owned())
+                .spawn(move || {
+                    let sys = Session::system();
+                    while !stop.load(Ordering::Acquire) {
+                        let step = Duration::from_millis(200);
+                        let mut waited = Duration::ZERO;
+                        while waited < interval && !stop.load(Ordering::Acquire) {
+                            thread::sleep(step.min(interval.saturating_sub(waited)));
+                            waited += step;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _g = lock.lock();
+                        if let Err(err) = alerting::evaluate_all_rules(&db, &sys) {
+                            tracing::warn!(%err, "background alert evaluation failed");
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    SpydError::Internal(format!("alerting worker cannot start: {error}"))
+                })?;
+            worker_threads.push(handle);
+        }
+        let tx_recovery = Duration::from_millis(configuration.distributed_tx_recovery_millis);
+        let tx_timeout = configuration.distributed_tx_timeout();
+        let tx_retention = configuration.distributed_tx_retention();
+        if !tx_recovery.is_zero() {
+            let db = Arc::clone(&database);
+            let lock = Arc::clone(&cluster_lock);
+            let rt = Arc::clone(&cluster_runtime);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-tx-recovery".to_owned())
+                .spawn(move || {
+                    let sys = Session::system();
+                    let mut pass: u64 = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        pass = pass.wrapping_add(1);
+                        let step = Duration::from_millis(50);
+                        let mut waited = Duration::ZERO;
+                        while waited < tx_recovery && !stop.load(Ordering::Acquire) {
+                            thread::sleep(step.min(tx_recovery.saturating_sub(waited)));
+                            waited += step;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let catalog = {
+                            let _g = lock.lock();
+                            match spyd_query::sharding::ShardCatalog::load(db.engine()) {
+                                Ok(catalog) => catalog,
+                                Err(err) => {
+                                    tracing::warn!(%err, "the shard catalog cannot be read for recovery");
+                                    continue;
+                                }
+                            }
+                        };
+                        // Every few passes, the node that can write the
+                        // catalog republishes it, so a node that missed a
+                        // publication (it was down, or the network dropped
+                        // it) catches up without operator action.
+                        if pass % 5 == 0
+                            && !catalog.nodes.is_empty()
+                            && db.engine().replication_read_barrier().is_ok()
+                        {
+                            cluster::publish_catalog(&catalog);
+                        }
+                        // A follower's barrier fails, so only the coordinator
+                        // that can write the log settles transactions.
+                        match tx_coordinator::recover_transactions(
+                            &db,
+                            &rt.tx_lock,
+                            &catalog,
+                            &sys,
+                            None,
+                            tx_timeout,
+                            tx_retention,
+                        ) {
+                            Ok(report) if !report.recovered_committed.is_empty()
+                                || !report.recovered_aborted.is_empty() =>
+                            {
+                                tracing::info!(
+                                    committed = report.recovered_committed.len(),
+                                    aborted = report.recovered_aborted.len(),
+                                    pending = report.pending.len(),
+                                    "settled distributed transactions"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(SpydError::Replication { .. }) => {}
+                            Err(err) => tracing::warn!(%err, "distributed transaction recovery failed"),
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    SpydError::Internal(format!("transaction recovery worker cannot start: {error}"))
+                })?;
+            worker_threads.push(handle);
+        }
         let configuration = Arc::new(RwLock::new(configuration));
         let draining = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1897,6 +2152,9 @@ impl Server {
                     active: Arc::clone(&active),
                     metrics: Arc::clone(&metrics),
                     otlp: otlp.clone(),
+                    otlp_sampler: Arc::clone(&otlp_sampler),
+                    cluster_lock: Arc::clone(&cluster_lock),
+                    alert_lock: Arc::clone(&alert_lock),
                     tenant_usage: Arc::clone(&tenant_usage),
                     workload_usage: Arc::clone(&workload_usage),
                     auth_limiter: Arc::clone(&auth_limiter),
@@ -1909,6 +2167,8 @@ impl Server {
                     next_request: AtomicU64::new(1),
                     next_connection: AtomicU64::new(1),
                     pool: Arc::clone(&statement_pool),
+                    replication_mgr: Arc::new(replication_api::ReplicationManager::default()),
+                    cluster_runtime: Arc::clone(&cluster_runtime),
                 };
                 let (address, thread) =
                     http::start(&bind, tls.clone(), context, maximum_connections)?;
@@ -1954,6 +2214,7 @@ impl Server {
                     active: Arc::clone(&active),
                     metrics: Arc::clone(&metrics),
                     otlp: otlp.clone(),
+                    otlp_sampler: Arc::clone(&otlp_sampler),
                     tenant_usage: Arc::clone(&tenant_usage),
                     workload_usage: Arc::clone(&workload_usage),
                     auth_limiter: Arc::clone(&auth_limiter),
@@ -2011,6 +2272,7 @@ impl Server {
         };
         Ok(ServerHandle {
             address,
+            cluster_runtime: Arc::clone(&cluster_runtime),
             databases: Arc::clone(&databases),
             follower,
             configuration,
@@ -2030,12 +2292,21 @@ impl Server {
             pgwire_address,
             pgwire_accept: Mutex::new(pgwire_accept),
             grpc,
+            otlp_sampler,
+            worker_stop,
+            worker_threads: Mutex::new(worker_threads),
             pool: statement_pool,
         })
     }
 }
 
 impl ServerHandle {
+    /// Publish this server's Raft groups, so the cluster API reports and
+    /// manages the groups that actually replicate its databases.
+    pub fn attach_replication(&self, cluster: Arc<ReplicationCluster>) {
+        *self.cluster_runtime.replication.write() = Some(cluster);
+    }
+
     /// The address the server is listening on.
     pub fn address(&self) -> SocketAddr {
         self.address
@@ -2095,6 +2366,11 @@ impl ServerHandle {
     /// waiting, and what was refused for want of a worker.
     pub fn pool(&self) -> spyd_query::pool::PoolSnapshot {
         self.pool.snapshot()
+    }
+
+    /// Shared OTLP tail-based sampler policy controller.
+    pub fn otlp_sampler(&self) -> Arc<otlp_ingest::TailSampler> {
+        Arc::clone(&self.otlp_sampler)
     }
 
     /// Replace the credential table. Existing authenticated connections keep
@@ -2193,6 +2469,10 @@ impl ServerHandle {
     /// the process open forever. This method is idempotent.
     pub fn shutdown(&self) {
         self.drain();
+        self.worker_stop.store(true, Ordering::Release);
+        for handle in self.worker_threads.lock().drain(..) {
+            let _ = handle.join();
+        }
         {
             let registry = self.cancellations.lock();
             for token in registry.values() {
@@ -3424,15 +3704,22 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     continue;
                 }
                 use base64::Engine as _;
+                // The participant validates the intent against its snapshot,
+                // persists it, and locks its footprint in one step, so the
+                // commit it promises cannot fail later. The coordinator is on
+                // another server, so an undecided intent survives a restart.
+                // A retry is idempotent, and a transaction that already has a
+                // decision is never prepared again.
                 let answer = match base64::engine::general_purpose::STANDARD.decode(&intent) {
-                    Ok(bytes) => match database.decision_record(transaction) {
-                        // A participant that already has the decision answers
-                        // `Prepared` without writing again: a coordinator that
-                        // retries after a lost reply must not write twice.
-                        Ok(Some(_)) => Ok(()),
-                        Ok(None) => database.write_prepared_intent(transaction, &bytes),
-                        Err(error) => Err(error),
-                    },
+                    Ok(bytes) => spyd_query::distributed::PreparedIntent::decode(&bytes)
+                        .and_then(|mut decoded| {
+                            decoded.origin = spyd_query::distributed::IntentOrigin::Remote;
+                            database.prepare_distributed(transaction, &decoded)
+                        })
+                        .and_then(|outcome| match outcome {
+                            spyd_query::database::PrepareOutcome::Prepared => Ok(()),
+                            spyd_query::database::PrepareOutcome::AlreadyCommitted => Ok(()),
+                        }),
                     Err(error) => Err(SpydError::InvalidArgument(format!(
                         "the prepared intent is not base64: {error}"
                     ))),
@@ -3508,8 +3795,12 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                         Err(error) => Err(error),
                     }
                 } else {
+                    // A decision is written once: the same decision again is
+                    // accepted, the opposite one is refused. An abort releases
+                    // the intent and its locks in the same batch.
                     match base64::engine::general_purpose::STANDARD.decode(&record) {
-                        Ok(bytes) => database.write_decision_record(transaction, &bytes),
+                        Ok(bytes) => spyd_query::distributed::DecisionRecord::decode(&bytes)
+                            .and_then(|decoded| database.decide_distributed(transaction, &decoded)),
                         Err(error) => Err(SpydError::InvalidArgument(format!(
                             "the decision record is not base64: {error}"
                         ))),
@@ -3547,17 +3838,23 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     )?;
                     continue;
                 }
-                // The intent this server holds, decoded and applied against the
-                // snapshot it prepared at.
+                // Apply the intent this server holds, only under a commit
+                // decision it already recorded. The rows, the decision, and
+                // the removal of the intent are one batch; a repeat is a no-op.
                 let answer: spyd_core::SpydResult<()> = (|| {
-                    let Some(bytes) = database.prepared_intent(transaction)? else {
-                        return Ok(());
-                    };
-                    let intent = spyd_query::distributed::PreparedIntent::decode(&bytes)?;
-                    database.apply_prepared_intent(&intent)?;
-                    database.delete_prepared_intent(transaction)?;
-                    let _ = database.delete_decision_record(transaction);
-                    Ok(())
+                    match database.decision_record(transaction)?.map(|record| record.decision) {
+                        Some(spyd_query::distributed::Decision::Commit) => {
+                            database.commit_distributed(transaction, &[]).map(|_| ())
+                        }
+                        Some(spyd_query::distributed::Decision::Abort { .. }) => {
+                            Err(SpydError::InvalidArgument(format!(
+                                "the transaction {transaction} was aborted and cannot be applied"
+                            )))
+                        }
+                        None => Err(SpydError::InvalidArgument(format!(
+                            "the transaction {transaction} has no commit decision here"
+                        ))),
+                    }
                 })();
                 match answer {
                     Ok(()) => send_wire_response(
@@ -3591,13 +3888,11 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     )?;
                     continue;
                 }
-                // The transaction aborted: drop the intent and its decision, so
-                // the participant holds neither.
-                let answer: spyd_core::SpydResult<()> = (|| {
-                    database.delete_prepared_intent(transaction)?;
-                    database.delete_decision_record(transaction)?;
-                    Ok(())
-                })();
+                // The transaction aborted: record the abort and drop the
+                // intent in one batch. A committed transaction is never
+                // discarded.
+                let answer: spyd_core::SpydResult<()> =
+                    database.abort_distributed(transaction, &[], "discarded by the coordinator");
                 match answer {
                     Ok(()) => send_wire_response(
                         reader.get_mut(),
@@ -4146,6 +4441,65 @@ pub(crate) fn authenticate_identity(
     let identity = identity?;
     let ldap = identity.ldap.as_ref()?;
     ldap.authenticate(user, token).ok()
+}
+
+/// Verify a username and password for HTTP `/v1/auth/login`.
+///
+/// Resolution order is fail-closed per configured credential store:
+/// 1. Stored SCRAM-SHA-256 verifiers (`configuration.scram`), rejecting
+///    immediately without fallthrough if the username matches a SCRAM entry.
+/// 2. Configured LDAP directory providers (`identity.ldap`).
+/// 3. Matching `(user, token)` pairs in `configuration.tokens`.
+pub(crate) fn authenticate_password(
+    configuration: &RwLock<ServerConfig>,
+    identity: Option<&Identity>,
+    username: &str,
+    password: &str,
+) -> Option<(ClientIdentity, &'static str)> {
+    if username.is_empty()
+        || username.len() > 256
+        || password.is_empty()
+        || password.len() > 1024
+    {
+        return None;
+    }
+    {
+        let configuration = configuration.read();
+        if let Some(scram) = configuration
+            .scram
+            .iter()
+            .find(|entry| entry.user == username)
+        {
+            if scram.verifier.verify_password(password) {
+                return Some((
+                    ClientIdentity {
+                        token: String::new(),
+                        user: scram.user.clone(),
+                        roles: scram.roles.clone(),
+                        tenant: scram.tenant,
+                        attributes: scram.attributes.clone(),
+                    },
+                    "scram",
+                ));
+            }
+            return None;
+        }
+    }
+    if let Some(ldap) = identity.and_then(|state| state.ldap.as_ref()) {
+        return ldap
+            .authenticate(username, password)
+            .ok()
+            .map(|client| (client, "ldap"));
+    }
+    let configuration = configuration.read();
+    configuration
+        .tokens
+        .iter()
+        .find(|entry| {
+            entry.user == username && constant_time_equal(entry.token.as_bytes(), password.as_bytes())
+        })
+        .cloned()
+        .map(|client| (client, "token"))
 }
 
 /// Verify a password credential through the directory providers only, so a

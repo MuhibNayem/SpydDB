@@ -238,10 +238,22 @@ on disk. The storage engine's disk admission controls remain separate.
   `three_configured_nodes_form_one_cluster_and_commit_through_a_server_path`,
   which starts three nodes from three configuration files, requires a leader, and
   requires all three stores to have applied a replicated row.
-- **Snapshots and compaction**: `DurableLog::snapshot` answers the applied state;
-  a follower installs it and compacts through it. Proved by
-  `a_snapshot_image_round_trips_and_refuses_damage` and
+- **Snapshots and durable compaction**: `DurableLog::snapshot` answers the
+  applied state; `DurableLog::compact_log` records the durable `COMPACT` floor
+  anchor `[0x7B, 5]` and prunes obsolete log entries while preserving restart
+  safety. Proved by `compact_log_survives_restart_and_frees_retention_budget`,
+  `a_snapshot_image_round_trips_and_refuses_damage`, and
   `installing_a_snapshot_replaces_the_state_at_its_index_and_compacts_the_log`.
+- **Pipelined Raft, Multi-Raft (`SDBRAFT2`), concurrent read fastpath, and chaos qualification**:
+  `Worker::run` coalesces up to 64 inbound `Propose` requests per tick;
+  `NetworkTransport` multiplexes per-group mTLS frames using magic `SDBRAFT2`
+  with deterministic `derive_group_cluster_id` domain separation;
+  `MultiRaftEngine` isolates per-shard Raft groups so one shard partition does
+  not stall unrelated groups; and `Database` uses recursive read locks for
+  read-only queries alongside exclusive write locks. Qualified across faulted
+  schedules (directional partitions, packet drops, out-of-order delivery, crash
+  restarts, snapshot catch-up, Multi-Raft isolation, and concurrent load soak) in
+  `crates/spyd-raft/tests/chaos_multiraft.rs` (5 tests).
 - **Dynamic membership**: `Node::change_voter`, with the durable configuration
   winning on restart and four refusals by name. Proved by
   `a_membership_change_commits_and_the_durable_configuration_keeps_it` and

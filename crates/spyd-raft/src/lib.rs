@@ -5,6 +5,7 @@
 //! fencing and the bounded mutual-TLS transport are available separately.
 
 mod durable;
+pub mod multiraft;
 pub mod network;
 use durable::{DurableLog, decode_image};
 use parking_lot::RwLock;
@@ -38,6 +39,20 @@ pub trait Transport: Send + Sync {
 pub struct Envelope {
     pub configuration: [u8; 32],
     pub message: RaftMessage,
+}
+
+/// Multiplexed message envelope for Multi-Raft shard groups sharing one
+/// [`GroupTransport`].
+#[derive(Clone, Debug)]
+pub struct GroupEnvelope {
+    pub group_id: u64,
+    pub configuration: [u8; 32],
+    pub message: RaftMessage,
+}
+
+/// Non-blocking peer transport carrying multiplexed Multi-Raft shard frames.
+pub trait GroupTransport: Send + Sync {
+    fn send(&self, envelope: GroupEnvelope) -> Result<(), String>;
 }
 
 /// Hash the initial application image before bootstrapping a new cluster.
@@ -125,6 +140,10 @@ enum Event {
     ChangeVoter {
         target: u64,
         add: bool,
+        reply: Reply,
+    },
+    Compact {
+        through_index: Option<u64>,
         reply: Reply,
     },
     Stop,
@@ -447,6 +466,26 @@ impl Node {
             .try_send(Event::Transfer(target))
             .map_err(|_| error("consensus mailbox unavailable"))
     }
+    /// Compact applied log entries up through `through_index` (or the current
+    /// applied index when `None`), returning the new compacted floor index.
+    pub fn compact_log(&self, through_index: Option<u64>) -> SpydResult<u64> {
+        if self.gate.stopped.load(Ordering::Acquire) {
+            return Err(replication_error("the consensus worker is stopped", false));
+        }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.mailbox
+            .sender
+            .try_send(Event::Compact {
+                through_index,
+                reply,
+            })
+            .map_err(|_| error("consensus mailbox unavailable"))?;
+        receiver
+            .recv_timeout(self.gate.timeout)
+            .map_err(|_| replication_error("log compaction timed out", false))?
+            .map_err(|(_, reason)| replication_error(&reason, false))
+    }
+
     /// Stop and join consensus processing; the installed storage gate remains
     /// fenced. Reopening and attaching a matching node is required to resume.
     pub fn shutdown(&mut self) {
@@ -483,105 +522,62 @@ struct Worker {
     next_change: u64,
     timeout: Duration,
 }
+const PIPELINE_DRAIN_LIMIT: usize = 64;
+
 impl Worker {
-    fn run(
+    fn handle_event(
         &mut self,
-        receiver: mpsc::Receiver<Event>,
-        tick: Duration,
-        stop: &AtomicBool,
-    ) -> SpydResult<()> {
-        let mut next_tick = Instant::now() + tick;
-        while !stop.load(Ordering::Acquire) {
-            match receiver.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
-                Ok(Event::Message(message, _budget)) => {
-                    if let Err(e) = self.raw.step(message) {
-                        log::debug!("rejected raft step: {e}");
-                    }
+        event: Event,
+        queued_propose_bytes: &mut usize,
+    ) -> SpydResult<bool> {
+        match event {
+            Event::Message(message, _budget) => {
+                if let Err(e) = self.raw.step(message) {
+                    log::debug!("rejected raft step: {e}");
                 }
-                Ok(Event::Campaign) => self.raw.campaign().map_err(|e| error(&e.to_string()))?,
-                Ok(Event::Transfer(target)) => {
-                    if self.raw.raft.state == StateRole::Leader {
-                        self.raw.transfer_leader(target);
-                    }
+            }
+            Event::Campaign => self.raw.campaign().map_err(|e| error(&e.to_string()))?,
+            Event::Transfer(target) => {
+                if self.raw.raft.state == StateRole::Leader {
+                    self.raw.transfer_leader(target);
                 }
-                Ok(Event::ChangeVoter { target, add, reply }) => {
-                    if self.raw.raft.state != StateRole::Leader {
-                        let _ = reply.send(Err((false, "not leader".to_owned())));
-                    } else if self.pending.len() >= 256 {
-                        let _ = reply.send(Err((
-                            false,
-                            "consensus pending-request limit reached; the change was not                              proposed"
-                                .to_owned(),
-                        )));
+            }
+            Event::ChangeVoter { target, add, reply } => {
+                if self.raw.raft.state != StateRole::Leader {
+                    let _ = reply.send(Err((false, "not leader".to_owned())));
+                } else if self.pending.len() >= 256 {
+                    let _ = reply.send(Err((
+                        false,
+                        "consensus pending-request limit reached; the change was not proposed"
+                            .to_owned(),
+                    )));
+                } else {
+                    // A change of one voter, which raft accepts as a v2
+                    // change with one step. Adding and removing one at a
+                    // time keeps a cluster at a quorum it can still elect
+                    // from at every step.
+                    let mut single = ConfChangeSingle {
+                        node_id: target,
+                        ..Default::default()
+                    };
+                    single.set_change_type(if add {
+                        ConfChangeType::AddNode
                     } else {
-                        // A change of one voter, which raft accepts as a v2
-                        // change with one step. Adding and removing one at a
-                        // time keeps a cluster at a quorum it can still elect
-                        // from at every step.
-                        let mut single = ConfChangeSingle {
-                            node_id: target,
-                            ..Default::default()
-                        };
-                        single.set_change_type(if add {
-                            ConfChangeType::AddNode
-                        } else {
-                            ConfChangeType::RemoveNode
-                        });
-                        let mut change = ConfChangeV2::default();
-                        change.mut_changes().push(single);
-                        self.next_change = self.next_change.saturating_add(1);
-                        let mut context = b"conf".to_vec();
-                        context.extend_from_slice(&self.next_change.to_be_bytes());
-                        match self.raw.propose_conf_change(context.clone(), change) {
-                            Err(reason) => {
-                                let _ = reply.send(Err((
-                                    false,
-                                    format!("the change was not accepted: {reason}"),
-                                )));
-                            }
-                            Ok(()) => {
-                                self.pending.insert(
-                                    context,
-                                    Pending {
-                                        reply,
-                                        deadline: Instant::now() + self.timeout,
-                                        term: self.raw.raft.term,
-                                        fence: self.raw.raft.raft_log.last_index(),
-                                    },
-                                );
-                            }
+                        ConfChangeType::RemoveNode
+                    });
+                    let mut change = ConfChangeV2::default();
+                    change.mut_changes().push(single);
+                    self.next_change = self.next_change.saturating_add(1);
+                    let mut context = b"conf".to_vec();
+                    context.extend_from_slice(&self.next_change.to_be_bytes());
+                    match self.raw.propose_conf_change(context.clone(), change) {
+                        Err(reason) => {
+                            let _ = reply.send(Err((
+                                false,
+                                format!("the change was not accepted: {reason}"),
+                            )));
                         }
-                    }
-                }
-                Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(Event::Propose {
-                    context,
-                    data,
-                    reply,
-                    expected_term,
-                }) => {
-                    if self.pending.len() >= 256 {
-                        let _ = reply.send(Err((
-                            false,
-                            "consensus pending-request limit reached; request was not proposed"
-                                .to_owned(),
-                        )));
-                    } else if self.raw.raft.state != StateRole::Leader
-                        || expected_term.is_some_and(|term| term != self.raw.raft.term)
-                    {
-                        let _ = reply.send(Err((
-                            false,
-                            "leadership changed; write was not proposed".to_owned(),
-                        )));
-                    } else if self.raw.store().bytes.saturating_add(data.len()) + 4096
-                        > self.raw.store().limit
-                    {
-                        let _ = reply.send(Err((false, "consensus log admission budget exhausted; snapshot/compaction required".to_owned())));
-                    } else {
-                        if let Err(reason) = self.raw.propose(context.clone(), data) {
-                            let _ = reply
-                                .send(Err((false, format!("proposal was not accepted: {reason}"))));
-                        } else {
+                        Ok(()) => {
                             self.pending.insert(
                                 context,
                                 Pending {
@@ -594,17 +590,64 @@ impl Worker {
                         }
                     }
                 }
-                Ok(Event::Read { context, reply }) => {
-                    if self.pending.len() >= 256 {
-                        let _ = reply.send(Err((
-                            false,
-                            "consensus pending-request limit reached; request was not proposed"
-                                .to_owned(),
-                        )));
-                    } else if self.raw.raft.state != StateRole::Leader {
-                        let _ = reply.send(Err((false, "not leader".to_owned())));
+            }
+            Event::Compact {
+                through_index,
+                reply,
+            } => {
+                let target = match through_index {
+                    Some(idx) => Ok(idx),
+                    None => self.apply.applied_index(),
+                };
+                match target.and_then(|idx| self.raw.mut_store().compact_log(idx)) {
+                    Ok(floor) => {
+                        let _ = reply.send(Ok(floor));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err((false, e.to_string())));
+                    }
+                }
+            }
+            Event::Stop => return Ok(false),
+            Event::Propose {
+                context,
+                data,
+                reply,
+                expected_term,
+            } => {
+                let projected = self
+                    .raw
+                    .store()
+                    .bytes
+                    .saturating_add(*queued_propose_bytes)
+                    .saturating_add(data.len())
+                    .saturating_add(4096);
+                if self.pending.len() >= 256 {
+                    let _ = reply.send(Err((
+                        false,
+                        "consensus pending-request limit reached; request was not proposed"
+                            .to_owned(),
+                    )));
+                } else if self.raw.raft.state != StateRole::Leader
+                    || expected_term.is_some_and(|term| term != self.raw.raft.term)
+                {
+                    let _ = reply.send(Err((
+                        false,
+                        "leadership changed; write was not proposed".to_owned(),
+                    )));
+                } else if projected > self.raw.store().limit {
+                    let _ = reply.send(Err((
+                        false,
+                        "consensus log admission budget exhausted; snapshot/compaction required"
+                            .to_owned(),
+                    )));
+                } else {
+                    let len = data.len();
+                    if let Err(reason) = self.raw.propose(context.clone(), data) {
+                        let _ = reply
+                            .send(Err((false, format!("proposal was not accepted: {reason}"))));
                     } else {
-                        self.raw.read_index(context.clone());
+                        *queued_propose_bytes = queued_propose_bytes.saturating_add(len);
                         self.pending.insert(
                             context,
                             Pending {
@@ -616,7 +659,70 @@ impl Worker {
                         );
                     }
                 }
+            }
+            Event::Read { context, reply } => {
+                if self.pending.len() >= 256 {
+                    let _ = reply.send(Err((
+                        false,
+                        "consensus pending-request limit reached; request was not proposed"
+                            .to_owned(),
+                    )));
+                } else if self.raw.raft.state != StateRole::Leader {
+                    let _ = reply.send(Err((false, "not leader".to_owned())));
+                } else {
+                    self.raw.read_index(context.clone());
+                    self.pending.insert(
+                        context,
+                        Pending {
+                            reply,
+                            deadline: Instant::now() + self.timeout,
+                            term: self.raw.raft.term,
+                            fence: self.raw.raft.raft_log.last_index(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn run(
+        &mut self,
+        receiver: mpsc::Receiver<Event>,
+        tick: Duration,
+        stop: &AtomicBool,
+    ) -> SpydResult<()> {
+        let mut next_tick = Instant::now() + tick;
+        while !stop.load(Ordering::Acquire) {
+            let mut queued_propose_bytes = 0usize;
+            let mut should_stop = false;
+            match receiver.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                Ok(event) => {
+                    if !self.handle_event(event, &mut queued_propose_bytes)? {
+                        break;
+                    }
+                    // Coalesce immediately queued proposals, reads, and peer messages
+                    // before flushing one Ready + WAL sync cycle.
+                    for _ in 0..PIPELINE_DRAIN_LIMIT {
+                        if self.pending.len() >= 256 {
+                            break;
+                        }
+                        match receiver.try_recv() {
+                            Ok(next) => {
+                                if !self.handle_event(next, &mut queued_propose_bytes)? {
+                                    should_stop = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if should_stop {
+                break;
             }
             if Instant::now() >= next_tick {
                 self.raw.tick();

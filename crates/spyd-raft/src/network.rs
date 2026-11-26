@@ -1,7 +1,7 @@
 //! Bounded peer transport. Each node has its own CA-validated, pinned TLS
 //! identity; a trusted CA certificate alone does not authorize a peer ID.
-use crate::{Envelope, Mailbox, RaftMessage, Transport};
-use parking_lot::Mutex;
+use crate::{Envelope, GroupEnvelope, GroupTransport, Mailbox, RaftMessage, Transport};
+use parking_lot::{Mutex, RwLock};
 use protobuf::Message;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,9 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAGIC: &[u8; 8] = b"SDBRAFT1";
+const MAGIC_V2: &[u8; 8] = b"SDBRAFT2";
 const HEADER: usize = 60;
+const HEADER_V2: usize = 68;
 const ALPN: &[u8] = b"spyddb-raft/1";
 
 /// SHA-256 of the complete DER leaf certificate, independent of its PEM encoding.
@@ -97,6 +99,7 @@ pub struct NetworkTransport {
     address: SocketAddr,
     peers: HashMap<u64, mpsc::Sender<Frame>>,
     mailbox: Arc<OnceLock<Mailbox>>,
+    group_mailboxes: Arc<RwLock<HashMap<u64, Mailbox>>>,
     max_frame_bytes: usize,
     budget: Arc<Semaphore>,
     stop: watch::Sender<bool>,
@@ -120,7 +123,7 @@ impl NetworkTransport {
             || !(1..=256).contains(&config.queue_capacity)
             || !(1..=512).contains(&config.max_connections)
             || !(1024..=spyd_storage::MAX_BATCH_PAYLOAD * 2).contains(&config.max_frame_bytes)
-            || config.buffer_bytes < config.max_frame_bytes + HEADER
+            || config.buffer_bytes < config.max_frame_bytes + HEADER_V2
             || config.buffer_bytes > 256 * 1024 * 1024
             || identity.roots.is_empty()
         {
@@ -173,11 +176,13 @@ impl NetworkTransport {
             .map_err(|e| e.to_string())?;
         let (stop, mut stopped) = watch::channel(false);
         let mailbox = Arc::new(OnceLock::new());
+        let group_mailboxes = Arc::new(RwLock::new(HashMap::new()));
         let counters = Arc::new(Counters::default());
         let budget = Arc::new(Semaphore::new(config.buffer_bytes));
         let incoming = Arc::new(Incoming {
             id: config.id,
             mailbox: mailbox.clone(),
+            group_mailboxes: group_mailboxes.clone(),
             pins: config
                 .peers
                 .iter()
@@ -243,6 +248,7 @@ impl NetworkTransport {
             address,
             peers,
             mailbox,
+            group_mailboxes,
             max_frame_bytes: config.max_frame_bytes,
             budget,
             stop,
@@ -263,6 +269,28 @@ impl NetworkTransport {
         self.mailbox
             .set(mailbox)
             .map_err(|_| "transport mailbox already attached".into())
+    }
+    /// Attach a mailbox for Multi-Raft shard `group_id`.
+    pub fn attach_group(&self, group_id: u64, mailbox: Mailbox) -> Result<(), String> {
+        if group_id == 0 {
+            return Err("group_id 0 is reserved for single-group attach".into());
+        }
+        if mailbox.id != self.id
+            || !mailbox.voters.read().contains(&self.id)
+            || mailbox
+                .voters
+                .read()
+                .iter()
+                .any(|id| *id != self.id && !self.peers.contains_key(id))
+        {
+            return Err("group voters differ from configured transport peers".into());
+        }
+        self.group_mailboxes.write().insert(group_id, mailbox);
+        Ok(())
+    }
+    /// Detach the mailbox of a stopped shard Raft group.
+    pub fn detach_group(&self, group_id: u64) {
+        self.group_mailboxes.write().remove(&group_id);
     }
     pub fn stats(&self) -> NetworkStats {
         NetworkStats {
@@ -311,6 +339,59 @@ impl Transport for NetworkTransport {
         bytes.extend_from_slice(&(size as u32).to_be_bytes());
         bytes.extend_from_slice(&self.id.to_be_bytes());
         bytes.extend_from_slice(&envelope.message.to.to_be_bytes());
+        bytes.extend_from_slice(&envelope.configuration);
+        envelope
+            .message
+            .write_to_vec(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        sender
+            .try_send(Frame {
+                bytes,
+                _budget: budget,
+            })
+            .map_err(|_| "peer queue full or stopped".into())
+    }
+}
+impl GroupTransport for NetworkTransport {
+    fn send(&self, envelope: GroupEnvelope) -> Result<(), String> {
+        if *self.stop.borrow() {
+            return Err("peer transport stopped".into());
+        }
+        let mailbox = self
+            .group_mailboxes
+            .read()
+            .get(&envelope.group_id)
+            .cloned()
+            .or_else(|| {
+                if envelope.group_id == 0 {
+                    self.mailbox.get().cloned()
+                } else {
+                    None
+                }
+            })
+            .ok_or("group mailbox not attached")?;
+        if envelope.message.from != self.id || envelope.configuration != mailbox.configuration {
+            return Err("invalid local peer identity/configuration".into());
+        }
+        let sender = self
+            .peers
+            .get(&envelope.message.to)
+            .ok_or("unknown destination")?;
+        let size = envelope.message.compute_size() as usize;
+        if size > self.max_frame_bytes {
+            return Err("peer frame exceeds configured limit".into());
+        }
+        let budget = self
+            .budget
+            .clone()
+            .try_acquire_many_owned((size + HEADER_V2) as u32)
+            .map_err(|_| "peer transport buffer budget exhausted")?;
+        let mut bytes = Vec::with_capacity(size + HEADER_V2);
+        bytes.extend_from_slice(MAGIC_V2);
+        bytes.extend_from_slice(&(size as u32).to_be_bytes());
+        bytes.extend_from_slice(&self.id.to_be_bytes());
+        bytes.extend_from_slice(&envelope.message.to.to_be_bytes());
+        bytes.extend_from_slice(&envelope.group_id.to_be_bytes());
         bytes.extend_from_slice(&envelope.configuration);
         envelope
             .message
@@ -378,6 +459,7 @@ async fn outgoing(
 struct Incoming {
     id: u64,
     mailbox: Arc<OnceLock<Mailbox>>,
+    group_mailboxes: Arc<RwLock<HashMap<u64, Mailbox>>>,
     pins: HashMap<[u8; 32], u64>,
     acceptor: TlsAcceptor,
     io_timeout: Duration,
@@ -406,18 +488,52 @@ impl Incoming {
         }
         loop {
             timeout(self.io_timeout, async {
-                let mut header = [0u8; HEADER];
+                let mut prefix = [0u8; HEADER];
                 stream
-                    .read_exact(&mut header)
+                    .read_exact(&mut prefix)
                     .await
                     .map_err(|e| e.to_string())?;
-                let size = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
-                let from = u64::from_be_bytes(header[12..20].try_into().unwrap());
-                let to = u64::from_be_bytes(header[20..28].try_into().unwrap());
-                let configuration: [u8; 32] = header[28..60].try_into().unwrap();
-                let mailbox = self.mailbox.get().ok_or("peer mailbox not attached")?;
-                if &header[..8] != MAGIC
-                    || size == 0
+                let (size, from, to, group_id, configuration) = if &prefix[..8] == MAGIC {
+                    (
+                        u32::from_be_bytes(prefix[8..12].try_into().unwrap()) as usize,
+                        u64::from_be_bytes(prefix[12..20].try_into().unwrap()),
+                        u64::from_be_bytes(prefix[20..28].try_into().unwrap()),
+                        0u64,
+                        prefix[28..60].try_into().unwrap(),
+                    )
+                } else if &prefix[..8] == MAGIC_V2 {
+                    let mut rest = [0u8; HEADER_V2 - HEADER];
+                    stream
+                        .read_exact(&mut rest)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut cfg = [0u8; 32];
+                    cfg[..24].copy_from_slice(&prefix[36..60]);
+                    cfg[24..32].copy_from_slice(&rest);
+                    (
+                        u32::from_be_bytes(prefix[8..12].try_into().unwrap()) as usize,
+                        u64::from_be_bytes(prefix[12..20].try_into().unwrap()),
+                        u64::from_be_bytes(prefix[20..28].try_into().unwrap()),
+                        u64::from_be_bytes(prefix[28..36].try_into().unwrap()),
+                        cfg,
+                    )
+                } else {
+                    return Err("invalid peer frame magic".into());
+                };
+                let mailbox = self
+                    .group_mailboxes
+                    .read()
+                    .get(&group_id)
+                    .cloned()
+                    .or_else(|| {
+                        if group_id == 0 {
+                            self.mailbox.get().cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or("peer mailbox not attached")?;
+                if size == 0
                     || size > self.max_frame_bytes
                     || from != peer
                     || to != self.id

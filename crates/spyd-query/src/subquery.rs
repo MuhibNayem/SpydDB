@@ -164,6 +164,22 @@ fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
     Ok(match plan {
         // An external table holds no expression, so no subquery can be in it.
         Plan::External { columns, table } => Plan::External { columns, table },
+        Plan::TableFunction {
+            name,
+            columns,
+            mut arguments,
+            body,
+        } => {
+            for arg in &mut arguments {
+                resolve_expr(arg, runtime)?;
+            }
+            Plan::TableFunction {
+                name,
+                columns,
+                arguments,
+                body,
+            }
+        }
         Plan::Scan(mut scan) => {
             if let Some(filter) = &mut scan.filter {
                 resolve_expr(filter, runtime)?;

@@ -65,11 +65,7 @@ impl SerializationGraph {
     /// Register a transaction that is taking its snapshot.
     pub(crate) fn begin(&self, id: u64, snapshot: u64) {
         let mut graph = self.graph.lock();
-        let active = graph.nodes.values().any(|node| node.commit.is_none());
-        if !active {
-            graph.nodes.clear();
-            graph.edges.clear();
-        }
+        collect_garbage(&mut graph);
         graph.nodes.insert(
             id,
             Node {
@@ -83,6 +79,7 @@ impl SerializationGraph {
     }
 
     /// Record a point read of a data key.
+    #[cfg(test)]
     pub(crate) fn read(&self, id: u64, key: &[u8]) {
         if let Some(node) = self.graph.lock().nodes.get_mut(&id) {
             node.reads.insert(key.to_vec());
@@ -92,6 +89,7 @@ impl SerializationGraph {
     /// Record a range read. The range is the half-open key interval that the
     /// scan asked the store for, so an insertion that would have appeared in
     /// the scan is covered even though its key was not returned.
+    #[cfg(test)]
     pub(crate) fn read_range(&self, id: u64, start: &[u8], end: Option<&[u8]>) {
         if let Some(node) = self.graph.lock().nodes.get_mut(&id) {
             let range = (start.to_vec(), end.map(Vec::from));
@@ -102,26 +100,10 @@ impl SerializationGraph {
     }
 
     /// Record a write of a data key.
+    #[cfg(test)]
     pub(crate) fn write(&self, id: u64, key: &[u8]) {
         if let Some(node) = self.graph.lock().nodes.get_mut(&id) {
             node.writes.insert(key.to_vec());
-        }
-    }
-
-    /// The set of keys that a transaction has written so far.
-    pub(crate) fn writes(&self, id: u64) -> HashSet<Vec<u8>> {
-        self.graph
-            .lock()
-            .nodes
-            .get(&id)
-            .map(|node| node.writes.clone())
-            .unwrap_or_default()
-    }
-
-    /// Restore the write set of a transaction to a savepoint.
-    pub(crate) fn restore_writes(&self, id: u64, writes: HashSet<Vec<u8>>) {
-        if let Some(node) = self.graph.lock().nodes.get_mut(&id) {
-            node.writes = writes;
         }
     }
 
@@ -133,27 +115,44 @@ impl SerializationGraph {
         for outgoing in graph.edges.values_mut() {
             outgoing.remove(&id);
         }
-        let active = graph.nodes.values().any(|node| node.commit.is_none());
-        if !active {
-            graph.nodes.clear();
-            graph.edges.clear();
-        }
+        collect_garbage(&mut graph);
     }
 
-    /// Check the committing transaction for a cycle, then run `commit` while
-    /// the graph is locked. `commit` returns the durable commit sequence that
-    /// the node is registered with.
+    /// Check the committing transaction for a cycle using already-recorded
+    /// read/write sets, then run `commit` while the graph is locked.
+    #[cfg(test)]
     pub(crate) fn commit(
         &self,
         id: u64,
         commit: impl FnOnce() -> SpydResult<u64>,
     ) -> SpydResult<()> {
+        self.commit_with_sets(id, HashSet::new(), Vec::new(), HashSet::new(), commit)
+    }
+
+    /// Merge the transaction's local read/range/write sets into the graph,
+    /// check for an rw-antidependency cycle, and run `commit` under the
+    /// serialization lock.
+    pub(crate) fn commit_with_sets(
+        &self,
+        id: u64,
+        reads: HashSet<Vec<u8>>,
+        ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        writes: HashSet<Vec<u8>>,
+        commit: impl FnOnce() -> SpydResult<u64>,
+    ) -> SpydResult<()> {
         let mut graph = self.graph.lock();
-        let Some(node) = graph.nodes.get(&id).cloned() else {
+        let Some(mut node) = graph.nodes.get(&id).cloned() else {
             return Err(SpydError::Internal(
                 "a transaction is missing from the serialization graph".to_owned(),
             ));
         };
+        node.reads.extend(reads);
+        for range in ranges {
+            if !node.ranges.contains(&range) {
+                node.ranges.push(range);
+            }
+        }
+        node.writes.extend(writes);
         let mut proposed: Vec<(u64, u64)> = Vec::new();
         for (other_id, other) in &graph.nodes {
             if *other_id == id {
@@ -186,10 +185,11 @@ impl SerializationGraph {
             .collect();
         if reaches(&edges, id, &allowed) {
             graph.nodes.remove(&id);
-            graph.edges = edges;
+            graph.edges.remove(&id);
             for outgoing in graph.edges.values_mut() {
                 outgoing.remove(&id);
             }
+            collect_garbage(&mut graph);
             return Err(QueryError::SerializationConflict(
                 "the serialization graph would contain a cycle after its snapshot; retry the transaction"
                     .to_owned(),
@@ -200,23 +200,55 @@ impl SerializationGraph {
             Ok(sequence) => sequence,
             Err(error) => {
                 graph.nodes.remove(&id);
-                graph.edges = edges;
+                graph.edges.remove(&id);
                 for outgoing in graph.edges.values_mut() {
                     outgoing.remove(&id);
                 }
+                collect_garbage(&mut graph);
                 return Err(error);
             }
         };
         graph.edges = edges;
-        if let Some(node) = graph.nodes.get_mut(&id) {
-            node.commit = Some(sequence);
-        }
-        let active = graph.nodes.values().any(|node| node.commit.is_none());
-        if !active {
-            graph.nodes.clear();
-            graph.edges.clear();
-        }
+        node.commit = Some(sequence);
+        graph.nodes.insert(id, node);
+        collect_garbage(&mut graph);
         Ok(())
+    }
+}
+
+/// Prune committed nodes that can no longer be reached in any future cycle.
+fn collect_garbage(graph: &mut Graph) {
+    let Some(min_active) = graph
+        .nodes
+        .values()
+        .filter(|node| node.commit.is_none())
+        .map(|node| node.snapshot)
+        .min()
+    else {
+        graph.nodes.clear();
+        graph.edges.clear();
+        return;
+    };
+    loop {
+        let mut has_incoming: HashSet<u64> = HashSet::new();
+        for targets in graph.edges.values() {
+            has_incoming.extend(targets.iter().copied());
+        }
+        let removable: Vec<u64> = graph
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let committed_before_oldest = node.commit.is_some_and(|commit| commit <= min_active);
+                (committed_before_oldest && !has_incoming.contains(&id)).then_some(id)
+            })
+            .collect();
+        if removable.is_empty() {
+            break;
+        }
+        for id in removable {
+            graph.nodes.remove(&id);
+            graph.edges.remove(&id);
+        }
     }
 }
 

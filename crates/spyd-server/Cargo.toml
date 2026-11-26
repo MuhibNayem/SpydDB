@@ -12,6 +12,7 @@ spyd-core = { path = "../spyd-core" }
 spyd-query = { path = "../spyd-query" }
 spyd-wire = { path = "../spyd-wire" }
 spyd-raft = { path = "../spyd-raft" }
+spyd-storage = { path = "../spyd-storage" }
 # The Kubernetes operator. `kube-derive` builds the CustomResourceDefinition from
 # one struct, and `kube-runtime` reconciles it; neither is needed to run a
 # server, so this is what makes the operator a library rather than a second
@@ -28,6 +29,7 @@ sha2.workspace = true
 crc32c.workspace = true
 parking_lot.workspace = true
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -75,8 +77,14 @@ futures = "0.3"
 [build-dependencies]
 tonic-prost-build = "0.14"
 
+[features]
+# Test-only fault points (for example, stopping a 2PC coordinator after its
+# decision is durable). Never enabled in a release build; the integration tests
+# turn it on through the self dev-dependency below.
+fault-injection = []
+
 [dev-dependencies]
-spyd-storage = { path = "../spyd-storage" }
+spyd-server = { path = ".", features = ["fault-injection"] }
 tempfile.workspace = true
 rcgen = "0.13"
 rsa = { version = "0.9", features = ["sha2"] }

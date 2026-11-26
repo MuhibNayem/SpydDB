@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, ReentrantMutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spyd_core::config::SpydConfig;
@@ -74,6 +74,14 @@ const MAX_TRIGGER_DEPTH: usize = 8;
 
 /// The most iterations one `repeat` procedure body may run.
 const MAX_PROCEDURE_LOOP_ITERATIONS: u64 = 10_000;
+
+pub(crate) fn procedure_loop_count_value(value: &Value) -> SpydResult<u64> {
+    procedure_loop_count(value)
+}
+
+pub(crate) fn value_data_type(value: &Value) -> DataType {
+    value.data_type()
+}
 
 fn procedure_loop_count(value: &Value) -> SpydResult<u64> {
     match crate::types::Number::of(value) {
@@ -540,14 +548,14 @@ fn cacheable_source(source: &str) -> bool {
 pub struct Database {
     instance_identity: [u8; 16],
     engine: StorageEngine,
-    replica_execution: ReentrantMutex<()>,
+    replica_execution: RwLock<()>,
     replica_term: AtomicU64,
     replica_fault: AtomicU64,
     replica_epoch: AtomicU64,
     replica_recovery_pending: AtomicBool,
     catalog: ArcSwap<Catalog>,
-    /// Held by every change of the catalog.
-    catalog_lock: Mutex<()>,
+    /// Read-shared by snapshots and non-DDL commits; write-locked by schema changes.
+    catalog_lock: RwLock<()>,
     /// Bumped on every installed catalog. A transaction captures it at
     /// begin and aborts at commit if a schema change happened meanwhile.
     catalog_generation: AtomicU64,
@@ -601,6 +609,9 @@ pub struct Database {
     collection_reads: Mutex<HashMap<u32, u64>>,
     limits: Limits,
     clock: CommitClock,
+    /// Serialises reading and writing distributed-transaction decisions, so
+    /// a decision is written once and commit and abort cannot cross.
+    decision_lock: Mutex<()>,
     data_directory: PathBuf,
     wal_directory: PathBuf,
     /// Whether the storage pages and log are encrypted at rest.
@@ -705,13 +716,13 @@ impl Database {
         let database = Database {
             instance_identity,
             engine,
-            replica_execution: ReentrantMutex::new(()),
+            replica_execution: RwLock::new(()),
             replica_term: AtomicU64::new(0),
             replica_fault: AtomicU64::new(0),
             replica_epoch: AtomicU64::new(0),
             replica_recovery_pending: AtomicBool::new(replica_bound),
             catalog: ArcSwap::from_pointee(catalog),
-            catalog_lock: Mutex::new(()),
+            catalog_lock: RwLock::new(()),
             catalog_generation: AtomicU64::new(0),
             multi_tenant: config.security.multi_tenant_enabled,
             tenant_max_bytes: config.security.tenant_max_bytes,
@@ -738,6 +749,7 @@ impl Database {
             }),
             limits,
             clock,
+            decision_lock: Mutex::new(()),
             data_directory: config.storage.data_dir.clone(),
             wal_directory: config
                 .wal
@@ -778,18 +790,19 @@ impl Database {
             database.recover_pending_reclaim();
             database.recover_materialized_builds();
             // Finish every distributed transaction a previous run left
-            // prepared: one whose decision was commit is applied, and one with
-            // no decision is dropped, because a commit decision is written only
-            // after every prepare succeeded and so an intent without one can
-            // never have been reported to a client as committed.
+            // prepared: a commit decision is applied, an abort is dropped, an
+            // undecided intent of a coordinator in this process is aborted, and
+            // an undecided intent of a remote coordinator is locked again until
+            // that coordinator sends its decision.
             match crate::distributed::recover(&database) {
                 Ok(recovered) if recovered.failed.is_empty() => {
-                    if recovered.committed > 0 || recovered.aborted > 0 {
+                    if recovered.committed > 0 || recovered.aborted > 0 || recovered.in_doubt > 0 {
                         log::info!(
-                            "finished {} committed and dropped {} undecided distributed \
-                             transaction(s)",
+                            "finished {} committed and dropped {} distributed transaction(s); {} \
+                             remain prepared for a remote coordinator",
                             recovered.committed,
-                            recovered.aborted
+                            recovered.aborted,
+                            recovered.in_doubt
                         );
                     }
                 }
@@ -1256,7 +1269,7 @@ impl Database {
     /// The generation is bumped, so a prepared statement made against the old
     /// catalog is expired rather than run against a schema that has moved.
     pub fn reload_catalog(&self) -> SpydResult<()> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let (start, end) = Catalog::key_range();
         let entries: Vec<(Vec<u8>, Vec<u8>)> = self
             .engine
@@ -1287,7 +1300,7 @@ impl Database {
         source.synchronize_replication()?;
         let _backup = self.backup_lock.read_recursive();
         let replica = self.enter_replica()?;
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let roles = source.catalog().security().roles.clone();
         let change = self.catalog.load_full().replace_roles(roles)?;
         self.finish_replica(&replica, self.apply(change))
@@ -1298,7 +1311,7 @@ impl Database {
     pub fn restore_sequence_value(&self, schema: &str, name: &str, value: u64) -> SpydResult<()> {
         let _backup = self.backup_lock.read_recursive();
         let replica = self.enter_replica()?;
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let catalog = self.catalog.load_full();
         let change = catalog.set_sequence_value(schema, name, value)?;
         self.finish_replica(&replica, self.apply(change))
@@ -1496,9 +1509,14 @@ impl Database {
         )?;
         security::authorize(&catalog, session, &bound)?;
         let read_only = match &bound {
-            Bound::CallProcedure { transaction, .. } => transaction
-                .as_ref()
-                .is_none_or(|transaction| !transaction.has_writes()),
+            Bound::CallProcedure {
+                transaction, block, ..
+            } => {
+                transaction
+                    .as_ref()
+                    .is_none_or(|transaction| !transaction.has_writes())
+                    && block.as_ref().is_none_or(|block| !block.has_writes())
+            }
             Bound::Query(_)
             | Bound::Explain { .. }
             | Bound::System(_)
@@ -1564,7 +1582,7 @@ impl Database {
             .collect();
         let action = statement_action(&prepared.statement);
         let _backup = self.backup_lock.read_recursive();
-        let replica = self.enter_replica()?;
+        let replica = self.enter_replica_read()?;
         let (catalog, current_generation) = self.catalog_snapshot();
         if current_generation != prepared.catalog_generation {
             return Err(QueryError::PreparedStatementExpired.into());
@@ -1631,7 +1649,7 @@ impl Database {
             .collect();
         let action = statement_action(&prepared.statement);
         let _backup = self.backup_lock.read_recursive();
-        let replica = self.enter_replica()?;
+        let replica = self.enter_replica_read()?;
         let (catalog, current_generation) = self.catalog_snapshot();
         if current_generation != prepared.catalog_generation {
             return Err(QueryError::PreparedStatementExpired.into());
@@ -1772,12 +1790,11 @@ impl Database {
         self.execute_named_as(&Session::system(), source, parameters)
     }
 
-    /// Begin a snapshot transaction.
+    /// Begin a concurrent MVCC snapshot transaction.
     ///
-    /// The base store is frozen while the transaction is open, so the
-    /// transaction and every statement outside it see one consistent state.
-    /// Other statements wait; concurrent write transactions arrive with the
-    /// version store in the next layer.
+    /// Multiple snapshot transactions run in parallel over consistent store
+    /// snapshots merged with private write overlays, with serializable (SSI)
+    /// conflict detection enforced at commit time.
     pub fn begin(&self) -> crate::transaction::Transaction<'_> {
         let backup = self.backup_lock.read_recursive();
         let (_replica, begin_error) = match self.enter_replica() {
@@ -1786,7 +1803,7 @@ impl Database {
         };
         let snapshot = self.clock.current();
         let (catalog, generation) = {
-            let _catalog = self.catalog_lock.lock();
+            let _catalog = self.catalog_lock.read();
             (
                 (*self.catalog.load_full()).clone(),
                 self.catalog_generation.load(Ordering::Acquire),
@@ -3382,8 +3399,41 @@ impl Database {
         Ok(outcome)
     }
 
+    /// Export serialized, checksummed WAL frames strictly after `from_lsn_exclusive`
+    /// from this database's live WAL directory.
+    pub fn read_wal_frames(
+        &self,
+        from_lsn_exclusive: u64,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> SpydResult<spyd_storage::WalStreamBatch> {
+        self.engine
+            .read_wal_frames(&self.wal_directory, from_lsn_exclusive, max_frames, max_bytes)
+    }
+
+    /// Incrementally apply network-streamed WAL frames to this replica database
+    /// and refresh catalog, commit clock, sequences, and caches.
+    pub fn apply_wal_frames(
+        &self,
+        from_lsn_exclusive: u64,
+        frames: &[spyd_storage::WalStreamFrame],
+    ) -> SpydResult<spyd_storage::WalReplayOutcome> {
+        let outcome = self.engine.apply_wal_frames(from_lsn_exclusive, frames)?;
+        if let spyd_storage::WalReplayOutcome::Applied {
+            records_applied,
+            last_lsn,
+        } = outcome
+            && records_applied > 0
+        {
+            self.engine
+                .put(REPLICA_APPLIED_LSN_KEY, &last_lsn.to_be_bytes())?;
+            self.refresh_after_external_apply()?;
+        }
+        Ok(outcome)
+    }
+
     fn refresh_after_external_apply(&self) -> SpydResult<()> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let (start, end) = Catalog::key_range();
         let entries: Vec<(Vec<u8>, Vec<u8>)> = self
             .engine
@@ -3551,7 +3601,15 @@ impl Database {
         cancellation: Option<&crate::CancellationToken>,
     ) -> SpydResult<QueryResult> {
         let _backup = self.backup_lock.read_recursive();
-        let replica = self.enter_replica()?;
+        let is_read_only = matches!(
+            statement.kind,
+            StatementKind::Query(_) | StatementKind::GlobalSearch(_) | StatementKind::Suggest(_)
+        ) && written_collection(statement).is_none();
+        let replica = if is_read_only {
+            self.enter_replica_read()?
+        } else {
+            self.enter_replica()?
+        };
         let result = (|| {
             if matches!(
                 statement.kind,
@@ -3685,9 +3743,9 @@ impl Database {
         named: &HashMap<String, Value>,
         cancellation: Option<&crate::CancellationToken>,
     ) -> SpydResult<QueryResult> {
-        // Keep the catalog stable and follow the same lock order as DDL:
-        // catalog, then collection, then the overlay commit.
-        let _catalog = self.catalog_lock.lock();
+        // Keep the catalog stable (shared read lock against DDL) and follow the
+        // same lock order as DDL: catalog, then collection, then the overlay commit.
+        let _catalog = self.catalog_lock.read();
         let Some(name) = written_collection(statement) else {
             return Err(SpydError::Internal(
                 "an autocommit write has no collection".to_owned(),
@@ -4067,7 +4125,7 @@ impl Database {
         let values = bind(&parameters, positional, named)?;
         match &bound {
             Bound::CreateCollection(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.create_collection(definition, source)? {
                     Some(change) => {
@@ -4084,7 +4142,7 @@ impl Database {
                 }
             }
             Bound::DropCollection { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let Some(collection) = self.catalog.load().collection(name).cloned() else {
                     return match self
                         .catalog
@@ -4149,7 +4207,7 @@ impl Database {
                 name,
                 if_not_exists,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.create_schema(name, *if_not_exists, source)? {
                     Some(change) => {
@@ -4170,7 +4228,7 @@ impl Database {
                 if_exists,
                 cascade,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_schema(name, *if_exists, *cascade, source)? {
                     Some(change) => {
@@ -4187,7 +4245,7 @@ impl Database {
                 }
             }
             Bound::CreateExternalTable(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let s3 = self.s3_config();
                 match catalog.create_external_table(
@@ -4211,7 +4269,7 @@ impl Database {
                 }
             }
             Bound::DropExternalTable { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_external_table(name, *if_exists, source)? {
                     Some(change) => {
@@ -4228,7 +4286,7 @@ impl Database {
                 }
             }
             Bound::CreateChangeStream(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 // A new stream tails the database: its cursor is the log's
                 // current position, so a consumer sees what happens next rather
@@ -4301,7 +4359,7 @@ impl Database {
                 })
             }
             Bound::AckChangeStream { name, sequence } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.ack_change_stream(name, *sequence, source)? {
                     Some(change) => {
@@ -4318,7 +4376,7 @@ impl Database {
                 }
             }
             Bound::CreateDataStream(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.create_data_stream(definition, source)? {
                     Some(change) => {
@@ -4335,7 +4393,7 @@ impl Database {
                 }
             }
             Bound::CreateStreamJob(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let Some(window) = crate::streamjob::WindowKind::parse(&definition.window) else {
                     return Err(SpydError::InvalidArgument(format!(
@@ -4390,7 +4448,7 @@ impl Database {
                         ))
                     })?;
                 let outcome = crate::streamjob::run_job(self, session, &job)?;
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 if let Some(change) = catalog.mark_stream_job_run(
                     name,
                     now_micros(),
@@ -4409,7 +4467,7 @@ impl Database {
                 )))
             }
             Bound::DropStreamJob { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_stream_job(name, *if_exists, source)? {
                     Some(change) => {
@@ -4426,7 +4484,7 @@ impl Database {
                 }
             }
             Bound::CreatePipeline(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let on_error = match definition.on_error.as_deref() {
                     None => crate::pipeline::ErrorPolicy::Stop,
@@ -4499,7 +4557,7 @@ impl Database {
                         ))
                     })?;
                 let outcome = crate::pipeline::poll_once(self, session, &pipeline)?;
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 if let Some(change) = catalog.mark_pipeline_run(
                     name,
                     now_micros(),
@@ -4519,7 +4577,7 @@ impl Database {
                 )))
             }
             Bound::DropPipeline { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_pipeline(name, *if_exists, source)? {
                     Some(change) => {
@@ -4631,7 +4689,7 @@ impl Database {
                 )))
             }
             Bound::DropArchive { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_external_table(name, *if_exists, source)? {
                     Some(change) => {
@@ -4648,7 +4706,7 @@ impl Database {
                 }
             }
             Bound::CreateTransform(definition) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let Some(mode) = crate::transform::WriteMode::parse(&definition.mode) else {
                     return Err(SpydError::InvalidArgument(format!(
@@ -4695,7 +4753,7 @@ impl Database {
                         ))
                     })?;
                 let outcome = crate::transform::run_transform(self, session, &transform)?;
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 if let Some(change) = catalog.mark_transform_run(
                     name,
                     now_micros(),
@@ -4711,7 +4769,7 @@ impl Database {
                 )))
             }
             Bound::DropTransform { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_transform(name, *if_exists, source)? {
                     Some(change) => {
@@ -4728,7 +4786,7 @@ impl Database {
                 }
             }
             Bound::DropDataStream { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_data_stream(name, *if_exists, source)? {
                     Some(change) => {
@@ -4745,7 +4803,7 @@ impl Database {
                 }
             }
             Bound::DropChangeStream { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_change_stream(name, *if_exists, source)? {
                     Some(change) => {
@@ -4765,7 +4823,7 @@ impl Database {
                 name,
                 source: view_source,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog.create_view(name, view_source, source)?;
                 self.apply(change)?;
@@ -4775,7 +4833,7 @@ impl Database {
                 )))
             }
             Bound::DropView { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_view(name, *if_exists, source)? {
                     Some(change) => {
@@ -4792,7 +4850,7 @@ impl Database {
                 }
             }
             Bound::CreateSequence { name } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog.create_sequence(name, source)?;
                 self.apply(change)?;
@@ -4802,7 +4860,7 @@ impl Database {
                 )))
             }
             Bound::DropSequence { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_sequence(name, *if_exists, source)? {
                     Some(change) => {
@@ -4819,7 +4877,7 @@ impl Database {
                 }
             }
             Bound::NextVal { name } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let (change, value) = catalog.next_sequence(name, source)?;
                 self.apply(change)?;
@@ -4834,22 +4892,42 @@ impl Database {
                 })
             }
             Bound::CreateFunction {
-                name,
-                source: function_source,
+                function,
+                or_replace,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
-                let change = catalog.create_function(name, function_source, source)?;
+                let change = catalog.create_function_full(
+                    &function.name,
+                    function.parameters.clone(),
+                    function.return_type.clone(),
+                    function.return_kind.clone(),
+                    function.language,
+                    &function.source,
+                    function.wasm_bytes.clone(),
+                    function.wasm_export.clone(),
+                    *or_replace,
+                    source,
+                )?;
                 self.apply(change)?;
                 Ok(QueryResult::of_message(format!(
                     "created function {}",
-                    name.value
+                    function.name.value
                 )))
             }
-            Bound::DropFunction { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+            Bound::DropFunction {
+                name,
+                parameter_types,
+                if_exists,
+            } => {
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
-                match catalog.drop_function(name, *if_exists, source)? {
+                match catalog.drop_function_overload(
+                    name,
+                    parameter_types.as_deref(),
+                    *if_exists,
+                    source,
+                )? {
                     Some(change) => {
                         self.apply(change)?;
                         Ok(QueryResult::of_message(format!(
@@ -4863,15 +4941,57 @@ impl Database {
                     ))),
                 }
             }
+            Bound::CreateAggregate {
+                aggregate,
+                or_replace,
+            } => {
+                let _catalog = self.catalog_lock.write();
+                let catalog = self.catalog.load_full();
+                let change = catalog.create_aggregate(
+                    &aggregate.name,
+                    aggregate.input_type.clone(),
+                    aggregate.state_type.clone(),
+                    aggregate.return_type.clone(),
+                    &aggregate.init_source,
+                    &aggregate.step_source,
+                    aggregate.combine_source.clone(),
+                    aggregate.final_source.clone(),
+                    *or_replace,
+                    source,
+                )?;
+                self.apply(change)?;
+                Ok(QueryResult::of_message(format!(
+                    "created aggregate {}",
+                    aggregate.name.value
+                )))
+            }
+            Bound::DropAggregate { name, if_exists } => {
+                let _catalog = self.catalog_lock.write();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_aggregate(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped aggregate {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "aggregate {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
             Bound::CreateProcedure {
                 name,
                 parameters,
                 source: procedure_source,
                 columns,
                 security,
+                or_replace,
                 ..
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog.create_procedure(
                     name,
@@ -4881,6 +5001,7 @@ impl Database {
                     session.user(),
                     *security,
                     procedure_definer(session, *security),
+                    *or_replace,
                     source,
                 )?;
                 self.apply(change)?;
@@ -4890,7 +5011,7 @@ impl Database {
                 )))
             }
             Bound::DropProcedure { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_procedure(name, *if_exists, source)? {
                     Some(change) => {
@@ -4907,7 +5028,7 @@ impl Database {
                 }
             }
             Bound::CreateType { name, fields } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog.create_composite_type(name, fields, source)?;
                 self.apply(change)?;
@@ -4917,7 +5038,7 @@ impl Database {
                 )))
             }
             Bound::DropType { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_composite_type(name, *if_exists, source)? {
                     Some(change) => {
@@ -4942,7 +5063,7 @@ impl Database {
                 level,
                 ..
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let tenant = self.required_tenant(session)?;
                 let change = catalog.create_trigger(
@@ -4963,7 +5084,7 @@ impl Database {
                 )))
             }
             Bound::DropTrigger { name, if_exists } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_trigger(name, *if_exists, source)? {
                     Some(change) => {
@@ -4980,7 +5101,7 @@ impl Database {
                 }
             }
             Bound::CreateRole(role) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog
                     .create_role(role, source)?
@@ -4992,7 +5113,7 @@ impl Database {
                 )))
             }
             Bound::CreatePolicy(policy) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog
                     .create_policy(policy, source)?
@@ -5004,7 +5125,7 @@ impl Database {
                 )))
             }
             Bound::CreateRulePolicy(policy) => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 let change = catalog
                     .create_rule_policy(policy, source)?
@@ -5117,8 +5238,12 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn optimize_plan(&self, plan: Plan) -> Plan {
+        self.optimize(plan)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn execute_bound_at(
+    pub(crate) fn execute_bound_at(
         &self,
         bound: &Bound,
         catalog: &Catalog,
@@ -5236,6 +5361,7 @@ impl Database {
                 for_loop,
                 while_loop,
                 transaction,
+                block,
             } => {
                 let call_values: Vec<Value> = arguments
                     .iter()
@@ -5253,6 +5379,30 @@ impl Database {
                         })
                     })
                     .collect::<SpydResult<_>>()?;
+                if let Some(block) = &block {
+                    let definer = if procedure.security == ProcedureSecurity::Definer {
+                        Some(crate::security::definer_session(
+                            procedure,
+                            session.tenant(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let body_session = definer.as_ref().unwrap_or(session);
+                    return crate::procedure_exec::execute_procedure_block(
+                        self,
+                        catalog,
+                        procedure,
+                        parameters,
+                        variables,
+                        &call_values,
+                        block,
+                        body_session,
+                        &runtime,
+                        trigger_depth,
+                        max_result_rows,
+                    );
+                }
                 let declared = procedure.parameters.len();
                 let mut values_by_name: HashMap<String, Value> = procedure
                     .parameters
@@ -5348,7 +5498,12 @@ impl Database {
                         };
                         result = Some(statement_result);
                     }
-                    return Ok(result.expect("a procedure transaction has a final read"));
+                    return Ok(result.unwrap_or_else(|| QueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        affected: 0,
+                        message: None,
+                    }));
                 }
                 // The count and the variables are evaluated once; a repeat
                 // runs the body once per 1-based iteration and concatenates
@@ -5923,6 +6078,8 @@ impl Database {
             | Bound::DropView { .. }
             | Bound::CreateFunction { .. }
             | Bound::DropFunction { .. }
+            | Bound::CreateAggregate { .. }
+            | Bound::DropAggregate { .. }
             | Bound::CreateProcedure { .. }
             | Bound::DropProcedure { .. }
             | Bound::CreateType { .. }
@@ -6173,7 +6330,7 @@ impl Database {
         runtime: &Runtime<'_>,
     ) -> SpydResult<QueryResult> {
         let tenant = self.required_tenant(session)?;
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let catalog = self.catalog.load_full();
         let (change, storage) = catalog.create_materialized_view(
             name,
@@ -6387,7 +6544,7 @@ impl Database {
         runtime: &Runtime<'_>,
     ) -> SpydResult<QueryResult> {
         let tenant = self.required_tenant(session)?;
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let catalog = self.catalog.load_full();
         if let Some(result) = self
             .try_incremental_refresh(name, plan, full, source, session, runtime, &catalog, tenant)?
@@ -6504,7 +6661,7 @@ impl Database {
         if_exists: bool,
         source: &str,
     ) -> SpydResult<QueryResult> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let catalog = self.catalog.load_full();
         let Some((change, builds)) = catalog.drop_materialized_view(name, if_exists, source)?
         else {
@@ -7183,7 +7340,8 @@ impl Database {
         catalog_locked: bool,
     ) -> SpydResult<()> {
         let writes = overlay.has_writes();
-        let _catalog = (!catalog_locked).then(|| self.catalog_lock.lock());
+        let _catalog_read = (!catalog_locked && !catalog_changed).then(|| self.catalog_lock.read());
+        let _catalog_write = (!catalog_locked && catalog_changed).then(|| self.catalog_lock.write());
         if (catalog_changed || writes)
             && self.catalog_generation.load(Ordering::Acquire) != base_generation
         {
@@ -7193,12 +7351,17 @@ impl Database {
             )
             .into());
         }
-        self.serialization.commit(id, || {
-            crate::failpoints::hit("before-wal-commit");
-            let result = overlay.commit_with_image(catalog_changed.then_some(&catalog));
-            crate::failpoints::hit("after-wal-commit");
-            result
-        })?;
+        let commit_parts = overlay.into_commit_parts();
+        let reads = commit_parts.reads.clone();
+        let ranges = commit_parts.ranges.clone();
+        let write_keys = commit_parts.writes.clone();
+        self.serialization
+            .commit_with_sets(id, reads, ranges, write_keys, || {
+                crate::failpoints::hit("before-wal-commit");
+                let result = commit_parts.commit_with_image(catalog_changed.then_some(&catalog));
+                crate::failpoints::hit("after-wal-commit");
+                result
+            })?;
         if catalog_changed {
             self.catalog.store(Arc::new(catalog));
             self.catalog_generation.fetch_add(1, Ordering::Release);
@@ -7415,7 +7578,7 @@ impl Database {
                 name,
                 if_not_exists,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.create_schema(name, *if_not_exists, source)? {
                     Some(change) => {
@@ -7436,7 +7599,7 @@ impl Database {
                 if_exists,
                 cascade,
             } => {
-                let _catalog = self.catalog_lock.lock();
+                let _catalog = self.catalog_lock.write();
                 let catalog = self.catalog.load_full();
                 match catalog.drop_schema(name, *if_exists, *cascade, source)? {
                     Some(change) => {
@@ -7479,18 +7642,38 @@ impl Database {
                 }
             }
             Bound::CreateFunction {
-                name,
-                source: function_source,
+                function,
+                or_replace,
             } => {
-                let change = catalog.create_function(name, function_source, source)?;
+                let change = catalog.create_function_full(
+                    &function.name,
+                    function.parameters.clone(),
+                    function.return_type.clone(),
+                    function.return_kind.clone(),
+                    function.language,
+                    &function.source,
+                    function.wasm_bytes.clone(),
+                    function.wasm_export.clone(),
+                    *or_replace,
+                    source,
+                )?;
                 self.write_catalog_change(store, catalog, change, changed)?;
                 Ok(QueryResult::of_message(format!(
                     "created function {}",
-                    name.value
+                    function.name.value
                 )))
             }
-            Bound::DropFunction { name, if_exists } => {
-                match catalog.drop_function(name, *if_exists, source)? {
+            Bound::DropFunction {
+                name,
+                parameter_types,
+                if_exists,
+            } => {
+                match catalog.drop_function_overload(
+                    name,
+                    parameter_types.as_deref(),
+                    *if_exists,
+                    source,
+                )? {
                     Some(change) => {
                         self.write_catalog_change(store, catalog, change, changed)?;
                         Ok(QueryResult::of_message(format!(
@@ -7504,12 +7687,50 @@ impl Database {
                     ))),
                 }
             }
+            Bound::CreateAggregate {
+                aggregate,
+                or_replace,
+            } => {
+                let change = catalog.create_aggregate(
+                    &aggregate.name,
+                    aggregate.input_type.clone(),
+                    aggregate.state_type.clone(),
+                    aggregate.return_type.clone(),
+                    &aggregate.init_source,
+                    &aggregate.step_source,
+                    aggregate.combine_source.clone(),
+                    aggregate.final_source.clone(),
+                    *or_replace,
+                    source,
+                )?;
+                self.write_catalog_change(store, catalog, change, changed)?;
+                Ok(QueryResult::of_message(format!(
+                    "created aggregate {}",
+                    aggregate.name.value
+                )))
+            }
+            Bound::DropAggregate { name, if_exists } => {
+                match catalog.drop_aggregate(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped aggregate {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "aggregate {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
             Bound::CreateProcedure {
                 name,
                 parameters,
                 source: procedure_source,
                 columns,
                 security,
+                or_replace,
                 ..
             } => {
                 let change = catalog.create_procedure(
@@ -7520,6 +7741,7 @@ impl Database {
                     session.user(),
                     *security,
                     procedure_definer(session, *security),
+                    *or_replace,
                     source,
                 )?;
                 self.write_catalog_change(store, catalog, change, changed)?;
@@ -7904,39 +8126,268 @@ impl Database {
         security::authorize_manage(&catalog, session)
     }
 
-    /// Write one prepared intent of a distributed transaction.
+    /// Prepare a distributed transaction on this participant.
     ///
-    /// The intent is a plain durable write in its own namespace, so it is not
-    /// versioned, not visible to a reader, and not part of the serialization
-    /// graph. It is the durable record that says "this participant is ready to
-    /// write these rows, if the coordinator decides to commit".
-    pub fn write_prepared_intent(&self, transaction: u64, intent: &[u8]) -> SpydResult<()> {
-        self.engine.write_batch(&[BatchOperation::Put {
+    /// The intent's footprint (the keys it writes and reads, the ranges it
+    /// scanned, and the catalog when it changes the schema) is validated
+    /// against the intent's snapshot, persisted, and locked in one step ordered
+    /// with every commit. From then on no other commit can touch the footprint,
+    /// so the commit this participant promised cannot fail on a conflict.
+    ///
+    /// Preparing is idempotent: a retry of the same intent answers again. A
+    /// transaction that already has a decision is never prepared again, so a
+    /// prepare delayed in the network cannot resurrect it.
+    pub fn prepare_distributed(
+        &self,
+        transaction: u64,
+        intent: &crate::distributed::PreparedIntent,
+    ) -> SpydResult<PrepareOutcome> {
+        // Lock order: decision, then catalog, then the commit clock. Holding
+        // the decision lock across the check and the prepare means an abort
+        // cannot slip in between, so a late prepare never locks keys under an
+        // abort decision.
+        let _guard = self.decision_lock.lock();
+        if let Some(record) = self.decision_record(transaction)? {
+            return match record.decision {
+                crate::distributed::Decision::Commit => Ok(PrepareOutcome::AlreadyCommitted),
+                crate::distributed::Decision::Abort { reason } => {
+                    Err(QueryError::SerializationConflict(format!(
+                        "the distributed transaction {transaction} was already aborted: {reason}"
+                    ))
+                    .into())
+                }
+            };
+        }
+        let bytes = intent.encode();
+        let persist = [BatchOperation::Put {
             key: crate::distributed::intent_key(transaction),
-            value: intent.to_vec(),
-        }])
+            value: bytes,
+        }];
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        if intent.catalog_changed {
+            // The schema the intent was built against must still be current,
+            // and it stays current: the footprint holds the catalog.
+            let _catalog = self.catalog_lock.write();
+            if self.catalog_generation.load(Ordering::Acquire) != intent.base_catalog_generation {
+                return Err(QueryError::SerializationConflict(
+                    "the catalog changed after the distributed transaction began; roll it back \
+                     and retry"
+                        .to_owned(),
+                )
+                .into());
+            }
+            view.prepare(transaction, intent.footprint(), intent.snapshot, &persist)?;
+        } else {
+            let _catalog = self.catalog_lock.read();
+            view.prepare(transaction, intent.footprint(), intent.snapshot, &persist)?;
+        }
+        Ok(PrepareOutcome::Prepared)
     }
 
-    /// Forget a prepared intent, after it was applied or abandoned.
-    pub fn delete_prepared_intent(&self, transaction: u64) -> SpydResult<()> {
+    /// Record the coordinator's decision without applying it yet.
+    ///
+    /// A decision is written once. The same decision again is accepted, so a
+    /// coordinator may retry; the opposite decision is refused, because a
+    /// participant that has been told "commit" must never be told "abort".
+    /// An abort is carried out at once: the intent and its locks are released
+    /// in the same batch that records it.
+    pub fn decide_distributed(
+        &self,
+        transaction: u64,
+        record: &crate::distributed::DecisionRecord,
+    ) -> SpydResult<()> {
+        if record.transaction != transaction {
+            return Err(SpydError::InvalidArgument(format!(
+                "the decision names transaction {}, not {transaction}",
+                record.transaction
+            )));
+        }
+        match &record.decision {
+            crate::distributed::Decision::Abort { reason } => {
+                self.abort_distributed(transaction, &record.participants, reason)
+            }
+            crate::distributed::Decision::Commit => {
+                let _guard = self.decision_lock.lock();
+                match self.decision_record(transaction)? {
+                    Some(existing) if existing.decision == record.decision => Ok(()),
+                    Some(_) => Err(already_decided(transaction, "aborted")),
+                    None => self.engine.write_batch(&[BatchOperation::Put {
+                        key: crate::distributed::decision_key(transaction),
+                        value: record.encode(),
+                    }]),
+                }
+            }
+        }
+    }
+
+    /// Commit a prepared distributed transaction on this participant.
+    ///
+    /// The rows, the commit decision, and the removal of the intent are one
+    /// storage batch, and the footprint is released in the same critical
+    /// section, so a crash leaves either the prepared intent or the committed
+    /// rows, never both and never neither. Committing again after success is a
+    /// no-op that reports [`CommitOutcome::AlreadyCommitted`].
+    pub fn commit_distributed(
+        &self,
+        transaction: u64,
+        participants: &[String],
+    ) -> SpydResult<CommitOutcome> {
+        let _guard = self.decision_lock.lock();
+        let existing = self.decision_record(transaction)?;
+        if let Some(record) = &existing
+            && let crate::distributed::Decision::Abort { .. } = record.decision
+        {
+            return Err(already_decided(transaction, "aborted"));
+        }
+        let Some(raw) = self.prepared_intent(transaction)? else {
+            return if existing.is_some() {
+                Ok(CommitOutcome::AlreadyCommitted)
+            } else {
+                Err(SpydError::InvalidArgument(format!(
+                    "the distributed transaction {transaction} is not prepared here"
+                )))
+            };
+        };
+        if !crate::distributed::PreparedIntent::is_binary(&raw) {
+            return Err(SpydError::Corruption(format!(
+                "the prepared intent of transaction {transaction} is not in a format this \
+                 engine can apply"
+            )));
+        }
+        let intent = crate::distributed::PreparedIntent::decode(&raw)?;
+        let decision = existing.unwrap_or_else(|| crate::distributed::DecisionRecord {
+            transaction,
+            participants: participants.to_vec(),
+            decision: crate::distributed::Decision::Commit,
+        });
+        let settle = vec![
+            BatchOperation::Put {
+                key: crate::distributed::decision_key(transaction),
+                value: decision.encode(),
+            },
+            BatchOperation::Delete {
+                key: crate::distributed::intent_key(transaction),
+            },
+        ];
+        let view = VersionedStore::latest(&self.engine, &self.clock);
+        if intent.catalog_changed {
+            let _catalog = self.catalog_lock.write();
+            let raw_snapshot = intent.catalog_snapshot.as_ref().ok_or_else(|| {
+                SpydError::Corruption(
+                    "a prepared DDL intent is missing its catalog snapshot".to_owned(),
+                )
+            })?;
+            let entries = crate::distributed::decode_catalog_snapshot(raw_snapshot)?;
+            let new_catalog = Catalog::load(entries)?;
+            view.commit_as(
+                &intent.operations,
+                Some(intent.snapshot),
+                &intent.reads,
+                |sequence| {
+                    let mut extra = crate::catalog_image::operations(&new_catalog, sequence)?;
+                    extra.extend(settle);
+                    Ok(extra)
+                },
+                Some(transaction),
+            )?;
+            self.catalog.store(Arc::new(new_catalog));
+            self.catalog_generation.fetch_add(1, Ordering::Release);
+            self.sequences.lock().clear();
+            self.statistics_cache.lock().clear();
+            drop(_catalog);
+            self.recover_pending_reclaim();
+            return Ok(CommitOutcome::Committed);
+        }
+        let _catalog = self.catalog_lock.read();
+        if intent.operations.is_empty() {
+            view.release(transaction, &settle)?;
+        } else {
+            view.commit_as(
+                &intent.operations,
+                Some(intent.snapshot),
+                &intent.reads,
+                |_| Ok(settle),
+                Some(transaction),
+            )?;
+        }
+        Ok(CommitOutcome::Committed)
+    }
+
+    /// Abort a distributed transaction on this participant.
+    ///
+    /// The abort decision and the removal of any intent are one batch, and the
+    /// footprint is released with it. An abort of a transaction this
+    /// participant never prepared is still recorded, so a prepare that arrives
+    /// late is refused. A transaction already committed is never aborted.
+    pub fn abort_distributed(
+        &self,
+        transaction: u64,
+        participants: &[String],
+        reason: &str,
+    ) -> SpydResult<()> {
+        let _guard = self.decision_lock.lock();
+        let record = match self.decision_record(transaction)? {
+            Some(existing) => match existing.decision {
+                crate::distributed::Decision::Commit => {
+                    return Err(already_decided(transaction, "committed"));
+                }
+                crate::distributed::Decision::Abort { .. } => existing,
+            },
+            None => crate::distributed::DecisionRecord {
+                transaction,
+                participants: participants.to_vec(),
+                decision: crate::distributed::Decision::Abort {
+                    reason: reason.to_owned(),
+                },
+            },
+        };
+        VersionedStore::latest(&self.engine, &self.clock).release(
+            transaction,
+            &[
+                BatchOperation::Put {
+                    key: crate::distributed::decision_key(transaction),
+                    value: record.encode(),
+                },
+                BatchOperation::Delete {
+                    key: crate::distributed::intent_key(transaction),
+                },
+            ],
+        )
+    }
+
+    /// Forget the decision of a finished transaction.
+    ///
+    /// Only a transaction with no intent left may be forgotten: an intent
+    /// still waiting for its decision would otherwise lose it.
+    pub fn forget_decision(&self, transaction: u64) -> SpydResult<bool> {
+        let _guard = self.decision_lock.lock();
+        if self.prepared_intent(transaction)?.is_some() {
+            return Ok(false);
+        }
         self.engine.write_batch(&[BatchOperation::Delete {
-            key: crate::distributed::intent_key(transaction),
-        }])
+            key: crate::distributed::decision_key(transaction),
+        }])?;
+        Ok(true)
     }
 
-    /// Write the coordinator's decision for a distributed transaction.
-    pub fn write_decision_record(&self, transaction: u64, record: &[u8]) -> SpydResult<()> {
-        self.engine.write_batch(&[BatchOperation::Put {
-            key: crate::distributed::decision_key(transaction),
-            value: record.to_vec(),
-        }])
+    /// Lock the footprint of an intent that was prepared before a restart.
+    pub(crate) fn restore_prepared_footprint(
+        &self,
+        transaction: u64,
+        intent: &crate::distributed::PreparedIntent,
+    ) {
+        self.clock.restore_prepared(transaction, intent.footprint());
     }
 
-    /// Forget a decision record, after the transaction it settled is finished.
-    pub fn delete_decision_record(&self, transaction: u64) -> SpydResult<()> {
-        self.engine.write_batch(&[BatchOperation::Delete {
-            key: crate::distributed::decision_key(transaction),
-        }])
+    /// How many distributed transactions are prepared and undecided here.
+    pub fn prepared_transaction_count(&self) -> usize {
+        self.clock.prepared_count()
+    }
+
+    /// Drop an intent in a format the engine cannot apply (the retired JSON
+    /// layout), with an abort decision, in one batch.
+    pub(crate) fn discard_legacy_intent(&self, transaction: u64) -> SpydResult<()> {
+        self.abort_distributed(transaction, &[], "the intent uses a retired format")
     }
 
     /// One prepared intent, by its transaction.
@@ -7975,29 +8426,6 @@ impl Database {
             }
         }
         Ok(out)
-    }
-
-    /// Apply a prepared intent, conflict-checked against the snapshot it read.
-    ///
-    /// The writes go through the same versioned commit an ordinary transaction
-    /// uses, so a row another transaction changed after this one prepared is
-    /// refused rather than overwritten: a prepare that became stale is a
-    /// conflict, not a licence to write over the newer value.
-    pub fn apply_prepared_intent(
-        &self,
-        intent: &crate::distributed::PreparedIntent,
-    ) -> SpydResult<()> {
-        if intent.operations.is_empty() {
-            return Ok(());
-        }
-        let view = crate::versioned::VersionedStore::latest(&self.engine, &self.clock);
-        view.commit_with_extra(
-            &intent.operations,
-            Some(intent.snapshot),
-            &intent.reads,
-            |_| Ok(Vec::new()),
-        )?;
-        Ok(())
     }
 
     /// Store a change of the catalog, then install it.
@@ -8230,7 +8658,7 @@ impl Database {
     }
 
     fn truncate(&self, name: &Name, source: &str) -> SpydResult<QueryResult> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let catalog = self.catalog.load_full();
         let Some(collection) = catalog.collection(name).cloned() else {
             return Err(catalog
@@ -8298,7 +8726,7 @@ impl Database {
         collection_name: &Name,
         source: &str,
     ) -> SpydResult<QueryResult> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
@@ -8432,7 +8860,7 @@ impl Database {
         definition: &crate::ast::IndexDefinition,
         source: &str,
     ) -> SpydResult<QueryResult> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
@@ -8533,7 +8961,7 @@ impl Database {
         if_exists: bool,
         source: &str,
     ) -> SpydResult<QueryResult> {
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
@@ -8590,7 +9018,7 @@ impl Database {
     /// stored before the next, so an index added after a field can hold it.
     fn alter(&self, alter: &crate::ast::AlterCollection, source: &str) -> SpydResult<QueryResult> {
         use crate::ast::CollectionChange;
-        let _catalog = self.catalog_lock.lock();
+        let _catalog = self.catalog_lock.write();
         let collection = self.existing(&alter.name, source)?;
         let lock = self.lock_of(collection.id);
         let _collection = lock.lock();
@@ -9911,6 +10339,31 @@ fn copy_restore_tree(source: &Path, destination: &Path) -> SpydResult<()> {
     Ok(())
 }
 
+/// What [`Database::prepare_distributed`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareOutcome {
+    /// The intent is durable and its footprint is locked.
+    Prepared,
+    /// The transaction was already committed here; nothing was written.
+    AlreadyCommitted,
+}
+
+/// What [`Database::commit_distributed`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The rows were applied now.
+    Committed,
+    /// The rows were applied by an earlier call.
+    AlreadyCommitted,
+}
+
+fn already_decided(transaction: u64, how: &str) -> SpydError {
+    QueryError::SerializationConflict(format!(
+        "the distributed transaction {transaction} was already {how}; a decision is final"
+    ))
+    .into()
+}
+
 pub(crate) fn now_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -9959,6 +10412,8 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::DropView { .. } => "drop_view",
         StatementKind::CreateFunction { .. } => "create_function",
         StatementKind::DropFunction { .. } => "drop_function",
+        StatementKind::CreateAggregate { .. } => "create_aggregate",
+        StatementKind::DropAggregate { .. } => "drop_aggregate",
         StatementKind::CreateProcedure { .. } => "create_procedure",
         StatementKind::CallProcedure { .. } => "call_procedure",
         StatementKind::DropProcedure { .. } => "drop_procedure",

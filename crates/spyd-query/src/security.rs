@@ -19,7 +19,10 @@ use spyd_core::error::QueryError;
 use spyd_core::types::datum::Value;
 use spyd_core::{SpydError, SpydResult};
 
-use crate::analyzer::{Bound, ProcedureTransaction, ProcedureTransactionStatement, TriggerBody};
+use crate::analyzer::{
+    AnalyzedProcStmt, AnalyzedProcedureBlock, Bound, ProcedureTransaction,
+    ProcedureTransactionStatement, TriggerBody,
+};
 use crate::catalog::{Catalog, ProcedureSchema, ProcedureSecurity};
 use crate::expr::Expr;
 use crate::plan::Plan;
@@ -334,6 +337,7 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
             plan,
             for_source,
             transaction,
+            block,
             ..
         } => {
             require(catalog, session, "manage", "database", "security")?;
@@ -344,6 +348,9 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
             if let Some(transaction) = transaction {
                 authorize_procedure_transaction(catalog, session, transaction)?;
             }
+            if let Some(block) = block {
+                authorize_procedure_block(catalog, session, block)?;
+            }
             Ok(())
         }
         Bound::CallProcedure {
@@ -351,6 +358,7 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
             plan,
             for_loop,
             transaction,
+            block,
             ..
         } => {
             if procedure.security == ProcedureSecurity::Definer {
@@ -362,6 +370,9 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
                 if let Some(transaction) = transaction {
                     authorize_procedure_transaction(catalog, &definer, transaction)?;
                 }
+                if let Some(block) = block {
+                    authorize_procedure_block(catalog, &definer, block)?;
+                }
                 Ok(())
             } else {
                 authorize_plan(catalog, session, plan)?;
@@ -370,6 +381,9 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
                 }
                 if let Some(transaction) = transaction {
                     authorize_procedure_transaction(catalog, session, transaction)?;
+                }
+                if let Some(block) = block {
+                    authorize_procedure_block(catalog, session, block)?;
                 }
                 Ok(())
             }
@@ -492,6 +506,8 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
         | Bound::DropView { .. }
         | Bound::CreateFunction { .. }
         | Bound::DropFunction { .. }
+        | Bound::CreateAggregate { .. }
+        | Bound::DropAggregate { .. }
         | Bound::CreateSequence { .. }
         | Bound::DropSequence { .. }
         | Bound::NextVal { .. } => require(catalog, session, "manage", "database", "security"),
@@ -594,6 +610,81 @@ fn authorize_procedure_transaction(
             ProcedureTransactionStatement::Write(bound) => {
                 authorize(catalog, session, bound)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn authorize_procedure_block(
+    catalog: &Catalog,
+    session: &Session,
+    block: &AnalyzedProcedureBlock,
+) -> SpydResult<()> {
+    authorize_procedure_stmts(catalog, session, &block.statements)
+}
+
+fn authorize_procedure_stmts(
+    catalog: &Catalog,
+    session: &Session,
+    stmts: &[AnalyzedProcStmt],
+) -> SpydResult<()> {
+    for stmt in stmts {
+        match stmt {
+            AnalyzedProcStmt::Query { bound, .. } => authorize(catalog, session, bound)?,
+            AnalyzedProcStmt::SelectInto { plan, .. }
+            | AnalyzedProcStmt::ReturnQuery { plan, .. }
+            | AnalyzedProcStmt::DeclareCursor { query: plan, .. } => {
+                authorize_plan(catalog, session, plan)?
+            }
+            AnalyzedProcStmt::ForQuery { source, body, .. } => {
+                authorize_plan(catalog, session, source)?;
+                authorize_procedure_stmts(catalog, session, body)?;
+            }
+            AnalyzedProcStmt::If {
+                branches,
+                otherwise,
+            }
+            | AnalyzedProcStmt::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, body) in branches {
+                    authorize_procedure_stmts(catalog, session, body)?;
+                }
+                if let Some(body) = otherwise {
+                    authorize_procedure_stmts(catalog, session, body)?;
+                }
+            }
+            AnalyzedProcStmt::While { body, .. }
+            | AnalyzedProcStmt::Repeat { body, .. }
+            | AnalyzedProcStmt::ForCursor { body, .. } => {
+                authorize_procedure_stmts(catalog, session, body)?;
+            }
+            AnalyzedProcStmt::TryCatch {
+                try_body,
+                catch_body,
+                ..
+            } => {
+                authorize_procedure_stmts(catalog, session, try_body)?;
+                authorize_procedure_stmts(catalog, session, catch_body)?;
+            }
+            AnalyzedProcStmt::Transaction { statements } => {
+                authorize_procedure_stmts(catalog, session, statements)?;
+            }
+            AnalyzedProcStmt::Let { .. }
+            | AnalyzedProcStmt::Set { .. }
+            | AnalyzedProcStmt::Return { .. }
+            | AnalyzedProcStmt::ReturnNext { .. }
+            | AnalyzedProcStmt::FetchCursor { .. }
+            | AnalyzedProcStmt::CloseCursor { .. }
+            | AnalyzedProcStmt::Savepoint(_)
+            | AnalyzedProcStmt::RollbackToSavepoint(_)
+            | AnalyzedProcStmt::ReleaseSavepoint(_)
+            | AnalyzedProcStmt::Call { .. }
+            | AnalyzedProcStmt::Raise { .. }
+            | AnalyzedProcStmt::Break
+            | AnalyzedProcStmt::Continue => {}
         }
     }
     Ok(())
@@ -1001,6 +1092,11 @@ struct ScanFields {
 fn plan_scans(plan: &Plan, out: &mut Vec<ScanFields>) {
     match plan {
         Plan::External { .. } => {}
+        Plan::TableFunction { arguments, .. } => {
+            for argument in arguments {
+                expression_scans(argument, out);
+            }
+        }
         Plan::Scan(scan) => {
             let mut filtered = Vec::new();
             if let Some(filter) = &scan.filter {
@@ -1160,6 +1256,11 @@ fn expression_scans(expression: &Expr, out: &mut Vec<ScanFields>) {
 fn plan_collections(plan: &Plan, out: &mut Vec<String>) {
     match plan {
         Plan::External { .. } => {}
+        Plan::TableFunction { arguments, .. } => {
+            for argument in arguments {
+                expression_collections(argument, out);
+            }
+        }
         Plan::Scan(scan) => {
             out.push(scan.collection.name.clone());
             if let Some(filter) = &scan.filter {

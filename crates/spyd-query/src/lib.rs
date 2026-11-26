@@ -47,10 +47,13 @@ pub mod partition;
 pub mod pool;
 pub mod pipeline;
 pub mod plan;
+mod plpgsql;
+mod procedure_exec;
 pub mod replication;
 pub mod row;
 pub mod search;
 pub mod security;
+pub mod sharding;
 mod serialization;
 mod simd;
 pub mod sql;
@@ -64,9 +67,11 @@ mod transaction;
 pub mod type_catalog;
 pub mod transform;
 pub mod types;
+pub mod udf_exec;
 mod vector;
 pub mod vector_index;
 mod versioned;
+mod wasm_udf;
 mod wire_client;
 mod window;
 pub mod write;
@@ -88,8 +93,12 @@ pub use encryption::Keyring;
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
 pub use parser::{MAX_NESTING, parse, parse_expression, parse_statement};
 pub use replication::{
-    FollowerMonitor, FollowerPolicy, FollowerStatus, ReplicaFollower, ReplicationSpine,
-    ReplicationStatus, promote_replica, replication_status, start_replication_spine,
+    FENCING_STATE_KEY, FencingState, FollowerMonitor, FollowerPolicy, FollowerStatus,
+    ReplicaFollower, ReplicaRole, ReplicationSpine, ReplicationStatus, StreamingFollowerStatus,
+    StreamingReplicaFollower, WalStreamSource, fence_local_node, load_fencing_state,
+    promote_replica, promote_replica_fenced, renew_primary_lease, replication_status,
+    save_fencing_state, start_replication_spine,
 };
+pub use spyd_storage::{WalReplayOutcome, WalStreamBatch, WalStreamFrame};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
 pub use transaction::Transaction;

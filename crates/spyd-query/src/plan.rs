@@ -353,6 +353,8 @@ pub enum AggregateKind {
     /// default, which is a regression for a numeric output and a classification
     /// for a boolean one.
     MlTrain { neighbours: Option<usize> },
+    /// User-defined aggregate registered via `CREATE AGGREGATE`.
+    UserDefined,
 }
 
 impl AggregateKind {
@@ -367,6 +369,7 @@ impl AggregateKind {
             AggregateKind::ApproxCountDistinct => "approx_count_distinct",
             AggregateKind::ApproxPercentile { .. } => "approx_percentile",
             AggregateKind::MlTrain { .. } => "ml_train",
+            AggregateKind::UserDefined => "user_aggregate",
         }
     }
 
@@ -390,6 +393,8 @@ pub struct Aggregate {
     /// The type of the result, which decides how sums are added: exactly in
     /// integers or decimals, or as floats.
     pub output: spyd_core::types::datum::DataType,
+    /// Compiled expressions for `AggregateKind::UserDefined`.
+    pub user_defined: Option<std::sync::Arc<crate::udf_exec::CompiledUserAggregate>>,
 }
 
 /// What a window function computes for a row.
@@ -502,6 +507,13 @@ pub enum Plan {
         columns: Vec<Column>,
         /// The declaration to read.
         table: Box<crate::catalog::ExternalTableSchema>,
+    },
+    /// A table-valued function source evaluated dynamically with runtime arguments.
+    TableFunction {
+        name: String,
+        columns: Vec<Column>,
+        arguments: Vec<Expr>,
+        body: std::sync::Arc<crate::udf_exec::TableFunctionBody>,
     },
     Filter {
         input: Box<Plan>,
@@ -642,6 +654,7 @@ impl Plan {
             Plan::Scan(scan) => &scan.columns,
             Plan::Values { columns, .. }
             | Plan::External { columns, .. }
+            | Plan::TableFunction { columns, .. }
             | Plan::Project { columns, .. }
             | Plan::Aggregate { columns, .. }
             | Plan::Join { columns, .. }
@@ -689,7 +702,7 @@ impl Plan {
     /// Call `visit` for every external table the plan reads.
     fn visit_external(&self, visit: &mut impl FnMut()) {
         match self {
-            Plan::External { .. } => visit(),
+            Plan::External { .. } | Plan::TableFunction { .. } => visit(),
             Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } => {}
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -711,7 +724,10 @@ impl Plan {
     pub fn work_tables(&self, recursive: u32) -> usize {
         match self {
             Plan::WorkingTable { recursive: id, .. } => usize::from(*id == recursive),
-            Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => 0,
+            Plan::Scan(_)
+            | Plan::Values { .. }
+            | Plan::External { .. }
+            | Plan::TableFunction { .. } => 0,
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
@@ -736,7 +752,10 @@ impl Plan {
     pub fn visit_scans(&self, visit: &mut impl FnMut(&Scan)) {
         match self {
             Plan::Scan(scan) => visit(scan),
-            Plan::Values { .. } | Plan::WorkingTable { .. } | Plan::External { .. } => {}
+            Plan::Values { .. }
+            | Plan::WorkingTable { .. }
+            | Plan::External { .. }
+            | Plan::TableFunction { .. } => {}
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
@@ -1350,6 +1369,7 @@ fn plan_still_correlated(plan: &Plan) -> bool {
         Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } | Plan::External { .. } => {
             false
         }
+        Plan::TableFunction { arguments, .. } => arguments.iter().any(expression_still_correlated),
         Plan::Filter { input, condition } => {
             expression_still_correlated(condition) || plan_still_correlated(input)
         }
@@ -1496,7 +1516,14 @@ fn shift_outer_levels(plan: &mut Plan, from: usize) {
             shift_outer_levels(input, from);
             shift_outer_levels(edges, from);
         }
-        Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } | Plan::WorkingTable { .. } => {
+        Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::External { .. }
+        | Plan::WorkingTable { .. } => {}
+        Plan::TableFunction { arguments, .. } => {
+            for argument in arguments {
+                shift(argument);
+            }
         }
     }
 }
@@ -1661,6 +1688,7 @@ fn scalar_aggregate(plan: Plan) -> Option<ScalarAggregate> {
                     argument: None,
                     distinct: false,
                     output: spyd_core::types::datum::DataType::U64,
+                    user_defined: None,
                 }],
                 vec![column],
                 true,
@@ -1719,6 +1747,7 @@ fn scalar_count(input: Plan, column: Column) -> Option<ScalarAggregate> {
             argument: None,
             distinct: false,
             output: spyd_core::types::datum::DataType::U64,
+            user_defined: None,
         }],
         columns: output_columns,
     };
@@ -1915,7 +1944,10 @@ fn has_outer_column(expr: &Expr) -> bool {
 
 fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
     match plan {
-        Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => plan,
+        Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::External { .. }
+        | Plan::TableFunction { .. } => plan,
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(rewrite(*input)),
             condition,
@@ -3042,7 +3074,7 @@ fn limit_sorts(plan: Plan) -> Plan {
 /// Record in every scan which of its columns the plan above it reads.
 fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
     match plan {
-        Plan::External { .. } => {}
+        Plan::External { .. } | Plan::TableFunction { .. } => {}
         Plan::Scan(scan) => {
             let mut needed = vec![false; scan.columns.len()];
             for position in used {
@@ -3252,6 +3284,12 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
                 columns.len(),
                 table.using,
                 table.location
+            ));
+        }
+        Plan::TableFunction { name, columns, .. } => {
+            out.push_str(&format!(
+                "{indent}table_function {name} ({} column(s))\n",
+                columns.len()
             ));
         }
         Plan::Scan(scan) => {

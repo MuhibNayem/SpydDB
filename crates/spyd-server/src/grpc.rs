@@ -107,6 +107,7 @@ pub(crate) struct GrpcContext {
     pub(crate) active: Arc<AtomicUsize>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) otlp: Option<Arc<crate::otlp::OtlpExporter>>,
+    pub(crate) otlp_sampler: Arc<crate::otlp_ingest::TailSampler>,
     pub(crate) tenant_usage: Arc<Mutex<TenantUsageMap>>,
     pub(crate) workload_usage: Arc<Mutex<WorkloadUsageMap>>,
     pub(crate) auth_limiter: Arc<Mutex<AuthFailureLimiter>>,
@@ -341,7 +342,16 @@ async fn serve(
             configuration.grpc_max_response_bytes,
         )
     };
-    let server = pb::spyddb_server::SpyddbServer::new(service)
+    let server = pb::spyddb_server::SpyddbServer::new(service.clone())
+        .max_decoding_message_size(max_request)
+        .max_encoding_message_size(max_response);
+    let trace_srv = crate::otlp_ingest::proto::collector::trace::v1::trace_service_server::TraceServiceServer::new(service.clone())
+        .max_decoding_message_size(max_request)
+        .max_encoding_message_size(max_response);
+    let metrics_srv = crate::otlp_ingest::proto::collector::metrics::v1::metrics_service_server::MetricsServiceServer::new(service.clone())
+        .max_decoding_message_size(max_request)
+        .max_encoding_message_size(max_response);
+    let logs_srv = crate::otlp_ingest::proto::collector::logs::v1::logs_service_server::LogsServiceServer::new(service)
         .max_decoding_message_size(max_request)
         .max_encoding_message_size(max_response);
     let result = tonic::transport::Server::builder()
@@ -352,6 +362,9 @@ async fn serve(
         .tcp_keepalive(Some(KEEPALIVE_INTERVAL))
         .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
         .add_service(server)
+        .add_service(trace_srv)
+        .add_service(metrics_srv)
+        .add_service(logs_srv)
         .serve_with_incoming_shutdown(ReceiverStream::new(incoming), shutdown)
         .await;
     if let Err(error) = result {
@@ -886,6 +899,145 @@ impl pb::spyddb_server::Spyddb for Service {
         let result = self.cancel_inner(request).await;
         self.context.metrics.grpc_request(result.is_err());
         result
+    }
+}
+
+impl Service {
+    async fn run_otlp<F, T>(
+        &self,
+        identity: &ClientIdentity,
+        database_name: &str,
+        op: F,
+    ) -> std::result::Result<T, Status>
+    where
+        F: FnOnce(Arc<spyd_query::Database>, spyd_query::security::Session, Arc<crate::otlp_ingest::TailSampler>) -> Result<T>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let db_name = if database_name.is_empty() {
+            self.context.databases.default_name()
+        } else {
+            database_name
+        };
+        let Some(database) = self.context.databases.database_for(db_name) else {
+            return Err(error_status(
+                tonic::Code::NotFound,
+                "database_not_found",
+                format!("database `{db_name}` does not exist"),
+                None,
+            ));
+        };
+        let mut session = identity.session();
+        session = session.with_database_name(db_name);
+        let sampler = Arc::clone(&self.context.otlp_sampler);
+        let res = tokio::task::spawn_blocking(move || op(database, session, sampler))
+            .await
+            .map_err(|_| Status::internal("OTLP worker panicked"))?;
+        res.map_err(|err| statement_status(&err, 0))
+    }
+}
+
+#[tonic::async_trait]
+impl crate::otlp_ingest::proto::collector::trace::v1::trace_service_server::TraceService
+    for Service
+{
+    async fn export(
+        &self,
+        request: Request<
+            crate::otlp_ingest::proto::collector::trace::v1::ExportTraceServiceRequest,
+        >,
+    ) -> std::result::Result<
+        Response<crate::otlp_ingest::proto::collector::trace::v1::ExportTraceServiceResponse>,
+        Status,
+    > {
+        let identity = self.authenticate(&request)?;
+        self.ensure_serving()?;
+        let db_name = request
+            .metadata()
+            .get("x-spyd-database")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let req = request.into_inner();
+        let outcome = self
+            .run_otlp(&identity, &db_name, move |database, session, sampler| {
+                let spans = crate::otlp_ingest::normalize_proto_traces(&req);
+                crate::otlp_ingest::ingest_spans(&database, &session, &sampler, spans)
+            })
+            .await;
+        self.context.metrics.grpc_request(outcome.is_err());
+        Ok(Response::new(crate::otlp_ingest::grpc_trace_response(
+            outcome?,
+        )))
+    }
+}
+
+#[tonic::async_trait]
+impl crate::otlp_ingest::proto::collector::metrics::v1::metrics_service_server::MetricsService
+    for Service
+{
+    async fn export(
+        &self,
+        request: Request<
+            crate::otlp_ingest::proto::collector::metrics::v1::ExportMetricsServiceRequest,
+        >,
+    ) -> std::result::Result<
+        Response<crate::otlp_ingest::proto::collector::metrics::v1::ExportMetricsServiceResponse>,
+        Status,
+    > {
+        let identity = self.authenticate(&request)?;
+        self.ensure_serving()?;
+        let db_name = request
+            .metadata()
+            .get("x-spyd-database")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let req = request.into_inner();
+        let outcome = self
+            .run_otlp(&identity, &db_name, move |database, session, _| {
+                let metrics = crate::otlp_ingest::normalize_proto_metrics(&req);
+                crate::otlp_ingest::ingest_metrics(&database, &session, metrics)
+            })
+            .await;
+        self.context.metrics.grpc_request(outcome.is_err());
+        let _ = outcome?;
+        Ok(Response::new(crate::otlp_ingest::grpc_metrics_response(0)))
+    }
+}
+
+#[tonic::async_trait]
+impl crate::otlp_ingest::proto::collector::logs::v1::logs_service_server::LogsService
+    for Service
+{
+    async fn export(
+        &self,
+        request: Request<
+            crate::otlp_ingest::proto::collector::logs::v1::ExportLogsServiceRequest,
+        >,
+    ) -> std::result::Result<
+        Response<crate::otlp_ingest::proto::collector::logs::v1::ExportLogsServiceResponse>,
+        Status,
+    > {
+        let identity = self.authenticate(&request)?;
+        self.ensure_serving()?;
+        let db_name = request
+            .metadata()
+            .get("x-spyd-database")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let req = request.into_inner();
+        let outcome = self
+            .run_otlp(&identity, &db_name, move |database, session, _| {
+                let logs = crate::otlp_ingest::normalize_proto_logs(&req);
+                crate::otlp_ingest::ingest_logs(&database, &session, logs)
+            })
+            .await;
+        self.context.metrics.grpc_request(outcome.is_err());
+        let _ = outcome?;
+        Ok(Response::new(crate::otlp_ingest::grpc_logs_response(0)))
     }
 }
 

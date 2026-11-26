@@ -202,10 +202,11 @@ fn a_participant_that_cannot_prepare_is_not_left_holding_an_intent() {
 }
 
 #[test]
-fn an_intent_with_no_decision_is_dropped_when_the_participant_recovers() {
-    // The safety property, over the wire: a coordinator that dies between the
-    // prepare and the decision leaves an intent, and the participant must drop
-    // it rather than apply a write nobody agreed to.
+fn an_undecided_intent_stays_locked_until_its_remote_coordinator_decides() {
+    // The safety property, over the wire: a participant that voted yes cannot
+    // decide on its own, because its coordinator on another server may already
+    // have committed. Recovery keeps the intent prepared and its rows locked;
+    // only the coordinator's decision releases it.
     let participant = start_participant("orphan_rows", "orphan-token");
     let intent = prepared(
         &participant.database,
@@ -238,16 +239,59 @@ fn an_intent_with_no_decision_is_dropped_when_the_participant_recovers() {
     );
     assert_eq!(count(participant.port, "orphan-token", "orphan_rows"), 0);
 
-    // What recovery does with it.
+    // Recovery must neither apply nor drop it.
     let recovered = recover(&participant.database).unwrap();
-    assert_eq!(recovered.aborted, 1);
+    assert_eq!(recovered.aborted, 0);
     assert_eq!(recovered.committed, 0);
+    assert_eq!(recovered.in_doubt, 1);
+    assert_eq!(participant.database.prepared_intents().unwrap().len(), 1);
+    // The row the intent writes is locked against other writers meanwhile.
+    let conflict = participant
+        .database
+        .execute(r#"orphan_rows | insert { id: 1, note: "other" }"#)
+        .unwrap_err();
+    assert!(
+        conflict.to_string().contains("prepared distributed transaction 7"),
+        "{conflict}"
+    );
+
+    // The coordinator comes back and aborts: the intent and its lock go, and
+    // nothing was applied.
+    let abort = DecisionRecord {
+        transaction: 7,
+        participants: vec!["orphan".to_owned()],
+        decision: spyd_query::distributed::Decision::Abort {
+            reason: "coordinator recovery".to_owned(),
+        },
+    };
+    let decided = send(
+        &mut stream,
+        &Request::Decide {
+            transaction: 7,
+            record: base64_encode(&abort.encode()),
+        },
+    );
+    assert!(matches!(decided, Response::Decided { transaction: 7 }), "{decided:?}");
     assert!(participant.database.prepared_intents().unwrap().is_empty());
     assert_eq!(
         count(participant.port, "orphan-token", "orphan_rows"),
         0,
-        "an intent with no decision is not applied"
+        "an aborted intent is never applied"
     );
+    // A decision is final: a later commit for the same transaction is refused.
+    let commit = DecisionRecord {
+        transaction: 7,
+        participants: vec!["orphan".to_owned()],
+        decision: spyd_query::distributed::Decision::Commit,
+    };
+    let refused = send(
+        &mut stream,
+        &Request::Decide {
+            transaction: 7,
+            record: base64_encode(&commit.encode()),
+        },
+    );
+    assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
 }
 
 #[test]

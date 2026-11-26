@@ -39,6 +39,25 @@ pub trait Store: Send + Sync {
         })
     }
     fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()>;
+
+    /// Push a named savepoint onto the uncommitted write overlay, if this store
+    /// supports nested overlay savepoints. Non-overlay stores return `Ok(false)`.
+    fn overlay_savepoint(&self, _name: &str) -> SpydResult<bool> {
+        Ok(false)
+    }
+
+    /// Roll back overlay writes to a previously pushed savepoint name.
+    fn overlay_rollback_to(&self, _name: &str) -> SpydResult<()> {
+        Err(spyd_core::error::QueryError::Execution(
+            "savepoints require a transactional store overlay".to_owned(),
+        )
+        .into())
+    }
+
+    /// Release a previously pushed overlay savepoint and any savepoints created after it.
+    fn overlay_release_savepoint(&self, _name: &str) -> SpydResult<()> {
+        Ok(())
+    }
 }
 
 impl Store for StorageEngine {

@@ -464,6 +464,8 @@ pub struct SecurityCatalog {
     #[serde(default)]
     pub functions: BTreeMap<String, FunctionSchema>,
     #[serde(default)]
+    pub aggregates: BTreeMap<String, AggregateSchema>,
+    #[serde(default)]
     pub procedures: BTreeMap<String, ProcedureSchema>,
     #[serde(default)]
     pub triggers: BTreeMap<String, TriggerSchema>,
@@ -531,10 +533,21 @@ impl SecurityCatalog {
             if function.name.is_empty() {
                 return Err("a function has no name".to_owned());
             }
-            let key = object_key(&function.schema, &function.name);
-            let display = function.display();
+            let key = function.signature_key();
+            let display = function.signature_display();
             if self.functions.insert(key, function).is_some() {
-                return Err(format!("two functions share the name `{display}`"));
+                return Err(format!("two functions share the signature `{display}`"));
+            }
+        }
+        let aggregates = std::mem::take(&mut self.aggregates);
+        for (_, aggregate) in aggregates {
+            if aggregate.name.is_empty() {
+                return Err("an aggregate has no name".to_owned());
+            }
+            let key = object_key(&aggregate.schema, &aggregate.name);
+            let display = aggregate.display();
+            if self.aggregates.insert(key, aggregate).is_some() {
+                return Err(format!("two aggregates share the name `{display}`"));
             }
         }
         let procedures = std::mem::take(&mut self.procedures);
@@ -571,15 +584,73 @@ impl SecurityCatalog {
     }
 }
 
-/// A named scalar expression.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Execution language of a persisted user-defined function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionLanguage {
+    #[default]
+    Spydql,
+    Sql,
+    Plpgsql,
+    Wasm,
+}
+
+/// Shape of values returned by a persisted user-defined function.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionReturnKind {
+    #[default]
+    Scalar,
+    Table(Vec<StoredColumn>),
+}
+
+/// A named user-defined function (scalar expression, procedural scalar,
+/// table-valued function, or sandboxed WebAssembly 1.0 MVP function).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunctionSchema {
     /// The schema that holds the function. A function that was defined before
     /// the catalog held schemas lives in the default schema.
     #[serde(default = "default_schema")]
     pub schema: String,
     pub name: String,
+    /// Typed input parameters in declaration order.
+    #[serde(default)]
+    pub parameters: Vec<ProcedureParameter>,
+    /// Explicit scalar return type when declared (or `None` for legacy 0-arg
+    /// expressions and table-valued functions).
+    #[serde(default)]
+    pub return_type: Option<DataType>,
+    /// Whether the function returns a scalar or a table of typed columns.
+    #[serde(default)]
+    pub return_kind: FunctionReturnKind,
+    /// Implementation language (`spydql`, `sql`, `plpgsql`, `wasm`).
+    #[serde(default)]
+    pub language: FunctionLanguage,
     pub source: String,
+    /// Validated WebAssembly 1.0 module bytes when `language == Wasm`.
+    #[serde(default)]
+    pub wasm_bytes: Option<Vec<u8>>,
+    /// Exported WASM function name when `language == Wasm`.
+    #[serde(default)]
+    pub wasm_export: Option<String>,
+}
+
+/// A named custom user-defined aggregate defined by `init`, `step`, optional
+/// `combine`, and optional `final` expressions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AggregateSchema {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    pub name: String,
+    pub input_type: DataType,
+    pub state_type: DataType,
+    pub return_type: DataType,
+    pub init_source: String,
+    pub step_source: String,
+    #[serde(default)]
+    pub combine_source: Option<String>,
+    #[serde(default)]
+    pub final_source: Option<String>,
 }
 
 /// A persistent read-only pipeline with optional scalar variables, a counted
@@ -634,9 +705,21 @@ pub struct ProcedureDefiner {
     pub system: bool,
 }
 
-/// One parameter of a procedure.
+/// Mode of a stored procedure or function parameter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterMode {
+    #[default]
+    In,
+    Out,
+    InOut,
+}
+
+/// One parameter of a procedure or user-defined function.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcedureParameter {
+    #[serde(default)]
+    pub mode: ParameterMode,
     pub name: String,
     pub data_type: DataType,
 }
@@ -1384,9 +1467,177 @@ fn check_stored_columns(columns: &[StoredColumn], source: &str, span: Span) -> S
     Ok(())
 }
 
+/// Cost of implicitly widening `from` to `to` for overloaded function resolution.
+///
+/// `Some(0)` means an exact match; smaller positive values indicate closer widening.
+/// Returns `None` when no implicit widening is permitted.
+fn widening_cost(from: &DataType, to: &DataType) -> Option<u32> {
+    if from == to {
+        return Some(0);
+    }
+    match (from, to) {
+        (DataType::I8, DataType::I16) => Some(1),
+        (DataType::I8, DataType::I32) => Some(2),
+        (DataType::I8, DataType::I64) => Some(3),
+        (DataType::I16, DataType::I32) => Some(1),
+        (DataType::I16, DataType::I64) => Some(2),
+        (DataType::I32, DataType::I64) => Some(1),
+
+        (DataType::U8, DataType::U16) => Some(1),
+        (DataType::U8, DataType::U32) => Some(2),
+        (DataType::U8, DataType::U64) => Some(3),
+        (DataType::U16, DataType::U32) => Some(1),
+        (DataType::U16, DataType::U64) => Some(2),
+        (DataType::U32, DataType::U64) => Some(1),
+
+        (DataType::U8, DataType::I16) => Some(2),
+        (DataType::U8 | DataType::U16, DataType::I32) => Some(3),
+        (DataType::U8 | DataType::U16 | DataType::U32, DataType::I64) => Some(4),
+
+        (DataType::F32, DataType::F64) => Some(1),
+        (
+            DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64,
+            DataType::F64,
+        ) => Some(5),
+        (
+            DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64,
+            DataType::F32,
+        ) => Some(6),
+        (
+            DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64
+            | DataType::F32
+            | DataType::F64,
+            DataType::Decimal { .. },
+        ) => Some(7),
+        (DataType::Decimal { .. }, DataType::Decimal { .. }) => Some(1),
+        (DataType::Decimal { .. }, DataType::F64) => Some(5),
+        (DataType::Decimal { .. }, DataType::F32) => Some(6),
+
+        (DataType::Date, DataType::Timestamp) => Some(1),
+        (DataType::String { .. }, DataType::Text) => Some(1),
+        (DataType::Text, DataType::String { max_len: None }) => Some(1),
+        (DataType::String { max_len: Some(_) }, DataType::String { max_len: None }) => Some(1),
+        _ => None,
+    }
+}
+
+/// Stable canonical tag for a `DataType`, used in function overload keys and displays.
+pub fn canonical_type_tag(data_type: &DataType) -> String {
+    use spyd_core::types::range::RangeKind;
+    match data_type {
+        DataType::Bool => "bool".to_owned(),
+        DataType::U8 => "u8".to_owned(),
+        DataType::U16 => "u16".to_owned(),
+        DataType::U32 => "u32".to_owned(),
+        DataType::U64 => "u64".to_owned(),
+        DataType::I8 => "i8".to_owned(),
+        DataType::I16 => "i16".to_owned(),
+        DataType::I32 => "i32".to_owned(),
+        DataType::I64 => "i64".to_owned(),
+        DataType::F32 => "f32".to_owned(),
+        DataType::F64 => "f64".to_owned(),
+        DataType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+        DataType::String { max_len: Some(n) } => format!("string({n})"),
+        DataType::String { max_len: None } => "string".to_owned(),
+        DataType::Text => "text".to_owned(),
+        DataType::Bytes => "bytes".to_owned(),
+        DataType::Timestamp => "timestamp".to_owned(),
+        DataType::Date => "date".to_owned(),
+        DataType::Uuid => "uuid".to_owned(),
+        DataType::Json => "json".to_owned(),
+        DataType::Hstore => "hstore".to_owned(),
+        DataType::Vector { dimensions } => format!("vector({dimensions})"),
+        DataType::GeoPoint => "geopoint".to_owned(),
+        DataType::GeoPolygon => "geopolygon".to_owned(),
+        DataType::Enum { variants } => format!("enum({})", variants.join("|")),
+        DataType::Inet => "inet".to_owned(),
+        DataType::Cidr => "cidr".to_owned(),
+        DataType::Macaddr => "macaddr".to_owned(),
+        DataType::Bit { length } => format!("bit({length})"),
+        DataType::VarBit { max_len: Some(n) } => format!("varbit({n})"),
+        DataType::VarBit { max_len: None } => "varbit".to_owned(),
+        DataType::Xml => "xml".to_owned(),
+        DataType::Range { kind } => match kind {
+            RangeKind::Int4 => "int4range".to_owned(),
+            RangeKind::Int8 => "int8range".to_owned(),
+            RangeKind::Date => "daterange".to_owned(),
+            RangeKind::Timestamp => "tsrange".to_owned(),
+        },
+        DataType::Array { element } => format!("{}[]", canonical_type_tag(element)),
+        DataType::Composite { name, .. } => format!("composite({name})"),
+    }
+}
+
+/// Catalog map key for an overloaded function signature.
+///
+/// Zero-parameter functions retain the legacy `object_key(schema, name)` form
+/// so persisted pre-overload catalogs deserialize and resolve identically.
+pub fn function_signature_key(schema: &str, name: &str, param_types: &[DataType]) -> String {
+    let base = object_key(schema, name);
+    if param_types.is_empty() {
+        base
+    } else {
+        let tags: Vec<String> = param_types.iter().map(canonical_type_tag).collect();
+        format!("{base}\0{}", tags.join(","))
+    }
+}
+
 impl FunctionSchema {
     /// The function as it is written: `schema.function`, or `function` when it
     /// lives in the default schema.
+    pub fn display(&self) -> String {
+        display_name(&self.schema, &self.name)
+    }
+
+    /// The parameter types of this overload in declaration order.
+    pub fn param_types(&self) -> Vec<DataType> {
+        self.parameters
+            .iter()
+            .map(|param| param.data_type.clone())
+            .collect()
+    }
+
+    /// Unique catalog map key identifying this overload.
+    pub fn signature_key(&self) -> String {
+        let param_types = self.param_types();
+        function_signature_key(&self.schema, &self.name, &param_types)
+    }
+
+    /// Human-readable signature (`schema.fn(i64, text)`).
+    pub fn signature_display(&self) -> String {
+        let params: Vec<String> = self
+            .parameters
+            .iter()
+            .map(|p| canonical_type_tag(&p.data_type))
+            .collect();
+        format!("{}({})", self.display(), params.join(", "))
+    }
+}
+
+impl AggregateSchema {
+    /// The aggregate as it is written: `schema.agg`, or `agg` when it lives in
+    /// the default schema.
     pub fn display(&self) -> String {
         display_name(&self.schema, &self.name)
     }
@@ -4612,6 +4863,15 @@ impl Catalog {
                 ));
             }
         }
+        for aggregate in self.security.aggregates.values() {
+            if !self.schemas.contains(&aggregate.schema) {
+                return Err(format!(
+                    "the aggregate `{}` lives in the schema `{}`, which does not exist",
+                    aggregate.display(),
+                    aggregate.schema
+                ));
+            }
+        }
         for procedure in self.security.procedures.values() {
             if !self.schemas.contains(&procedure.schema) {
                 return Err(format!(
@@ -5242,6 +5502,13 @@ impl Catalog {
             .filter(|(_, function)| function.schema == schema)
             .map(|(key, _)| key.clone())
             .collect();
+        let aggregates: Vec<String> = self
+            .security
+            .aggregates
+            .iter()
+            .filter(|(_, aggregate)| aggregate.schema == schema)
+            .map(|(key, _)| key.clone())
+            .collect();
         let procedures: Vec<String> = self
             .security
             .procedures
@@ -5290,8 +5557,16 @@ impl Catalog {
                 )
             }));
             held.extend(functions.iter().map(|key| {
+                let sig = self
+                    .security
+                    .functions
+                    .get(key)
+                    .map_or_else(|| display_name(&schema, split_object_key(key).1), FunctionSchema::signature_display);
+                format!("the function `{sig}`")
+            }));
+            held.extend(aggregates.iter().map(|key| {
                 format!(
-                    "the function `{}`",
+                    "the aggregate `{}`",
                     display_name(&schema, split_object_key(key).1)
                 )
             }));
@@ -5350,6 +5625,9 @@ impl Catalog {
         for key in &functions {
             catalog.security.functions.remove(key);
         }
+        for key in &aggregates {
+            catalog.security.aggregates.remove(key);
+        }
         for key in &procedures {
             catalog.security.procedures.remove(key);
         }
@@ -5365,6 +5643,7 @@ impl Catalog {
         catalog.schemas.remove(&schema);
         if !views.is_empty()
             || !functions.is_empty()
+            || !aggregates.is_empty()
             || !procedures.is_empty()
             || !triggers.is_empty()
             || !sequences.is_empty()
@@ -5419,7 +5698,25 @@ impl Catalog {
         self.security.views.get(&object_key(schema, name))
     }
 
-    /// The function that `name` names.
+    /// Whether any function (possibly overloaded) exists with `name` in `schema`.
+    pub fn has_function_named(&self, schema: &str, name: &str) -> bool {
+        self.security
+            .functions
+            .values()
+            .any(|function| function.schema == schema && function.name == name)
+    }
+
+    /// All overloads in the schema named by `name`.
+    pub fn functions_named(&self, name: &Name) -> Vec<&FunctionSchema> {
+        let schema = name.schema_name().unwrap_or(DEFAULT_SCHEMA);
+        self.security
+            .functions
+            .values()
+            .filter(|function| function.schema == schema && function.name == name.value)
+            .collect()
+    }
+
+    /// The zero-argument (or sole unambiguous) function that `name` names.
     pub fn function(&self, name: &Name) -> Option<&FunctionSchema> {
         match name.schema_name() {
             Some(schema) => self.function_in(schema, &name.value),
@@ -5427,9 +5724,119 @@ impl Catalog {
         }
     }
 
-    /// The function called `name` of `schema`.
+    /// The zero-argument (or sole unambiguous) function called `name` of `schema`.
     pub fn function_in(&self, schema: &str, name: &str) -> Option<&FunctionSchema> {
-        self.security.functions.get(&object_key(schema, name))
+        if let Some(exact_zero) = self.security.functions.get(&object_key(schema, name)) {
+            return Some(exact_zero);
+        }
+        let mut matches = self
+            .security
+            .functions
+            .values()
+            .filter(|function| function.schema == schema && function.name == name);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    }
+
+    /// Resolve a potentially overloaded function call by argument types:
+    /// exact matches score 0, safe minimal widening wins, ties report ambiguity.
+    ///
+    /// Returns `Ok(None)` when no overload with `name` exists in the target
+    /// schema so callers can emit `"there is no function"` hints.
+    pub fn resolve_function(
+        &self,
+        name: &Name,
+        arg_types: &[Option<DataType>],
+        source: &str,
+        span: Span,
+    ) -> SpydResult<Option<&FunctionSchema>> {
+        let candidates = self.functions_named(name);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut ranked: Vec<(u32, &FunctionSchema)> = Vec::new();
+        for func in &candidates {
+            if func.parameters.len() != arg_types.len() {
+                continue;
+            }
+            let mut cost = 0u32;
+            let mut compatible = true;
+            for (arg_opt, param) in arg_types.iter().zip(&func.parameters) {
+                match arg_opt {
+                    None => cost += 1,
+                    Some(arg_dt) => match widening_cost(arg_dt, &param.data_type) {
+                        Some(step) => cost += step,
+                        None => {
+                            compatible = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if compatible {
+                ranked.push((cost, func));
+            }
+        }
+        if ranked.is_empty() {
+            let sigs: Vec<String> = candidates
+                .iter()
+                .map(|f| f.signature_display())
+                .collect();
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "no overload of `{}` matches those arguments; candidates: {}",
+                    name.display(),
+                    sigs.join(", ")
+                ),
+            ));
+        }
+        let min_cost = ranked.iter().map(|(c, _)| *c).min().unwrap_or(0);
+        let best: Vec<&FunctionSchema> = ranked
+            .into_iter()
+            .filter(|(c, _)| *c == min_cost)
+            .map(|(_, f)| f)
+            .collect();
+        if best.len() > 1 {
+            let tied: Vec<String> = best.iter().map(|f| f.signature_display()).collect();
+            return Err(semantic_error(
+                source,
+                span,
+                format!(
+                    "ambiguous call to overloaded function `{}`; matches: {}",
+                    name.display(),
+                    tied.join(", ")
+                ),
+            ));
+        }
+        Ok(Some(best[0]))
+    }
+
+    /// The user-defined aggregate that `name` names.
+    pub fn aggregate(&self, name: &Name) -> Option<&AggregateSchema> {
+        match name.schema_name() {
+            Some(schema) => self.aggregate_in(schema, &name.value),
+            None => self.aggregate_in(DEFAULT_SCHEMA, &name.value),
+        }
+    }
+
+    /// The user-defined aggregate called `name` of `schema`.
+    pub fn aggregate_in(&self, schema: &str, name: &str) -> Option<&AggregateSchema> {
+        self.security.aggregates.get(&object_key(schema, name))
+    }
+
+    /// Whether any user-defined aggregate carries `name` (case-insensitive, for SQL translation).
+    pub fn has_aggregate_name(&self, name: &str) -> bool {
+        let plain = name.rsplit('.').next().unwrap_or(name);
+        self.security
+            .aggregates
+            .values()
+            .any(|agg| agg.name.eq_ignore_ascii_case(plain))
     }
 
     /// The procedure that `name` names.
@@ -5756,20 +6163,91 @@ impl Catalog {
         ))
     }
 
-    /// Create a scalar function. The source is a SpydQL expression.
+    /// Create a legacy 0-argument scalar expression function.
     pub fn create_function(
         &self,
         name: &Name,
         source_text: &str,
         source: &str,
     ) -> SpydResult<CatalogChange> {
+        self.create_function_full(
+            name,
+            Vec::new(),
+            None,
+            FunctionReturnKind::Scalar,
+            FunctionLanguage::Spydql,
+            source_text,
+            None,
+            None,
+            false,
+            source,
+        )
+    }
+
+    /// Create (or replace) a typed scalar, procedural, table-valued, or WASM function.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_function_full(
+        &self,
+        name: &Name,
+        parameters: Vec<ProcedureParameter>,
+        return_type: Option<DataType>,
+        return_kind: FunctionReturnKind,
+        language: FunctionLanguage,
+        source_text: &str,
+        wasm_bytes: Option<Vec<u8>>,
+        wasm_export: Option<String>,
+        or_replace: bool,
+        source: &str,
+    ) -> SpydResult<CatalogChange> {
         let schema = self.schema_of(name, source)?;
-        let key = object_key(&schema, &name.value);
+        let obj_key = object_key(&schema, &name.value);
         if self.collection_in(&schema, &name.value).is_some()
-            || self.security.views.contains_key(&key)
-            || self.security.functions.contains_key(&key)
-            || self.security.procedures.contains_key(&key)
+            || self.security.views.contains_key(&obj_key)
+            || self.security.procedures.contains_key(&obj_key)
+            || self.security.sequences.contains_key(&obj_key)
+            || self.security.aggregates.contains_key(&obj_key)
         {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the function `{}` exists already", name.display()),
+            ));
+        }
+        for (position, parameter) in parameters.iter().enumerate() {
+            if parameter.name.is_empty() {
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    "a function parameter has no name",
+                ));
+            }
+            if parameter.mode != ParameterMode::In {
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    format!(
+                        "function parameter `{}` cannot use `OUT` or `INOUT`; use `create procedure` for output parameters",
+                        parameter.name
+                    ),
+                ));
+            }
+            if parameters[..position]
+                .iter()
+                .any(|earlier| earlier.name == parameter.name)
+            {
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    format!("the parameter `{}` appears twice", parameter.name),
+                ));
+            }
+        }
+        if let FunctionReturnKind::Table(ref columns) = return_kind {
+            check_stored_columns(columns, source, name.span)?;
+        }
+        let param_types: Vec<DataType> = parameters.iter().map(|p| p.data_type.clone()).collect();
+        let sig_key = function_signature_key(&schema, &name.value, &param_types);
+        if !or_replace && self.security.functions.contains_key(&sig_key) {
             return Err(semantic_error(
                 source,
                 name.span,
@@ -5778,11 +6256,17 @@ impl Catalog {
         }
         let mut catalog = self.clone();
         catalog.security.functions.insert(
-            key,
+            sig_key,
             FunctionSchema {
                 schema,
                 name: name.value.clone(),
+                parameters,
+                return_type,
+                return_kind,
+                language,
                 source: source_text.to_owned(),
+                wasm_bytes,
+                wasm_export,
             },
         );
         Ok(CatalogChange {
@@ -5791,8 +6275,136 @@ impl Catalog {
         })
     }
 
-    /// Drop a scalar function.
+    /// Drop a function without an explicit parameter signature (succeeds if unambiguous).
     pub fn drop_function(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SpydResult<Option<CatalogChange>> {
+        self.drop_function_overload(name, None, if_exists, source)
+    }
+
+    /// Drop a function overload by name and optional parameter type list.
+    pub fn drop_function_overload(
+        &self,
+        name: &Name,
+        param_types: Option<&[DataType]>,
+        if_exists: bool,
+        source: &str,
+    ) -> SpydResult<Option<CatalogChange>> {
+        let schema = self.schema_of(name, source)?;
+        let key_to_remove = if let Some(types) = param_types {
+            let key = function_signature_key(&schema, &name.value, types);
+            if !self.security.functions.contains_key(&key) {
+                if if_exists {
+                    return Ok(None);
+                }
+                let tags: Vec<String> = types.iter().map(canonical_type_tag).collect();
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    format!(
+                        "there is no function `{}({})`",
+                        name.display(),
+                        tags.join(", ")
+                    ),
+                ));
+            }
+            key
+        } else {
+            let matches: Vec<(String, String)> = self
+                .security
+                .functions
+                .iter()
+                .filter(|(_, f)| f.schema == schema && f.name == name.value)
+                .map(|(k, f)| (k.clone(), f.signature_display()))
+                .collect();
+            if matches.is_empty() {
+                if if_exists {
+                    return Ok(None);
+                }
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    format!("there is no function `{}`", name.display()),
+                ));
+            }
+            if matches.len() > 1 {
+                let sigs: Vec<&str> = matches.iter().map(|(_, s)| s.as_str()).collect();
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    format!(
+                        "function name `{}` is not unique ({}); specify parameter types to drop one overload",
+                        name.display(),
+                        sigs.join(", ")
+                    ),
+                ));
+            }
+            matches.into_iter().next().expect("checked non-empty").0
+        };
+        let mut catalog = self.clone();
+        catalog.security.functions.remove(&key_to_remove);
+        Ok(Some(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        }))
+    }
+
+    /// Create (or replace) a custom user-defined aggregate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_aggregate(
+        &self,
+        name: &Name,
+        input_type: DataType,
+        state_type: DataType,
+        return_type: DataType,
+        init_source: &str,
+        step_source: &str,
+        combine_source: Option<String>,
+        final_source: Option<String>,
+        or_replace: bool,
+        source: &str,
+    ) -> SpydResult<CatalogChange> {
+        let schema = self.schema_of(name, source)?;
+        let key = object_key(&schema, &name.value);
+        let conflict_other = self.collection_in(&schema, &name.value).is_some()
+            || self.security.views.contains_key(&key)
+            || self.has_function_named(&schema, &name.value)
+            || self.security.procedures.contains_key(&key)
+            || self.security.sequences.contains_key(&key);
+        let conflict_agg = !or_replace && self.security.aggregates.contains_key(&key);
+        if conflict_other || conflict_agg {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the aggregate `{}` exists already", name.display()),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.aggregates.insert(
+            key,
+            AggregateSchema {
+                schema,
+                name: name.value.clone(),
+                input_type,
+                state_type,
+                return_type,
+                init_source: init_source.to_owned(),
+                step_source: step_source.to_owned(),
+                combine_source,
+                final_source,
+            },
+        );
+        Ok(CatalogChange {
+            catalog: catalog.clone(),
+            operations: vec![catalog.security_entry()?],
+        })
+    }
+
+    /// Drop a custom user-defined aggregate.
+    pub fn drop_aggregate(
         &self,
         name: &Name,
         if_exists: bool,
@@ -5800,25 +6412,25 @@ impl Catalog {
     ) -> SpydResult<Option<CatalogChange>> {
         let schema = self.schema_of(name, source)?;
         let key = object_key(&schema, &name.value);
-        if !self.security.functions.contains_key(&key) {
+        if !self.security.aggregates.contains_key(&key) {
             if if_exists {
                 return Ok(None);
             }
             return Err(semantic_error(
                 source,
                 name.span,
-                format!("there is no function `{}`", name.display()),
+                format!("there is no aggregate `{}`", name.display()),
             ));
         }
         let mut catalog = self.clone();
-        catalog.security.functions.remove(&key);
+        catalog.security.aggregates.remove(&key);
         Ok(Some(CatalogChange {
             catalog: catalog.clone(),
             operations: vec![catalog.security_entry()?],
         }))
     }
 
-    /// Create a persistent read-only procedure.
+    /// Create (or replace) a persistent procedure.
     #[allow(clippy::too_many_arguments)]
     pub fn create_procedure(
         &self,
@@ -5829,6 +6441,7 @@ impl Catalog {
         owner: &str,
         security: ProcedureSecurity,
         definer: Option<ProcedureDefiner>,
+        or_replace: bool,
         source: &str,
     ) -> SpydResult<CatalogChange> {
         let schema = self.schema_of(name, source)?;
@@ -5863,12 +6476,13 @@ impl Catalog {
             }
         }
         let key = object_key(&schema, &name.value);
-        if self.collection_in(&schema, &name.value).is_some()
+        let conflict_other = self.collection_in(&schema, &name.value).is_some()
             || self.security.views.contains_key(&key)
-            || self.security.functions.contains_key(&key)
-            || self.security.procedures.contains_key(&key)
-            || self.security.sequences.contains_key(&key)
-        {
+            || self.has_function_named(&schema, &name.value)
+            || self.security.aggregates.contains_key(&key)
+            || self.security.sequences.contains_key(&key);
+        let conflict_proc = !or_replace && self.security.procedures.contains_key(&key);
+        if conflict_other || conflict_proc {
             return Err(semantic_error(
                 source,
                 name.span,
@@ -5894,7 +6508,9 @@ impl Catalog {
                 ));
             }
         }
-        check_stored_columns(&columns, source, name.span)?;
+        if !columns.is_empty() {
+            check_stored_columns(&columns, source, name.span)?;
+        }
         let mut catalog = self.clone();
         catalog.security.procedures.insert(
             key,
@@ -6030,7 +6646,8 @@ impl Catalog {
         let key = object_key(&schema, &name.value);
         if self.collection_in(&schema, &name.value).is_some()
             || self.security.views.contains_key(&key)
-            || self.security.functions.contains_key(&key)
+            || self.has_function_named(&schema, &name.value)
+            || self.security.aggregates.contains_key(&key)
             || self.security.procedures.contains_key(&key)
         {
             return Err(semantic_error(
@@ -7167,7 +7784,8 @@ impl Catalog {
         let key = object_key(&schema, &name.value);
         if self.collection_in(&schema, &name.value).is_some()
             || self.security.views.contains_key(&key)
-            || self.security.functions.contains_key(&key)
+            || self.has_function_named(&schema, &name.value)
+            || self.security.aggregates.contains_key(&key)
             || self.security.procedures.contains_key(&key)
         {
             return Err(semantic_error(

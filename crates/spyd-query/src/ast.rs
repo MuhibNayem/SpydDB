@@ -133,8 +133,28 @@ pub enum StatementKind {
     RefreshMaterializedView { name: Name, full: bool },
     /// `drop materialized view [if exists] name`.
     DropMaterializedView { name: Name, if_exists: bool },
-    /// `create function name as <expression>`.
-    CreateFunction { name: Name, source: String },
+    /// `create [or replace] function name[(params...)] [-> ret | table(...)] [language lang] [entry 'fn'] as <body|expr>`.
+    CreateFunction {
+        name: Name,
+        parameters: Vec<ProcedureParameterDefinition>,
+        return_def: FunctionReturnDef,
+        language: crate::catalog::FunctionLanguage,
+        wasm_export: Option<String>,
+        or_replace: bool,
+        source: String,
+    },
+    /// `create [or replace] aggregate name(input_type) state state_type [-> ret_type] init <expr> step <expr> [combine <expr>] [final <expr>]`.
+    CreateAggregate {
+        name: Name,
+        input_type: TypeName,
+        state_type: TypeName,
+        return_type: Option<TypeName>,
+        init_source: String,
+        step_source: String,
+        combine_source: Option<String>,
+        final_source: Option<String>,
+        or_replace: bool,
+    },
     /// `create procedure name(name: type, ...) [security definer|invoker] as
     /// [let variable = expression; ...]
     /// (<query> | repeat <count> { <query> } |
@@ -157,6 +177,7 @@ pub enum StatementKind {
         name: Name,
         parameters: Vec<ProcedureParameterDefinition>,
         security: ProcedureSecurity,
+        or_replace: bool,
         source: String,
     },
     /// `call name(argument, ...)`.
@@ -199,8 +220,14 @@ pub enum StatementKind {
     NextVal { name: Name },
     /// `drop view [if exists] name`.
     DropView { name: Name, if_exists: bool },
-    /// `drop function [if exists] name`.
-    DropFunction { name: Name, if_exists: bool },
+    /// `drop function [if exists] name [(type, ...)]`.
+    DropFunction {
+        name: Name,
+        parameter_types: Option<Vec<TypeName>>,
+        if_exists: bool,
+    },
+    /// `drop aggregate [if exists] name`.
+    DropAggregate { name: Name, if_exists: bool },
     /// `merge into target using source on <condition> when ... then ...`.
     Merge(Box<Merge>),
     /// `create continuous agg name from source { | ... }`.
@@ -348,6 +375,13 @@ pub struct Cte {
     pub span: Span,
 }
 
+/// Return signature of a user-defined function.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionReturnDef {
+    Scalar(Option<TypeName>),
+    Table(Vec<TypeFieldDefinition>),
+}
+
 /// Where the rows of a pipeline come from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
@@ -357,6 +391,12 @@ pub enum Source {
     System(Span),
     /// A pipeline in parentheses.
     Subquery(Box<Query>),
+    /// A table-valued function call: `my_tvf(arg1, arg2)`.
+    TableFunction {
+        name: Name,
+        arguments: Vec<Expression>,
+        span: Span,
+    },
 }
 
 /// An operation of a pipeline and its span.
@@ -875,16 +915,133 @@ pub struct FieldDefinition {
     pub span: Span,
 }
 
-/// The definition of a parameter of a procedure.
+/// The definition of a parameter of a procedure or function.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcedureParameterDefinition {
+    pub mode: crate::catalog::ParameterMode,
     pub name: Name,
     pub data_type: TypeName,
     pub span: Span,
 }
 
-/// The body of a procedure: zero or more scalar variables, then a read-only
-/// pipeline or a counted loop.
+/// One statement inside a procedural block (`create procedure ... as { ... }`
+/// or `transaction { ... }`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcedureStatement {
+    Let {
+        name: Name,
+        data_type: Option<TypeName>,
+        expression: Expression,
+        span: Span,
+    },
+    Set {
+        variable: Name,
+        expression: Expression,
+        span: Span,
+    },
+    Query(Query),
+    SelectInto {
+        variables: Vec<Name>,
+        query: Query,
+        strict: bool,
+        span: Span,
+    },
+    Return {
+        expression: Option<Expression>,
+        span: Span,
+    },
+    ReturnNext {
+        expressions: Vec<Expression>,
+        span: Span,
+    },
+    ReturnQuery {
+        query: Query,
+        span: Span,
+    },
+    If {
+        branches: Vec<(Expression, Vec<ProcedureStatement>)>,
+        otherwise: Option<Vec<ProcedureStatement>>,
+        span: Span,
+    },
+    Case {
+        subject: Option<Expression>,
+        branches: Vec<(Expression, Vec<ProcedureStatement>)>,
+        otherwise: Option<Vec<ProcedureStatement>>,
+        span: Span,
+    },
+    While {
+        condition: Expression,
+        body: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    Repeat {
+        count: Expression,
+        body: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    ForQuery {
+        variable: Name,
+        source: Query,
+        body: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    DeclareCursor {
+        name: Name,
+        query: Query,
+        span: Span,
+    },
+    ForCursor {
+        variable: Name,
+        cursor: Name,
+        body: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    FetchCursor {
+        cursor: Name,
+        variable: Name,
+        span: Span,
+    },
+    CloseCursor {
+        cursor: Name,
+        span: Span,
+    },
+    TryCatch {
+        try_body: Vec<ProcedureStatement>,
+        error_variable: Option<Name>,
+        catch_body: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    Savepoint {
+        name: Name,
+        span: Span,
+    },
+    RollbackToSavepoint {
+        name: Name,
+        span: Span,
+    },
+    ReleaseSavepoint {
+        name: Name,
+        span: Span,
+    },
+    Call {
+        name: Name,
+        arguments: Vec<Expression>,
+        span: Span,
+    },
+    Raise {
+        message: Expression,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+    Transaction {
+        statements: Vec<ProcedureStatement>,
+        span: Span,
+    },
+}
+
+/// The body of a procedure: zero or more scalar variables, then a pipeline,
+/// loop, transaction, or full procedural statement block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcedureBody {
     pub variables: Vec<ProcedureVariableDefinition>,
@@ -922,11 +1079,16 @@ pub enum ProcedureBodyKind {
         query: Query,
         span: Span,
     },
-    /// `transaction { <query>; ... }`: run the statements in order, atomically.
-    /// The last statement is a read whose rows are the procedure's result.
-    /// A block commits its writes to the caller's transaction, or as one
-    /// autocommit batch outside a transaction; any failure discards them.
-    Transaction { statements: Vec<Query>, span: Span },
+    /// `transaction { <stmt>; ... }`: run the statements in order, atomically.
+    Transaction {
+        statements: Vec<ProcedureStatement>,
+        span: Span,
+    },
+    /// Full procedural block `{ <stmt>; ... }`.
+    Block {
+        statements: Vec<ProcedureStatement>,
+        span: Span,
+    },
 }
 
 impl ProcedureBodyKind {
@@ -936,7 +1098,8 @@ impl ProcedureBodyKind {
             ProcedureBodyKind::Repeat { span, .. }
             | ProcedureBodyKind::For { span, .. }
             | ProcedureBodyKind::While { span, .. }
-            | ProcedureBodyKind::Transaction { span, .. } => *span,
+            | ProcedureBodyKind::Transaction { span, .. }
+            | ProcedureBodyKind::Block { span, .. } => *span,
         }
     }
 }

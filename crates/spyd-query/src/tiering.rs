@@ -177,7 +177,7 @@ impl Database {
             // Transaction commits and DDL also hold catalog_lock. A regular writer
             // holds its collection lock. Together these keep the candidate rows
             // and segment allocator stable through the physical rewrite.
-            let Some(_catalog) = self.catalog_lock.try_lock() else {
+            let Some(_catalog) = self.catalog_lock.try_write() else {
                 return Ok(busy());
             };
             let catalog = self.catalog.load_full();
@@ -704,7 +704,7 @@ mod tests {
                 .busy
         );
         drop(backup);
-        let catalog = db.catalog_lock.lock();
+        let catalog = db.catalog_lock.write();
         assert!(
             db.migrate_storage(None, "busy", policy, &mut cursor)
                 .unwrap()

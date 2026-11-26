@@ -342,6 +342,7 @@ fn plan_label(plan: &Plan) -> String {
         Plan::Scan(scan) => format!("scan {}", scan.collection.name),
         Plan::Values { .. } => "values".to_owned(),
         Plan::External { table, .. } => format!("external {}", table.display()),
+        Plan::TableFunction { name, .. } => format!("table_function {name}"),
         Plan::Filter { .. } => "filter".to_owned(),
         Plan::Project { .. } => "project".to_owned(),
         Plan::Sort { .. } => "sort".to_owned(),
@@ -592,6 +593,10 @@ impl Budget {
     pub fn limit(&self) -> usize {
         self.limit
     }
+
+    pub(crate) fn cancellation(&self) -> Option<&crate::CancellationToken> {
+        self.cancellation.as_ref()
+    }
 }
 
 /// A memory limit as it is written in an error, in the largest unit that
@@ -685,6 +690,9 @@ fn open_unprofiled<'a>(
         }
         Plan::Values { rows, .. } => Box::new(ValuesOperator { rows: rows.iter() }),
         Plan::External { table, .. } => Box::new(ExternalOperator::open(table, runtime)?),
+        Plan::TableFunction {
+            arguments, body, ..
+        } => Box::new(TableFunctionOperator::open(arguments, body, runtime)?),
         Plan::Filter { input, condition } => Box::new(FilterOperator {
             input: open(input, runtime)?,
             condition,
@@ -2402,6 +2410,7 @@ impl<'a> DownsampleOperator<'a> {
                         argument: None,
                         distinct: false,
                         output,
+                        user_defined: None,
                     }
                 })
                 .collect();
@@ -2486,9 +2495,10 @@ impl<'a> DownsampleOperator<'a> {
             for (offset, position) in self.aggregate_positions.iter().enumerate() {
                 let aggregate = &aggregates[offset];
                 group.accumulators[offset].add(
-                    aggregate.kind,
+                    aggregate,
                     Collation::Binary,
                     Some(&row[*position]),
+                    now,
                 )?;
             }
         }
@@ -2506,7 +2516,7 @@ impl<'a> DownsampleOperator<'a> {
                 .enumerate()
             {
                 template[*position] =
-                    accumulator.finish(&self.rule_aggregates[rule_index][offset])?;
+                    accumulator.finish(&self.rule_aggregates[rule_index][offset], now)?;
             }
             self.output.push_back(template);
         }
@@ -6753,6 +6763,49 @@ impl Operator for ExternalOperator<'_> {
     }
 }
 
+struct TableFunctionOperator<'a> {
+    rows: std::vec::IntoIter<Row>,
+    runtime: &'a Runtime<'a>,
+}
+
+impl<'a> TableFunctionOperator<'a> {
+    fn open(
+        arguments: &'a [Expr],
+        body: &'a crate::udf_exec::TableFunctionBody,
+        runtime: &'a Runtime<'a>,
+    ) -> SpydResult<TableFunctionOperator<'a>> {
+        let mut arg_values = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            arg_values.push(arg.eval(&[], &runtime.context)?);
+        }
+        let rows = crate::udf_exec::eval_table_function(body, &arg_values, runtime)?;
+        Ok(TableFunctionOperator {
+            rows: rows.into_iter(),
+            runtime,
+        })
+    }
+}
+
+impl Operator for TableFunctionOperator<'_> {
+    fn next(&mut self) -> SpydResult<Option<Row>> {
+        self.runtime.budget.check_deadline()?;
+        Ok(self.rows.next())
+    }
+
+    fn next_batch(&mut self, limit: usize) -> SpydResult<Option<Vec<Row>>> {
+        self.runtime.budget.check_deadline()?;
+        let limit = limit.max(1);
+        let mut rows = Vec::new();
+        while rows.len() < limit {
+            match self.rows.next() {
+                Some(row) => rows.push(row),
+                None => break,
+            }
+        }
+        Ok((!rows.is_empty()).then_some(rows))
+    }
+}
+
 /// Prove a declaration can be read, without reading every row.
 ///
 /// This is what `CREATE EXTERNAL TABLE` runs: it resolves the location and
@@ -8470,7 +8523,7 @@ fn sketch_bytes(kind: AggregateKind) -> usize {
         AggregateKind::ApproxCountDistinct => HyperLogLog::BYTES,
         AggregateKind::ApproxPercentile { .. } => QuantileDigest::BYTES,
         // A fit holds rows, not a sketch, and charges them as it takes them.
-        AggregateKind::MlTrain { .. } => 0,
+        AggregateKind::MlTrain { .. } | AggregateKind::UserDefined => 0,
     }
 }
 
@@ -8505,6 +8558,10 @@ enum Accumulator {
     /// The rows of a fitted model: the target followed by the features, one
     /// vector per row.
     Training(Vec<Vec<f64>>),
+    /// Intermediate accumulator state when a user-defined aggregate provides `combine`.
+    UserDefinedState(Option<Value>),
+    /// Buffered non-null inputs when a user-defined aggregate has no `combine`.
+    UserDefinedRows(Vec<Value>),
 }
 
 fn overflow(what: &str) -> SpydError {
@@ -8544,14 +8601,26 @@ impl Accumulator {
             // A fit keeps the rows it is given, because a model is fitted to
             // all of them at once rather than folded one at a time.
             AggregateKind::MlTrain { .. } => Accumulator::Training(Vec::new()),
+            AggregateKind::UserDefined => {
+                if aggregate
+                    .user_defined
+                    .as_ref()
+                    .is_some_and(|uda| uda.combine.is_some())
+                {
+                    Accumulator::UserDefinedState(None)
+                } else {
+                    Accumulator::UserDefinedRows(Vec::new())
+                }
+            }
         }
     }
 
     fn add(
         &mut self,
-        kind: AggregateKind,
+        aggregate: &Aggregate,
         collation: Collation,
         value: Option<&Value>,
+        now: i64,
     ) -> SpydResult<()> {
         let Some(value) = value else {
             // count() counts the row itself.
@@ -8573,6 +8642,22 @@ impl Accumulator {
                     .into());
                 };
                 rows.push(vector.iter().map(|value| f64::from(*value)).collect());
+            }
+            Accumulator::UserDefinedState(state_opt) => {
+                let Some(uda) = &aggregate.user_defined else {
+                    return Err(SpydError::Internal(
+                        "missing compiled user aggregate definition".to_owned(),
+                    ));
+                };
+                let state = match state_opt.take() {
+                    Some(existing) => existing,
+                    None => crate::udf_exec::eval_uda_init(uda, now)?,
+                };
+                let updated = crate::udf_exec::eval_uda_step(uda, state, value.clone(), now)?;
+                *state_opt = Some(updated);
+            }
+            Accumulator::UserDefinedRows(rows) => {
+                rows.push(value.clone());
             }
             Accumulator::Count(count) => *count += 1,
             Accumulator::Float { sum, count } => {
@@ -8603,7 +8688,7 @@ impl Accumulator {
                     None => true,
                     Some(current) => {
                         let order = sort_order_with(collation, value, current);
-                        if kind == AggregateKind::Exact(AggregateFunction::Min) {
+                        if aggregate.kind == AggregateKind::Exact(AggregateFunction::Min) {
                             order == std::cmp::Ordering::Less
                         } else {
                             order == std::cmp::Ordering::Greater
@@ -8626,7 +8711,7 @@ impl Accumulator {
                 let Some(number) = Number::of(value).map(Number::to_f64) else {
                     return Err(QueryError::TypeError(format!(
                         "`{}` reads numbers, and this is not one",
-                        kind.name()
+                        aggregate.kind.name()
                     ))
                     .into());
                 };
@@ -8641,6 +8726,7 @@ impl Accumulator {
         other: Accumulator,
         aggregate: &Aggregate,
         collation: Collation,
+        now: i64,
     ) -> SpydResult<()> {
         match (self, other) {
             (Accumulator::Count(left), Accumulator::Count(right)) => {
@@ -8694,6 +8780,23 @@ impl Accumulator {
             }
             (Accumulator::Distinct(left), Accumulator::Distinct(right)) => left.merge(&right),
             (Accumulator::Percentile(left), Accumulator::Percentile(right)) => left.merge(*right),
+            (Accumulator::UserDefinedState(left), Accumulator::UserDefinedState(right)) => {
+                let Some(uda) = &aggregate.user_defined else {
+                    return Err(SpydError::Internal(
+                        "missing compiled user aggregate definition".to_owned(),
+                    ));
+                };
+                match (left.take(), right) {
+                    (None, None) => *left = None,
+                    (Some(v), None) | (None, Some(v)) => *left = Some(v),
+                    (Some(l), Some(r)) => {
+                        *left = Some(crate::udf_exec::eval_uda_combine(uda, l, r, now)?);
+                    }
+                }
+            }
+            (Accumulator::UserDefinedRows(left), Accumulator::UserDefinedRows(right)) => {
+                left.extend(right);
+            }
             _ => {
                 return Err(SpydError::Internal(
                     "two aggregate spill groups have different accumulator shapes".to_owned(),
@@ -8703,8 +8806,32 @@ impl Accumulator {
         Ok(())
     }
 
-    fn finish(self, aggregate: &Aggregate) -> SpydResult<Value> {
+    fn finish(self, aggregate: &Aggregate, now: i64) -> SpydResult<Value> {
         Ok(match self {
+            Accumulator::UserDefinedState(state_opt) => {
+                let Some(uda) = &aggregate.user_defined else {
+                    return Err(SpydError::Internal(
+                        "missing compiled user aggregate definition".to_owned(),
+                    ));
+                };
+                let state = match state_opt {
+                    Some(existing) => existing,
+                    None => crate::udf_exec::eval_uda_init(uda, now)?,
+                };
+                crate::udf_exec::eval_uda_finalize(uda, state, now)?
+            }
+            Accumulator::UserDefinedRows(rows) => {
+                let Some(uda) = &aggregate.user_defined else {
+                    return Err(SpydError::Internal(
+                        "missing compiled user aggregate definition".to_owned(),
+                    ));
+                };
+                let mut state = crate::udf_exec::eval_uda_init(uda, now)?;
+                for value in rows {
+                    state = crate::udf_exec::eval_uda_step(uda, state, value, now)?;
+                }
+                crate::udf_exec::eval_uda_finalize(uda, state, now)?
+            }
             Accumulator::Training(rows) => {
                 // The model is fitted when the group is finished, from every
                 // row the group saw. A statement that names a `k` fits a
@@ -9014,12 +9141,13 @@ fn fold_row(
                 seen.insert(distinct);
             }
             group.accumulators[position].add(
-                aggregate.kind,
+                aggregate,
                 aggregate
                     .argument
                     .as_ref()
                     .map_or(Collation::Binary, Expr::collation),
                 value.as_ref(),
+                context.now,
             )?;
         }
     }
@@ -9487,13 +9615,19 @@ impl AggregateOperator<'_> {
                         // gains only the values it did not have.
                         *count = gained;
                     }
-                    target.accumulators[position].merge(merged, aggregate, collation)?;
+                    target.accumulators[position].merge(
+                        merged,
+                        aggregate,
+                        collation,
+                        self.runtime.context.now,
+                    )?;
                 }
                 _ => {
                     target.accumulators[position].merge(
                         source.accumulators[position].clone(),
                         aggregate,
                         collation,
+                        self.runtime.context.now,
                     )?;
                 }
             }
@@ -9512,7 +9646,7 @@ impl AggregateOperator<'_> {
             row[*position] = group.keys[slot].clone();
         }
         for (accumulator, aggregate) in group.accumulators.into_iter().zip(self.aggregates) {
-            row.push(accumulator.finish(aggregate)?);
+            row.push(accumulator.finish(aggregate, self.runtime.context.now)?);
         }
         Ok(row)
     }
@@ -9647,7 +9781,7 @@ impl AggregateOperator<'_> {
                 }
                 for (accumulator, aggregate) in group.accumulators.into_iter().zip(self.aggregates)
                 {
-                    row.push(accumulator.finish(aggregate)?);
+                    row.push(accumulator.finish(aggregate, self.runtime.context.now)?);
                 }
                 self.output.push_back(row);
             }
@@ -9715,12 +9849,7 @@ fn probe_batch(
     let mut rows = Vec::new();
     let mut matched = Vec::new();
     for (index, row) in left.iter().enumerate() {
-        // Every 256 left rows, which for a cross join is 256 * |built| pairs: the
-        // deadline has to be visible inside the probe, because one left row can
-        // take longer than the whole statement's budget.
-        if index % 256 == 0 {
-            budget.check_deadline()?;
-        }
+        budget.check_deadline_every(index)?;
         // The candidate list is only read, so it is borrowed rather than
         // copied: a `Vec` per left row was 20.7 ms of the probe's work on
         // 100 000 rows, and the rows it copied already live in `table`.
@@ -9732,7 +9861,10 @@ fn probe_batch(
             &[]
         };
         let mut found = false;
-        for &position in candidates {
+        for (candidate_index, &position) in candidates.iter().enumerate() {
+            if candidate_index.is_multiple_of(256) {
+                budget.check_deadline()?;
+            }
             let mut combined = Vec::with_capacity(left_width + right_width);
             combined.extend(row.iter().cloned());
             combined.extend(built[position].iter().cloned());
@@ -10231,6 +10363,12 @@ impl<'a> ColumnarAggregateOperator<'a> {
         }
         let mut aggregate_positions = Vec::with_capacity(aggregates.len());
         for aggregate in aggregates {
+            if matches!(
+                aggregate.kind,
+                AggregateKind::UserDefined | AggregateKind::MlTrain { .. }
+            ) {
+                return Ok(None);
+            }
             match &aggregate.argument {
                 Some(Expr::Column { position, .. }) => aggregate_positions.push(Some(*position)),
                 None => aggregate_positions.push(None),
@@ -10402,6 +10540,7 @@ impl<'a> ColumnarAggregateOperator<'a> {
                                 .argument
                                 .as_ref()
                                 .map_or(Collation::Binary, Expr::collation),
+                            self.runtime.context.now,
                         )?;
                     }
                     continue;
@@ -10612,9 +10751,10 @@ impl<'a> ColumnarAggregateOperator<'a> {
                             seen.insert(distinct);
                         }
                         group.accumulators[position].add(
-                            aggregate.kind,
+                            aggregate,
                             collation,
                             value.as_ref(),
+                            self.runtime.context.now,
                         )?;
                     }
                 }
@@ -10623,7 +10763,7 @@ impl<'a> ColumnarAggregateOperator<'a> {
         for group in groups {
             let mut row = group.keys;
             for (accumulator, aggregate) in group.accumulators.into_iter().zip(self.aggregates) {
-                row.push(accumulator.finish(aggregate)?);
+                row.push(accumulator.finish(aggregate, self.runtime.context.now)?);
             }
             self.output.push_back(row);
         }
@@ -10869,7 +11009,7 @@ impl<'a> ColumnarAggregateOperator<'a> {
         for group in groups {
             let mut row = group.keys;
             for (accumulator, aggregate) in group.accumulators.into_iter().zip(self.aggregates) {
-                row.push(accumulator.finish(aggregate)?);
+                row.push(accumulator.finish(aggregate, self.runtime.context.now)?);
             }
             self.output.push_back(row);
         }
@@ -10950,7 +11090,12 @@ impl<'a> ColumnarAggregateOperator<'a> {
                         .argument
                         .as_ref()
                         .map_or(Collation::Binary, Expr::collation);
-                    group.accumulators[position].add(aggregate.kind, collation, value.as_ref())?;
+                    group.accumulators[position].add(
+                        aggregate,
+                        collation,
+                        value.as_ref(),
+                        self.runtime.context.now,
+                    )?;
                 }
             }
         }
@@ -11023,7 +11168,12 @@ impl<'a> ColumnarAggregateOperator<'a> {
                 .map_or(Collation::Binary, Expr::collation);
             match partials[position].take() {
                 Some(partial) => {
-                    group.accumulators[position].merge(partial, aggregate, collation)?;
+                    group.accumulators[position].merge(
+                        partial,
+                        aggregate,
+                        collation,
+                        self.runtime.context.now,
+                    )?;
                 }
                 None => {
                     let Some(column) = self.aggregate_positions[position]
@@ -11036,7 +11186,12 @@ impl<'a> ColumnarAggregateOperator<'a> {
                             continue;
                         }
                         self.runtime.budget.check_deadline()?;
-                        group.accumulators[position].add(aggregate.kind, collation, Some(value))?;
+                        group.accumulators[position].add(
+                            aggregate,
+                            collation,
+                            Some(value),
+                            self.runtime.context.now,
+                        )?;
                     }
                 }
             }
@@ -12695,7 +12850,10 @@ impl JoinOperator<'_> {
             }
         };
         let mut found = false;
-        for position in candidates {
+        for (candidate_index, position) in candidates.into_iter().enumerate() {
+            if candidate_index.is_multiple_of(256) {
+                self.runtime.budget.check_deadline()?;
+            }
             let mut combined = Vec::with_capacity(self.left_width + self.right_width);
             combined.extend(left.iter().cloned());
             combined.extend(self.built[position].iter().cloned());
@@ -13139,9 +13297,11 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
             columns: columns.clone(),
             rows: rows.to_vec(),
         },
-        Plan::WorkingTable { .. } | Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } => {
-            plan.clone()
-        }
+        Plan::WorkingTable { .. }
+        | Plan::Scan(_)
+        | Plan::Values { .. }
+        | Plan::External { .. }
+        | Plan::TableFunction { .. } => plan.clone(),
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(bind_work_table(input, working, rows)),
             condition: condition.clone(),
@@ -13344,6 +13504,7 @@ mod tests {
             argument: None,
             distinct: false,
             output,
+            user_defined: None,
         }
     }
 
@@ -13530,24 +13691,27 @@ mod tests {
             argument: None,
             distinct: false,
             output: DataType::U64,
+            user_defined: None,
         };
         let percentile = Aggregate {
             kind: AggregateKind::ApproxPercentile { fraction: 0.5 },
             argument: None,
             distinct: false,
             output: DataType::F64,
+            user_defined: None,
         };
         let mut sketch = Accumulator::new(&distinct);
         let mut digest = Accumulator::new(&percentile);
         for value in 0..1_000u64 {
             sketch
-                .add(distinct.kind, Collation::Binary, Some(&Value::U64(value)))
+                .add(&distinct, Collation::Binary, Some(&Value::U64(value)), 0)
                 .unwrap();
             digest
                 .add(
-                    percentile.kind,
+                    &percentile,
                     Collation::Binary,
                     Some(&Value::F64(value as f64)),
+                    0,
                 )
                 .unwrap();
         }
@@ -13555,24 +13719,24 @@ mod tests {
         let (sketch_back, digest_back): (Accumulator, Accumulator) =
             serde_json::from_slice(&encoded).unwrap();
         assert_eq!(
-            sketch_back.finish(&distinct).unwrap(),
-            sketch.finish(&distinct).unwrap()
+            sketch_back.finish(&distinct, 0).unwrap(),
+            sketch.finish(&distinct, 0).unwrap()
         );
         assert_eq!(
-            digest_back.finish(&percentile).unwrap(),
-            digest.finish(&percentile).unwrap()
+            digest_back.finish(&percentile, 0).unwrap(),
+            digest.finish(&percentile, 0).unwrap()
         );
         // A null value is not a value of either sketch.
         let mut empty = Accumulator::new(&distinct);
         empty
-            .add(distinct.kind, Collation::Binary, Some(&Value::Null))
+            .add(&distinct, Collation::Binary, Some(&Value::Null), 0)
             .unwrap();
-        empty.add(distinct.kind, Collation::Binary, None).unwrap();
-        assert_eq!(empty.finish(&distinct).unwrap(), Value::U64(0));
+        empty.add(&distinct, Collation::Binary, None, 0).unwrap();
+        assert_eq!(empty.finish(&distinct, 0).unwrap(), Value::U64(0));
         let mut none = Accumulator::new(&percentile);
-        none.add(percentile.kind, Collation::Binary, Some(&Value::Null))
+        none.add(&percentile, Collation::Binary, Some(&Value::Null), 0)
             .unwrap();
-        assert_eq!(none.finish(&percentile).unwrap(), Value::Null);
+        assert_eq!(none.finish(&percentile, 0).unwrap(), Value::Null);
     }
 
     fn signed_column(values: &[Option<i64>]) -> Vec<Value> {

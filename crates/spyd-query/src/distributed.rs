@@ -60,6 +60,26 @@ use crate::database::Database;
 /// the serialization graph until it is applied.
 pub const PREPARED_NAMESPACE: u8 = 0x03;
 
+const INTENT_MAGIC_V2: &[u8; 8] = b"SPYDPI02";
+const INTENT_MAGIC_V3: &[u8; 8] = b"SPYDPI03";
+
+/// Where the coordinator of a prepared transaction runs.
+///
+/// It decides what a participant may do with an undecided intent after a
+/// restart. A coordinator in this process died with the process, so it never
+/// reported a commit and the intent can be dropped. A remote coordinator may
+/// already have decided to commit, so the participant must keep the intent and
+/// its locks until that coordinator (or its standby) tells it the decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IntentOrigin {
+    /// The coordinator runs in the participant's own process.
+    #[default]
+    Local,
+    /// The coordinator runs elsewhere and reaches this participant over the
+    /// network.
+    Remote,
+}
+
 /// The writes a participant is ready to make, and what it read to decide.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedIntent {
@@ -71,16 +91,63 @@ pub struct PreparedIntent {
     pub reads: Vec<Vec<u8>>,
     /// The commit sequence the transaction read at.
     pub snapshot: u64,
+    /// Whether this prepared transaction altered the catalog (transactional DDL).
+    pub catalog_changed: bool,
+    /// The catalog generation captured when the transaction began.
+    pub base_catalog_generation: u64,
+    /// Encoded catalog snapshot entries when `catalog_changed` is true.
+    pub catalog_snapshot: Option<Vec<u8>>,
+    /// The key ranges the transaction scanned, as `[start, end)`. A write
+    /// into one of them after the snapshot would change what the scan saw.
+    pub ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Where the coordinator runs.
+    pub origin: IntentOrigin,
+}
+
+/// Encode catalog snapshot `Put` operations into a deterministic byte blob for 2PC DDL.
+pub fn encode_catalog_snapshot(operations: &[BatchOperation]) -> SpydResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(operations.len() as u32).to_be_bytes());
+    for operation in operations {
+        let BatchOperation::Put { key, value } = operation else {
+            return Err(SpydError::Internal(
+                "a catalog snapshot contains a deletion".to_owned(),
+            ));
+        };
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+    }
+    Ok(out)
+}
+
+/// Decode catalog snapshot entries written by [`encode_catalog_snapshot`].
+pub fn decode_catalog_snapshot(mut bytes: &[u8]) -> SpydResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let count = read_number(&mut bytes, 4)? as usize;
+    if count > bytes.len() {
+        return Err(corrupt("a prepared catalog snapshot count is truncated"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let klen = read_number(&mut bytes, 4)? as usize;
+        let key = read_bytes(&mut bytes, klen)?;
+        let vlen = read_number(&mut bytes, 4)? as usize;
+        let value = read_bytes(&mut bytes, vlen)?;
+        entries.push((key, value));
+    }
+    if !bytes.is_empty() {
+        return Err(corrupt("a prepared catalog snapshot has trailing bytes"));
+    }
+    Ok(entries)
 }
 
 impl PreparedIntent {
-    /// The record as bytes.
-    ///
-    /// Hand-encoded rather than a serialization framework, because a recovery
-    /// pass reads it in a new process and must not depend on a schema that may
-    /// have moved.
+    /// The record as bytes (V3 envelope: the V2 fields, the scanned ranges,
+    /// and the origin of the coordinator).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        out.extend_from_slice(INTENT_MAGIC_V3);
         let name = self.participant.as_bytes();
         out.extend_from_slice(&(name.len() as u32).to_be_bytes());
         out.extend_from_slice(name);
@@ -107,14 +174,71 @@ impl PreparedIntent {
             out.extend_from_slice(&(read.len() as u32).to_be_bytes());
             out.extend_from_slice(read);
         }
+        out.push(u8::from(self.catalog_changed));
+        out.extend_from_slice(&self.base_catalog_generation.to_be_bytes());
+        match &self.catalog_snapshot {
+            Some(snapshot) => {
+                out.push(1);
+                out.extend_from_slice(&(snapshot.len() as u32).to_be_bytes());
+                out.extend_from_slice(snapshot);
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.ranges.len() as u32).to_be_bytes());
+        for (start, end) in &self.ranges {
+            out.extend_from_slice(&(start.len() as u32).to_be_bytes());
+            out.extend_from_slice(start);
+            match end {
+                Some(end) => {
+                    out.push(1);
+                    out.extend_from_slice(&(end.len() as u32).to_be_bytes());
+                    out.extend_from_slice(end);
+                }
+                None => out.push(0),
+            }
+        }
+        out.push(match self.origin {
+            IntentOrigin::Local => 0,
+            IntentOrigin::Remote => 1,
+        });
         out
     }
 
-    /// Read a record written by [`PreparedIntent::encode`].
+    /// The footprint that the participant locks while the intent is prepared.
+    pub(crate) fn footprint(&self) -> crate::versioned::PreparedFootprint {
+        crate::versioned::PreparedFootprint {
+            writes: self
+                .operations
+                .iter()
+                .map(|operation| match operation {
+                    BatchOperation::Put { key, .. } | BatchOperation::Delete { key } => key.clone(),
+                })
+                .collect(),
+            reads: self.reads.iter().cloned().collect(),
+            ranges: self.ranges.clone(),
+            catalog: self.catalog_changed,
+        }
+    }
+
+    /// Whether `bytes` is an intent this engine can apply (any binary format).
+    pub fn is_binary(bytes: &[u8]) -> bool {
+        bytes.starts_with(INTENT_MAGIC_V3) || bytes.starts_with(INTENT_MAGIC_V2)
+    }
+
+    /// Read a record written by [`PreparedIntent::encode`] (V3, V2, or the
+    /// legacy V1 layout).
     pub fn decode(mut bytes: &[u8]) -> SpydResult<PreparedIntent> {
+        let is_v3 = bytes.starts_with(INTENT_MAGIC_V3);
+        let is_v2 = is_v3 || bytes.starts_with(INTENT_MAGIC_V2);
+        if is_v2 {
+            bytes = &bytes[INTENT_MAGIC_V2.len()..];
+        }
         let participant = read_text(&mut bytes, 4)?;
         let snapshot = read_number(&mut bytes, 8)?;
         let count = read_number(&mut bytes, 4)? as usize;
+        if count > bytes.len() {
+            return Err(corrupt("a prepared intent operation count is out of bounds"));
+        }
         let mut operations = Vec::with_capacity(count);
         for _ in 0..count {
             let tag = read_bytes(&mut bytes, 1)?[0];
@@ -135,11 +259,70 @@ impl PreparedIntent {
             }
         }
         let read_count = read_number(&mut bytes, 4)? as usize;
+        if read_count > bytes.len() {
+            return Err(corrupt("a prepared intent read count is out of bounds"));
+        }
         let mut reads = Vec::with_capacity(read_count);
         for _ in 0..read_count {
             let length = read_number(&mut bytes, 4)? as usize;
             reads.push(read_bytes(&mut bytes, length)?);
         }
+        let (catalog_changed, base_catalog_generation, catalog_snapshot) = if is_v2 {
+            let changed = read_bytes(&mut bytes, 1)?[0] != 0;
+            let generation = read_number(&mut bytes, 8)?;
+            let has_snap = read_bytes(&mut bytes, 1)?[0];
+            let snap = match has_snap {
+                0 => None,
+                1 => {
+                    let slen = read_number(&mut bytes, 4)? as usize;
+                    Some(read_bytes(&mut bytes, slen)?)
+                }
+                other => {
+                    return Err(corrupt(format!(
+                        "a prepared intent holds invalid catalog snapshot tag {other}"
+                    )));
+                }
+            };
+            (changed, generation, snap)
+        } else {
+            (false, 0, None)
+        };
+        let (ranges, origin) = if is_v3 {
+            let range_count = read_number(&mut bytes, 4)? as usize;
+            if range_count > bytes.len() {
+                return Err(corrupt("a prepared intent range count is out of bounds"));
+            }
+            let mut ranges = Vec::with_capacity(range_count);
+            for _ in 0..range_count {
+                let start_length = read_number(&mut bytes, 4)? as usize;
+                let start = read_bytes(&mut bytes, start_length)?;
+                let end = match read_bytes(&mut bytes, 1)?[0] {
+                    0 => None,
+                    1 => {
+                        let end_length = read_number(&mut bytes, 4)? as usize;
+                        Some(read_bytes(&mut bytes, end_length)?)
+                    }
+                    other => {
+                        return Err(corrupt(format!(
+                            "a prepared intent holds invalid range tag {other}"
+                        )));
+                    }
+                };
+                ranges.push((start, end));
+            }
+            let origin = match read_bytes(&mut bytes, 1)?[0] {
+                0 => IntentOrigin::Local,
+                1 => IntentOrigin::Remote,
+                other => {
+                    return Err(corrupt(format!(
+                        "a prepared intent holds invalid origin {other}"
+                    )));
+                }
+            };
+            (ranges, origin)
+        } else {
+            (Vec::new(), IntentOrigin::Local)
+        };
         if !bytes.is_empty() {
             return Err(corrupt("a prepared intent has trailing bytes"));
         }
@@ -148,6 +331,11 @@ impl PreparedIntent {
             operations,
             reads,
             snapshot,
+            catalog_changed,
+            base_catalog_generation,
+            catalog_snapshot,
+            ranges,
+            origin,
         })
     }
 }
@@ -237,17 +425,20 @@ impl Participant {
     }
 }
 
-/// Commit the prepared intents of one distributed transaction.
+/// Commit `intents` across `participants`, all in this process.
 ///
-/// The intents are already prepared: each came from a transaction that ran its
-/// statements and then handed its write set over with
-/// [`Transaction::into_prepared`](crate::transaction::Transaction::into_prepared).
-/// Nothing a reader can see has changed at this point, and this function either
-/// changes every database or none.
+/// Phase one prepares every intent: each participant validates its footprint
+/// against its snapshot, persists the intent, and locks the footprint. Any
+/// failure aborts every participant, and nothing becomes visible anywhere.
+/// Phase two writes the commit decision to every participant; from the first
+/// durable commit decision on, the transaction is committed and is never
+/// aborted. Phase three applies each intent atomically with its decision.
+/// A participant that cannot apply yet keeps its intent locked, and
+/// [`recover`] applies it when that database next opens.
 ///
 /// `participants` names the databases the intents belong to. An intent whose
-/// participant is not in the list is refused, because a write nobody agreed to
-/// apply must not be applied.
+/// participant is not in the list is refused, because a write nobody agreed
+/// to apply must not be applied.
 pub fn commit(
     participants: &[Participant],
     transaction: u64,
@@ -262,97 +453,86 @@ pub fn commit(
             )));
         }
     }
-    // Phase one: make every intent durable. A participant that cannot write its
-    // intent makes the whole transaction abort, so no row changes anywhere.
-    let mut written: Vec<&Participant> = Vec::new();
-    for intent in &intents {
-        let participant = participants
+    let names_in_decision: Vec<String> = intents
+        .iter()
+        .map(|intent| intent.participant.clone())
+        .collect();
+    let owner = |intent: &PreparedIntent| {
+        participants
             .iter()
             .find(|one| one.name == intent.participant)
-            .expect("the participants were checked above");
+            .expect("the participants were checked above")
+    };
+
+    // Phase one: prepare and lock everywhere, or abort everywhere.
+    let mut prepared: Vec<&Participant> = Vec::new();
+    for intent in &intents {
+        let participant = owner(intent);
+        let mut local = intent.clone();
+        local.origin = IntentOrigin::Local;
         if let Err(error) = participant
             .database
-            .write_prepared_intent(transaction, &intent.encode())
+            .prepare_distributed(transaction, &local)
         {
-            abort(participants, transaction, &written, &error.to_string());
+            abort(participants, transaction, &names_in_decision, &error.to_string());
             return Err(error);
         }
-        written.push(participant);
+        prepared.push(participant);
     }
 
-    // Phase two: the decision. After this returns, the transaction is committed.
+    // Phase two: the decision. The first durable commit decision commits the
+    // transaction; a failure before it aborts, a failure after it does not.
     let record = DecisionRecord {
         transaction,
-        participants: intents
-            .iter()
-            .map(|intent| intent.participant.clone())
-            .collect(),
+        participants: names_in_decision.clone(),
         decision: Decision::Commit,
     };
-    let bytes = record.encode();
-    for participant in &written {
-        if let Err(error) = participant
-            .database
-            .write_decision_record(transaction, &bytes)
-        {
-            // The decision could not be made durable everywhere, so it is not
-            // made at all: an intent without a decision is dropped by recovery.
-            abort(participants, transaction, &written, &error.to_string());
-            return Err(error);
+    let mut decided = false;
+    let mut pending: Option<String> = None;
+    for participant in &prepared {
+        match participant.database.decide_distributed(transaction, &record) {
+            Ok(()) => decided = true,
+            Err(error) if !decided => {
+                abort(participants, transaction, &names_in_decision, &error.to_string());
+                return Err(error);
+            }
+            Err(error) => {
+                pending.get_or_insert(error.to_string());
+            }
         }
     }
 
-    // Phase three: apply, then forget the intent.
-    let mut failure = None;
-    for intent in &intents {
-        let participant = participants
-            .iter()
-            .find(|one| one.name == intent.participant)
-            .expect("the participants were checked above");
-        if let Err(error) = participant.database.apply_prepared_intent(intent) {
-            failure.get_or_insert(error.to_string());
-            continue;
+    // Phase three: apply each intent with its decision, atomically.
+    for participant in &prepared {
+        if let Err(error) = participant
+            .database
+            .commit_distributed(transaction, &names_in_decision)
+        {
+            pending.get_or_insert(error.to_string());
         }
-        let _ = participant
-            .database
-            .delete_prepared_intent(transaction);
     }
-    for participant in &written {
-        let _ = participant
-            .database
-            .delete_decision_record(transaction);
-    }
-    match failure {
-        None => Ok(()),
+    match pending {
+        None => {
+            for participant in &prepared {
+                let _ = participant.database.forget_decision(transaction);
+            }
+            Ok(())
+        }
         Some(error) => Err(SpydError::Internal(format!(
-            "the transaction committed and its decision is durable, but a participant could not \
-             apply it yet ({error}); it is applied when that database next opens"
+            "the transaction committed, but a participant could not apply it yet ({error}); its \
+             intent stays locked and is applied when that database next opens"
         ))),
     }
 }
 
-/// Record an abort and drop every intent that was written for it.
-fn abort(
-    participants: &[Participant],
-    transaction: u64,
-    written: &[&Participant],
-    reason: &str,
-) {
-    let record = DecisionRecord {
-        transaction,
-        participants: written.iter().map(|one| one.name.clone()).collect(),
-        decision: Decision::Abort {
-            reason: reason.to_owned(),
-        },
-    };
-    let bytes = record.encode();
+/// Abort `transaction` on every participant. Each abort is one batch that
+/// records the decision and drops the intent, and a participant that never
+/// prepared still records it, so a late prepare is refused.
+fn abort(participants: &[Participant], transaction: u64, names: &[String], reason: &str) {
     for participant in participants {
         let _ = participant
             .database
-            .write_decision_record(transaction, &bytes);
-        let _ = participant
-            .database
-            .delete_prepared_intent(transaction);
+            .abort_distributed(transaction, names, reason);
     }
 }
 
@@ -384,16 +564,13 @@ impl RemoteParticipant {
 
 /// Commit across participants on **other servers**, over the wire.
 ///
-/// The protocol is the one the in-process coordinator uses, carried over
-/// SpydWire instead of a function call: every participant is asked to prepare,
-/// the decision is written to every one, and then every one is told to apply.
-/// It is safe across processes for the same reason it is safe in one: an intent
-/// with no decision is dropped, so a coordinator that stops between the prepare
-/// and the decision changes nothing anywhere.
-///
-/// The coordinator's own participant, if it has one, is applied locally through
-/// [`commit`]; a mixed set is what a deployment with a local database and a
-/// remote one has.
+/// The protocol is the in-process one carried over SpydWire. The decision is
+/// made at one place: the participant of the first intent is the decision
+/// holder. Before its commit decision is durable, any failure aborts every
+/// participant. Once it is durable the transaction is committed: later
+/// failures never abort anything, they leave the transaction pending, and
+/// [`resolve_remote`] finishes it from the holder's decision. A participant
+/// that restarts while undecided keeps its intent locked until then.
 pub fn commit_remote(
     participants: &[RemoteParticipant],
     transaction: u64,
@@ -417,95 +594,203 @@ pub fn commit_remote(
             )));
         }
     }
-    // Phase one: durable on every participant, or nothing happens.
-    let mut prepared: Vec<&RemoteParticipant> = Vec::new();
-    for intent in &intents {
-        let participant = participants
-            .iter()
-            .find(|one| one.name == intent.participant)
-            .expect("the participants were checked above");
-        match WireClient::prepare(participant, transaction, &intent.encode()) {
-            Ok(()) => prepared.push(participant),
-            Err(error) => {
-                for done in &prepared {
-                    let _ = WireClient::decide_abort(done, transaction, &error.to_string());
-                    // The decision is abort, so the intent is dropped now. A
-                    // participant left holding one would keep a write nobody
-                    // will ever apply until its next recovery, and an operator
-                    // reading the store would see a transaction in limbo.
-                    let _ = WireClient::discard_prepared(done, transaction);
-                }
-                return Err(error);
-            }
-        }
-    }
-
-    // Phase two: the decision. After this every participant will apply.
-    let record = DecisionRecord {
-        transaction,
-        participants: intents
-            .iter()
-            .map(|intent| intent.participant.clone())
-            .collect(),
-        decision: Decision::Commit,
+    let Some(first) = intents.first() else {
+        return Ok(());
     };
-    let encoded = record.encode();
-    for participant in &prepared {
-        if let Err(error) = WireClient::decide(participant, transaction, &encoded) {
-            for done in &prepared {
-                let _ = WireClient::decide_abort(done, transaction, &error.to_string());
-            }
+    let find = |name: &str| {
+        participants
+            .iter()
+            .find(|one| one.name == name)
+            .expect("the participants were checked above")
+    };
+    let holder = find(&first.participant);
+    let names_in_decision: Vec<String> = intents
+        .iter()
+        .map(|intent| intent.participant.clone())
+        .collect();
+    let abort_all = |reason: &str| {
+        for intent in &intents {
+            let _ = WireClient::decide_abort(find(&intent.participant), transaction, reason);
+        }
+    };
+
+    // Phase one: durable and locked on every participant, or nothing happens.
+    for intent in &intents {
+        let mut remote = intent.clone();
+        remote.origin = IntentOrigin::Remote;
+        if let Err(error) =
+            WireClient::prepare(find(&intent.participant), transaction, &remote.encode())
+        {
+            abort_all(&error.to_string());
             return Err(error);
         }
     }
 
-    // Phase three: apply.
-    let mut failure = None;
-    for participant in &prepared {
-        if let Err(error) = WireClient::apply_prepared(participant, transaction) {
-            failure.get_or_insert(error.to_string());
+    // Phase two: the decision, first at the holder.
+    let record = DecisionRecord {
+        transaction,
+        participants: names_in_decision,
+        decision: Decision::Commit,
+    };
+    let encoded = record.encode();
+    if let Err(error) = WireClient::decide(holder, transaction, &encoded) {
+        // The reply may have been lost after the holder wrote the decision.
+        // Ask; if the holder cannot say, the outcome is unknown and nothing
+        // may be aborted.
+        match WireClient::query_decision(holder, transaction) {
+            Ok(Some(Decision::Commit)) => {}
+            Ok(Some(Decision::Abort { .. })) => {
+                abort_all("the decision holder aborted");
+                return Err(error);
+            }
+            Ok(None) => {
+                // The holder has no decision, so an abort written there now
+                // is final, and only then is it safe to abort the others.
+                if WireClient::decide_abort(holder, transaction, &error.to_string()).is_ok() {
+                    abort_all(&error.to_string());
+                    return Err(error);
+                }
+                return Err(in_doubt(transaction, &holder.name, &error.to_string()));
+            }
+            Err(query) => {
+                return Err(in_doubt(transaction, &holder.name, &query.to_string()));
+            }
         }
     }
-    match failure {
+
+    // Committed. Tell everyone else, then apply everywhere.
+    let mut pending = None;
+    for intent in &intents[1..] {
+        if let Err(error) = WireClient::decide(find(&intent.participant), transaction, &encoded) {
+            pending.get_or_insert(error.to_string());
+        }
+    }
+    for intent in &intents {
+        if let Err(error) = WireClient::apply_prepared(find(&intent.participant), transaction) {
+            pending.get_or_insert(error.to_string());
+        }
+    }
+    match pending {
         None => Ok(()),
-        Some(error) => Err(SpydError::Internal(format!(
-            "the transaction committed and its decision is durable on every participant, but one \
-             could not apply it yet ({error}); it is applied when it next recovers"
-        ))),
+        Some(error) => Err(SpydError::Replication {
+            message: format!(
+                "the transaction {transaction} committed, but a participant has not applied it \
+                 yet ({error}); `resolve_remote` finishes it"
+            ),
+            outcome_unknown: false,
+        }),
     }
 }
 
-/// Finish every prepared transaction in `database` according to its decision.
+/// Finish a remote transaction from its decision holder's decision.
 ///
-/// Called when a database opens. An intent whose transaction has a commit
-/// decision is applied; one with no decision, or an abort, is deleted. An intent
-/// that cannot be applied is reported and left in place, so a later open tries
-/// again rather than losing the write.
+/// `holder` is the participant that holds the decision (the first intent's
+/// participant). With a commit decision every participant is told to commit;
+/// with an abort, or with no decision once the holder accepts an abort, every
+/// participant is told to abort. If the holder cannot be reached the outcome
+/// stays unknown and nothing changes.
+pub fn resolve_remote(
+    holder: &RemoteParticipant,
+    others: &[RemoteParticipant],
+    transaction: u64,
+    names: &[String],
+) -> SpydResult<Decision> {
+    use crate::wire_client::WireClient;
+
+    let decision = match WireClient::query_decision(holder, transaction)? {
+        Some(decision) => decision,
+        None => {
+            let reason = "resolved without a commit decision".to_owned();
+            WireClient::decide_abort(holder, transaction, &reason)?;
+            Decision::Abort { reason }
+        }
+    };
+    let record = DecisionRecord {
+        transaction,
+        participants: names.to_vec(),
+        decision: decision.clone(),
+    };
+    let encoded = record.encode();
+    for participant in std::iter::once(holder).chain(others.iter()) {
+        WireClient::decide(participant, transaction, &encoded)?;
+        if decision == Decision::Commit {
+            WireClient::apply_prepared(participant, transaction)?;
+        }
+    }
+    Ok(decision)
+}
+
+fn in_doubt(transaction: u64, holder: &str, reason: &str) -> SpydError {
+    SpydError::Replication {
+        message: format!(
+            "the outcome of transaction {transaction} is unknown: the decision holder `{holder}` \
+             did not answer ({reason}); `resolve_remote` settles it once it does"
+        ),
+        outcome_unknown: true,
+    }
+}
+
+/// Finish or re-lock every prepared transaction in `database`.
+///
+/// Called when a database opens, before it serves. An intent with a commit
+/// decision is applied, atomically with the removal of the intent; one with
+/// an abort decision is dropped. An undecided intent depends on where its
+/// coordinator ran: a coordinator in this process stopped with it before
+/// deciding, so the intent is aborted; a remote coordinator may already have
+/// committed, so the intent stays prepared and its footprint is locked again
+/// until that coordinator sends the decision. An intent that cannot be
+/// applied is reported and stays locked, so it is never lost and never
+/// overwritten.
 pub fn recover(database: &Database) -> SpydResult<Recovered> {
     let mut recovered = Recovered::default();
     for (transaction, bytes) in database.prepared_intents()? {
-        let intent = PreparedIntent::decode(&bytes)?;
-        let committed = matches!(
-            database.decision_record(transaction)?,
-            Some(record) if record.decision == Decision::Commit
-        );
-        if !committed {
-            database.delete_prepared_intent(transaction)?;
-            let _ = database.delete_decision_record(transaction);
-            recovered.aborted += 1;
+        let decision = database.decision_record(transaction)?;
+        if !PreparedIntent::is_binary(&bytes) {
+            // The retired JSON layout cannot be applied by the engine.
+            match decision.map(|record| record.decision) {
+                Some(Decision::Commit) => recovered.failed.push((
+                    transaction,
+                    String::new(),
+                    "a committed intent uses a retired format and needs an operator".to_owned(),
+                )),
+                _ => {
+                    database.discard_legacy_intent(transaction)?;
+                    recovered.aborted += 1;
+                }
+            }
             continue;
         }
-        match database.apply_prepared_intent(&intent) {
-            Ok(()) => {
-                database.delete_prepared_intent(transaction)?;
-                let _ = database.delete_decision_record(transaction);
-                recovered.committed += 1;
+        let intent = PreparedIntent::decode(&bytes)?;
+        match decision.map(|record| record.decision) {
+            Some(Decision::Commit) => {
+                database.restore_prepared_footprint(transaction, &intent);
+                match database.commit_distributed(transaction, &[]) {
+                    Ok(_) => recovered.committed += 1,
+                    Err(error) => recovered.failed.push((
+                        transaction,
+                        intent.participant.clone(),
+                        error.to_string(),
+                    )),
+                }
             }
-            Err(error) => recovered.failed.push((
-                transaction,
-                intent.participant.clone(),
-                error.to_string(),
-            )),
+            Some(Decision::Abort { reason }) => {
+                database.abort_distributed(transaction, &[], &reason)?;
+                recovered.aborted += 1;
+            }
+            None => match intent.origin {
+                IntentOrigin::Local => {
+                    database.abort_distributed(
+                        transaction,
+                        &[],
+                        "the coordinator stopped before it decided",
+                    )?;
+                    recovered.aborted += 1;
+                }
+                IntentOrigin::Remote => {
+                    database.restore_prepared_footprint(transaction, &intent);
+                    recovered.in_doubt += 1;
+                }
+            },
         }
     }
     Ok(recovered)
@@ -516,8 +801,12 @@ pub fn recover(database: &Database) -> SpydResult<Recovered> {
 pub struct Recovered {
     /// Transactions applied because their decision was commit.
     pub committed: usize,
-    /// Transactions dropped because they had no commit decision.
+    /// Transactions dropped because they were aborted or never decided by a
+    /// coordinator in this process.
     pub aborted: usize,
+    /// Transactions prepared for a remote coordinator and still undecided;
+    /// their footprints are locked again.
+    pub in_doubt: usize,
     /// Transactions that could not be applied, with the reason.
     pub failed: Vec<(u64, String, String)>,
 }
@@ -675,9 +964,7 @@ mod tests {
             "left",
             "a | insert { id: 5, v: 50 }",
         );
-        left.database
-            .write_prepared_intent(9, &intent.encode())
-            .unwrap();
+        left.database.prepare_distributed(9, &intent).unwrap();
         assert_eq!(count(&left.database, "a | count"), 0);
         let recovered = recover(&left.database).unwrap();
         assert_eq!(recovered.aborted, 1);
@@ -698,17 +985,13 @@ mod tests {
             "left",
             "a | insert { id: 6, v: 60 }",
         );
-        left.database
-            .write_prepared_intent(10, &intent.encode())
-            .unwrap();
+        left.database.prepare_distributed(10, &intent).unwrap();
         let record = DecisionRecord {
             transaction: 10,
             participants: vec!["left".to_owned()],
             decision: Decision::Commit,
         };
-        left.database
-            .write_decision_record(10, &record.encode())
-            .unwrap();
+        left.database.decide_distributed(10, &record).unwrap();
         // The apply is skipped, which is what a stop between the decision and
         // the write leaves behind.
         assert_eq!(count(&left.database, "a | count"), 0);
@@ -744,8 +1027,31 @@ mod tests {
             ],
             reads: vec![vec![2, 7], vec![2, 8, 8]],
             snapshot: 42,
+            catalog_changed: false,
+            base_catalog_generation: 0,
+            catalog_snapshot: None,
+            ranges: vec![(vec![2, 1], Some(vec![2, 2])), (vec![2, 9], None)],
+            origin: IntentOrigin::Remote,
         };
         assert_eq!(PreparedIntent::decode(&intent.encode()).unwrap(), intent);
+        let ddl_intent = PreparedIntent {
+            participant: "left".to_owned(),
+            operations: vec![BatchOperation::Put {
+                key: vec![2, 1],
+                value: vec![1, 2, 3],
+            }],
+            reads: vec![],
+            snapshot: 99,
+            catalog_changed: true,
+            base_catalog_generation: 7,
+            catalog_snapshot: Some(vec![10, 20, 30, 40]),
+            ranges: Vec::new(),
+            origin: IntentOrigin::Local,
+        };
+        assert_eq!(
+            PreparedIntent::decode(&ddl_intent.encode()).unwrap(),
+            ddl_intent
+        );
         let record = DecisionRecord {
             transaction: 7,
             participants: vec!["left".to_owned(), "right".to_owned()],
@@ -758,6 +1064,217 @@ mod tests {
             assert!(PreparedIntent::decode(&truncated).is_err());
             assert!(DecisionRecord::decode(&truncated).is_err());
         }
+    }
+
+    fn commit_record(transaction: u64) -> DecisionRecord {
+        DecisionRecord {
+            transaction,
+            participants: vec!["left".to_owned()],
+            decision: Decision::Commit,
+        }
+    }
+
+    #[test]
+    fn a_prepared_footprint_blocks_other_writers_until_it_is_decided() {
+        let (_left, _right, left, _right_participant) = pair();
+        let intent = prepared(&left.database, "left", "a | insert { id: 1, v: 10 }");
+        left.database.prepare_distributed(20, &intent).unwrap();
+        // A writer of the same key cannot commit while the prepared
+        // transaction holds it, so the promised commit cannot be broken.
+        let error = left
+            .database
+            .execute("a | insert { id: 1, v: 99 }")
+            .unwrap_err();
+        assert!(error.to_string().contains("prepared distributed transaction 20"), "{error}");
+        // An unrelated key is free.
+        left.database.execute("a | insert { id: 2, v: 20 }").unwrap();
+        left.database.decide_distributed(20, &commit_record(20)).unwrap();
+        assert_eq!(
+            left.database.commit_distributed(20, &[]).unwrap(),
+            crate::database::CommitOutcome::Committed
+        );
+        assert_eq!(count(&left.database, "a | count"), 2);
+        assert_eq!(left.database.prepared_transaction_count(), 0);
+        // The lock is gone with the commit.
+        left.database
+            .execute("a | where id == 1 | set { v: 11 }")
+            .unwrap();
+        // A second commit is a no-op, never a second write.
+        assert_eq!(
+            left.database.commit_distributed(20, &[]).unwrap(),
+            crate::database::CommitOutcome::AlreadyCommitted
+        );
+    }
+
+    #[test]
+    fn prepare_validates_the_snapshot_so_commit_cannot_conflict_later() {
+        let (_left, _right, left, _right_participant) = pair();
+        left.database.execute("a | insert { id: 3, v: 30 }").unwrap();
+        let mut transaction = left.database.begin();
+        transaction
+            .execute_with(
+                &crate::security::Session::system(),
+                "a | where id == 3 | set { v: 31 }",
+                &[],
+            )
+            .unwrap();
+        let intent = transaction.into_prepared("left").unwrap();
+        // Someone else commits the same row after the snapshot.
+        left.database
+            .execute("a | where id == 3 | set { v: 32 }")
+            .unwrap();
+        let error = left.database.prepare_distributed(21, &intent).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SpydError::Query(spyd_core::error::QueryError::SerializationConflict(_))
+            ),
+            "{error}"
+        );
+        assert!(left.database.prepared_intent(21).unwrap().is_none());
+        assert_eq!(left.database.prepared_transaction_count(), 0);
+    }
+
+    #[test]
+    fn two_prepared_transactions_cannot_hold_the_same_key() {
+        let (_left, _right, left, _right_participant) = pair();
+        let first = prepared(&left.database, "left", "a | insert { id: 4, v: 40 }");
+        let second = prepared(&left.database, "left", "a | insert { id: 4, v: 41 }");
+        left.database.prepare_distributed(22, &first).unwrap();
+        assert!(left.database.prepare_distributed(23, &second).is_err());
+        left.database.abort_distributed(22, &[], "test").unwrap();
+        // With the first released, the second may prepare.
+        left.database.prepare_distributed(23, &second).unwrap();
+    }
+
+    #[test]
+    fn a_decision_is_final() {
+        let (_left, _right, left, _right_participant) = pair();
+        let intent = prepared(&left.database, "left", "a | insert { id: 5, v: 50 }");
+        left.database.prepare_distributed(24, &intent).unwrap();
+        left.database.decide_distributed(24, &commit_record(24)).unwrap();
+        // The same decision again is accepted; the opposite one never is.
+        left.database.decide_distributed(24, &commit_record(24)).unwrap();
+        assert!(left.database.abort_distributed(24, &[], "late").is_err());
+        left.database.commit_distributed(24, &[]).unwrap();
+        assert!(left.database.abort_distributed(24, &[], "late").is_err());
+
+        // An abort is final too, and a prepare that arrives after it is
+        // refused rather than resurrecting the transaction.
+        let other = prepared(&left.database, "left", "a | insert { id: 6, v: 60 }");
+        left.database.abort_distributed(25, &[], "coordinator gave up").unwrap();
+        assert!(left.database.prepare_distributed(25, &other).is_err());
+        assert!(left.database.commit_distributed(25, &[]).is_err());
+        assert_eq!(count(&left.database, "a | where id == 6 | count"), 0);
+    }
+
+    #[test]
+    fn an_undecided_intent_of_a_remote_coordinator_survives_a_restart_locked() {
+        let directory = TempDir::new().unwrap();
+        {
+            let database = open(directory.path());
+            database
+                .execute("create collection a { id: u64 primary, v: i64 }")
+                .unwrap();
+            let mut intent = prepared(&database, "left", "a | insert { id: 7, v: 70 }");
+            intent.origin = IntentOrigin::Remote;
+            database.prepare_distributed(26, &intent).unwrap();
+        }
+        // The participant restarts with no decision. Its coordinator may have
+        // committed, so the intent must stay and stay locked.
+        let database = open(directory.path());
+        assert!(database.prepared_intent(26).unwrap().is_some());
+        assert_eq!(database.prepared_transaction_count(), 1);
+        let error = database.execute("a | insert { id: 7, v: 71 }").unwrap_err();
+        assert!(error.to_string().contains("prepared distributed transaction 26"), "{error}");
+        // The coordinator's commit arrives and is applied exactly once.
+        database.decide_distributed(26, &commit_record(26)).unwrap();
+        database.commit_distributed(26, &[]).unwrap();
+        assert_eq!(
+            database.execute("a | where id == 7 | pick v").unwrap().rows,
+            vec![vec![Value::I64(70)]]
+        );
+    }
+
+    #[test]
+    fn an_undecided_intent_of_a_local_coordinator_is_aborted_on_restart() {
+        let directory = TempDir::new().unwrap();
+        {
+            let database = open(directory.path());
+            database
+                .execute("create collection a { id: u64 primary, v: i64 }")
+                .unwrap();
+            let intent = prepared(&database, "left", "a | insert { id: 8, v: 80 }");
+            database.prepare_distributed(27, &intent).unwrap();
+        }
+        let database = open(directory.path());
+        assert!(database.prepared_intent(27).unwrap().is_none());
+        assert_eq!(database.prepared_transaction_count(), 0);
+        assert!(matches!(
+            database.decision_record(27).unwrap().map(|record| record.decision),
+            Some(Decision::Abort { .. })
+        ));
+        database.execute("a | insert { id: 8, v: 81 }").unwrap();
+    }
+
+    #[test]
+    fn a_commit_decision_found_on_restart_is_applied_atomically() {
+        let directory = TempDir::new().unwrap();
+        {
+            let database = open(directory.path());
+            database
+                .execute("create collection a { id: u64 primary, v: i64 }")
+                .unwrap();
+            let mut intent = prepared(&database, "left", "a | insert { id: 9, v: 90 }");
+            intent.origin = IntentOrigin::Remote;
+            database.prepare_distributed(28, &intent).unwrap();
+            database.decide_distributed(28, &commit_record(28)).unwrap();
+            // Stop between the decision and the apply.
+        }
+        let database = open(directory.path());
+        assert_eq!(count(&database, "a | where id == 9 | count"), 1);
+        assert!(database.prepared_intent(28).unwrap().is_none());
+        assert_eq!(database.prepared_transaction_count(), 0);
+        // Reopening again neither applies twice nor fails.
+        drop(database);
+        let database = open(directory.path());
+        assert_eq!(count(&database, "a | where id == 9 | count"), 1);
+    }
+
+    #[test]
+    fn a_prepare_racing_an_abort_never_locks_keys_under_the_abort() {
+        let (_left, _right, left, _right_participant) = pair();
+        let database = Arc::clone(&left.database);
+        for round in 0..64u64 {
+            let transaction = 1_000 + round;
+            let intent = prepared(
+                &database,
+                "left",
+                &format!("a | insert {{ id: {}, v: 1 }}", 10_000 + round),
+            );
+            let preparer = {
+                let database = Arc::clone(&database);
+                std::thread::spawn(move || {
+                    let _ = database.prepare_distributed(transaction, &intent);
+                })
+            };
+            let aborter = {
+                let database = Arc::clone(&database);
+                std::thread::spawn(move || {
+                    let _ = database.abort_distributed(transaction, &[], "race");
+                })
+            };
+            preparer.join().unwrap();
+            aborter.join().unwrap();
+            // Whichever ran first, the abort is the final word and no intent or
+            // lock outlives it.
+            assert!(matches!(
+                database.decision_record(transaction).unwrap().map(|r| r.decision),
+                Some(Decision::Abort { .. })
+            ));
+            assert!(database.prepared_intent(transaction).unwrap().is_none(), "round {round}");
+        }
+        assert_eq!(database.prepared_transaction_count(), 0);
     }
 
     #[test]

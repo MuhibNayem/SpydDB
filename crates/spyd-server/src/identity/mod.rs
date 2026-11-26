@@ -115,6 +115,10 @@ impl IdentityState {
                 &identity.kerberos,
             )?))
         };
+        let token_signer = match token_signer {
+            Some(signer) => Some(signer),
+            None => Some(Arc::new(mint::TokenSigner::ephemeral(&identity.realm)?)),
+        };
         Ok(IdentityState {
             token_signer,
             oidc,
@@ -123,6 +127,13 @@ impl IdentityState {
             kerberos,
             jwt,
         })
+    }
+
+    /// Revoke a server-minted session token, returning whether it was valid and revoked.
+    pub(crate) fn revoke_session(&self, token: &str) -> bool {
+        self.token_signer
+            .as_ref()
+            .is_some_and(|signer| signer.revoke(token))
     }
 
     /// The provider names a browser SSO login may name. Sorted and unique.

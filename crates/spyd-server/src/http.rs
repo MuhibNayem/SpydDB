@@ -12,7 +12,7 @@
 //! request-line ambiguity. A request that breaks a framing rule is rejected
 //! before any of it reaches the engine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -35,8 +35,8 @@ use spyd_query::{CancellationToken, Database, PreparedStatement};
 use crate::metrics::Metrics;
 use crate::{
     ActiveGuard, AuthFailureLimiter, ClientIdentity, Databases, ServerConfig, TenantUsageMap,
-    WorkloadUsageMap, acquire_tenant_query, acquire_workload_query, authenticate, bounded_error,
-    workload_of,
+    WorkloadUsageMap, acquire_tenant_query, acquire_workload_query, authenticate,
+    authenticate_password, bounded_error, workload_of,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -82,6 +82,9 @@ pub(crate) struct HttpContext {
     pub(crate) active: Arc<AtomicUsize>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) otlp: Option<Arc<crate::otlp::OtlpExporter>>,
+    pub(crate) otlp_sampler: Arc<crate::otlp_ingest::TailSampler>,
+    pub(crate) cluster_lock: Arc<Mutex<()>>,
+    pub(crate) alert_lock: Arc<Mutex<()>>,
     pub(crate) tenant_usage: Arc<Mutex<TenantUsageMap>>,
     pub(crate) workload_usage: Arc<Mutex<WorkloadUsageMap>>,
     pub(crate) auth_limiter: Arc<Mutex<AuthFailureLimiter>>,
@@ -98,6 +101,8 @@ pub(crate) struct HttpContext {
     /// The bounded pool every statement runs through, shared with the other
     /// listeners because they are the same work on the same cores.
     pub(crate) pool: Arc<spyd_query::pool::StatementPool>,
+    pub(crate) replication_mgr: Arc<crate::replication_api::ReplicationManager>,
+    pub(crate) cluster_runtime: Arc<crate::cluster::ClusterRuntimeState>,
 }
 
 /// Bind and start the HTTP listener.
@@ -252,20 +257,19 @@ fn serve(
 }
 
 /// One request as it was received, before any of it is trusted.
-struct HttpRequest {
-    method: String,
-    path: String,
-    /// The raw query string, preserved for the SSO callback. It is only parsed
-    /// by the auth routes; every other route ignores it.
-    query: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    keep_alive: bool,
-    request_id: Option<String>,
+pub(crate) struct HttpRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The raw query string, preserved for the SSO callback and APM filters.
+    pub(crate) query: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) keep_alive: bool,
+    pub(crate) request_id: Option<String>,
 }
 
 impl HttpRequest {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -588,12 +592,14 @@ impl<S: Read + Write> Connection<S> {
         head.push_str(&response.status.to_string());
         head.push(' ');
         head.push_str(reason(response.status));
-        head.push_str("\r\nServer: spyddb\r\n");
-        head.push_str("Content-Type: application/json; charset=utf-8\r\n");
-        head.push_str("Cache-Control: no-store\r\n");
+        head.push_str("\r\nServer: spyddb\r\nContent-Type: ");
+        head.push_str(response.content_type);
+        head.push_str("\r\nCache-Control: no-store\r\n");
         head.push_str("X-Content-Type-Options: nosniff\r\n");
         head.push_str("Referrer-Policy: no-referrer\r\n");
-        head.push_str("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n");
+        head.push_str("Content-Security-Policy: ");
+        head.push_str(response.csp);
+        head.push_str("\r\n");
         if secure {
             head.push_str("Strict-Transport-Security: max-age=31536000\r\n");
         }
@@ -868,10 +874,27 @@ fn route(
         }
         return health(context);
     }
+    if request.path == "/v1/auth/providers" {
+        if request.method != "GET" && request.method != "HEAD" {
+            return method_not_allowed("GET, HEAD", request_id);
+        }
+        return auth_providers(context);
+    }
+    if request.path == "/v1/auth/login" {
+        if request.method != "POST" {
+            return method_not_allowed("POST", request_id);
+        }
+        return password_login(request, peer, context, request_id);
+    }
+    if let Some(asset) = studio_asset(request, request_id) {
+        return asset;
+    }
     // Browser SSO is the one route family that authenticates with the IdP
     // rather than a bearer token. It is still rate limited and still fails
     // closed; it simply has no bearer token to check.
-    if let Some(rest) = request.path.strip_prefix("/v1/auth/") {
+    if request.path != "/v1/auth/logout"
+        && let Some(rest) = request.path.strip_prefix("/v1/auth/")
+    {
         return auth_route(request, rest, peer, context, request_id);
     }
     let identity = match authorized(request, peer, context, request_id) {
@@ -906,6 +929,7 @@ fn route(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/v1/query") => query(request, &session, tenant, context, &database, request_id),
         ("POST", "/v1/search") => search(request, &session, tenant, context, &database, request_id),
+        ("POST", "/v1/suggest") => suggest(request, &session, tenant, context, &database, request_id),
         ("POST", "/v1/prepare") => prepare(request, &session, context, &database, request_id),
         ("POST", "/v1/execute") => {
             execute_prepared(request, &session, tenant, context, &database, request_id)
@@ -914,18 +938,580 @@ fn route(
             close_prepared(path, tenant, &session, context, request_id)
         }
         ("GET", "/v1/catalog") => catalog(&database, &session, request_id),
+        ("GET", "/v1/session") => session_info(&session, &database, context),
+        ("GET", "/v1/stats") => stats(&session, &database, context, request_id),
+        ("POST", "/v1/traces") => {
+            crate::apm_api::otlp_traces(request, &session, &database, context, request_id)
+        }
+        ("POST", "/v1/metrics") => crate::apm_api::otlp_metrics(request, &session, &database, request_id),
+        ("POST", "/v1/logs") => crate::apm_api::otlp_logs(request, &session, &database, request_id),
+        ("POST", "/v1/profiles") => {
+            crate::apm_api::apm_ingest_profile(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/apm/rum") => crate::apm_api::apm_ingest_rum(request, &session, &database, request_id),
+        ("POST", "/v1/apm/bootstrap") => crate::apm_api::apm_bootstrap(&session, &database, request_id),
+        ("GET", "/v1/apm/services") => crate::apm_api::apm_services(&session, &database, request_id),
+        ("GET", "/v1/apm/traces") => crate::apm_api::apm_traces(request, &session, &database, request_id),
+        ("GET", path) if path.starts_with("/v1/apm/traces/") => crate::apm_api::apm_trace_detail(
+            &path["/v1/apm/traces/".len()..],
+            &session,
+            &database,
+            request_id,
+        ),
+        ("GET", "/v1/apm/service-map") => crate::apm_api::apm_service_map(&session, &database, request_id),
+        ("GET", "/v1/apm/errors") => crate::apm_api::apm_errors(&session, &database, request_id),
+        ("POST", path) if path.starts_with("/v1/apm/errors/") && path.ends_with("/status") => {
+            let mid = &path["/v1/apm/errors/".len()..path.len() - "/status".len()];
+            crate::apm_api::apm_update_error_status(mid, request, &session, &database, request_id)
+        }
+        ("GET", "/v1/apm/profiles") => crate::apm_api::apm_profiles(request, &session, &database, request_id),
+        ("GET", "/v1/apm/rum") => crate::apm_api::apm_rum(request, &session, &database, request_id),
+        ("GET", "/v1/apm/synthetics") => crate::apm_api::apm_synthetics_list(&session, &database, request_id),
+        ("POST", "/v1/apm/synthetics") => {
+            crate::apm_api::apm_synthetics_create(request, &session, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/apm/synthetics/") => {
+            crate::apm_api::apm_synthetics_delete(
+                &path["/v1/apm/synthetics/".len()..],
+                &session,
+                &database,
+                request_id,
+            )
+        }
+        ("POST", "/v1/apm/synthetics/run") => {
+            crate::apm_api::apm_synthetics_run(request, &session, &database, request_id)
+        }
+        ("GET", "/v1/apm/sampling") => crate::apm_api::apm_sampling_get(context),
+        ("PUT", "/v1/apm/sampling") => {
+            crate::apm_api::apm_sampling_put(request, &session, &database, context, request_id)
+        }
+        ("GET", "/v1/cluster/topology") => {
+            crate::cluster::cluster_topology(&session, context, &database, request_id)
+        }
+        ("GET", "/v1/cluster/catalog/sync") => {
+            crate::cluster::cluster_catalog_sync(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/catalog/replicate") => {
+            crate::cluster::cluster_catalog_replicate(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/nodes") => {
+            crate::cluster::cluster_upsert_node(request, &session, context, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/cluster/nodes/") => {
+            crate::cluster::cluster_delete_node(
+                &path["/v1/cluster/nodes/".len()..],
+                &session,
+                context,
+                &database,
+                request_id,
+            )
+        }
+        ("POST", "/v1/cluster/shards") => {
+            crate::cluster::cluster_create_shards(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/shards/split") => {
+            crate::cluster::cluster_split_shard(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/shards/rebalance") => {
+            crate::cluster::cluster_rebalance_shard(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/insert") => {
+            crate::cluster::cluster_insert(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/query") => {
+            crate::cluster::cluster_query(request, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/cluster/raft/groups") => {
+            crate::cluster::cluster_raft_groups_list(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/raft/groups") => {
+            crate::cluster::cluster_raft_groups_create(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx") => {
+            crate::tx_coordinator::cluster_tx_execute(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx/prepare") => {
+            crate::tx_coordinator::cluster_tx_prepare(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx/commit") => {
+            crate::tx_coordinator::cluster_tx_commit(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx/abort") => {
+            crate::tx_coordinator::cluster_tx_abort(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx/forget") => {
+            crate::tx_coordinator::cluster_tx_forget(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/tx/recover") => {
+            crate::tx_coordinator::cluster_tx_recover(request, &session, context, &database, request_id)
+        }
+        ("GET", path) if path.starts_with("/v1/cluster/schema/") => {
+            crate::cluster::cluster_schema_get(
+                &path["/v1/cluster/schema/".len()..],
+                &session,
+                &database,
+                request_id,
+            )
+        }
+        ("POST", "/v1/cluster/links") => {
+            crate::cluster::cluster_create_link(request, &session, context, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/cluster/links/") => {
+            crate::cluster::cluster_delete_link(
+                &path["/v1/cluster/links/".len()..],
+                &session,
+                context,
+                &database,
+                request_id,
+            )
+        }
+        ("GET", "/v1/cluster/ccr") => {
+            crate::cluster::cluster_ccr_list(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/ccr") => {
+            crate::cluster::cluster_ccr_create(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/ccr/sync") => {
+            crate::cluster::cluster_ccr_sync(request, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/cluster/ccr/conflicts") => {
+            crate::cluster::cluster_ccr_conflicts(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/ccr/feed/ensure") => {
+            crate::cluster::cluster_ccr_feed_ensure(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/ccr/feed/read") => {
+            crate::cluster::cluster_ccr_feed_read(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/ccr/feed/ack") => {
+            crate::cluster::cluster_ccr_feed_ack(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/dr/drill") => {
+            crate::cluster::cluster_dr_drill(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/dr/failover") => {
+            crate::cluster::cluster_dr_failover(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/cluster/dr/failback") => {
+            crate::cluster::cluster_dr_failback(request, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/alerts/channels") => {
+            crate::alerting::alerts_channels_list(&session, &database, request_id)
+        }
+        ("POST", "/v1/alerts/channels") => {
+            crate::alerting::alerts_channels_create(request, &session, &database, request_id)
+        }
+        ("POST", path) if path.starts_with("/v1/alerts/channels/") && path.ends_with("/test") => {
+            let mid = &path["/v1/alerts/channels/".len()..path.len() - "/test".len()];
+            crate::alerting::alerts_channels_test(mid, &session, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/alerts/channels/") => {
+            crate::alerting::alerts_channels_delete(
+                &path["/v1/alerts/channels/".len()..],
+                &session,
+                &database,
+                request_id,
+            )
+        }
+        ("GET", "/v1/alerts/rules") => {
+            crate::alerting::alerts_rules_list(&session, &database, request_id)
+        }
+        ("POST", "/v1/alerts/rules") => {
+            crate::alerting::alerts_rules_create(request, &session, &database, request_id)
+        }
+        ("POST", path) if path.starts_with("/v1/alerts/rules/") && path.ends_with("/silence") => {
+            let mid = &path["/v1/alerts/rules/".len()..path.len() - "/silence".len()];
+            crate::alerting::alerts_rules_silence(mid, request, &session, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/alerts/rules/") => {
+            crate::alerting::alerts_rules_delete(
+                &path["/v1/alerts/rules/".len()..],
+                &session,
+                &database,
+                request_id,
+            )
+        }
+        ("POST", "/v1/alerts/evaluate") => {
+            crate::alerting::alerts_evaluate(&session, context, &database, request_id)
+        }
+        ("GET", "/v1/alerts/events") => {
+            crate::alerting::alerts_events_list(&session, &database, request_id)
+        }
+        ("GET", "/v1/slos") => crate::alerting::slos_list(&session, &database, request_id),
+        ("POST", "/v1/slos") => {
+            crate::alerting::slos_create(request, &session, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/slos/") => crate::alerting::slos_delete(
+            &path["/v1/slos/".len()..],
+            &session,
+            &database,
+            request_id,
+        ),
+        ("GET", "/v1/replication/wal/stream") => {
+            crate::replication_api::wal_stream(request, &session, &database, request_id)
+        }
+        ("GET", "/v1/replication/status") => {
+            crate::replication_api::status(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/replication/follow") => {
+            crate::replication_api::follow(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/replication/fence") => {
+            crate::replication_api::fence(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/replication/promote") => {
+            crate::replication_api::promote(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/replication/lease/renew") => {
+            crate::replication_api::renew_lease(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/auth/logout") => password_logout(request, context),
         ("POST", path) if path.starts_with("/v1/cancel/") => {
             cancel(path, tenant, session.user(), context, request_id)
         }
+        (_, "/v1/traces" | "/v1/metrics" | "/v1/logs" | "/v1/profiles" | "/v1/apm/rum" | "/v1/apm/bootstrap") => {
+            method_not_allowed("POST", request_id)
+        }
+        (_, "/v1/apm/sampling") => method_not_allowed("GET, PUT", request_id),
+        (_, "/v1/replication/wal/stream" | "/v1/replication/status") => {
+            method_not_allowed("GET", request_id)
+        }
+        (_, "/v1/replication/follow" | "/v1/replication/fence" | "/v1/replication/promote" | "/v1/replication/lease/renew") => {
+            method_not_allowed("POST", request_id)
+        }
+        (
+            _,
+            "/v1/cluster/topology" | "/v1/cluster/catalog/sync" | "/v1/cluster/ccr/conflicts",
+        ) => method_not_allowed("GET", request_id),
+        (_, "/v1/cluster/raft/groups" | "/v1/cluster/ccr") => {
+            method_not_allowed("GET, POST", request_id)
+        }
+        (_, path) if path.starts_with("/v1/cluster/schema/") => {
+            method_not_allowed("GET", request_id)
+        }
+        (
+            _,
+            "/v1/cluster/catalog/replicate"
+            | "/v1/cluster/nodes"
+            | "/v1/cluster/shards"
+            | "/v1/cluster/shards/split"
+            | "/v1/cluster/shards/rebalance"
+            | "/v1/cluster/insert"
+            | "/v1/cluster/query"
+            | "/v1/cluster/tx"
+            | "/v1/cluster/tx/prepare"
+            | "/v1/cluster/tx/commit"
+            | "/v1/cluster/tx/abort"
+            | "/v1/cluster/tx/forget"
+            | "/v1/cluster/tx/recover"
+            | "/v1/cluster/links"
+            | "/v1/cluster/ccr/sync"
+            | "/v1/cluster/ccr/feed/ensure"
+            | "/v1/cluster/ccr/feed/read"
+            | "/v1/cluster/ccr/feed/ack"
+            | "/v1/cluster/dr/drill"
+            | "/v1/cluster/dr/failover"
+            | "/v1/cluster/dr/failback",
+        ) => method_not_allowed("POST", request_id),
         (_, "/v1/query") => method_not_allowed("POST", request_id),
         (_, "/v1/search") => method_not_allowed("POST", request_id),
+        (_, "/v1/suggest") => method_not_allowed("POST", request_id),
         (_, "/v1/prepare") => method_not_allowed("POST", request_id),
         (_, "/v1/execute") => method_not_allowed("POST", request_id),
         (_, path) if path.starts_with("/v1/prepared/") => method_not_allowed("DELETE", request_id),
         (_, "/v1/catalog") => method_not_allowed("GET", request_id),
+        (_, "/v1/session") => method_not_allowed("GET", request_id),
+        (_, "/v1/stats") => method_not_allowed("GET", request_id),
+        (_, "/v1/auth/logout") => method_not_allowed("POST", request_id),
         (_, path) if path.starts_with("/v1/cancel/") => method_not_allowed("POST", request_id),
         _ => not_found(request_id),
     }
+}
+
+const JSON_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+const STUDIO_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+fn studio_asset(request: &HttpRequest, request_id: &str) -> Option<HttpResponse> {
+    let (content_type, body) = match request.path.as_str() {
+        "/" | "/studio" => ("text/html; charset=utf-8", crate::studio::INDEX_HTML),
+        "/studio/app.css" => ("text/css; charset=utf-8", crate::studio::APP_CSS),
+        "/studio/app.js" => ("application/javascript; charset=utf-8", crate::studio::APP_JS),
+        "/studio/icon.svg" => ("image/svg+xml", crate::studio::ICON_SVG),
+        "/studio/bg.svg" => ("image/svg+xml", crate::studio::BG_SVG),
+        _ => return None,
+    };
+    if request.method != "GET" && request.method != "HEAD" {
+        return Some(method_not_allowed("GET, HEAD", request_id));
+    }
+    Some(HttpResponse::static_asset(
+        200,
+        content_type,
+        STUDIO_CSP,
+        body.as_bytes().to_vec(),
+    ))
+}
+
+#[derive(Serialize)]
+struct AuthProvidersResponse {
+    password: bool,
+    bearer: bool,
+    sso: Vec<SsoProviderSummary>,
+}
+
+#[derive(Serialize)]
+struct SsoProviderSummary {
+    name: String,
+    kind: &'static str,
+}
+
+fn auth_providers(context: &HttpContext) -> HttpResponse {
+    let config = context.configuration.read();
+    let mut sso = Vec::with_capacity(config.identity.oidc.len() + config.identity.saml.len());
+    for oidc in &config.identity.oidc {
+        sso.push(SsoProviderSummary {
+            name: oidc.name.clone(),
+            kind: "oidc",
+        });
+    }
+    for saml in &config.identity.saml {
+        sso.push(SsoProviderSummary {
+            name: saml.name.clone(),
+            kind: "saml",
+        });
+    }
+    HttpResponse::json_value(
+        200,
+        &AuthProvidersResponse {
+            password: true,
+            bearer: true,
+            sso,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordLoginBody {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct PasswordLoginResponse<'a> {
+    token: &'a str,
+    user: &'a str,
+    roles: &'a [String],
+    expires_in: u64,
+}
+
+fn password_login(
+    request: &HttpRequest,
+    peer: IpAddr,
+    context: &HttpContext,
+    request_id: &str,
+) -> HttpResponse {
+    if !is_json(request.header("content-type")) {
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
+    }
+    let body: PasswordLoginBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(
+                400,
+                "invalid_json",
+                &format!("the body does not match the login contract: {error}"),
+                Some(request_id),
+                None,
+            );
+        }
+    };
+    let Some((identity, provider)) = authenticate_password(
+        &context.configuration,
+        Some(&context.identity),
+        &body.username,
+        &body.password,
+    ) else {
+        context.metrics.authentication_failed();
+        if context.auth_limiter.lock().failed(peer) {
+            return unauthorized(request_id, "invalid username or password");
+        }
+        return too_many_attempts(request_id);
+    };
+    context.auth_limiter.lock().succeeded(peer);
+    let Some(signer) = context.identity.token_signer.as_ref() else {
+        return error_response(
+            500,
+            "internal_error",
+            "session signing is unavailable",
+            Some(request_id),
+            None,
+        );
+    };
+    let Ok(token) = signer.mint(
+        &identity.user,
+        &identity.roles,
+        identity.tenant,
+        &identity.attributes,
+        provider,
+    ) else {
+        return error_response(
+            500,
+            "internal_error",
+            "the session token cannot be minted",
+            Some(request_id),
+            None,
+        );
+    };
+    HttpResponse::json_value(
+        200,
+        &PasswordLoginResponse {
+            token: &token,
+            user: &identity.user,
+            roles: &identity.roles,
+            expires_in: signer.lifetime().as_secs(),
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct LogoutResponse {
+    revoked: bool,
+}
+
+fn password_logout(request: &HttpRequest, context: &HttpContext) -> HttpResponse {
+    let revoked = request
+        .header("authorization")
+        .and_then(bearer)
+        .is_some_and(|token| context.identity.revoke_session(token));
+    HttpResponse::json_value(200, &LogoutResponse { revoked })
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    user: String,
+    roles: Vec<String>,
+    tenant: Option<u64>,
+    database: String,
+    databases: Vec<String>,
+    can_manage: bool,
+    version: &'static str,
+    draining: bool,
+}
+
+fn session_info(
+    session: &Session,
+    database: &Arc<Database>,
+    context: &HttpContext,
+) -> HttpResponse {
+    let can_manage =
+        spyd_query::security::authorize_manage(database.catalog().as_ref(), session).is_ok();
+    HttpResponse::json_value(
+        200,
+        &SessionResponse {
+            user: session.user().to_owned(),
+            roles: session.roles().to_vec(),
+            tenant: session.tenant(),
+            database: session.database_name().to_owned(),
+            databases: context.databases.names(),
+            can_manage,
+            version: env!("CARGO_PKG_VERSION"),
+            draining: context.draining.load(Ordering::Acquire),
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct PoolStatsResponse {
+    active: u64,
+    waiting: u64,
+    max_workers: u64,
+    max_waiting: u64,
+    admitted_total: u64,
+    completed_total: u64,
+    refused_queue_full_total: u64,
+    refused_timeout_total: u64,
+    refused_cancelled_total: u64,
+    wait_micros_total: u64,
+    wait_micros_longest: u64,
+}
+
+#[derive(Serialize)]
+struct StatsResponse {
+    connections_total: u64,
+    active_connections: u64,
+    authentication_failures_total: u64,
+    frames_rejected_total: u64,
+    queries_total: u64,
+    queries_failed_total: u64,
+    queries_cancelled_total: u64,
+    bytes_in_total: u64,
+    bytes_out_total: u64,
+    http_requests_total: u64,
+    http_requests_failed_total: u64,
+    prepared_created_total: u64,
+    prepared_hits_total: u64,
+    prepared_expired_total: u64,
+    prepared_missed_total: u64,
+    query_latency_buckets: Vec<u64>,
+    query_latency_count: u64,
+    query_latency_sum_micros: u64,
+    pool: PoolStatsResponse,
+}
+
+fn stats(
+    session: &Session,
+    database: &Arc<Database>,
+    context: &HttpContext,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(error) = spyd_query::security::authorize_manage(database.catalog().as_ref(), session) {
+        return query_error(&error, request_id, None);
+    }
+    let snapshot = context.metrics.snapshot();
+    let pool = context.pool.snapshot();
+    let max_waiting = context.pool.config().queue_depth as u64;
+    HttpResponse::json_value(
+        200,
+        &StatsResponse {
+            connections_total: snapshot.connections_total,
+            active_connections: snapshot.active_connections,
+            authentication_failures_total: snapshot.authentication_failures_total,
+            frames_rejected_total: snapshot.frames_rejected_total,
+            queries_total: snapshot.queries_total,
+            queries_failed_total: snapshot.queries_failed_total,
+            queries_cancelled_total: snapshot.queries_cancelled_total,
+            bytes_in_total: snapshot.bytes_in_total,
+            bytes_out_total: snapshot.bytes_out_total,
+            http_requests_total: snapshot.http_requests_total,
+            http_requests_failed_total: snapshot.http_requests_failed_total,
+            prepared_created_total: snapshot.prepared_created_total,
+            prepared_hits_total: snapshot.prepared_hits_total,
+            prepared_expired_total: snapshot.prepared_expired_total,
+            prepared_missed_total: snapshot.prepared_missed_total,
+            query_latency_buckets: snapshot.query_latency_buckets,
+            query_latency_count: snapshot.query_latency_count,
+            query_latency_sum_micros: snapshot.query_latency_sum_micros,
+            pool: PoolStatsResponse {
+                active: pool.running,
+                waiting: pool.waiting,
+                max_workers: pool.workers,
+                max_waiting,
+                admitted_total: pool.admitted_total,
+                completed_total: pool.completed_total,
+                refused_queue_full_total: pool.refused_queue_full_total,
+                refused_timeout_total: pool.refused_timeout_total,
+                refused_cancelled_total: pool.refused_cancelled_total,
+                wait_micros_total: pool.wait_micros_total,
+                wait_micros_longest: pool.wait_micros_longest,
+            },
+        },
+    )
 }
 
 /// The browser SSO surface: `/v1/auth/{name}/login` and
@@ -967,8 +1553,7 @@ fn auth_route(
                     HttpResponse::empty(302).with_header("Location", location)
                 }
                 Ok(super::identity::LoginResponse::AutoPost(html)) => {
-                    let mut response = HttpResponse::json(200, html.into_bytes())
-                        .with_header("Content-Type", "text/html; charset=utf-8");
+                    let mut response = HttpResponse::html(200, html.into_bytes());
                     response.request_id = Some(request_id.to_owned());
                     response
                 }
@@ -1116,6 +1701,10 @@ struct SearchBody {
     skip: Option<u64>,
     #[serde(default)]
     query_id: Option<u64>,
+    #[serde(default)]
+    distributed: bool,
+    #[serde(default)]
+    clusters: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1125,6 +1714,7 @@ struct SearchHitResponse {
     field: String,
     score: f64,
     snippet: String,
+    highlights: BTreeMap<String, String>,
     document: serde_json::Value,
 }
 
@@ -1133,7 +1723,35 @@ struct SearchResponse {
     query_id: u64,
     took_ms: u64,
     total: usize,
+    facets: BTreeMap<String, usize>,
     hits: Vec<SearchHitResponse>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuggestBody {
+    prefix: String,
+    #[serde(default)]
+    collections: Vec<String>,
+    #[serde(default)]
+    take: Option<u64>,
+    #[serde(default)]
+    query_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SuggestItemResponse {
+    term: String,
+    collection: String,
+    documents: u64,
+    frequency: u64,
+}
+
+#[derive(Serialize)]
+struct SuggestResponse {
+    query_id: u64,
+    took_ms: u64,
+    suggestions: Vec<SuggestItemResponse>,
 }
 
 #[derive(Serialize)]
@@ -1689,6 +2307,15 @@ fn query(
             None,
         );
     }
+    if let Ok(parsed) = spyd_query::parse_statement(&body.sql)
+        && matches!(
+            spyd_query::statement_need(&parsed),
+            spyd_query::StatementNeed::Write
+        )
+        && let Err(resp) = crate::replication_api::ensure_not_fenced(database, request_id)
+    {
+        return resp;
+    }
     execute_and_respond(
         context,
         session,
@@ -1830,6 +2457,27 @@ fn search(
         );
     }
 
+    if body.distributed || !body.clusters.is_empty() {
+        let boost_map: HashMap<String, f64> = boosts.into_iter().collect();
+        return crate::cluster::distributed_search(
+            request,
+            crate::cluster::DistributedSearchParams {
+                query: &body.query,
+                collections: &body.collections,
+                boost: &boost_map,
+                min_match: body.min_match,
+                take: body.take,
+                skip: body.skip,
+                query_id: body.query_id,
+                clusters: &body.clusters,
+            },
+            session,
+            context,
+            database,
+            request_id,
+        );
+    }
+
     let mut sql = String::from("search $1");
     if !body.collections.is_empty() {
         sql.push_str(" in (");
@@ -1879,7 +2527,9 @@ fn search(
         Err(response) => return response,
     };
 
+    let mut facets: BTreeMap<String, usize> = BTreeMap::new();
     let mut hits = Vec::with_capacity(result.rows.len());
+    let highlight_opts = spyd_query::search::HighlightOptions::default();
     for row in &result.rows {
         let collection = match row.first() {
             Some(Value::Text(s) | Value::String(s)) => s.to_string(),
@@ -1907,12 +2557,33 @@ fn search(
             }
             _ => serde_json::Value::Null,
         };
+        let mut highlights = BTreeMap::new();
+        if let serde_json::Value::Object(ref map) = document {
+            for (field_name, value) in map {
+                let Some(raw_text) = value.as_str() else {
+                    continue;
+                };
+                let highlighted = if raw_text.chars().count() <= 220 {
+                    spyd_query::search::highlight_partial(raw_text, &body.query, &highlight_opts)
+                        .ok()
+                } else {
+                    spyd_query::search::snippet_partial(raw_text, &body.query, 220).ok()
+                };
+                if let Some(rendered) = highlighted
+                    && rendered.contains(&highlight_opts.before)
+                {
+                    highlights.insert(field_name.clone(), rendered);
+                }
+            }
+        }
+        *facets.entry(collection.clone()).or_insert(0) += 1;
         hits.push(SearchHitResponse {
             collection,
             id,
             field,
             score,
             snippet,
+            highlights,
             document,
         });
     }
@@ -1920,7 +2591,135 @@ fn search(
         query_id,
         took_ms: elapsed.as_millis() as u64,
         total: hits.len(),
+        facets,
         hits,
+    };
+    send_limited_json(context, request_id, query_id, &response)
+}
+
+fn suggest(
+    request: &HttpRequest,
+    session: &Session,
+    tenant: Option<u64>,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if !is_json(request.header("content-type")) {
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
+    }
+    let body: SuggestBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(
+                400,
+                "invalid_json",
+                &format!("the body does not match the suggest contract: {error}"),
+                Some(request_id),
+                None,
+            );
+        }
+    };
+    if body.prefix.trim().is_empty() || body.prefix.len() > 256 {
+        return error_response(
+            400,
+            "invalid_request",
+            "`prefix` must be non-empty and at most 256 bytes",
+            Some(request_id),
+            None,
+        );
+    }
+    for coll in &body.collections {
+        if !is_valid_search_collection_pattern(coll) {
+            return error_response(
+                400,
+                "invalid_request",
+                &format!("invalid collection target `{coll}`"),
+                Some(request_id),
+                None,
+            );
+        }
+    }
+    if let Some(t) = body.take
+        && (t == 0 || t > 100)
+    {
+        return error_response(
+            400,
+            "invalid_request",
+            "`take` must be in 1..=100",
+            Some(request_id),
+            None,
+        );
+    }
+
+    let mut sql = String::from("suggest $1");
+    if !body.collections.is_empty() {
+        sql.push_str(" in (");
+        for (i, coll) in body.collections.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('"');
+            sql.push_str(coll);
+            sql.push('"');
+        }
+        sql.push(')');
+    }
+    if let Some(t) = body.take {
+        sql.push_str(&format!(" take {t}"));
+    }
+
+    let params = [Value::Text(Arc::from(body.prefix.as_str()))];
+    let (query_id, result, elapsed) = match run_with_quotas(
+        context,
+        session,
+        tenant,
+        request_id,
+        body.query_id,
+        "http.suggest",
+        |token| database.execute_with_as_cancellable(session, &sql, &params, token),
+    ) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+
+    let mut suggestions = Vec::with_capacity(result.rows.len());
+    for row in &result.rows {
+        let term = match row.first() {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let collection = match row.get(1) {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let documents = match row.get(2) {
+            Some(Value::U64(n)) => *n,
+            Some(Value::I64(n)) if *n >= 0 => *n as u64,
+            _ => 0,
+        };
+        let frequency = match row.get(3) {
+            Some(Value::U64(n)) => *n,
+            Some(Value::I64(n)) if *n >= 0 => *n as u64,
+            _ => 0,
+        };
+        suggestions.push(SuggestItemResponse {
+            term,
+            collection,
+            documents,
+            frequency,
+        });
+    }
+    let response = SuggestResponse {
+        query_id,
+        took_ms: elapsed.as_millis() as u64,
+        suggestions,
     };
     send_limited_json(context, request_id, query_id, &response)
 }
@@ -2220,7 +3019,7 @@ impl Write for LimitedBody {
     }
 }
 
-fn query_error(error: &SpydError, request_id: &str, query_id: Option<u64>) -> HttpResponse {
+pub(crate) fn query_error(error: &SpydError, request_id: &str, query_id: Option<u64>) -> HttpResponse {
     let (status, code) = classify(error);
     if status >= 500 {
         tracing::error!(
@@ -2347,14 +3146,27 @@ fn cancel(
 
 #[derive(Serialize)]
 struct CatalogResponse {
+    schemas: Vec<String>,
     collections: Vec<CollectionResponse>,
+    views: Vec<ViewResponse>,
+    roles: Vec<RoleResponse>,
+    policies: Vec<PolicyResponse>,
+    rule_policies: Vec<RulePolicyResponse>,
+    change_streams: Vec<String>,
+    data_streams: Vec<String>,
+    pipelines: Vec<String>,
+    transforms: Vec<String>,
+    stream_jobs: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct CollectionResponse {
+    schema: String,
     name: String,
+    schemaless: bool,
     fields: Vec<FieldResponse>,
     indexes: Vec<IndexResponse>,
+    foreign_keys: Vec<ForeignKeyResponse>,
 }
 
 #[derive(Serialize)]
@@ -2365,6 +3177,8 @@ struct FieldResponse {
     primary_key: bool,
     auto_increment: bool,
     encrypted: bool,
+    default: Option<String>,
+    layout: &'static str,
 }
 
 #[derive(Serialize)]
@@ -2376,52 +3190,263 @@ struct IndexResponse {
     building: bool,
 }
 
+#[derive(Serialize)]
+struct ForeignKeyResponse {
+    name: String,
+    fields: Vec<String>,
+    parent: String,
+    parent_fields: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ViewResponse {
+    schema: String,
+    name: String,
+    materialized: bool,
+    source: String,
+}
+
+#[derive(Serialize)]
+struct RoleResponse {
+    name: String,
+    rules: Vec<PrivilegeRuleResponse>,
+}
+
+#[derive(Serialize)]
+struct PrivilegeRuleResponse {
+    grant: bool,
+    privileges: Vec<String>,
+    fields: BTreeMap<String, Vec<String>>,
+    object_kind: String,
+    objects: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MaskResponse {
+    field: String,
+    expression: String,
+    roles: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PolicyResponse {
+    name: String,
+    schema: String,
+    collection: String,
+    filter: Option<String>,
+    deny: Option<String>,
+    masks: Vec<MaskResponse>,
+}
+
+#[derive(Serialize)]
+struct RulePolicyRuleResponse {
+    condition: String,
+    action: String,
+}
+
+#[derive(Serialize)]
+struct RulePolicyResponse {
+    name: String,
+    rules: Vec<RulePolicyRuleResponse>,
+    log: Option<String>,
+}
+
 /// The schema of every collection the session may select from.
 ///
-/// This is the metadata source for the JDBC driver. It carries names and
-/// types only: no row, no policy expression, and no value.
+/// This is the metadata source for drivers and the Web Studio. Security and
+/// streaming metadata are populated only when the session holds the
+/// management privilege.
 fn catalog(database: &Arc<Database>, session: &Session, request_id: &str) -> HttpResponse {
     if let Err(error) = database.synchronize_replication() {
         return query_error(&error, request_id, None);
     }
     let catalog = database.catalog();
     let visible = catalog.as_ref();
+    let can_manage = spyd_query::security::authorize_manage(visible, session).is_ok();
+    let schemas = visible.schemas().map(str::to_owned).collect();
     let collections = visible
         .collections()
         .filter(|collection| spyd_query::security::may_select(visible, session, &collection.name))
-        .map(|collection| CollectionResponse {
-            name: collection.name.clone(),
-            fields: collection
-                .live_fields()
-                .map(|field| FieldResponse {
-                    name: field.name.clone(),
-                    data_type: format!("{:?}", field.data_type),
-                    nullable: field.nullable,
-                    primary_key: collection.is_key_field(field.id),
-                    auto_increment: field.auto_increment,
-                    encrypted: field.encrypted,
-                })
-                .collect(),
-            indexes: collection
-                .indexes
+        .map(|collection| {
+            let foreign_keys = collection
+                .foreign_keys
                 .iter()
-                .map(|index| IndexResponse {
-                    name: index.name.clone(),
-                    fields: index
-                        .fields
+                .map(|fk| {
+                    let parent_coll = visible
+                        .collections()
+                        .find(|c| c.schema == fk.parent_schema && c.name == fk.parent);
+                    let parent_fields = fk
+                        .parent_fields
                         .iter()
                         .filter_map(|id| {
-                            collection.field_by_id(*id).map(|field| field.name.clone())
+                            parent_coll
+                                .and_then(|pc| pc.field_by_id(*id))
+                                .map(|field| field.name.clone())
                         })
-                        .collect(),
-                    unique: index.unique,
-                    kind: index.kind.as_str().to_owned(),
-                    building: index.building,
+                        .collect();
+                    ForeignKeyResponse {
+                        name: fk.name.clone(),
+                        fields: fk
+                            .fields
+                            .iter()
+                            .filter_map(|id| {
+                                collection.field_by_id(*id).map(|field| field.name.clone())
+                            })
+                            .collect(),
+                        parent: fk.parent_display(),
+                        parent_fields,
+                    }
                 })
-                .collect(),
+                .collect();
+            CollectionResponse {
+                schema: collection.schema.clone(),
+                name: collection.name.clone(),
+                schemaless: collection.schemaless,
+                fields: collection
+                    .live_fields()
+                    .map(|field| FieldResponse {
+                        name: field.name.clone(),
+                        data_type: format!("{:?}", field.data_type),
+                        nullable: field.nullable,
+                        primary_key: collection.is_key_field(field.id),
+                        auto_increment: field.auto_increment,
+                        encrypted: field.encrypted,
+                        default: field.default.clone(),
+                        layout: match field.layout {
+                            spyd_query::catalog::Layout::Row => "row",
+                            spyd_query::catalog::Layout::Column => "column",
+                        },
+                    })
+                    .collect(),
+                indexes: collection
+                    .indexes
+                    .iter()
+                    .map(|index| IndexResponse {
+                        name: index.name.clone(),
+                        fields: index
+                            .fields
+                            .iter()
+                            .filter_map(|id| {
+                                collection.field_by_id(*id).map(|field| field.name.clone())
+                            })
+                            .collect(),
+                        unique: index.unique,
+                        kind: index.kind.as_str().to_owned(),
+                        building: index.building,
+                    })
+                    .collect(),
+                foreign_keys,
+            }
         })
         .collect();
-    HttpResponse::json_value(200, &CatalogResponse { collections })
+    let views = visible
+        .views()
+        .filter(|view| {
+            spyd_query::security::may_select(visible, session, &view.name)
+                || spyd_query::security::may_select(visible, session, &view.display())
+        })
+        .map(|view| ViewResponse {
+            schema: view.schema.clone(),
+            name: view.name.clone(),
+            materialized: view.materialized,
+            source: view.source.clone(),
+        })
+        .collect();
+    let (roles, policies, rule_policies, change_streams, data_streams, pipelines, transforms, stream_jobs) =
+        if can_manage {
+            let sec = visible.security();
+            let roles = sec
+                .roles
+                .values()
+                .map(|role| RoleResponse {
+                    name: role.name.clone(),
+                    rules: role
+                        .rules
+                        .iter()
+                        .map(|rule| PrivilegeRuleResponse {
+                            grant: rule.grant,
+                            privileges: rule.privileges.clone(),
+                            fields: rule.fields.clone(),
+                            object_kind: rule.object_kind.clone(),
+                            objects: rule.objects.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            let policies = sec
+                .policies
+                .values()
+                .map(|policy| PolicyResponse {
+                    name: policy.name.clone(),
+                    schema: policy.collection_schema.clone(),
+                    collection: policy.collection.clone(),
+                    filter: policy.filter.clone(),
+                    deny: policy.deny.clone(),
+                    masks: policy
+                        .masks
+                        .iter()
+                        .map(|mask| MaskResponse {
+                            field: mask.field.clone(),
+                            expression: mask.expression.clone(),
+                            roles: mask.roles.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            let rule_policies = sec
+                .rule_policies
+                .values()
+                .map(|rp| RulePolicyResponse {
+                    name: rp.name.clone(),
+                    rules: rp
+                        .rules
+                        .iter()
+                        .map(|r| RulePolicyRuleResponse {
+                            condition: r.condition.clone(),
+                            action: r.action.clone(),
+                        })
+                        .collect(),
+                    log: rp.log.clone(),
+                })
+                .collect();
+            (
+                roles,
+                policies,
+                rule_policies,
+                visible.change_streams().map(|s| s.display()).collect(),
+                visible.data_streams().map(|s| s.display()).collect(),
+                visible.pipelines().map(|p| p.display()).collect(),
+                visible.transforms().map(|t| t.display()).collect(),
+                visible.stream_jobs().map(|j| j.display()).collect(),
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+    HttpResponse::json_value(
+        200,
+        &CatalogResponse {
+            schemas,
+            collections,
+            views,
+            roles,
+            policies,
+            rule_policies,
+            change_streams,
+            data_streams,
+            pipelines,
+            transforms,
+            stream_jobs,
+        },
+    )
 }
 
 #[derive(Serialize)]
@@ -2475,8 +3500,8 @@ fn preflight(request: &HttpRequest, context: &HttpContext, request_id: &str) -> 
     let method = request
         .header("access-control-request-method")
         .unwrap_or("GET");
-    if !matches!(method, "GET" | "POST" | "DELETE" | "OPTIONS") {
-        return method_not_allowed("GET, POST, DELETE, OPTIONS", request_id);
+    if !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "OPTIONS") {
+        return method_not_allowed("GET, POST, PUT, DELETE, OPTIONS", request_id);
     }
     let response = HttpResponse::empty(204).with_header(
         "Access-Control-Allow-Origin",
@@ -2488,7 +3513,7 @@ fn preflight(request: &HttpRequest, context: &HttpContext, request_id: &str) -> 
     );
     response
         .with_header("Vary", "Origin")
-        .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         .with_header(
             "Access-Control-Allow-Headers",
             "authorization, content-type, x-request-id, x-spyd-database",
@@ -2538,7 +3563,7 @@ fn apply_cors(
         )
 }
 
-fn is_json(content_type: Option<&str>) -> bool {
+pub(crate) fn is_json(content_type: Option<&str>) -> bool {
     let Some(value) = content_type else {
         return false;
     };
@@ -2597,24 +3622,48 @@ fn next_request_id(context: &HttpContext) -> String {
     format!("req-{:x}{:08x}", spyd_core::util::wall_clock_us(), counter)
 }
 
-struct HttpResponse {
-    status: u16,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    content_type: &'static str,
+    csp: &'static str,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
     request_id: Option<String>,
 }
 
 impl HttpResponse {
-    fn json(status: u16, body: Vec<u8>) -> HttpResponse {
+    pub(crate) fn json(status: u16, body: Vec<u8>) -> HttpResponse {
         HttpResponse {
             status,
+            content_type: "application/json; charset=utf-8",
+            csp: JSON_CSP,
             headers: Vec::new(),
             body,
             request_id: None,
         }
     }
 
-    fn json_value<T: Serialize>(status: u16, value: &T) -> HttpResponse {
+    fn static_asset(
+        status: u16,
+        content_type: &'static str,
+        csp: &'static str,
+        body: Vec<u8>,
+    ) -> HttpResponse {
+        HttpResponse {
+            status,
+            content_type,
+            csp,
+            headers: Vec::new(),
+            body,
+            request_id: None,
+        }
+    }
+
+    fn html(status: u16, body: Vec<u8>) -> HttpResponse {
+        HttpResponse::static_asset(status, "text/html; charset=utf-8", JSON_CSP, body)
+    }
+
+    pub(crate) fn json_value<T: Serialize>(status: u16, value: &T) -> HttpResponse {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| {
             br#"{"error":{"code":"internal_error","message":"the response cannot be encoded"}}"#
                 .to_vec()
@@ -2647,7 +3696,7 @@ struct ErrorDetail<'a> {
     message: &'a str,
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: u16,
     code: &str,
     message: &str,
@@ -2797,6 +3846,9 @@ mod tests {
             active: Arc::new(AtomicUsize::new(0)),
             metrics: Arc::new(Metrics::default()),
             otlp: None,
+            otlp_sampler: Arc::new(crate::otlp_ingest::TailSampler::default()),
+            cluster_lock: Arc::new(Mutex::new(())),
+            alert_lock: Arc::new(Mutex::new(())),
             tenant_usage: Arc::new(Mutex::new(TenantUsageMap::default())),
             workload_usage: Arc::new(Mutex::new(WorkloadUsageMap::default())),
             auth_limiter: Arc::new(Mutex::new(AuthFailureLimiter::new(
@@ -2816,6 +3868,8 @@ mod tests {
             pool: spyd_query::pool::StatementPool::new(
                 spyd_query::pool::PoolConfig::new(4, 64),
             ),
+            replication_mgr: Arc::new(crate::replication_api::ReplicationManager::default()),
+            cluster_runtime: Arc::new(crate::cluster::ClusterRuntimeState::default()),
         }
     }
 

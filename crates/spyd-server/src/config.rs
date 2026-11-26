@@ -60,9 +60,31 @@ pub struct RaftFiles {
     /// How long a peer call may take, in milliseconds.
     #[serde(default = "default_raft_timeout")]
     pub request_timeout_millis: u64,
+    /// Further databases this server hosts, each replicated as its own Raft
+    /// group over the same peer transport (Multi-Raft). The main database is
+    /// group 0; every entry here names a database, a nonzero group, and that
+    /// group's voters, which must be a subset of `voters`.
+    #[serde(default)]
+    pub groups: Vec<RaftGroupFiles>,
     /// How long one Raft tick is, in milliseconds.
     #[serde(default = "default_raft_tick")]
     pub tick_millis: u64,
+}
+
+/// One further database replicated as its own Raft group.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RaftGroupFiles {
+    /// The database name, as clients select it (`x-spyd-database`,
+    /// `UseDatabase`). Its files live under `<data_dir>/groups/<name>`.
+    pub database: String,
+    /// The group, unique and nonzero. Every voter configures the same value.
+    pub group_id: u64,
+    /// The voters of this group: a subset of the server's voters, at least
+    /// one of them this node.
+    pub voters: Vec<u64>,
+    /// SHA-256 of the group database's initial image, as hexadecimal.
+    #[serde(default)]
+    pub bootstrap_digest: Option<String>,
 }
 
 /// One peer of a Raft node.
@@ -90,9 +112,95 @@ impl RaftFiles {
         &self,
         database: &spyd_query::Database,
     ) -> SpydResult<spyd_raft::Node> {
-        use spyd_raft::network::{NetworkConfig, NetworkTransport, Peer, TlsIdentity};
         self.validate()?;
-        let cluster_id = self.cluster_bytes()?;
+        let transport = self.bind_transport()?;
+        let node = self.start_node(
+            database,
+            0,
+            self.cluster_bytes()?,
+            &self.voters,
+            self.bootstrap_digest.as_deref(),
+            &transport,
+        )?;
+        Ok(node)
+    }
+
+    /// Start the main database (group 0) and every configured group database
+    /// over one mutual-TLS peer transport.
+    ///
+    /// `groups` pairs each configured [`RaftGroupFiles`] with its opened
+    /// database; a configured group without a database, or a database for a
+    /// group that is not configured, is refused before anything starts. Each
+    /// group has its own log, election, and leader, so a slow or failed
+    /// group never stalls another, and every group's frames carry its own
+    /// derived cluster identity so one group's messages can never satisfy
+    /// another's configuration check.
+    pub fn start_replication(
+        &self,
+        main: &spyd_query::Database,
+        groups: &[(String, std::sync::Arc<spyd_query::Database>)],
+    ) -> SpydResult<ReplicationCluster> {
+        self.validate()?;
+        for group in self.groups.iter().filter(|group| group.voters.contains(&self.id)) {
+            if !groups.iter().any(|(name, _)| *name == group.database) {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the replicated database `{}` was not opened",
+                    group.database
+                )));
+            }
+        }
+        for (name, _) in groups {
+            if !self.groups.iter().any(|group| group.database == *name) {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the database `{name}` has no replication group configured"
+                )));
+            }
+        }
+        let transport = self.bind_transport()?;
+        let base = self.cluster_bytes()?;
+        let main_node = self.start_node(
+            main,
+            0,
+            base,
+            &self.voters,
+            self.bootstrap_digest.as_deref(),
+            &transport,
+        )?;
+        let mut started = Vec::with_capacity(self.groups.len());
+        for group in &self.groups {
+            if !group.voters.contains(&self.id) {
+                continue;
+            }
+            let database = groups
+                .iter()
+                .find(|(name, _)| *name == group.database)
+                .map(|(_, database)| std::sync::Arc::clone(database))
+                .expect("checked above");
+            let node = self.start_node(
+                &database,
+                group.group_id,
+                spyd_raft::multiraft::derive_group_cluster_id(base, group.group_id),
+                &group.voters,
+                group.bootstrap_digest.as_deref(),
+                &transport,
+            )?;
+            started.push(ReplicatedGroup {
+                database_name: group.database.clone(),
+                group_id: group.group_id,
+                database,
+                node: parking_lot::Mutex::new(Some(node)),
+            });
+        }
+        Ok(ReplicationCluster {
+            node_id: self.id,
+            transport,
+            main: parking_lot::Mutex::new(Some(main_node)),
+            groups: started,
+        })
+    }
+
+    fn bind_transport(&self) -> SpydResult<std::sync::Arc<spyd_raft::network::NetworkTransport>> {
+        use spyd_raft::network::{NetworkConfig, NetworkTransport, Peer, TlsIdentity};
         let certificate = crate::read_certificates(&self.certificate)?;
         let key = crate::read_private_key(&self.private_key)?;
         let roots = {
@@ -146,21 +254,43 @@ impl RaftFiles {
         .map_err(|error| {
             SpydError::InvalidArgument(format!("the replication transport cannot bind: {error}"))
         })?;
-        let transport = std::sync::Arc::new(transport);
-        let mut node_config =
-            spyd_raft::NodeConfig::new(self.id, cluster_id, self.voters.clone());
-        node_config.bootstrap_digest = match &self.bootstrap_digest {
-            Some(text) => hex_bytes::<32>(text),
-            None => None,
-        };
+        Ok(std::sync::Arc::new(transport))
+    }
+
+    /// Start one group's node on `database` and attach it to `transport`.
+    fn start_node(
+        &self,
+        database: &spyd_query::Database,
+        group_id: u64,
+        cluster_id: [u8; 16],
+        voters: &[u64],
+        bootstrap_digest: Option<&str>,
+        transport: &std::sync::Arc<spyd_raft::network::NetworkTransport>,
+    ) -> SpydResult<spyd_raft::Node> {
+        let mut node_config = spyd_raft::NodeConfig::new(self.id, cluster_id, voters.to_vec());
+        node_config.bootstrap_digest = bootstrap_digest.and_then(hex_bytes::<32>);
         node_config.tick = std::time::Duration::from_millis(self.tick_millis);
         node_config.request_timeout = std::time::Duration::from_millis(self.request_timeout_millis);
-        let node = spyd_raft::Node::start(node_config, database.engine(), transport.clone())
-            .map_err(|error| {
-                SpydError::InvalidArgument(format!("replication cannot start: {error}"))
-            })?;
-        transport.attach(node.mailbox()).map_err(|error| {
-            SpydError::InvalidArgument(format!("the replication transport cannot attach: {error}"))
+        let link: std::sync::Arc<dyn spyd_raft::Transport> = if group_id == 0 {
+            transport.clone()
+        } else {
+            let shared: std::sync::Arc<dyn spyd_raft::GroupTransport> = transport.clone();
+            spyd_raft::multiraft::group_transport(group_id, shared)
+        };
+        let node = spyd_raft::Node::start(node_config, database.engine(), link).map_err(|error| {
+            SpydError::InvalidArgument(format!(
+                "replication of group {group_id} cannot start: {error}"
+            ))
+        })?;
+        let attached = if group_id == 0 {
+            transport.attach(node.mailbox())
+        } else {
+            transport.attach_group(group_id, node.mailbox())
+        };
+        attached.map_err(|error| {
+            SpydError::InvalidArgument(format!(
+                "the replication transport cannot attach group {group_id}: {error}"
+            ))
         })?;
         Ok(node)
     }
@@ -223,6 +353,44 @@ impl RaftFiles {
                 "the bootstrap digest is 64 hexadecimal characters".to_owned(),
             ));
         }
+        let mut group_ids = std::collections::HashSet::new();
+        let mut group_names = std::collections::HashSet::new();
+        for group in &self.groups {
+            if group.group_id == 0 || !group_ids.insert(group.group_id) {
+                return Err(SpydError::InvalidArgument(format!(
+                    "replication group {} must be nonzero and unique (0 is the main database)",
+                    group.group_id
+                )));
+            }
+            if group.database.is_empty()
+                || !group
+                    .database
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                || !group_names.insert(group.database.clone())
+            {
+                return Err(SpydError::InvalidArgument(format!(
+                    "replicated database `{}` needs a unique name of letters, digits, `_` or `-`",
+                    group.database
+                )));
+            }
+            if group.voters.is_empty() || group.voters.iter().any(|voter| !self.voters.contains(voter)) {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the voters of group {} must be a nonempty subset of {:?}",
+                    group.group_id, self.voters
+                )));
+            }
+            if group
+                .bootstrap_digest
+                .as_ref()
+                .is_some_and(|digest| hex_bytes::<32>(digest).is_none())
+            {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the bootstrap digest of group {} is 64 hexadecimal characters",
+                    group.group_id
+                )));
+            }
+        }
         if self.request_timeout_millis == 0 || self.request_timeout_millis > 60_000 {
             return Err(SpydError::InvalidArgument(
                 "a replication request timeout is 1..=60000 milliseconds".to_owned(),
@@ -243,6 +411,142 @@ impl RaftFiles {
                 "a replication cluster identifier is 32 hexadecimal characters".to_owned(),
             )
         })
+    }
+}
+
+/// One replicated database other than the main one.
+pub struct ReplicatedGroup {
+    database_name: String,
+    group_id: u64,
+    database: std::sync::Arc<spyd_query::Database>,
+    node: parking_lot::Mutex<Option<spyd_raft::Node>>,
+}
+
+/// The Raft groups this server takes part in, over one peer transport.
+///
+/// Dropping it, or calling [`ReplicationCluster::shutdown`], stops every
+/// group's worker before the transport, so no worker sends into a closed
+/// transport.
+pub struct ReplicationCluster {
+    node_id: u64,
+    transport: std::sync::Arc<spyd_raft::network::NetworkTransport>,
+    main: parking_lot::Mutex<Option<spyd_raft::Node>>,
+    groups: Vec<ReplicatedGroup>,
+}
+
+/// The state of one Raft group on this server.
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupReport {
+    pub group_id: u64,
+    pub database: Option<String>,
+    pub node_id: u64,
+    pub voters: Vec<u64>,
+    pub term: u64,
+    pub leader: u64,
+    pub is_leader: bool,
+    pub committed: u64,
+    pub applied: u64,
+    pub failure: Option<String>,
+}
+
+impl ReplicationCluster {
+    /// This server's node identifier.
+    pub fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    /// The opened database of every replicated group, by name.
+    pub fn group_databases(&self) -> Vec<(String, std::sync::Arc<spyd_query::Database>)> {
+        self.groups
+            .iter()
+            .map(|group| (group.database_name.clone(), std::sync::Arc::clone(&group.database)))
+            .collect()
+    }
+
+    /// Every group's state, the main database first.
+    pub fn reports(&self) -> Vec<GroupReport> {
+        let report = |group_id: u64, database: Option<String>, node: &spyd_raft::Node| {
+            let status = node.status();
+            GroupReport {
+                group_id,
+                database,
+                node_id: self.node_id,
+                voters: node.voters(),
+                term: status.term,
+                leader: status.leader,
+                is_leader: status.is_leader,
+                committed: status.committed,
+                applied: status.applied,
+                failure: status.failure,
+            }
+        };
+        let mut out = Vec::with_capacity(self.groups.len() + 1);
+        if let Some(node) = self.main.lock().as_ref() {
+            out.push(report(0, None, node));
+        }
+        for group in &self.groups {
+            if let Some(node) = group.node.lock().as_ref() {
+                out.push(report(group.group_id, Some(group.database_name.clone()), node));
+            }
+        }
+        out
+    }
+
+    /// Add or remove a voter of `group_id` through that group's log.
+    pub fn change_voter(&self, group_id: u64, target: u64, add: bool) -> SpydResult<()> {
+        self.with_node(group_id, |node| node.change_voter(target, add))
+    }
+
+    /// Ask this node to stand for election in `group_id`.
+    pub fn campaign(&self, group_id: u64) -> SpydResult<()> {
+        self.with_node(group_id, spyd_raft::Node::campaign)
+    }
+
+    /// Hand leadership of `group_id` to `target`.
+    pub fn transfer_leadership(&self, group_id: u64, target: u64) -> SpydResult<()> {
+        self.with_node(group_id, |node| node.transfer_leadership(target))
+    }
+
+    fn with_node<T>(
+        &self,
+        group_id: u64,
+        f: impl FnOnce(&spyd_raft::Node) -> SpydResult<T>,
+    ) -> SpydResult<T> {
+        let guard = if group_id == 0 {
+            self.main.lock()
+        } else {
+            self.groups
+                .iter()
+                .find(|group| group.group_id == group_id)
+                .ok_or_else(|| {
+                    SpydError::InvalidArgument(format!("this server is not in Raft group {group_id}"))
+                })?
+                .node
+                .lock()
+        };
+        let node = guard.as_ref().ok_or_else(|| {
+            SpydError::InvalidArgument(format!("Raft group {group_id} is stopped"))
+        })?;
+        f(node)
+    }
+
+    /// Stop every group, then the transport.
+    pub fn shutdown(&self) {
+        for group in &self.groups {
+            if let Some(mut node) = group.node.lock().take() {
+                node.shutdown();
+            }
+        }
+        if let Some(mut node) = self.main.lock().take() {
+            node.shutdown();
+        }
+        self.transport.shutdown();
+    }
+}
+
+impl Drop for ReplicationCluster {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -330,6 +634,18 @@ pub struct ServerFileConfig {
     /// How often the stream jobs run. Unset disables it.
     #[serde(default)]
     pub stream_job_interval_secs: Option<u64>,
+    /// How often synthetic HTTP/TCP monitors run. Unset disables background execution.
+    #[serde(default)]
+    pub synthetics_interval_secs: Option<u64>,
+    /// How often Cross-Cluster Replication (CCR) syncs remote change streams. Unset disables background execution.
+    #[serde(default)]
+    pub ccr_interval_secs: Option<u64>,
+    /// How often alerting and SLO rules evaluate in the background. Unset disables background evaluation.
+    #[serde(default)]
+    pub alert_eval_interval_secs: Option<u64>,
+    /// Tail-based sampling policy for OTLP trace ingestion.
+    #[serde(default)]
+    pub tail_sampling: crate::otlp_ingest::TailSamplingPolicy,
     /// Maximum number of simultaneous connections.
     #[serde(default)]
     pub max_connections: Option<usize>,
@@ -499,6 +815,10 @@ impl Default for ServerFileConfig {
             pipeline_interval_secs: None,
             transform_interval_secs: None,
             stream_job_interval_secs: None,
+            synthetics_interval_secs: None,
+            ccr_interval_secs: None,
+            alert_eval_interval_secs: None,
+            tail_sampling: crate::otlp_ingest::TailSamplingPolicy::default(),
             data_dir: default_data_dir(),
             environment: Environment::default(),
             bind_address: default_bind(),
@@ -619,6 +939,22 @@ impl ServerFileConfig {
                 "the materialized-view refresh interval must be positive".to_owned(),
             ));
         }
+        if self.synthetics_interval_secs == Some(0) {
+            return Err(SpydError::InvalidArgument(
+                "the synthetics interval must be positive".to_owned(),
+            ));
+        }
+        if self.ccr_interval_secs == Some(0) {
+            return Err(SpydError::InvalidArgument(
+                "the CCR sync interval must be positive".to_owned(),
+            ));
+        }
+        if self.alert_eval_interval_secs == Some(0) {
+            return Err(SpydError::InvalidArgument(
+                "the alert evaluation interval must be positive".to_owned(),
+            ));
+        }
+        self.tail_sampling.validate()?;
         for identity in &self.scram {
             if identity.user.is_empty() {
                 return Err(SpydError::InvalidArgument(
@@ -906,6 +1242,10 @@ impl ServerFileConfig {
             pipeline_interval_secs: self.pipeline_interval_secs,
             transform_interval_secs: self.transform_interval_secs,
             stream_job_interval_secs: self.stream_job_interval_secs,
+            synthetics_interval_secs: self.synthetics_interval_secs,
+            ccr_interval_secs: self.ccr_interval_secs,
+            alert_eval_interval_secs: self.alert_eval_interval_secs,
+            tail_sampling: self.tail_sampling.clone(),
             tenant_quotas: self.tenant_quotas.clone(),
             workload_quotas: self.workload_quotas.clone(),
             auth_failure_limit: self
@@ -1008,6 +1348,7 @@ fn a_raft_section_in_the_configuration_starts_replication() {
         bootstrap_digest: Some(digest),
         request_timeout_millis: 2000,
         tick_millis: 20,
+        groups: Vec::new(),
     };
     section.validate().unwrap();
     let mut node = section.start(&database).unwrap();
@@ -1124,6 +1465,7 @@ fn three_configured_nodes_form_one_cluster_and_commit_through_a_server_path() {
             bootstrap_digest: Some(digest),
             request_timeout_millis: 3000,
             tick_millis: 20,
+            groups: Vec::new(),
         };
         section.validate().unwrap();
         let node = section.start(&database).unwrap();
@@ -1237,6 +1579,7 @@ fn a_raft_section_that_cannot_work_is_refused_before_anything_is_attached() {
         bootstrap_digest: None,
         request_timeout_millis: 2000,
         tick_millis: 20,
+        groups: Vec::new(),
     };
     // Three voters and no peers: the count cannot add up.
     let error = section.validate().unwrap_err();
