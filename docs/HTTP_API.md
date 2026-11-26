@@ -217,6 +217,33 @@ An origin that is not allowed receives `403`. Responses to allowed origins
 carry `Access-Control-Allow-Origin` and `Vary: Origin`. Bearer tokens are
 used, not cookies, so no credentials mode is required.
 
+## Online administration
+
+These endpoints run against the live server. Each needs the manage privilege
+on the database it targets (select it with `x-spyd-database`). No request
+names a filesystem path: backups and WAL archives are entries of the
+configured `backup_root`, and storage key files are entries of `key_root`,
+each named by one file-name component (letters, digits, `.`, `_`, `-`, not
+starting with `.`). An endpoint whose root is not configured answers
+`409 not_configured`.
+
+| Method and path | Body | Does |
+|---|---|---|
+| `GET /v1/admin/backups` | | Lists base backups (with their `backup.json`) and WAL archives (with their `wal.json`) in `backup_root`. |
+| `POST /v1/admin/backups` | `{"name"}` | Takes an online base backup into `backup_root/<name>`. An existing name is `409`. |
+| `POST /v1/admin/backups/verify` | `{"name"}` | Opens a temporary copy read-only and decodes every row and segment; answers the sequence, time and row count. |
+| `POST /v1/admin/wal/archive` | `{"name"}` | Copies a consistent prefix of the live log into `backup_root/<name>`; answers `last_lsn`. |
+| `POST /v1/admin/restore` | `{"backup", "wal_archive"?, "lsn"? , "time_us"?, "database"}` | Restores into a **new** database and serves it under `database`. With `wal_archive`, rolls the backup forward to exactly `lsn`; without, restores the backup's history to `lsn` or `time_us`. A name that exists is `409`; it never overwrites a live database. |
+| `GET /v1/admin/audit/verify` | | Verifies the hash-chained audit log read-only: the manifest, every sealed segment, every join, and the active segment. `200 {"verified": true, "chain": {...}}`, or `409 {"verified": false}` with the break. |
+| `POST /v1/admin/keys/column/rotate` | | A new column-encryption key; every encrypted value is re-encrypted under it online. |
+| `POST /v1/admin/keys/column/retire` | | Drops column keys after proving no stored value needs them. |
+| `POST /v1/admin/keys/storage/rotate` | `{"key_file"}` | Re-encrypts every page under `key_root/<key_file>` online. Before the next restart, set `storage.encryption_key_path` to the new key and keep the old one in `storage.encryption_old_key_paths`. |
+| `POST /v1/admin/keys/storage/retire` | | Checkpoints, then drops old storage keys after proving no page or log record needs them. It is refused while the active log segment still holds records written under the old key; retry after the log rolls over. |
+
+A base backup of a Raft-replicated database is refused
+(`cluster backups require consensus snapshot coordination`): a consistent
+cluster snapshot is not implemented yet.
+
 ## Errors
 
 Every error is JSON with a stable code:

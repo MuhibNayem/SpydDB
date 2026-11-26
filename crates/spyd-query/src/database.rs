@@ -2517,6 +2517,20 @@ impl Database {
         write_backup_checksum(destination)
     }
 
+    /// Verify the tamper-evident audit chain of this database, read-only.
+    ///
+    /// The sink keeps appending while this runs. A segment that is sealed or
+    /// retired between reading the manifest and reading the segment makes one
+    /// pass disagree with the files, so a failing pass is repeated once
+    /// against a fresh manifest before corruption is reported.
+    pub fn verify_audit(&self) -> SpydResult<crate::audit::AuditVerification> {
+        match crate::audit::verify_chain(&self.data_directory) {
+            Ok(report) => Ok(report),
+            Err(SpydError::Corruption(_)) => crate::audit::verify_chain(&self.data_directory),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Rotate the column-encryption key and re-encrypt every stored value.
     ///
     /// The new key is made durable before any value is rewritten, and old keys

@@ -716,6 +716,16 @@ pub struct ServerFileConfig {
     /// Directory that server-side `COPY ... TO/FROM 'file'` may use.
     #[serde(default)]
     pub copy_directory: Option<PathBuf>,
+    /// Directory that online backups, WAL archives, and the sources of a
+    /// restore live in. Requests name an entry inside it, never a path; unset
+    /// turns the backup and restore endpoints off.
+    #[serde(default)]
+    pub backup_root: Option<PathBuf>,
+    /// Directory that storage key files for an online key rotation are read
+    /// from. Requests name a file inside it; unset turns storage key rotation
+    /// off.
+    #[serde(default)]
+    pub key_root: Option<PathBuf>,
     /// Maximum JSON body accepted by the HTTP query API.
     #[serde(default)]
     pub http_max_body_bytes: Option<usize>,
@@ -842,6 +852,8 @@ impl Default for ServerFileConfig {
             grpc_request_timeout_secs: None,
             grpc_max_rows: None,
             copy_directory: None,
+            backup_root: None,
+            key_root: None,
             http_max_body_bytes: None,
             http_max_response_bytes: None,
             http_request_timeout_secs: None,
@@ -1163,6 +1175,17 @@ impl ServerFileConfig {
                 directory.display()
             )));
         }
+        for (label, directory) in [("backup", &self.backup_root), ("key", &self.key_root)] {
+            if let Some(directory) = directory
+                && check_files
+                && !directory.is_dir()
+            {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the {label} root is not a directory: {}",
+                    directory.display()
+                )));
+            }
+        }
         crate::config_identity::validate(&self.identity, self.environment, check_files)?;
         self.engine_config().validate()?;
         Ok(())
@@ -1262,6 +1285,8 @@ impl ServerFileConfig {
             http_bind: self.http_bind.clone(),
             pgwire_bind: self.pgwire_bind.clone(),
             copy_directory: self.copy_directory.clone(),
+            backup_root: self.backup_root.clone(),
+            key_root: self.key_root.clone(),
             http_max_body_bytes: self
                 .http_max_body_bytes
                 .unwrap_or_else(|| ServerConfig::default().http_max_body_bytes),

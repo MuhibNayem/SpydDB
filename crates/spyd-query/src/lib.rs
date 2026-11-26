@@ -9,7 +9,7 @@
 pub mod analyzer;
 pub mod archive;
 pub mod ast;
-mod audit;
+pub mod audit;
 mod cancel;
 pub mod bulk;
 pub mod catalog;

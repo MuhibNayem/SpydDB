@@ -46,6 +46,7 @@ pub mod otlp_ingest;
 pub(crate) mod outbound;
 mod pgwire;
 pub mod synthetics;
+mod admin_api;
 mod alerting;
 mod apm_api;
 mod cluster;
@@ -905,6 +906,16 @@ pub struct ServerConfig {
     /// Directory that server-side `COPY ... TO/FROM 'file'` may use.
     #[serde(default)]
     pub copy_directory: Option<PathBuf>,
+    /// Directory that online backups, WAL archives, and the sources of a
+    /// restore live in. Requests name an entry inside it, never a path; unset
+    /// turns the backup and restore endpoints off.
+    #[serde(default)]
+    pub backup_root: Option<PathBuf>,
+    /// Directory that storage key files for an online key rotation are read
+    /// from. Requests name a file inside it; unset turns storage key rotation
+    /// off.
+    #[serde(default)]
+    pub key_root: Option<PathBuf>,
     /// Maximum JSON body accepted by the HTTP query API.
     #[serde(default = "default_http_max_body")]
     pub http_max_body_bytes: usize,
@@ -1229,6 +1240,8 @@ impl Default for ServerConfig {
             http_bind: None,
             pgwire_bind: None,
             copy_directory: None,
+            backup_root: None,
+            key_root: None,
             http_max_body_bytes: default_http_max_body(),
             http_max_response_bytes: default_http_max_response(),
             http_request_timeout: default_http_request_timeout(),
@@ -1625,6 +1638,55 @@ impl Databases {
     }
 
     /// Create and register a database, inheriting `source`'s roles.
+    /// The engine configuration new databases of this registry open with.
+    pub fn engine_config(&self) -> Option<SpydConfig> {
+        self.factory.as_ref().map(|factory| factory.config.clone())
+    }
+
+    /// Create the database `name` by restoring into its directory, then serve it.
+    ///
+    /// `restore` receives the new database's directory and engine
+    /// configuration and builds the store there (a base backup, optionally
+    /// rolled forward through a WAL archive). The name must be new and its
+    /// directory must not exist, so a restore never overwrites a live
+    /// database; a restore that fails leaves no directory and no entry.
+    pub fn restore_database(
+        &self,
+        name: &str,
+        restore: impl FnOnce(&Path, &SpydConfig) -> spyd_core::SpydResult<Database>,
+    ) -> std::result::Result<Arc<Database>, String> {
+        if !valid_database_name(name) {
+            return Err(format!("`{name}` is not a valid database name"));
+        }
+        let factory = self
+            .factory
+            .as_ref()
+            .ok_or_else(|| "the server has no database directory".to_owned())?;
+        let mut entries = self.entries.write();
+        if entries.contains_key(name) {
+            return Err(format!("database `{name}` already exists"));
+        }
+        let directory = factory.root.join(name);
+        if directory.exists() {
+            return Err(format!("the directory of database `{name}` already exists"));
+        }
+        std::fs::create_dir_all(&factory.root)
+            .map_err(|error| format!("the database directory cannot be created: {error}"))?;
+        let config = engine_with_data_dir(&factory.config, directory.clone());
+        let database = match restore(&directory, &config) {
+            Ok(database) => Arc::new(database),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&directory);
+                return Err(error.to_string());
+            }
+        };
+        for quota in self.workload_quotas.read().iter() {
+            apply_workload_query_limits(&database, quota);
+        }
+        entries.insert(name.to_owned(), Arc::clone(&database));
+        Ok(database)
+    }
+
     pub fn create_database(
         &self,
         name: &str,

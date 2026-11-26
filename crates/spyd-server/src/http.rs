@@ -1165,6 +1165,30 @@ fn route(
         ("POST", "/v1/replication/lease/renew") => {
             crate::replication_api::renew_lease(request, &session, &database, request_id)
         }
+        ("GET", "/v1/admin/backups") => crate::admin_api::backups_list(&session, context, &database, request_id),
+        ("POST", "/v1/admin/backups") => {
+            crate::admin_api::backup_create(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/admin/backups/verify") => {
+            crate::admin_api::backup_verify(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/admin/wal/archive") => {
+            crate::admin_api::wal_archive(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/admin/restore") => crate::admin_api::restore(request, &session, context, &database, request_id),
+        ("GET", "/v1/admin/audit/verify") => crate::admin_api::audit_verify(&session, &database, request_id),
+        ("POST", "/v1/admin/keys/column/rotate") => {
+            crate::admin_api::column_key_rotate(&session, &database, request_id)
+        }
+        ("POST", "/v1/admin/keys/column/retire") => {
+            crate::admin_api::column_key_retire(&session, &database, request_id)
+        }
+        ("POST", "/v1/admin/keys/storage/rotate") => {
+            crate::admin_api::storage_key_rotate(request, &session, context, &database, request_id)
+        }
+        ("POST", "/v1/admin/keys/storage/retire") => {
+            crate::admin_api::storage_key_retire(&session, &database, request_id)
+        }
         ("POST", "/v1/auth/logout") => password_logout(request, context),
         ("POST", path) if path.starts_with("/v1/cancel/") => {
             cancel(path, tenant, session.user(), context, request_id)
@@ -1222,6 +1246,18 @@ fn route(
         (_, "/v1/catalog") => method_not_allowed("GET", request_id),
         (_, "/v1/session") => method_not_allowed("GET", request_id),
         (_, "/v1/stats") => method_not_allowed("GET", request_id),
+        (_, "/v1/admin/backups") => method_not_allowed("GET, POST", request_id),
+        (_, "/v1/admin/audit/verify") => method_not_allowed("GET", request_id),
+        (
+            _,
+            "/v1/admin/backups/verify"
+            | "/v1/admin/wal/archive"
+            | "/v1/admin/restore"
+            | "/v1/admin/keys/column/rotate"
+            | "/v1/admin/keys/column/retire"
+            | "/v1/admin/keys/storage/rotate"
+            | "/v1/admin/keys/storage/retire",
+        ) => method_not_allowed("POST", request_id),
         (_, "/v1/auth/logout") => method_not_allowed("POST", request_id),
         (_, path) if path.starts_with("/v1/cancel/") => method_not_allowed("POST", request_id),
         _ => not_found(request_id),

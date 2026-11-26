@@ -781,6 +781,114 @@ fn open_segmented(
     ))
 }
 
+/// What a read-only verification of the audit chain found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditVerification {
+    /// The chain's identity, which a copy of the log shares with its source.
+    pub chain_id: String,
+    /// The last record that retention already removed, as a checkpoint.
+    pub checkpoint_sequence: u64,
+    /// The sequence of the first and last record still in the log.
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    /// Records verified, across sealed and active segments.
+    pub records: u64,
+    /// Sealed segments verified, and the active segment's name.
+    pub sealed_segments: usize,
+    pub active_segment: String,
+    /// The hash of the last record, which anchors everything before it.
+    pub last_hash: String,
+    /// Bytes verified.
+    pub bytes: u64,
+}
+
+/// Verify the whole audit chain in `directory` without changing anything.
+///
+/// The same checks the sink runs when it opens: the manifest, every sealed
+/// segment against its manifest entry (records, bytes, sequences, times,
+/// hashes), every join from the retention checkpoint through each segment to
+/// the active one, and the active segment's chain. A record being appended
+/// while this runs is a torn tail of the active segment, which is allowed; any
+/// other mismatch is corruption. Nothing is repaired, truncated, or removed.
+pub(crate) fn verify_chain(directory: &Path) -> SpydResult<AuditVerification> {
+    let manifest_path = directory.join(MANIFEST_NAME);
+    if !manifest_path.exists() {
+        return Err(SpydError::InvalidArgument(
+            "this database has no audit log to verify".to_owned(),
+        ));
+    }
+    let manifest = load_manifest(&manifest_path)?;
+    validate_manifest(&manifest)?;
+    let mut expected_previous = manifest.checkpoint.hash.clone();
+    let mut expected_sequence = manifest
+        .checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| SpydError::Corruption("the audit checkpoint is exhausted".to_owned()))?;
+    let first_sequence = expected_sequence;
+    let mut records = 0u64;
+    let mut bytes = 0u64;
+    for segment in &manifest.segments {
+        let verified = verify_file(
+            &directory.join(&segment.name),
+            &expected_previous,
+            expected_sequence,
+            Some(segment.bytes),
+            false,
+            0,
+        )?;
+        if verified.records != segment.records
+            || verified.last_sequence != segment.last_sequence
+            || verified.last_hash != segment.last_hash
+            || verified.first_time != segment.first_time
+            || verified.last_time != segment.last_time
+        {
+            return Err(SpydError::Corruption(format!(
+                "the audit segment {} does not match the manifest",
+                segment.name
+            )));
+        }
+        records += verified.records;
+        bytes += verified.bytes;
+        expected_previous = segment.last_hash.clone();
+        expected_sequence = segment
+            .last_sequence
+            .checked_add(1)
+            .ok_or_else(|| SpydError::Corruption("the audit sequence is exhausted".to_owned()))?;
+    }
+    if manifest.active.first_sequence != expected_sequence {
+        return Err(SpydError::Corruption(
+            "the active audit segment does not follow the sealed segments".to_owned(),
+        ));
+    }
+    let active = verify_file(
+        &directory.join(&manifest.active.name),
+        &expected_previous,
+        expected_sequence,
+        None,
+        true,
+        manifest.active.bytes,
+    )?;
+    records += active.records;
+    bytes += active.bytes;
+    let (last_sequence, last_hash) = if active.records > 0 {
+        (active.last_sequence, active.last_hash)
+    } else {
+        (expected_sequence.saturating_sub(1), expected_previous)
+    };
+    Ok(AuditVerification {
+        chain_id: manifest.chain_id,
+        checkpoint_sequence: manifest.checkpoint.sequence,
+        first_sequence,
+        last_sequence,
+        records,
+        sealed_segments: manifest.segments.len(),
+        active_segment: manifest.active.name,
+        last_hash,
+        bytes,
+    })
+}
+
 fn open_legacy(
     directory: &Path,
     manifest_path: &Path,
