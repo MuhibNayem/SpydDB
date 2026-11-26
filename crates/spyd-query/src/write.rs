@@ -204,11 +204,9 @@ pub struct Writer<'a, 'b> {
     /// same atomic batch as the rows that advanced them.
     pub(crate) mutations: HashMap<u32, columnar::MutationStamp>,
     /// The change that the statement makes to the corpus of each full-text
-    /// index of the collection it writes, by index identifier. The change is
-    /// applied once, in the batch of the write, against the corpus that the
-    /// statement read; the corpus of the store therefore never agrees with
-    /// only part of a statement's rows.
-    pub(crate) corpus: HashMap<u16, CorpusDelta>,
+    /// index of the collection it writes, by `(index_id, field_ordinal)`
+    /// (`None` for single-field indexes, `Some(ord)` for multi-field indexes).
+    pub(crate) corpus: HashMap<(u16, Option<u8>), CorpusDelta>,
     /// The nodes that the statement changes in the HNSW graphs of the
     /// collection. The graphs are read through the store of the statement,
     /// and every changed node reaches the store once, in the batch of the
@@ -837,13 +835,19 @@ impl<'a, 'b> Writer<'a, 'b> {
             }];
             for index in &codec.collection.indexes {
                 if index.kind.is_fulltext() {
-                    let (entries, analyzed) = fulltext::postings_for_row(&codec, index, row)?;
+                    let (entries, analyses) = fulltext::postings_and_analyses(&codec, index, row)?;
                     row_writes.extend(
                         entries
                             .into_iter()
                             .map(|(key, _)| BatchOperation::Delete { key }),
                     );
-                    self.note_corpus(index, CorpusDelta::between(analyzed.as_ref(), None));
+                    for (slot, analyzed) in analyses {
+                        self.note_corpus(
+                            index,
+                            slot,
+                            CorpusDelta::between(analyzed.as_ref(), None),
+                        );
+                    }
                     continue;
                 }
                 if index.kind.is_vector() {
@@ -1651,12 +1655,18 @@ impl<'a, 'b> Writer<'a, 'b> {
         let mut writes = Vec::with_capacity(codec.collection.indexes.len());
         for index in &codec.collection.indexes {
             if index.kind.is_fulltext() {
-                let (entries, analyzed) = fulltext::postings_for_row(codec, index, row)?;
+                let (entries, analyses) = fulltext::postings_and_analyses(codec, index, row)?;
                 check_postings(&entries, index)?;
                 for (key, value) in entries {
                     writes.push(BatchOperation::Put { key, value });
                 }
-                self.note_corpus(index, CorpusDelta::between(None, analyzed.as_ref()));
+                for (slot, analyzed) in analyses {
+                    self.note_corpus(
+                        index,
+                        slot,
+                        CorpusDelta::between(None, analyzed.as_ref()),
+                    );
+                }
                 continue;
             }
             if index.kind.is_vector() {
@@ -1768,11 +1778,10 @@ impl<'a, 'b> Writer<'a, 'b> {
                 // A full-text index holds one entry for each word of the row,
                 // so a row that changes holds a different set of them. The
                 // entries of the new text are put before the row and the
-                // entries of the old text are removed after it, which keeps
-                // the index a superset of the matching rows at every point in
-                // between.
-                let (before, before_analysis) = fulltext::postings_for_row(codec, index, old)?;
-                let (after, after_analysis) = fulltext::postings_for_row(codec, index, new)?;
+                // entries of the old text are removed after it, which `write`
+                // filters whenever the new row still keeps the key.
+                let (before, before_analyses) = fulltext::postings_and_analyses(codec, index, old)?;
+                let (after, after_analyses) = fulltext::postings_and_analyses(codec, index, new)?;
                 check_postings(&after, index)?;
                 added.extend(
                     after
@@ -1784,10 +1793,15 @@ impl<'a, 'b> Writer<'a, 'b> {
                         .into_iter()
                         .map(|(key, _)| BatchOperation::Delete { key }),
                 );
-                self.note_corpus(
-                    index,
-                    CorpusDelta::between(before_analysis.as_ref(), after_analysis.as_ref()),
-                );
+                for ((slot, before_analysis), (_, after_analysis)) in
+                    before_analyses.into_iter().zip(after_analyses)
+                {
+                    self.note_corpus(
+                        index,
+                        slot,
+                        CorpusDelta::between(before_analysis.as_ref(), after_analysis.as_ref()),
+                    );
+                }
                 continue;
             }
             let (before, after) = (codec.index_key(index, old)?, codec.index_key(index, new)?);
@@ -2110,30 +2124,30 @@ impl<'a, 'b> Writer<'a, 'b> {
         Ok(head)
     }
 
-    /// Record the change that one row makes to the corpus of `index`.
-    fn note_corpus(&mut self, index: &IndexSchema, delta: CorpusDelta) {
+    /// Record the change that one row makes to the corpus of `(index, slot)`.
+    fn note_corpus(&mut self, index: &IndexSchema, slot: Option<u8>, delta: CorpusDelta) {
         if delta.is_zero() {
             return;
         }
-        self.corpus.entry(index.id).or_default().merge(delta);
+        self.corpus.entry((index.id, slot)).or_default().merge(delta);
     }
 
-    /// Append the corpus of every full-text index that the statement changes
+    /// Append the corpus of every full-text index slot that the statement changes
     /// to `head`, computed from the corpus the statement read.
-    ///
-    /// The deltas of the rows are summed and applied once, so the corpus that
-    /// the write stores is the corpus of the statement, not of one of its
-    /// rows. A crash therefore cannot leave a corpus that counts part of a
-    /// statement.
     fn corpus_head(&self, codec: &RowCodec, head: &mut Vec<BatchOperation>) -> SpydResult<()> {
         if self.corpus.is_empty() {
             return Ok(());
         }
-        for index in &codec.collection.indexes {
-            let Some(&delta) = self.corpus.get(&index.id) else {
+        for (&(index_id, slot), &delta) in &self.corpus {
+            let Some(index) = codec
+                .collection
+                .indexes
+                .iter()
+                .find(|candidate| candidate.id == index_id)
+            else {
                 continue;
             };
-            fulltext::apply_corpus_delta(self.engine(), codec, index, delta, head)?;
+            fulltext::apply_corpus_delta_for(self.engine(), codec, index, slot, delta, head)?;
         }
         Ok(())
     }

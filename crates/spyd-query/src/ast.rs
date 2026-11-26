@@ -249,12 +249,58 @@ pub enum StatementKind {
     Policy(CollectionPolicy),
     /// `audit on collection { track: ... }`.
     Audit(AuditDefinition),
+    /// Cross-collection global full-text search:
+    /// `search <query> [in (...)] [boost (...)] [min_match <n>] [take <n>] [skip <n>]`.
+    GlobalSearch(Box<GlobalSearchStatement>),
+    /// Cross-collection autocomplete suggestion:
+    /// `suggest <prefix> [in (...)] [take <n>]`.
+    Suggest(SuggestStatement),
     /// `begin`.
     Begin,
     /// `commit`.
     Commit,
     /// `rollback`.
     Rollback,
+}
+
+/// Collection target (explicit name or wildcard glob) in `search`/`suggest`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchTarget {
+    /// Concrete schema prefix if written `schema.pattern`.
+    pub schema: Option<String>,
+    /// Collection name or `*` glob pattern.
+    pub pattern: String,
+    /// Whether `pattern` contains a wildcard `*`.
+    pub is_wildcard: bool,
+    pub span: Span,
+}
+
+/// Weighted field boost inside `search ... boost (title: 3.0, body: 1.0)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchFieldBoost {
+    pub field: Name,
+    pub weight: Expression,
+}
+
+/// `search <query> [in (...)] [boost (...)] [min_match <expr>] [take <expr>] [skip <expr>]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalSearchStatement {
+    pub query: Expression,
+    pub targets: Vec<SearchTarget>,
+    pub boosts: Vec<SearchFieldBoost>,
+    pub min_match: Option<Expression>,
+    pub take: Option<Expression>,
+    pub skip: Option<Expression>,
+    pub span: Span,
+}
+
+/// `suggest <prefix> [in (...)] [take <expr>]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuggestStatement {
+    pub prefix: Expression,
+    pub targets: Vec<SearchTarget>,
+    pub take: Option<Expression>,
+    pub span: Span,
 }
 
 /// A pipeline: a source and the operations that its rows flow through.

@@ -176,7 +176,18 @@ fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
                     resolve_range(range, runtime)?;
                     resolve_expr(wanted, runtime)?;
                 }
-                Access::FullText { query, .. } => resolve_expr(query, runtime)?,
+                Access::FullText { query, extra, .. } => {
+                    resolve_expr(query, runtime)?;
+                    if let Some(extra) = extra {
+                        resolve_expr(extra, runtime)?;
+                    }
+                }
+                Access::MultiFullText { fields, query, .. } => {
+                    resolve_expr(query, runtime)?;
+                    for field in fields {
+                        resolve_expr(&mut field.boost, runtime)?;
+                    }
+                }
                 Access::Vector { query, k, .. } => {
                     resolve_expr(query, runtime)?;
                     resolve_expr(k, runtime)?;
@@ -184,7 +195,18 @@ fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
                 Access::Intersect { accesses } => {
                     for access in accesses {
                         match access {
-                            Access::FullText { query, .. } => resolve_expr(query, runtime)?,
+                            Access::FullText { query, extra, .. } => {
+                                resolve_expr(query, runtime)?;
+                                if let Some(extra) = extra {
+                                    resolve_expr(extra, runtime)?;
+                                }
+                            }
+                            Access::MultiFullText { fields, query, .. } => {
+                                resolve_expr(query, runtime)?;
+                                for field in fields {
+                                    resolve_expr(&mut field.boost, runtime)?;
+                                }
+                            }
                             Access::Vector { query, k, .. } => {
                                 resolve_expr(query, runtime)?;
                                 resolve_expr(k, runtime)?;

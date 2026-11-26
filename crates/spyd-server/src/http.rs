@@ -905,6 +905,7 @@ fn route(
     session = session.with_database_name(database_name);
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/v1/query") => query(request, &session, tenant, context, &database, request_id),
+        ("POST", "/v1/search") => search(request, &session, tenant, context, &database, request_id),
         ("POST", "/v1/prepare") => prepare(request, &session, context, &database, request_id),
         ("POST", "/v1/execute") => {
             execute_prepared(request, &session, tenant, context, &database, request_id)
@@ -917,6 +918,7 @@ fn route(
             cancel(path, tenant, session.user(), context, request_id)
         }
         (_, "/v1/query") => method_not_allowed("POST", request_id),
+        (_, "/v1/search") => method_not_allowed("POST", request_id),
         (_, "/v1/prepare") => method_not_allowed("POST", request_id),
         (_, "/v1/execute") => method_not_allowed("POST", request_id),
         (_, path) if path.starts_with("/v1/prepared/") => method_not_allowed("DELETE", request_id),
@@ -1096,6 +1098,42 @@ struct QueryBody {
     /// started. The server assigns one when it is absent.
     #[serde(default)]
     query_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchBody {
+    query: String,
+    #[serde(default)]
+    collections: Vec<String>,
+    #[serde(default)]
+    boost: HashMap<String, f64>,
+    #[serde(default)]
+    min_match: Option<u64>,
+    #[serde(default)]
+    take: Option<u64>,
+    #[serde(default)]
+    skip: Option<u64>,
+    #[serde(default)]
+    query_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SearchHitResponse {
+    collection: String,
+    id: String,
+    field: String,
+    score: f64,
+    snippet: String,
+    document: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    query_id: u64,
+    took_ms: u64,
+    total: usize,
+    hits: Vec<SearchHitResponse>,
 }
 
 #[derive(Serialize)]
@@ -1661,6 +1699,232 @@ fn query(
     )
 }
 
+fn is_valid_search_collection_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 128 {
+        return false;
+    }
+    if pattern.starts_with('.') || pattern.ends_with('.') || pattern.contains("..") {
+        return false;
+    }
+    let dots = pattern.bytes().filter(|&b| b == b'.').count();
+    if dots > 1 {
+        return false;
+    }
+    pattern
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '*' | '-'))
+}
+
+fn is_valid_search_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn search(
+    request: &HttpRequest,
+    session: &Session,
+    tenant: Option<u64>,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if !is_json(request.header("content-type")) {
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
+    }
+    let body: SearchBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(
+                400,
+                "invalid_json",
+                &format!("the body does not match the search contract: {error}"),
+                Some(request_id),
+                None,
+            );
+        }
+    };
+    if body.query.trim().is_empty() || body.query.len() > 4096 {
+        return error_response(
+            400,
+            "invalid_request",
+            "`query` must be non-empty and at most 4096 bytes",
+            Some(request_id),
+            None,
+        );
+    }
+    for coll in &body.collections {
+        if !is_valid_search_collection_pattern(coll) {
+            return error_response(
+                400,
+                "invalid_request",
+                &format!("invalid collection target `{coll}`"),
+                Some(request_id),
+                None,
+            );
+        }
+    }
+    let mut boosts: Vec<(String, f64)> = body.boost.into_iter().collect();
+    boosts.sort_by(|a, b| a.0.cmp(&b.0));
+    for (field, weight) in &boosts {
+        if !is_valid_search_field_name(field) {
+            return error_response(
+                400,
+                "invalid_request",
+                &format!("invalid boost field `{field}`"),
+                Some(request_id),
+                None,
+            );
+        }
+        if !weight.is_finite() || *weight <= 0.0 || *weight > 1000.0 {
+            return error_response(
+                400,
+                "invalid_request",
+                "boost weights must be finite numbers in (0, 1000]",
+                Some(request_id),
+                None,
+            );
+        }
+    }
+    if let Some(m) = body.min_match
+        && (m == 0 || m > 64)
+    {
+        return error_response(
+            400,
+            "invalid_request",
+            "`min_match` must be in 1..=64",
+            Some(request_id),
+            None,
+        );
+    }
+    if let Some(t) = body.take
+        && (t == 0 || t > 1000)
+    {
+        return error_response(
+            400,
+            "invalid_request",
+            "`take` must be in 1..=1000",
+            Some(request_id),
+            None,
+        );
+    }
+    if let Some(s) = body.skip
+        && s > 100_000
+    {
+        return error_response(
+            400,
+            "invalid_request",
+            "`skip` must be at most 100000",
+            Some(request_id),
+            None,
+        );
+    }
+
+    let mut sql = String::from("search $1");
+    if !body.collections.is_empty() {
+        sql.push_str(" in (");
+        for (i, coll) in body.collections.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('"');
+            sql.push_str(coll);
+            sql.push('"');
+        }
+        sql.push(')');
+    }
+    if !boosts.is_empty() {
+        sql.push_str(" boost (");
+        for (i, (field, weight)) in boosts.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(field);
+            sql.push_str(": ");
+            sql.push_str(&weight.to_string());
+        }
+        sql.push(')');
+    }
+    if let Some(m) = body.min_match {
+        sql.push_str(&format!(" min_match {m}"));
+    }
+    if let Some(t) = body.take {
+        sql.push_str(&format!(" take {t}"));
+    }
+    if let Some(s) = body.skip {
+        sql.push_str(&format!(" skip {s}"));
+    }
+
+    let params = [Value::Text(Arc::from(body.query.as_str()))];
+    let (query_id, result, elapsed) = match run_with_quotas(
+        context,
+        session,
+        tenant,
+        request_id,
+        body.query_id,
+        "http.search",
+        |token| database.execute_with_as_cancellable(session, &sql, &params, token),
+    ) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+
+    let mut hits = Vec::with_capacity(result.rows.len());
+    for row in &result.rows {
+        let collection = match row.first() {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let id = match row.get(1) {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let field = match row.get(2) {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let score = match row.get(3) {
+            Some(Value::F64(f)) => *f,
+            _ => 0.0,
+        };
+        let snippet = match row.get(4) {
+            Some(Value::Text(s) | Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let document = match row.get(5) {
+            Some(Value::Text(s) | Value::String(s)) => {
+                serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::Value::Null)
+            }
+            _ => serde_json::Value::Null,
+        };
+        hits.push(SearchHitResponse {
+            collection,
+            id,
+            field,
+            score,
+            snippet,
+            document,
+        });
+    }
+    let response = SearchResponse {
+        query_id,
+        took_ms: elapsed.as_millis() as u64,
+        total: hits.len(),
+        hits,
+    };
+    send_limited_json(context, request_id, query_id, &response)
+}
+
 fn execute_and_respond(
     context: &HttpContext,
     session: &Session,
@@ -1669,18 +1933,50 @@ fn execute_and_respond(
     query_id: Option<u64>,
     run: impl FnOnce(&CancellationToken) -> spyd_core::SpydResult<spyd_query::QueryResult>,
 ) -> HttpResponse {
+    let (query_id, result, elapsed) =
+        match run_with_quotas(context, session, tenant, request_id, query_id, "http.query", run) {
+            Ok(ok) => ok,
+            Err(response) => return response,
+        };
+    let response = QueryResponse {
+        query_id,
+        columns: result
+            .columns
+            .iter()
+            .map(|column| ColumnResponse {
+                name: column.name.clone(),
+                data_type: format!("{:?}", column.data_type),
+            })
+            .collect(),
+        rows: RowsBody(result.rows),
+        affected: result.affected,
+        message: result.message,
+        elapsed_ms: elapsed.as_millis() as u64,
+    };
+    send_limited_json(context, request_id, query_id, &response)
+}
+
+fn run_with_quotas(
+    context: &HttpContext,
+    session: &Session,
+    tenant: Option<u64>,
+    request_id: &str,
+    query_id: Option<u64>,
+    span_name: &str,
+    run: impl FnOnce(&CancellationToken) -> spyd_core::SpydResult<spyd_query::QueryResult>,
+) -> std::result::Result<(u64, spyd_query::QueryResult, Duration), HttpResponse> {
     let quotas = context.configuration.read().tenant_quotas.clone();
     let _query_guard = match tenant {
         Some(tenant) => match acquire_tenant_query(&context.tenant_usage, tenant, &quotas) {
             Ok(guard) => guard,
             Err(()) => {
-                return error_response(
+                return Err(error_response(
                     429,
                     "tenant_query_limit",
                     "the tenant active-query quota is exhausted",
                     Some(request_id),
                     None,
-                );
+                ));
             }
         },
         None => None,
@@ -1691,13 +1987,13 @@ fn execute_and_respond(
             match acquire_workload_query(&context.workload_usage, workload, &workload_quotas) {
                 Ok(guard) => guard,
                 Err(()) => {
-                    return error_response(
+                    return Err(error_response(
                         429,
                         "workload_query_limit",
                         "the workload active-query quota is exhausted",
                         Some(request_id),
                         None,
-                    );
+                    ));
                 }
             }
         }
@@ -1705,25 +2001,22 @@ fn execute_and_respond(
     };
     let query_id = match query_id {
         Some(0) => {
-            return error_response(
+            return Err(error_response(
                 400,
                 "invalid_request",
                 "`query_id` must be positive",
                 Some(request_id),
                 None,
-            );
+            ));
         }
         Some(id) => id,
         None => context.next_query.fetch_add(1, Ordering::Relaxed),
     };
     let token = CancellationToken::new();
-    // The pool bounds how many statements execute at once. A statement that
-    // arrives when every worker is busy waits here, and is refused rather than
-    // admitted late when the wait is longer than the queue allows.
     let slot = match context.pool.acquire(false, &token) {
         Ok(slot) => slot,
         Err(refused) => {
-            return error_response(
+            return Err(error_response(
                 503,
                 "statements_busy",
                 &refused.message(
@@ -1732,19 +2025,19 @@ fn execute_and_respond(
                 ),
                 Some(request_id),
                 None,
-            );
+            ));
         }
     };
     {
         let mut cancellations = context.cancellations.lock();
         if cancellations.contains_key(&query_id) {
-            return error_response(
+            return Err(error_response(
                 409,
                 "query_id_in_use",
                 "another statement is already using this query_id",
                 Some(request_id),
                 Some(query_id),
-            );
+            ));
         }
         cancellations.insert(
             query_id,
@@ -1762,9 +2055,6 @@ fn execute_and_respond(
     let started = Instant::now();
     let trace_started = crate::otlp::now_unix_nanos();
     let result = run(&token);
-    // The worker is released before the response is written, so the time a
-    // client spends reading its rows does not hold a slot that another
-    // statement could be using.
     drop(slot);
     let elapsed = started.elapsed();
     let cancelled = matches!(&result, Err(SpydError::Query(QueryError::Cancelled)));
@@ -1772,7 +2062,7 @@ fn execute_and_respond(
     context.metrics.query(elapsed, cancelled, failed);
     if let Some(otlp) = context.otlp.as_ref() {
         otlp.record_span(
-            "http.query",
+            span_name,
             vec![
                 ("request_id".to_owned(), request_id.to_owned()),
                 ("query_id".to_owned(), query_id.to_string()),
@@ -1787,32 +2077,25 @@ fn execute_and_respond(
             failed,
         );
     }
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return query_error(&error, request_id, Some(query_id)),
-    };
-    let response = QueryResponse {
-        query_id,
-        columns: result
-            .columns
-            .iter()
-            .map(|column| ColumnResponse {
-                name: column.name.clone(),
-                data_type: format!("{:?}", column.data_type),
-            })
-            .collect(),
-        rows: RowsBody(result.rows),
-        affected: result.affected,
-        message: result.message,
-        elapsed_ms: elapsed.as_millis() as u64,
-    };
+    match result {
+        Ok(result) => Ok((query_id, result, elapsed)),
+        Err(error) => Err(query_error(&error, request_id, Some(query_id))),
+    }
+}
+
+fn send_limited_json<T: Serialize>(
+    context: &HttpContext,
+    request_id: &str,
+    query_id: u64,
+    value: &T,
+) -> HttpResponse {
     let maximum = context
         .configuration
         .read()
         .http_max_response_bytes
         .min(MAX_RESPONSE_BYTES);
     let mut body = LimitedBody::new(maximum);
-    if serde_json::to_writer(&mut body, &response).is_err() {
+    if serde_json::to_writer(&mut body, value).is_err() {
         if body.exceeded {
             return error_response(
                 413,

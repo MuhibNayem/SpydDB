@@ -940,8 +940,11 @@ fn open_unprofiled<'a>(
 }
 
 /// Run `plan` to the end, collecting its rows.
-pub fn collect(plan: &Plan, runtime: &Runtime<'_>, max_rows: usize) -> SpydResult<Vec<Row>> {
-    let mut operator = open(plan, runtime)?;
+fn collect_operator(
+    mut operator: Box<dyn Operator + '_>,
+    runtime: &Runtime<'_>,
+    max_rows: usize,
+) -> SpydResult<Vec<Row>> {
     let mut rows = Vec::new();
     while let Some(batch) = operator.next_batch(SCAN_BATCH)? {
         for row in batch {
@@ -958,6 +961,26 @@ pub fn collect(plan: &Plan, runtime: &Runtime<'_>, max_rows: usize) -> SpydResul
         }
     }
     Ok(rows)
+}
+
+pub fn collect(plan: &Plan, runtime: &Runtime<'_>, max_rows: usize) -> SpydResult<Vec<Row>> {
+    let operator = open(plan, runtime)?;
+    collect_operator(operator, runtime, max_rows)
+}
+
+/// Execute `scan` over an explicit list of primary-key byte slices, preserving row-decoding,
+/// column projection, and filter checks.
+pub(crate) fn collect_scan_by_primary_keys(
+    scan: &Scan,
+    runtime: &Runtime<'_>,
+    primary_keys: Vec<Vec<u8>>,
+    max_rows: usize,
+) -> SpydResult<Vec<Row>> {
+    if primary_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let operator = ScanOperator::open_primary_keys(scan, runtime, primary_keys)?;
+    collect_operator(Box::new(operator), runtime, max_rows)
 }
 
 fn count_of(expr: &Expr, runtime: &Runtime<'_>, what: &str) -> SpydResult<usize> {
@@ -2592,7 +2615,7 @@ struct OrderedStop {
 /// them.
 #[derive(Default)]
 #[allow(dead_code)]
-struct FullTextRows {
+pub(crate) struct FullTextRows {
     keys: VecDeque<Vec<u8>>,
     /// The bytes of the keys that are still held, for the memory budget.
     held: usize,
@@ -2601,16 +2624,6 @@ struct FullTextRows {
     /// its primary key; the secure vector scan already holds the row key of
     /// every row that it accepted.
     keys_are_primary: bool,
-}
-
-/// One row that holds every term of a full-text query, with the numbers that
-/// its score needs.
-struct FullTextCandidate {
-    /// The length of the document, in terms.
-    length: u32,
-    /// How often the row holds each term of the query, in the order of the
-    /// terms.
-    frequency: Vec<u32>,
 }
 
 fn policy_audit_rules<'a>(
@@ -2688,155 +2701,928 @@ fn accept_row_with_program(
     ))
 }
 
-/// The row keys that the postings of `index` answer for `query`, in the order
-/// in which the scan delivers them, or `None` when the postings cannot answer
-/// the query and the scan has to read every row.
-///
-/// The postings decide which rows hold every term of the query; the predicate
-/// of the scan is still checked against each row that they name, so an entry
-/// that a concurrent write left behind can never add a row to the answer. A
-/// row is read with the snapshot of the statement, exactly as a plain scan
-/// reads it, so the two agree on what exists.
-#[allow(dead_code)]
-fn fulltext_rows(
-    scan: &Scan,
-    runtime: &Runtime<'_>,
-    codec: &RowCodec,
-    index: &IndexSchema,
-    query: &Expr,
-    rank: Option<bool>,
-) -> SpydResult<Option<FullTextRows>> {
-    // A row policy or a mask makes the scan read every row. Probing the
-    // postings would answer with the rows of the collection that the session
-    // may not see, and the time the probe takes would tell them apart.
-    if scan.security_filter.is_some() || !scan.masks.is_empty() || !scan.audit_rules.is_empty() {
-        return Ok(None);
-    }
-    // The query is constant for the statement, so it is evaluated once; the
-    // tokenizer then decides the terms exactly as it does for the predicate.
-    let value = query.eval(&[], &runtime.context)?;
-    let Some(text) = fulltext::text_of(&value) else {
-        // A predicate that names something other than text fails when it is
-        // evaluated. Reading every row evaluates it the way a scan without an
-        // index does, including when the collection holds no row at all.
-        return Ok(None);
-    };
-    let terms = fulltext::query_terms(text);
-    let Some(corpus) = fulltext::corpus_of(runtime.engine, codec, index)? else {
-        // An index that never held a document has no corpus. So has an index
-        // whose postings a build that predates them did not write, and its
-        // postings cannot be trusted to name every matching row. Without
-        // rows, both cases answer with no row; with rows, the scan reads
-        // every one of them.
-        if !has_rows(runtime, codec)? {
-            return Ok(Some(FullTextRows::default()));
-        }
-        if rank.is_some() {
-            return Err(SpydError::Corruption(format!(
-                "the full-text index `{}` holds rows but no corpus, so it cannot order them by \
-                 score; rebuild the index",
-                index.name
-            )));
-        }
-        return Ok(None);
-    };
-    if terms.is_empty() {
-        // A query with no word matches nothing, exactly as the predicate says.
-        return Ok(Some(FullTextRows::default()));
-    }
+/// Index evaluation result for a parsed [`fulltext::QueryNode`].
+pub(crate) enum IndexEval {
+    /// Exact set of matching primary keys mapped to their query BM25 score.
+    Exact(HashMap<Vec<u8>, f64>),
+    /// Candidate superset (e.g. from trigram intersection) that MUST be verified against
+    /// decoded row text to prune trigram false positives and compute exact scores.
+    CandidateSuperset(HashMap<Vec<u8>, f64>),
+    /// Index cannot evaluate this node directly (e.g. bare negation or scan limit);
+    /// callers should fall back to sequential row evaluation.
+    NeedFullScan,
+}
 
-    let prefix = fulltext::postings_prefix(codec, index);
-    let mut document_frequency = vec![0u64; terms.len()];
-    let mut candidates: HashMap<Vec<u8>, FullTextCandidate> = HashMap::new();
-    let mut read = 0usize;
-    for (position, term) in terms.iter().enumerate() {
-        runtime.budget.check_deadline()?;
-        let start = fulltext::term_prefix(&prefix, term);
+/// Evaluate `query` and optional `extra` argument once per statement for `kind`.
+///
+/// Returns `Ok(None)` if non-text inputs require falling back to per-row evaluation,
+/// `Ok(Some(None))` when the query cleanly matches zero rows, or `Ok(Some(Some(node)))`.
+pub(crate) fn resolve_fulltext_query_node(
+    runtime: &Runtime<'_>,
+    query: &Expr,
+    extra: Option<&Expr>,
+    kind: crate::plan::FullTextKind,
+) -> SpydResult<Option<Option<fulltext::QueryNode>>> {
+    let value = query.eval(&[], &runtime.context)?;
+    if matches!(value, Value::Null) {
+        return Ok(Some(None));
+    }
+    let Some(text) = fulltext::text_of(&value) else {
+        return Ok(None);
+    };
+    match kind {
+        crate::plan::FullTextKind::Match => match fulltext::parse_query(text) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(_) => Ok(Some(None)),
+        },
+        crate::plan::FullTextKind::ShouldMatch => {
+            let Some(extra_expr) = extra else {
+                return Ok(None);
+            };
+            let extra_val = extra_expr.eval(&[], &runtime.context)?;
+            if matches!(extra_val, Value::Null) {
+                return Ok(Some(None));
+            }
+            let min_match = match crate::types::Number::of(&extra_val) {
+                Some(crate::types::Number::Integer(n)) if n >= 1 => {
+                    usize::try_from(n).unwrap_or(fulltext::MAX_QUERY_CLAUSES)
+                }
+                _ => {
+                    return Err(QueryError::TypeError(
+                        "`should_match` minimum match count must be a positive whole number"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+            };
+            Ok(Some(fulltext::parse_query_with_min_match(
+                text,
+                Some(min_match),
+            )?))
+        }
+        crate::plan::FullTextKind::PhraseMatch => {
+            let slop = match extra {
+                None => 0u32,
+                Some(extra_expr) => {
+                    let extra_val = extra_expr.eval(&[], &runtime.context)?;
+                    if matches!(extra_val, Value::Null) {
+                        return Ok(Some(None));
+                    }
+                    match crate::types::Number::of(&extra_val) {
+                        Some(crate::types::Number::Integer(s)) if s >= 0 => {
+                            u32::try_from(s).unwrap_or(u32::MAX)
+                        }
+                        _ => {
+                            return Err(QueryError::TypeError(
+                                "`phrase_match` slop must be a non-negative integer".to_owned(),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            };
+            if slop > fulltext::MAX_PHRASE_SLOP {
+                return Err(QueryError::TypeError(format!(
+                    "phrase slop {slop} exceeds maximum {}",
+                    fulltext::MAX_PHRASE_SLOP
+                ))
+                .into());
+            }
+            let terms: Vec<String> = fulltext::tokenize_natural(text)
+                .into_iter()
+                .map(|t| t.term)
+                .collect();
+            if terms.is_empty() {
+                return Ok(Some(None));
+            }
+            if terms.len() > fulltext::MAX_PHRASE_TERMS {
+                return Err(QueryError::TypeError(format!(
+                    "phrase has {} terms, exceeding maximum {}",
+                    terms.len(),
+                    fulltext::MAX_PHRASE_TERMS
+                ))
+                .into());
+            }
+            Ok(Some(Some(fulltext::QueryNode::Phrase {
+                terms,
+                slop,
+                boost: 1.0,
+            })))
+        }
+        crate::plan::FullTextKind::FuzzyMatch => {
+            let max_dist = match extra {
+                None => None,
+                Some(extra_expr) => {
+                    let extra_val = extra_expr.eval(&[], &runtime.context)?;
+                    if matches!(extra_val, Value::Null) {
+                        return Ok(Some(None));
+                    }
+                    match crate::types::Number::of(&extra_val) {
+                        Some(crate::types::Number::Integer(d)) if d >= 0 => {
+                            Some(usize::try_from(d).unwrap_or(usize::MAX))
+                        }
+                        _ => {
+                            return Err(QueryError::TypeError(
+                                "`fuzzy_match` edit distance must be a non-negative whole number"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            };
+            Ok(Some(fulltext::build_fuzzy_query_node(text, max_dist)?))
+        }
+        crate::plan::FullTextKind::PartialMatch => match fulltext::parse_partial_query(text) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(_) => Ok(Some(None)),
+        },
+    }
+}
+
+const MAX_WILDCARD_PREFIX_TERMS: usize = 4_096;
+
+fn intersect_trigram_postings(
+    runtime: &Runtime<'_>,
+    tri_prefix: &[u8],
+    tris: &[String],
+    read: &mut usize,
+) -> SpydResult<Option<Vec<Vec<u8>>>> {
+    if tris.is_empty() {
+        return Ok(None);
+    }
+    let mut current: Option<Vec<Vec<u8>>> = None;
+    for tri in tris {
+        let start = fulltext::natural_term_prefix(tri_prefix, tri);
         let end = prefix_end(&start);
-        let mut found: HashMap<Vec<u8>, (u32, u32)> = HashMap::new();
+        let mut found: Vec<Vec<u8>> = Vec::new();
         let mut next = Some(start);
         while let Some(at) = next {
             runtime.budget.check_deadline()?;
             let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
             next = batch.resume;
-            for (key, value) in &batch.entries {
-                read = read.saturating_add(1);
-                if read > fulltext::MAX_POSTINGS_PER_QUERY {
-                    return Err(QueryError::ResourceBudgetExceeded(format!(
-                        "the full-text query reads more than the {} postings that one query may; \
-                         name fewer or rarer words",
-                        fulltext::MAX_POSTINGS_PER_QUERY
-                    ))
-                    .into());
-                }
-                let (found_term, primary) = fulltext::posting_primary(key, &prefix)?;
-                if found_term != *term {
-                    return Err(SpydError::Corruption(format!(
-                        "the full-text index `{}` holds the posting of `{found_term}` under the \
-                         term `{term}`",
-                        index.name
-                    )));
-                }
-                let (length, positions) = fulltext::decode_posting(value)?;
-                document_frequency[position] = document_frequency[position].saturating_add(1);
-                found.insert(primary.to_vec(), (length, positions.len() as u32));
+            for (key, _) in &batch.entries {
+                check_postings_budget(read)?;
+                let (_, primary) = fulltext::parse_natural_posting_key(key, tri_prefix)?;
+                found.push(primary.to_vec());
             }
         }
-        if position == 0 {
-            candidates = found
+        if found.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        found.sort_unstable();
+        found.dedup();
+        current = Some(match current {
+            None => found,
+            Some(prev) => {
+                let mut kept = Vec::with_capacity(prev.len().min(found.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < prev.len() && j < found.len() {
+                    match prev[i].cmp(&found[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            kept.push(prev[i].clone());
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                kept
+            }
+        });
+        if current.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    Ok(current)
+}
+
+fn check_postings_budget(read: &mut usize) -> SpydResult<()> {
+    *read = read.saturating_add(1);
+    if *read > fulltext::MAX_POSTINGS_PER_QUERY {
+        return Err(QueryError::ResourceBudgetExceeded(format!(
+            "the full-text query reads more than the {} postings that one query may; name fewer \
+             or rarer words",
+            fulltext::MAX_POSTINGS_PER_QUERY
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn scan_natural_summary_postings(
+    runtime: &Runtime<'_>,
+    prefix: &[u8],
+    term: &str,
+    index: &IndexSchema,
+    read: &mut usize,
+) -> SpydResult<HashMap<Vec<u8>, (u32, u32)>> {
+    runtime.budget.check_deadline()?;
+    let start = fulltext::natural_term_prefix(prefix, term);
+    let end = prefix_end(&start);
+    let mut found = HashMap::new();
+    let mut next = Some(start);
+    while let Some(at) = next {
+        runtime.budget.check_deadline()?;
+        let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+        next = batch.resume;
+        for (key, value) in &batch.entries {
+            check_postings_budget(read)?;
+            let (found_term, primary) = fulltext::parse_natural_posting_key(key, prefix)?;
+            if found_term != term {
+                return Err(SpydError::Corruption(format!(
+                    "the full-text index `{}` holds the posting of `{found_term}` under `{term}`",
+                    index.name
+                )));
+            }
+            let (length, freq) = fulltext::posting_summary(value)?;
+            found.insert(primary.to_vec(), (length, freq));
+        }
+    }
+    Ok(found)
+}
+
+type PositionPostingMap = HashMap<Vec<u8>, (u32, Vec<u32>)>;
+
+fn scan_natural_position_postings(
+    runtime: &Runtime<'_>,
+    prefix: &[u8],
+    term: &str,
+    index: &IndexSchema,
+    read: &mut usize,
+) -> SpydResult<PositionPostingMap> {
+    runtime.budget.check_deadline()?;
+    let start = fulltext::natural_term_prefix(prefix, term);
+    let end = prefix_end(&start);
+    let mut found = HashMap::new();
+    let mut next = Some(start);
+    while let Some(at) = next {
+        runtime.budget.check_deadline()?;
+        let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+        next = batch.resume;
+        for (key, value) in &batch.entries {
+            check_postings_budget(read)?;
+            let (found_term, primary) = fulltext::parse_natural_posting_key(key, prefix)?;
+            if found_term != term {
+                return Err(SpydError::Corruption(format!(
+                    "the full-text index `{}` holds the posting of `{found_term}` under `{term}`",
+                    index.name
+                )));
+            }
+            let (length, positions) = fulltext::decode_posting(value)?;
+            found.insert(primary.to_vec(), (length, positions));
+        }
+    }
+    Ok(found)
+}
+
+/// Evaluate `node` against `(index, field_ordinal)` natural/folded postings without
+/// reading row payloads.
+pub(crate) fn eval_fulltext_index_node(
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    index: &IndexSchema,
+    field_ordinal: Option<u8>,
+    corpus: fulltext::Corpus,
+    node: &fulltext::QueryNode,
+    read: &mut usize,
+) -> SpydResult<IndexEval> {
+    runtime.budget.check_deadline()?;
+    let nat_prefix = fulltext::postings_prefix_for(codec, index, field_ordinal);
+    let fold_prefix = fulltext::folded_postings_prefix_for(codec, index, field_ordinal);
+    match node {
+        fulltext::QueryNode::Term { natural, boost, .. } => {
+            let found =
+                scan_natural_summary_postings(runtime, &nat_prefix, natural, index, read)?;
+            let df = found.len() as u64;
+            let mut out = HashMap::with_capacity(found.len());
+            for (primary, (doc_len, tf)) in found {
+                let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost;
+                out.insert(primary, s);
+            }
+            Ok(IndexEval::Exact(out))
+        }
+        fulltext::QueryNode::Phrase { terms, slop, boost } => {
+            if terms.is_empty() {
+                return Ok(IndexEval::Exact(HashMap::new()));
+            }
+            if terms.len() == 1 {
+                let found =
+                    scan_natural_position_postings(runtime, &nat_prefix, &terms[0], index, read)?;
+                let df = found.len() as u64;
+                let mut out = HashMap::with_capacity(found.len());
+                for (primary, (doc_len, pos)) in found {
+                    if !pos.is_empty() {
+                        let s = fulltext::bm25_term(corpus, doc_len, pos.len() as u32, df)
+                            * *boost
+                            * 1.5;
+                        out.insert(primary, s);
+                    }
+                }
+                return Ok(IndexEval::Exact(out));
+            }
+            // Intersect candidate keys via compact summary postings first so we only
+            // decode delta-encoded positions for rows containing every phrase term.
+            let mut common: Option<HashMap<Vec<u8>, u32>> = None;
+            let mut unique_terms: Vec<&str> = Vec::with_capacity(terms.len());
+            for t in terms {
+                if !unique_terms.contains(&t.as_str()) {
+                    unique_terms.push(t.as_str());
+                }
+            }
+            for term in &unique_terms {
+                let summary =
+                    scan_natural_summary_postings(runtime, &nat_prefix, term, index, read)?;
+                if summary.is_empty() {
+                    return Ok(IndexEval::Exact(HashMap::new()));
+                }
+                common = Some(match common {
+                    None => summary
+                        .into_iter()
+                        .map(|(k, (len, _))| (k, len))
+                        .collect(),
+                    Some(prev) => prev
+                        .into_iter()
+                        .filter(|(k, _)| summary.contains_key(k))
+                        .collect(),
+                });
+                if common.as_ref().is_some_and(HashMap::is_empty) {
+                    return Ok(IndexEval::Exact(HashMap::new()));
+                }
+            }
+            let candidates = common.unwrap_or_default();
+            let mut term_positions: HashMap<&str, Vec<u32>> =
+                HashMap::with_capacity(unique_terms.len());
+            let mut hits: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            for (primary, doc_len) in candidates {
+                runtime.budget.check_deadline()?;
+                term_positions.clear();
+                let mut ok = true;
+                for &u_term in &unique_terms {
+                    check_postings_budget(read)?;
+                    let k = fulltext::natural_posting_key(&nat_prefix, u_term, &primary);
+                    let Some(raw_val) = runtime.engine.get(&k)? else {
+                        ok = false;
+                        break;
+                    };
+                    let (_, pos) = fulltext::decode_posting(&raw_val)?;
+                    term_positions.insert(u_term, pos);
+                }
+                if !ok {
+                    continue;
+                }
+                let slices: Vec<&[u32]> = terms
+                    .iter()
+                    .filter_map(|t| term_positions.get(t.as_str()).map(Vec::as_slice))
+                    .collect();
+                if slices.len() != terms.len() {
+                    continue;
+                }
+                let occ = fulltext::phrase_occurrences(&slices, *slop);
+                if occ > 0 {
+                    hits.push((primary, doc_len, occ));
+                }
+            }
+            let df = hits.len() as u64;
+            let mut out = HashMap::with_capacity(hits.len());
+            for (primary, doc_len, occ) in hits {
+                let s = fulltext::bm25_term(corpus, doc_len, occ, df) * *boost * 1.5;
+                out.insert(primary, s);
+            }
+            Ok(IndexEval::Exact(out))
+        }
+        fulltext::QueryNode::Prefix { prefix, boost } => {
+            if prefix.is_empty() {
+                return Ok(IndexEval::Exact(HashMap::new()));
+            }
+            let start = fulltext::natural_prefix_start(&fold_prefix, prefix);
+            let end = prefix_end(&start);
+            let mut out: HashMap<Vec<u8>, f64> = HashMap::new();
+            let mut current_term: Option<String> = None;
+            let mut current_rows: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            let flush = |rows: &mut Vec<(Vec<u8>, u32, u32)>, out: &mut HashMap<Vec<u8>, f64>| {
+                if rows.is_empty() {
+                    return;
+                }
+                let df = rows.len() as u64;
+                for (primary, doc_len, tf) in rows.drain(..) {
+                    let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost;
+                    out.entry(primary)
+                        .and_modify(|prev| *prev = prev.max(s))
+                        .or_insert(s);
+                }
+            };
+            let mut next = Some(start);
+            while let Some(at) = next {
+                runtime.budget.check_deadline()?;
+                let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+                next = batch.resume;
+                for (key, value) in &batch.entries {
+                    check_postings_budget(read)?;
+                    let (found_term, primary) =
+                        fulltext::parse_natural_posting_key(key, &fold_prefix)?;
+                    if !found_term.starts_with(prefix.as_str()) {
+                        continue;
+                    }
+                    if current_term.as_deref() != Some(found_term) {
+                        flush(&mut current_rows, &mut out);
+                        current_term = Some(found_term.to_owned());
+                    }
+                    let (doc_len, tf) = fulltext::posting_summary(value)?;
+                    current_rows.push((primary.to_vec(), doc_len, tf));
+                }
+            }
+            flush(&mut current_rows, &mut out);
+            Ok(IndexEval::Exact(out))
+        }
+        fulltext::QueryNode::Fuzzy {
+            term,
+            max_distance,
+            boost,
+        } => {
+            if *max_distance == 0 {
+                let found =
+                    scan_natural_summary_postings(runtime, &fold_prefix, term, index, read)?;
+                let df = found.len() as u64;
+                let mut out = HashMap::with_capacity(found.len());
+                for (primary, (doc_len, tf)) in found {
+                    let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost;
+                    out.insert(primary, s);
+                }
+                return Ok(IndexEval::Exact(out));
+            }
+            let target_chars = term.chars().count();
+            let mut seek = fold_prefix.clone();
+            let end = prefix_end(&fold_prefix);
+            let mut scanned_terms = 0usize;
+            let mut matched_terms = 0usize;
+            let mut best_scores: HashMap<Vec<u8>, f64> = HashMap::new();
+            loop {
+                runtime.budget.check_deadline()?;
+                let batch = runtime.engine.scan_batch(&seek, end.as_deref(), 1)?;
+                let Some((first_key, _)) = batch.entries.first() else {
+                    break;
+                };
+                let (cand_ref, _) = fulltext::parse_natural_posting_key(first_key, &fold_prefix)?;
+                let cand_term = cand_ref.to_owned();
+                scanned_terms += 1;
+                if scanned_terms > fulltext::MAX_FUZZY_TERMS_SCANNED {
+                    return Ok(IndexEval::NeedFullScan);
+                }
+                if cand_term.chars().count().abs_diff(target_chars) <= *max_distance
+                    && let Some(dist) =
+                        crate::text_analysis::damerau_levenshtein_bounded(&cand_term, term, *max_distance)
+                {
+                    matched_terms += 1;
+                    if matched_terms > fulltext::MAX_FUZZY_EXPANSIONS {
+                        return Ok(IndexEval::NeedFullScan);
+                    }
+                    let found = scan_natural_summary_postings(
+                        runtime,
+                        &fold_prefix,
+                        &cand_term,
+                        index,
+                        read,
+                    )?;
+                    let df = found.len() as u64;
+                    let sim = 1.0 / (1.0 + dist as f64);
+                    for (primary, (doc_len, tf)) in found {
+                        let s = sim * fulltext::bm25_term(corpus, doc_len, tf, df) * *boost;
+                        best_scores
+                            .entry(primary)
+                            .and_modify(|prev| {
+                                if s > *prev {
+                                    *prev = s;
+                                }
+                            })
+                            .or_insert(s);
+                    }
+                }
+                let term_prefix = fulltext::natural_term_prefix(&fold_prefix, &cand_term);
+                let Some(next_seek) = prefix_end(&term_prefix) else {
+                    break;
+                };
+                if let Some(ref end_key) = end
+                    && next_seek >= *end_key
+                {
+                    break;
+                }
+                seek = next_seek;
+            }
+            Ok(IndexEval::Exact(best_scores))
+        }
+        fulltext::QueryNode::Wildcard { pattern, boost } => {
+            let lead: String = pattern
+                .chars()
+                .take_while(|&c| c != '*' && c != '?')
+                .collect();
+            let lead_chars = lead.chars().count();
+            if lead_chars >= 2 || !lead.is_empty() {
+                let tris = fulltext::wildcard_literal_trigrams(pattern);
+                if lead_chars >= 2 || tris.is_empty() {
+                    let max_terms = if lead_chars >= 2 {
+                        usize::MAX
+                    } else {
+                        MAX_WILDCARD_PREFIX_TERMS
+                    };
+                    let start = fulltext::natural_prefix_start(&fold_prefix, &lead);
+                    let end = prefix_end(&start);
+                    let mut out: HashMap<Vec<u8>, f64> = HashMap::new();
+                    let mut current_term: Option<String> = None;
+                    let mut current_rows: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+                    let mut scanned_terms = 0usize;
+                    let flush =
+                        |rows: &mut Vec<(Vec<u8>, u32, u32)>, out: &mut HashMap<Vec<u8>, f64>| {
+                            if rows.is_empty() {
+                                return;
+                            }
+                            let df = rows.len() as u64;
+                            for (primary, doc_len, tf) in rows.drain(..) {
+                                let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost * 0.7;
+                                out.entry(primary)
+                                    .and_modify(|prev| *prev = prev.max(s))
+                                    .or_insert(s);
+                            }
+                        };
+                    let mut next = Some(start);
+                    while let Some(at) = next {
+                        runtime.budget.check_deadline()?;
+                        let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+                        next = batch.resume;
+                        for (key, value) in &batch.entries {
+                            check_postings_budget(read)?;
+                            let (found_term, primary) =
+                                fulltext::parse_natural_posting_key(key, &fold_prefix)?;
+                            if current_term.as_deref() != Some(found_term) {
+                                flush(&mut current_rows, &mut out);
+                                current_term = Some(found_term.to_owned());
+                                scanned_terms += 1;
+                                if scanned_terms > max_terms {
+                                    return Ok(IndexEval::NeedFullScan);
+                                }
+                            }
+                            if !fulltext::wildcard_matches(pattern, found_term) {
+                                continue;
+                            }
+                            let (doc_len, tf) = fulltext::posting_summary(value)?;
+                            current_rows.push((primary.to_vec(), doc_len, tf));
+                        }
+                    }
+                    flush(&mut current_rows, &mut out);
+                    return Ok(IndexEval::Exact(out));
+                }
+            }
+            let tris = fulltext::wildcard_literal_trigrams(pattern);
+            if tris.is_empty() || !fulltext::has_trigram_postings(runtime.engine, codec, index)? {
+                return Ok(IndexEval::NeedFullScan);
+            }
+            let tri_prefix = fulltext::trigram_postings_prefix_for(codec, index, field_ordinal);
+            let Some(pks) = intersect_trigram_postings(runtime, &tri_prefix, &tris, read)? else {
+                return Ok(IndexEval::NeedFullScan);
+            };
+            if pks.is_empty() {
+                return Ok(IndexEval::Exact(HashMap::new()));
+            }
+            let mut out = HashMap::with_capacity(pks.len());
+            for pk in pks {
+                out.insert(pk, 0.7 * *boost);
+            }
+            Ok(IndexEval::CandidateSuperset(out))
+        }
+        fulltext::QueryNode::Partial {
+            raw,
+            natural,
+            boost,
+        } => {
+            let raw_chars = raw.chars().count();
+            let mut scores: HashMap<Vec<u8>, f64> = HashMap::new();
+
+            let nat_found =
+                scan_natural_summary_postings(runtime, &nat_prefix, natural, index, read)?;
+            let nat_df = nat_found.len() as u64;
+            for (primary, (doc_len, tf)) in nat_found {
+                let s = fulltext::bm25_term(corpus, doc_len, tf, nat_df) * *boost;
+                scores
+                    .entry(primary)
+                    .and_modify(|prev| *prev = prev.max(s))
+                    .or_insert(s);
+            }
+            if raw != natural {
+                let fold_found =
+                    scan_natural_summary_postings(runtime, &fold_prefix, raw, index, read)?;
+                let fold_df = fold_found.len() as u64;
+                for (primary, (doc_len, tf)) in fold_found {
+                    let s = fulltext::bm25_term(corpus, doc_len, tf, fold_df) * *boost;
+                    scores
+                        .entry(primary)
+                        .and_modify(|prev| *prev = prev.max(s))
+                        .or_insert(s);
+                }
+            }
+            if raw_chars <= 1 {
+                return Ok(IndexEval::Exact(scores));
+            }
+
+            let start = fulltext::natural_prefix_start(&fold_prefix, raw);
+            let end = prefix_end(&start);
+            let mut current_term: Option<String> = None;
+            let mut current_rows: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            let flush = |term: Option<&str>,
+                         rows: &mut Vec<(Vec<u8>, u32, u32)>,
+                         scores: &mut HashMap<Vec<u8>, f64>| {
+                let Some(term) = term else {
+                    rows.clear();
+                    return;
+                };
+                if rows.is_empty() || term == raw {
+                    rows.clear();
+                    return;
+                }
+                let cand_chars = term.chars().count().max(raw_chars);
+                let tier_weight = 0.75 * ((raw_chars as f64) / (cand_chars as f64)).powf(0.25);
+                let df = rows.len() as u64;
+                for (primary, doc_len, tf) in rows.drain(..) {
+                    let s = fulltext::bm25_term(corpus, doc_len, tf, df) * tier_weight * *boost;
+                    scores
+                        .entry(primary)
+                        .and_modify(|prev| *prev = prev.max(s))
+                        .or_insert(s);
+                }
+            };
+            let mut next = Some(start);
+            while let Some(at) = next {
+                runtime.budget.check_deadline()?;
+                let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+                next = batch.resume;
+                for (key, value) in &batch.entries {
+                    check_postings_budget(read)?;
+                    let (found_term, primary) =
+                        fulltext::parse_natural_posting_key(key, &fold_prefix)?;
+                    if !found_term.starts_with(raw.as_str()) {
+                        continue;
+                    }
+                    if current_term.as_deref() != Some(found_term) {
+                        flush(current_term.as_deref(), &mut current_rows, &mut scores);
+                        current_term = Some(found_term.to_owned());
+                    }
+                    let (doc_len, tf) = fulltext::posting_summary(value)?;
+                    current_rows.push((primary.to_vec(), doc_len, tf));
+                }
+            }
+            flush(current_term.as_deref(), &mut current_rows, &mut scores);
+
+            if raw_chars == 2 {
+                return Ok(IndexEval::Exact(scores));
+            }
+            if !fulltext::has_trigram_postings(runtime.engine, codec, index)? {
+                return Ok(IndexEval::NeedFullScan);
+            }
+            let tris = fulltext::trigrams_of(raw);
+            if tris.is_empty() {
+                return Ok(IndexEval::Exact(scores));
+            }
+            let tri_prefix = fulltext::trigram_postings_prefix_for(codec, index, field_ordinal);
+            let Some(tri_pks) = intersect_trigram_postings(runtime, &tri_prefix, &tris, read)?
+            else {
+                return Ok(IndexEval::NeedFullScan);
+            };
+            let mut had_unverified = false;
+            for pk in tri_pks {
+                scores.entry(pk).or_insert_with(|| {
+                    had_unverified = true;
+                    0.45 * *boost
+                });
+            }
+            if had_unverified {
+                Ok(IndexEval::CandidateSuperset(scores))
+            } else {
+                Ok(IndexEval::Exact(scores))
+            }
+        }
+        fulltext::QueryNode::And(items) => {
+            let mut positives = Vec::new();
+            let mut negatives = Vec::new();
+            for item in items {
+                if let fulltext::QueryNode::Not(inner) = item {
+                    negatives.push(inner.as_ref());
+                } else {
+                    positives.push(item);
+                }
+            }
+            if positives.is_empty() {
+                return Ok(IndexEval::NeedFullScan);
+            }
+            let mut acc: Option<HashMap<Vec<u8>, f64>> = None;
+            let mut is_superset = false;
+            for pos in positives {
+                let (map, sup) = match eval_fulltext_index_node(
+                    runtime,
+                    codec,
+                    index,
+                    field_ordinal,
+                    corpus,
+                    pos,
+                    read,
+                )? {
+                    IndexEval::NeedFullScan => return Ok(IndexEval::NeedFullScan),
+                    IndexEval::Exact(map) => (map, false),
+                    IndexEval::CandidateSuperset(map) => (map, true),
+                };
+                is_superset |= sup;
+                if map.is_empty() {
+                    return Ok(IndexEval::Exact(HashMap::new()));
+                }
+                acc = Some(match acc {
+                    None => map,
+                    Some(prev) => {
+                        let mut kept = HashMap::with_capacity(prev.len().min(map.len()));
+                        for (k, s1) in prev {
+                            if let Some(s2) = map.get(&k) {
+                                kept.insert(k, s1 + s2);
+                            }
+                        }
+                        kept
+                    }
+                });
+                if acc.as_ref().is_some_and(HashMap::is_empty) {
+                    return Ok(IndexEval::Exact(HashMap::new()));
+                }
+            }
+            let mut acc = acc.unwrap_or_default();
+            for neg in negatives {
+                match eval_fulltext_index_node(
+                    runtime,
+                    codec,
+                    index,
+                    field_ordinal,
+                    corpus,
+                    neg,
+                    read,
+                )? {
+                    IndexEval::Exact(excluded) => {
+                        for k in excluded.keys() {
+                            acc.remove(k);
+                        }
+                    }
+                    IndexEval::CandidateSuperset(_) => {
+                        is_superset = true;
+                    }
+                    IndexEval::NeedFullScan => return Ok(IndexEval::NeedFullScan),
+                }
+            }
+            if acc.is_empty() {
+                Ok(IndexEval::Exact(acc))
+            } else if is_superset {
+                Ok(IndexEval::CandidateSuperset(acc))
+            } else {
+                Ok(IndexEval::Exact(acc))
+            }
+        }
+        fulltext::QueryNode::Or(items) => {
+            let mut out: HashMap<Vec<u8>, f64> = HashMap::new();
+            let mut is_superset = false;
+            for item in items {
+                match eval_fulltext_index_node(
+                    runtime,
+                    codec,
+                    index,
+                    field_ordinal,
+                    corpus,
+                    item,
+                    read,
+                )? {
+                    IndexEval::NeedFullScan => return Ok(IndexEval::NeedFullScan),
+                    IndexEval::Exact(map) => {
+                        for (k, s) in map {
+                            out.entry(k).and_modify(|prev| *prev += s).or_insert(s);
+                        }
+                    }
+                    IndexEval::CandidateSuperset(map) => {
+                        is_superset = true;
+                        for (k, s) in map {
+                            out.entry(k).and_modify(|prev| *prev += s).or_insert(s);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() || !is_superset {
+                Ok(IndexEval::Exact(out))
+            } else {
+                Ok(IndexEval::CandidateSuperset(out))
+            }
+        }
+        fulltext::QueryNode::Should {
+            clauses,
+            min_should_match,
+        } => {
+            let mut agg: HashMap<Vec<u8>, (usize, f64)> = HashMap::new();
+            let mut is_superset = false;
+            for clause in clauses {
+                if matches!(clause, fulltext::QueryNode::Not(_)) {
+                    return Ok(IndexEval::NeedFullScan);
+                }
+                match eval_fulltext_index_node(
+                    runtime,
+                    codec,
+                    index,
+                    field_ordinal,
+                    corpus,
+                    clause,
+                    read,
+                )? {
+                    IndexEval::NeedFullScan => return Ok(IndexEval::NeedFullScan),
+                    IndexEval::Exact(map) => {
+                        for (k, s) in map {
+                            agg.entry(k)
+                                .and_modify(|(hits, total)| {
+                                    *hits += 1;
+                                    *total += s;
+                                })
+                                .or_insert((1, s));
+                        }
+                    }
+                    IndexEval::CandidateSuperset(map) => {
+                        is_superset = true;
+                        for (k, s) in map {
+                            agg.entry(k)
+                                .and_modify(|(hits, total)| {
+                                    *hits += 1;
+                                    *total += s;
+                                })
+                                .or_insert((1, s));
+                        }
+                    }
+                }
+            }
+            let out: HashMap<Vec<u8>, f64> = agg
                 .into_iter()
-                .map(|(key, (length, frequency))| {
-                    (
-                        key,
-                        FullTextCandidate {
-                            length,
-                            frequency: vec![frequency],
-                        },
-                    )
+                .filter_map(|(k, (hits, total))| {
+                    (hits >= *min_should_match).then_some((k, total))
                 })
                 .collect();
-        } else {
-            // A row matches only when it holds every term, so a row that the
-            // term does not name leaves the answer.
-            let mut kept: HashMap<Vec<u8>, FullTextCandidate> =
-                HashMap::with_capacity(candidates.len().min(found.len()));
-            for (key, mut candidate) in candidates {
-                if let Some((length, frequency)) = found.remove(&key) {
-                    candidate.length = length;
-                    candidate.frequency.push(frequency);
-                    kept.insert(key, candidate);
-                }
+            if out.is_empty() || !is_superset {
+                Ok(IndexEval::Exact(out))
+            } else {
+                Ok(IndexEval::CandidateSuperset(out))
             }
-            candidates = kept;
         }
-        if candidates.is_empty() {
-            break;
+        fulltext::QueryNode::Not(_) => Ok(IndexEval::NeedFullScan),
+    }
+}
+
+/// Collect `(documents, total_frequency)` for every folded term starting with `prefix`
+/// from an index slot (`0x06`/`0x07`). Used for global autocomplete `suggest`.
+pub(crate) fn prefix_term_counts_from_index(
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    index: &IndexSchema,
+    field_ordinal: Option<u8>,
+    prefix: &str,
+    read: &mut usize,
+) -> SpydResult<HashMap<String, (u64, u64)>> {
+    let mut counts: HashMap<String, (u64, u64)> = HashMap::new();
+    if prefix.is_empty() {
+        return Ok(counts);
+    }
+    let fold_prefix = fulltext::folded_postings_prefix_for(codec, index, field_ordinal);
+    let start = fulltext::natural_prefix_start(&fold_prefix, prefix);
+    let end = prefix_end(&start);
+    let mut next = Some(start);
+    while let Some(at) = next {
+        runtime.budget.check_deadline()?;
+        let batch = runtime.engine.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+        next = batch.resume;
+        for (key, value) in &batch.entries {
+            check_postings_budget(read)?;
+            let (found_term, _) = fulltext::parse_natural_posting_key(key, &fold_prefix)?;
+            if !found_term.starts_with(prefix) {
+                continue;
+            }
+            let (_, tf) = fulltext::posting_summary(value)?;
+            counts
+                .entry(found_term.to_owned())
+                .and_modify(|(docs, freq)| {
+                    *docs = docs.saturating_add(1);
+                    *freq = freq.saturating_add(u64::from(tf));
+                })
+                .or_insert((1, u64::from(tf)));
         }
     }
+    Ok(counts)
+}
 
-    // The keys and their frequencies are memory that the scan holds until it
-    // delivers the rows; the budget refuses a query whose answer cannot be
-    // held, rather than letting it grow past the limit of the statement.
+fn order_fulltext_candidates(
+    candidates: HashMap<Vec<u8>, f64>,
+    rank: Option<bool>,
+    runtime: &Runtime<'_>,
+) -> SpydResult<FullTextRows> {
     let held = candidates
-        .iter()
-        .map(|(key, candidate)| key.len() + 32 + candidate.frequency.len() * 4)
+        .keys()
+        .map(|key| key.len() + 24)
         .sum::<usize>();
     runtime.budget.take(held)?;
-
-    let mut ordered: Vec<(Vec<u8>, f64)> = Vec::with_capacity(candidates.len());
-    for (key, candidate) in candidates {
-        let score = if rank.is_some() {
-            fulltext::bm25(
-                corpus,
-                candidate.length,
-                &candidate.frequency,
-                &document_frequency,
-            )
-        } else {
-            0.0
-        };
-        ordered.push((key, score));
-    }
+    let mut ordered: Vec<(Vec<u8>, f64)> = candidates.into_iter().collect();
     match rank {
         None => ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         Some(true) => {
@@ -2846,11 +3632,418 @@ fn fulltext_rows(
             ordered.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
         }
     }
-    Ok(Some(FullTextRows {
+    Ok(FullTextRows {
         keys: ordered.into_iter().map(|(key, _)| key).collect(),
         held,
         keys_are_primary: true,
-    }))
+    })
+}
+
+/// The row keys that the postings of `(index, field_ordinal)` answer for `query`,
+/// or `None` when the scan must read every row directly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fulltext_rows(
+    scan: &Scan,
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    index: &IndexSchema,
+    field_ordinal: Option<u8>,
+    query: &Expr,
+    extra: Option<&Expr>,
+    kind: crate::plan::FullTextKind,
+    rank: Option<bool>,
+) -> SpydResult<Option<FullTextRows>> {
+    // A row policy, mask, or audit rule makes the scan read every row directly.
+    if scan.security_filter.is_some() || !scan.masks.is_empty() || !scan.audit_rules.is_empty() {
+        return Ok(None);
+    }
+    let Some(parsed_opt) = resolve_fulltext_query_node(runtime, query, extra, kind)? else {
+        return Ok(None);
+    };
+    let has_natural = fulltext::has_natural_postings(runtime.engine, codec, index)?;
+    let corpus = fulltext::corpus_of_slot(runtime.engine, codec, index, field_ordinal)?;
+    if !has_natural {
+        if corpus.is_none() {
+            if !has_rows(runtime, codec)? {
+                return Ok(Some(FullTextRows::default()));
+            }
+            if rank.is_some() {
+                return Err(SpydError::Corruption(format!(
+                    "the full-text index `{}` holds rows but no corpus, so it cannot order them \
+                     by score; rebuild the index",
+                    index.name
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(corpus) = corpus else {
+        // An active natural/multi-field index whose slot has no corpus (e.g. every
+        // row has NULL in this field) matches no row.
+        return Ok(Some(FullTextRows::default()));
+    };
+    let Some(parsed) = parsed_opt else {
+        return Ok(Some(FullTextRows::default()));
+    };
+    let mut read = 0usize;
+    match eval_fulltext_index_node(
+        runtime,
+        codec,
+        index,
+        field_ordinal,
+        corpus,
+        &parsed,
+        &mut read,
+    )? {
+        IndexEval::NeedFullScan => Ok(None),
+        IndexEval::Exact(candidates) => Ok(Some(order_fulltext_candidates(candidates, rank, runtime)?)),
+        IndexEval::CandidateSuperset(candidates) => {
+            let verified = verify_fulltext_superset(
+                runtime,
+                codec,
+                index,
+                field_ordinal,
+                candidates,
+                &parsed,
+            )?;
+            Ok(Some(order_fulltext_candidates(verified, rank, runtime)?))
+        }
+    }
+}
+
+fn verify_fulltext_superset(
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    index: &IndexSchema,
+    field_ordinal: Option<u8>,
+    candidates: HashMap<Vec<u8>, f64>,
+    parsed: &fulltext::QueryNode,
+) -> SpydResult<HashMap<Vec<u8>, f64>> {
+    if candidates.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(&field_id) = (match field_ordinal {
+        Some(ord) => index.fields.get(ord as usize),
+        None => index.fields.first(),
+    }) else {
+        return Ok(HashMap::new());
+    };
+    let field_pos = codec.position(field_id);
+    let mut needed = vec![false; codec.fields.len()];
+    for &pk_pos in &codec.key {
+        if let Some(slot) = needed.get_mut(pk_pos) {
+            *slot = true;
+        }
+    }
+    if let Some(slot) = needed.get_mut(field_pos) {
+        *slot = true;
+    }
+    let mut verified = HashMap::with_capacity(candidates.len());
+    for (pk, _) in candidates {
+        runtime.budget.check_deadline()?;
+        let row_key = codec.row_key_from_primary(&pk)?;
+        let Some(raw) = runtime.engine.get(&row_key)? else {
+            continue;
+        };
+        let row = codec.decode_stored(runtime.engine, &row_key, &raw, Some(&needed))?;
+        let Some(text) = row.get(field_pos).and_then(fulltext::text_of) else {
+            continue;
+        };
+        let analyzed = fulltext::analyze_rich(text);
+        let (ok, score) = fulltext::eval_rich_analyzed(&analyzed, parsed);
+        if ok {
+            verified.insert(pk, score);
+        }
+    }
+    Ok(verified)
+}
+
+/// Multi-field full-text index execution backing `Access::MultiFullText`.
+pub(crate) fn multi_fulltext_rows(
+    scan: &Scan,
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    fields: &[crate::plan::MultiFullTextField],
+    query: &Expr,
+    rank: Option<bool>,
+) -> SpydResult<Option<FullTextRows>> {
+    if scan.security_filter.is_some() || !scan.masks.is_empty() || !scan.audit_rules.is_empty() {
+        return Ok(None);
+    }
+    let value = query.eval(&[], &runtime.context)?;
+    if matches!(value, Value::Null) {
+        return Ok(Some(FullTextRows::default()));
+    }
+    let Some(text) = fulltext::text_of(&value) else {
+        return Ok(None);
+    };
+    let parsed_opt = fulltext::parse_query(text)?;
+    let mut boosts = Vec::with_capacity(fields.len());
+    for field in fields {
+        let boost_val = field.boost.eval(&[], &runtime.context)?;
+        if matches!(boost_val, Value::Null) {
+            return Ok(None);
+        }
+        let Some(boost) = crate::types::Number::of(&boost_val).map(|n| n.to_f64()) else {
+            return Err(QueryError::TypeError(
+                "every boost weight in `multi_match` must be a number".to_owned(),
+            )
+            .into());
+        };
+        if !boost.is_finite() || boost <= 0.0 || boost > 1000.0 {
+            return Err(QueryError::TypeError(
+                "field boost weights must be finite and in (0, 1000]".to_owned(),
+            )
+            .into());
+        }
+        boosts.push(boost);
+    }
+    let Some(parsed) = parsed_opt else {
+        return Ok(Some(FullTextRows::default()));
+    };
+    let mut combined: HashMap<Vec<u8>, f64> = HashMap::new();
+    let mut read = 0usize;
+    for (field, boost) in fields.iter().zip(boosts) {
+        if !fulltext::has_natural_postings(runtime.engine, codec, &field.index)? {
+            if !has_rows(runtime, codec)? {
+                return Ok(Some(FullTextRows::default()));
+            }
+            return Ok(None);
+        }
+        let Some(corpus) =
+            fulltext::corpus_of_slot(runtime.engine, codec, &field.index, field.field_ordinal)?
+        else {
+            continue;
+        };
+        match eval_fulltext_index_node(
+            runtime,
+            codec,
+            &field.index,
+            field.field_ordinal,
+            corpus,
+            &parsed,
+            &mut read,
+        )? {
+            IndexEval::NeedFullScan => return Ok(None),
+            IndexEval::Exact(scores) => {
+                for (primary, score) in scores {
+                    combined
+                        .entry(primary)
+                        .and_modify(|prev| *prev += score * boost)
+                        .or_insert(score * boost);
+                }
+            }
+            IndexEval::CandidateSuperset(candidates) => {
+                let verified = verify_fulltext_superset(
+                    runtime,
+                    codec,
+                    &field.index,
+                    field.field_ordinal,
+                    candidates,
+                    &parsed,
+                )?;
+                for (primary, score) in verified {
+                    combined
+                        .entry(primary)
+                        .and_modify(|prev| *prev += score * boost)
+                        .or_insert(score * boost);
+                }
+            }
+        }
+    }
+    Ok(Some(order_fulltext_candidates(combined, rank, runtime)?))
+}
+
+enum CrossFieldEval {
+    Exact(HashSet<Vec<u8>>),
+    Superset(HashSet<Vec<u8>>),
+    NeedFullScan,
+}
+
+struct IndexedFieldCorpus<'a> {
+    index: &'a IndexSchema,
+    field_ordinal: Option<u8>,
+    corpus: fulltext::Corpus,
+}
+
+fn eval_cross_field_node(
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    slots: &[IndexedFieldCorpus<'_>],
+    node: &fulltext::QueryNode,
+    read: &mut usize,
+) -> SpydResult<CrossFieldEval> {
+    runtime.budget.check_deadline()?;
+    match node {
+        fulltext::QueryNode::Not(_) => Ok(CrossFieldEval::NeedFullScan),
+        fulltext::QueryNode::And(items) => {
+            let mut positives = Vec::new();
+            let mut negatives = Vec::new();
+            for item in items {
+                if let fulltext::QueryNode::Not(inner) = item {
+                    negatives.push(inner.as_ref());
+                } else {
+                    positives.push(item);
+                }
+            }
+            if positives.is_empty() {
+                return Ok(CrossFieldEval::NeedFullScan);
+            }
+            let mut acc: Option<HashSet<Vec<u8>>> = None;
+            let mut is_superset = false;
+            for pos in positives {
+                let (set, sup) = match eval_cross_field_node(runtime, codec, slots, pos, read)? {
+                    CrossFieldEval::NeedFullScan => return Ok(CrossFieldEval::NeedFullScan),
+                    CrossFieldEval::Exact(s) => (s, false),
+                    CrossFieldEval::Superset(s) => (s, true),
+                };
+                is_superset |= sup;
+                if set.is_empty() {
+                    return Ok(CrossFieldEval::Exact(HashSet::new()));
+                }
+                acc = Some(match acc {
+                    None => set,
+                    Some(prev) => prev.intersection(&set).cloned().collect(),
+                });
+                if acc.as_ref().is_some_and(HashSet::is_empty) {
+                    return Ok(CrossFieldEval::Exact(HashSet::new()));
+                }
+            }
+            let mut acc = acc.unwrap_or_default();
+            for neg in negatives {
+                match eval_cross_field_node(runtime, codec, slots, neg, read)? {
+                    CrossFieldEval::Exact(excluded) => {
+                        for k in excluded {
+                            acc.remove(&k);
+                        }
+                    }
+                    CrossFieldEval::Superset(_) | CrossFieldEval::NeedFullScan => {
+                        is_superset = true;
+                    }
+                }
+            }
+            if acc.is_empty() || !is_superset {
+                Ok(CrossFieldEval::Exact(acc))
+            } else {
+                Ok(CrossFieldEval::Superset(acc))
+            }
+        }
+        fulltext::QueryNode::Or(items) => {
+            let mut out = HashSet::new();
+            let mut is_superset = false;
+            for item in items {
+                match eval_cross_field_node(runtime, codec, slots, item, read)? {
+                    CrossFieldEval::NeedFullScan => return Ok(CrossFieldEval::NeedFullScan),
+                    CrossFieldEval::Exact(s) => out.extend(s),
+                    CrossFieldEval::Superset(s) => {
+                        is_superset = true;
+                        out.extend(s);
+                    }
+                }
+            }
+            if out.is_empty() || !is_superset {
+                Ok(CrossFieldEval::Exact(out))
+            } else {
+                Ok(CrossFieldEval::Superset(out))
+            }
+        }
+        fulltext::QueryNode::Should {
+            clauses,
+            min_should_match,
+        } => {
+            let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut is_superset = false;
+            for clause in clauses {
+                if matches!(clause, fulltext::QueryNode::Not(_)) {
+                    return Ok(CrossFieldEval::NeedFullScan);
+                }
+                let (set, sup) = match eval_cross_field_node(runtime, codec, slots, clause, read)? {
+                    CrossFieldEval::NeedFullScan => return Ok(CrossFieldEval::NeedFullScan),
+                    CrossFieldEval::Exact(s) => (s, false),
+                    CrossFieldEval::Superset(s) => (s, true),
+                };
+                is_superset |= sup;
+                for k in set {
+                    *counts.entry(k).or_insert(0) += 1;
+                }
+            }
+            let out: HashSet<Vec<u8>> = counts
+                .into_iter()
+                .filter_map(|(k, hits)| (hits >= *min_should_match).then_some(k))
+                .collect();
+            if out.is_empty() || !is_superset {
+                Ok(CrossFieldEval::Exact(out))
+            } else {
+                Ok(CrossFieldEval::Superset(out))
+            }
+        }
+        leaf => {
+            let mut out = HashSet::new();
+            let mut is_superset = false;
+            for slot in slots {
+                match eval_fulltext_index_node(
+                    runtime,
+                    codec,
+                    slot.index,
+                    slot.field_ordinal,
+                    slot.corpus,
+                    leaf,
+                    read,
+                )? {
+                    IndexEval::NeedFullScan => return Ok(CrossFieldEval::NeedFullScan),
+                    IndexEval::Exact(map) => out.extend(map.into_keys()),
+                    IndexEval::CandidateSuperset(map) => {
+                        is_superset = true;
+                        out.extend(map.into_keys());
+                    }
+                }
+            }
+            if out.is_empty() || !is_superset {
+                Ok(CrossFieldEval::Exact(out))
+            } else {
+                Ok(CrossFieldEval::Superset(out))
+            }
+        }
+    }
+}
+
+/// Evaluate `node` across multiple indexed full-text slots of one collection,
+/// returning either exact/superset candidate primary keys or `None` if a sequential scan is needed.
+pub(crate) fn eval_cross_field_index_candidates(
+    runtime: &Runtime<'_>,
+    codec: &RowCodec,
+    slot_refs: &[(&IndexSchema, Option<u8>)],
+    node: &fulltext::QueryNode,
+) -> SpydResult<Option<Vec<Vec<u8>>>> {
+    let mut slots = Vec::with_capacity(slot_refs.len());
+    for &(index, field_ordinal) in slot_refs {
+        if !fulltext::has_natural_postings(runtime.engine, codec, index)? {
+            if !has_rows(runtime, codec)? {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(None);
+        }
+        if let Some(corpus) = fulltext::corpus_of_slot(runtime.engine, codec, index, field_ordinal)?
+        {
+            slots.push(IndexedFieldCorpus {
+                index,
+                field_ordinal,
+                corpus,
+            });
+        }
+    }
+    if slots.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut read = 0usize;
+    match eval_cross_field_node(runtime, codec, &slots, node, &mut read)? {
+        CrossFieldEval::NeedFullScan => Ok(None),
+        CrossFieldEval::Exact(set) | CrossFieldEval::Superset(set) => {
+            let mut pks: Vec<Vec<u8>> = set.into_iter().collect();
+            pks.sort_unstable();
+            Ok(Some(pks))
+        }
+    }
 }
 
 /// The query vector and the number of rows that `nearest` asks for.
@@ -3174,7 +4367,15 @@ impl<'a> ScanOperator<'a> {
         runtime: &'a Runtime<'a>,
         narrowed: Option<&(Vec<u8>, Option<Vec<u8>>)>,
     ) -> SpydResult<ScanOperator<'a>> {
-        Self::open_with_cache(scan, runtime, narrowed, None)
+        Self::open_with_cache(scan, runtime, narrowed, None, None)
+    }
+
+    fn open_primary_keys(
+        scan: &'a Scan,
+        runtime: &'a Runtime<'a>,
+        primary_keys: Vec<Vec<u8>>,
+    ) -> SpydResult<ScanOperator<'a>> {
+        Self::open_with_cache(scan, runtime, None, None, Some(primary_keys))
     }
 
     /// [`open_narrowed`], reusing a decoded-column cache.
@@ -3189,6 +4390,7 @@ impl<'a> ScanOperator<'a> {
         runtime: &'a Runtime<'a>,
         narrowed: Option<&(Vec<u8>, Option<Vec<u8>>)>,
         shared_cache: Option<ProbeColumns>,
+        override_primary_keys: Option<Vec<Vec<u8>>>,
     ) -> SpydResult<ScanOperator<'a>> {
         if let Some(hint) = &scan.hint_index {
             let chosen = match &scan.access {
@@ -3207,7 +4409,17 @@ impl<'a> ScanOperator<'a> {
             .with_keyring(runtime.keyring.clone())
             .with_tenant(runtime.tenant);
         let mut fulltext = None;
-        let (index, bounds) = match &scan.access {
+        let (index, bounds) = if let Some(primary_keys) = override_primary_keys {
+            let held: usize = primary_keys.iter().map(|k| k.len()).sum();
+            runtime.budget.take(held)?;
+            fulltext = Some(FullTextRows {
+                keys: primary_keys.into(),
+                held,
+                keys_are_primary: true,
+            });
+            (None, None)
+        } else {
+            match &scan.access {
             Access::Full => {
                 let prefix = codec.row_prefix();
                 let end = prefix_end(&prefix);
@@ -3274,18 +4486,47 @@ impl<'a> ScanOperator<'a> {
                 let mut candidates: Option<HashSet<Vec<u8>>> = None;
                 for access in accesses {
                     let keys = match access {
-                        Access::FullText { index, query, rank } => {
-                            fulltext_rows(scan, runtime, &codec, index, query, *rank)?
-                                .ok_or_else(|| {
-                                    spyd_core::error::QueryError::TypeError(
-                                        "the full-text index cannot take part in this intersection"
-                                            .to_owned(),
-                                    )
-                                })?
-                                .keys
-                                .into_iter()
-                                .collect::<Vec<_>>()
-                        }
+                        Access::FullText {
+                            index,
+                            field_ordinal,
+                            query,
+                            extra,
+                            kind,
+                            rank,
+                        } => fulltext_rows(
+                            scan,
+                            runtime,
+                            &codec,
+                            index,
+                            *field_ordinal,
+                            query,
+                            extra.as_ref(),
+                            *kind,
+                            *rank,
+                        )?
+                        .ok_or_else(|| {
+                            spyd_core::error::QueryError::TypeError(
+                                "the full-text index cannot take part in this intersection"
+                                    .to_owned(),
+                            )
+                        })?
+                        .keys
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                        Access::MultiFullText {
+                            fields,
+                            query,
+                            rank,
+                        } => multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?
+                            .ok_or_else(|| {
+                                spyd_core::error::QueryError::TypeError(
+                                    "the full-text index cannot take part in this intersection"
+                                        .to_owned(),
+                                )
+                            })?
+                            .keys
+                            .into_iter()
+                            .collect::<Vec<_>>(),
                         Access::Vector {
                             index,
                             field,
@@ -3358,8 +4599,39 @@ impl<'a> ScanOperator<'a> {
                 });
                 (None, None)
             }
-            Access::FullText { index, query, rank } => {
-                fulltext = fulltext_rows(scan, runtime, &codec, index, query, *rank)?;
+            Access::FullText {
+                index,
+                field_ordinal,
+                query,
+                extra,
+                kind,
+                rank,
+            } => {
+                fulltext = fulltext_rows(
+                    scan,
+                    runtime,
+                    &codec,
+                    index,
+                    *field_ordinal,
+                    query,
+                    extra.as_ref(),
+                    *kind,
+                    *rank,
+                )?;
+                if fulltext.is_some() {
+                    (None, None)
+                } else {
+                    let prefix = codec.row_prefix();
+                    let end = prefix_end(&prefix);
+                    (None, Some((prefix, end)))
+                }
+            }
+            Access::MultiFullText {
+                fields,
+                query,
+                rank,
+            } => {
+                fulltext = multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?;
                 if fulltext.is_some() {
                     (None, None)
                 } else {
@@ -3411,6 +4683,7 @@ impl<'a> ScanOperator<'a> {
                     )?,
                 )
             }
+        }
         };
         // A segment is the unit a column store decodes, so a scan of one is
         // cheapest when it reads whole segments and filters them. That is what
@@ -3422,7 +4695,8 @@ impl<'a> ScanOperator<'a> {
         // An index range is deliberately not included: its rows are scattered
         // through the segments, so walking every segment would read the whole
         // collection to answer a question about a few thousand rows.
-        let columnar = scan.collection.can_scan_segments()
+        let columnar = fulltext.is_none()
+            && scan.collection.can_scan_segments()
             && matches!(scan.access, Access::Full | Access::Primary(_));
         let (next, end, segment_next, segment_end) = if columnar {
             let prefix = columnar::collection_prefix(codec.tenant(), scan.collection.id);
@@ -4318,7 +5592,7 @@ fn read_index_range(
     range: &(Vec<u8>, Option<Vec<u8>>),
 ) -> SpydResult<Vec<Row>> {
     let mut operator =
-        ScanOperator::open_with_cache(scan, runtime, Some(range), Some(Arc::clone(cache)))?;
+        ScanOperator::open_with_cache(scan, runtime, Some(range), Some(Arc::clone(cache)), None)?;
     let mut rows = Vec::new();
     while let Some(row) = operator.next()? {
         rows.push(row);

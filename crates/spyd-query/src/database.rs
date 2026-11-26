@@ -32,8 +32,8 @@ use spyd_core::{SpydError, SpydResult};
 use spyd_storage::{BatchOperation, MAX_BATCH_PAYLOAD, StorageEngine};
 
 use crate::analyzer::{
-    Bound, Parameters, SystemReport, TriggerBody, TriggerScope, analyze, analyze_as,
-    analyze_trigger_body, bind,
+    Bound, BoundGlobalSearch, BoundSuggest, Parameters, SystemReport, TriggerBody, TriggerScope,
+    analyze, analyze_as, analyze_trigger_body, bind,
 };
 use crate::ast::{Name, OperationKind, Source, Statement, StatementKind};
 use crate::audit::{AuditLog, AuditOptions};
@@ -1499,7 +1499,11 @@ impl Database {
             Bound::CallProcedure { transaction, .. } => transaction
                 .as_ref()
                 .is_none_or(|transaction| !transaction.has_writes()),
-            Bound::Query(_) | Bound::Explain { .. } | Bound::System(_) => true,
+            Bound::Query(_)
+            | Bound::Explain { .. }
+            | Bound::System(_)
+            | Bound::GlobalSearch(_)
+            | Bound::Suggest(_) => true,
             _ => false,
         } && written_collection(&statement).is_none();
         self.finish_replica(
@@ -3798,6 +3802,8 @@ impl Database {
                 StatementKind::Query(_)
                     | StatementKind::Explain { .. }
                     | StatementKind::CallProcedure { .. }
+                    | StatementKind::GlobalSearch(_)
+                    | StatementKind::Suggest(_)
             );
         if let Err(error) = self.audit(session, action, &text, "started", durable) {
             self.active.lock().remove(&id);
@@ -5132,6 +5138,8 @@ impl Database {
                     | Bound::Delete(_)
                     | Bound::Merge(_)
                     | Bound::CallProcedure { .. }
+                    | Bound::GlobalSearch(_)
+                    | Bound::Suggest(_)
             )
             && session.tenant().is_none()
         {
@@ -5872,6 +5880,12 @@ impl Database {
                 Ok(result)
             }
             Bound::System(report) => self.report(report, catalog, session),
+            Bound::GlobalSearch(search) => {
+                self.execute_global_search(search, catalog, session, source, &runtime, max_result_rows)
+            }
+            Bound::Suggest(suggest) => {
+                self.execute_suggest(suggest, catalog, session, source, &runtime)
+            }
             Bound::CreateCollection(_)
             | Bound::DropCollection { .. }
             | Bound::TruncateCollection { .. }
@@ -8882,7 +8896,7 @@ impl Database {
         let mut batch: Vec<BatchOperation> = Vec::new();
         let mut used = 0usize;
         let mut pending: HashSet<Vec<u8>> = HashSet::new();
-        let mut corpus = crate::fulltext::CorpusDelta::default();
+        let mut ft_deltas: HashMap<Option<u8>, crate::fulltext::CorpusDelta> = HashMap::new();
         let mut vectors: Vec<(Vec<u8>, Vec<f32>)> = Vec::new();
         let mut start = prefix.clone();
         loop {
@@ -8923,12 +8937,13 @@ impl Database {
                     continue;
                 }
                 if index.kind.is_fulltext() {
-                    let (entries, analyzed) =
-                        crate::fulltext::postings_for_row(codec, index, &row)?;
-                    corpus.merge(crate::fulltext::CorpusDelta::between(
-                        None,
-                        analyzed.as_ref(),
-                    ));
+                    let (entries, analyses) =
+                        crate::fulltext::postings_and_analyses(codec, index, &row)?;
+                    for (slot, analyzed) in analyses {
+                        ft_deltas.entry(slot).or_default().merge(
+                            crate::fulltext::CorpusDelta::between(None, analyzed.as_ref()),
+                        );
+                    }
                     for (key, value) in entries {
                         crate::write::check_entry(
                             &key,
@@ -8990,7 +9005,15 @@ impl Database {
             }
         }
         if index.kind.is_fulltext() {
-            crate::fulltext::apply_corpus_delta(store, codec, index, corpus, &mut batch)?;
+            for (slot, delta) in ft_deltas {
+                crate::fulltext::apply_corpus_delta_for(
+                    store, codec, index, slot, delta, &mut batch,
+                )?;
+            }
+            batch.push(BatchOperation::Put {
+                key: crate::fulltext::natural_ready_key(codec, index),
+                value: Vec::new(),
+            });
         }
         if index.kind.is_vector() {
             // The graph is built from the vectors that the rows hold, in the
@@ -9952,10 +9975,466 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::CreateRulePolicy(_) => "create_rule_policy",
         StatementKind::Policy(_) => "create_policy",
         StatementKind::Audit(_) => "audit",
+        StatementKind::GlobalSearch(_) => "global_search",
+        StatementKind::Suggest(_) => "suggest",
         StatementKind::Begin => "begin",
         StatementKind::Commit => "commit",
         StatementKind::Rollback => "rollback",
     }
+}
+
+impl Database {
+    #[allow(clippy::too_many_arguments)]
+    fn execute_global_search(
+        &self,
+        search: &BoundGlobalSearch,
+        catalog: &Catalog,
+        session: &Session,
+        source: &str,
+        runtime: &Runtime<'_>,
+        max_result_rows: usize,
+    ) -> SpydResult<QueryResult> {
+        let take: usize = match &search.take {
+            None => 20,
+            Some(expr) => match crate::types::Number::of(&expr.eval(&[], &runtime.context)?) {
+                Some(crate::types::Number::Integer(n)) if (1..=1000).contains(&n) => n as usize,
+                _ => {
+                    return Err(QueryError::TypeError(
+                        "`take` in `search` must be an integer between 1 and 1000".to_owned(),
+                    )
+                    .into());
+                }
+            },
+        };
+        let skip: usize = match &search.skip {
+            None => 0,
+            Some(expr) => match crate::types::Number::of(&expr.eval(&[], &runtime.context)?) {
+                Some(crate::types::Number::Integer(n)) if (0..=100_000).contains(&n) => n as usize,
+                _ => {
+                    return Err(QueryError::TypeError(
+                        "`skip` in `search` must be an integer between 0 and 100000".to_owned(),
+                    )
+                    .into());
+                }
+            },
+        };
+        let min_match: Option<usize> = match &search.min_match {
+            None => None,
+            Some(expr) => match crate::types::Number::of(&expr.eval(&[], &runtime.context)?) {
+                Some(crate::types::Number::Integer(n))
+                    if n >= 1 && n <= crate::fulltext::MAX_QUERY_CLAUSES as i128 =>
+                {
+                    Some(n as usize)
+                }
+                _ => {
+                    return Err(QueryError::TypeError(format!(
+                        "`min_match` must be an integer between 1 and {}",
+                        crate::fulltext::MAX_QUERY_CLAUSES
+                    ))
+                    .into());
+                }
+            },
+        };
+        let mut boost_map: HashMap<String, f64> = HashMap::with_capacity(search.boosts.len());
+        for (name, expr) in &search.boosts {
+            let val = expr.eval(&[], &runtime.context)?;
+            let Some(num) = crate::types::Number::of(&val).map(|n| n.to_f64()) else {
+                return Err(QueryError::TypeError(format!(
+                    "boost weight for `{name}` must be a number"
+                ))
+                .into());
+            };
+            if !num.is_finite() || num <= 0.0 || num > 1000.0 {
+                return Err(QueryError::TypeError(
+                    "field boost weights must be finite and in (0, 1000]".to_owned(),
+                )
+                .into());
+            }
+            boost_map.insert(name.clone(), num);
+        }
+
+        let columns = [
+            column("collection", DataType::Text),
+            column("id", DataType::Text),
+            column("field", DataType::Text),
+            column("score", DataType::F64),
+            column("snippet", DataType::Text),
+            column("document", DataType::Text),
+        ];
+        let query_val = search.query.eval(&[], &runtime.context)?;
+        if matches!(query_val, Value::Null) {
+            return Ok(QueryResult::of_rows(&columns, Vec::new()));
+        }
+        let Some(query_str) = crate::fulltext::text_of(&query_val) else {
+            return Err(QueryError::TypeError("the `search` query must be text".to_owned()).into());
+        };
+        let Some(parsed_query) =
+            crate::fulltext::parse_partial_query_with_min_match(query_str, min_match)?
+        else {
+            return Ok(QueryResult::of_rows(&columns, Vec::new()));
+        };
+
+        struct SearchHitRow {
+            collection: String,
+            id: String,
+            field: String,
+            score: f64,
+            snippet: String,
+            document: String,
+        }
+        let mut all_hits: Vec<SearchHitRow> = Vec::new();
+
+        for entry in &search.collections {
+            runtime.budget.check_deadline()?;
+            let coll = &entry.collection;
+            let mut permitted_fields: Vec<(usize, String)> = Vec::new();
+            let mut searchable_fields: Vec<(usize, String, crate::collation::Collation, f64)> =
+                Vec::new();
+            for (pos, col) in entry.scan.columns.iter().enumerate() {
+                if !col.encrypted
+                    && security::may_select_field(catalog, session, &coll.name, &col.name)
+                {
+                    permitted_fields.push((pos, col.name.clone()));
+                    if matches!(
+                        col.ty,
+                        crate::types::Type::Data(DataType::String { .. } | DataType::Text)
+                    ) {
+                        let boost = boost_map.get(&col.name).copied().unwrap_or(1.0);
+                        searchable_fields.push((pos, col.name.clone(), col.collation, boost));
+                    }
+                }
+            }
+            if searchable_fields.is_empty() {
+                continue;
+            }
+            let pk_positions: Vec<usize> = coll
+                .primary_key
+                .iter()
+                .filter_map(|pk_id| {
+                    let pos = entry.scan.field_ids.iter().position(|id| id == pk_id)?;
+                    let col = entry.scan.columns.get(pos)?;
+                    (!col.encrypted
+                        && security::may_select_field(catalog, session, &coll.name, &col.name))
+                    .then_some(pos)
+                })
+                .collect();
+
+            // When no RLS, dynamic mask, or audit rule applies and every searchable field
+            // has a full-text index, narrow to exact/trigram candidate primary keys via
+            // cross-field index evaluation before decoding rows through `ScanOperator`.
+            // Otherwise run the full secured `Plan::Scan` pipeline.
+            let mut indexed_slots: Vec<(crate::catalog::IndexSchema, Option<u8>)> =
+                Vec::with_capacity(searchable_fields.len());
+            let mut all_indexed = entry.scan.security_filter.is_none()
+                && entry.scan.masks.is_empty()
+                && entry.scan.audit_rules.is_empty();
+            if all_indexed {
+                for &(pos, _, _, _) in &searchable_fields {
+                    let Some(&field_id) = entry.scan.field_ids.get(pos) else {
+                        all_indexed = false;
+                        break;
+                    };
+                    let Some(found) = crate::plan::find_fulltext_index(coll, field_id) else {
+                        all_indexed = false;
+                        break;
+                    };
+                    indexed_slots.push(found);
+                }
+            }
+            let mut narrowed_pks: Option<Vec<Vec<u8>>> = None;
+            if all_indexed {
+                let slot_refs: Vec<(&crate::catalog::IndexSchema, Option<u8>)> = indexed_slots
+                    .iter()
+                    .map(|(idx, ord)| (idx, *ord))
+                    .collect();
+                let codec = crate::exec::RowCodec::new(Arc::clone(&entry.scan.collection))
+                    .with_keyring(runtime.keyring.clone())
+                    .with_tenant(runtime.tenant);
+                narrowed_pks = crate::exec::eval_cross_field_index_candidates(
+                    runtime,
+                    &codec,
+                    &slot_refs,
+                    &parsed_query,
+                )?;
+            }
+
+            let rows = if let Some(pks) = narrowed_pks {
+                crate::exec::collect_scan_by_primary_keys(
+                    &entry.scan,
+                    runtime,
+                    pks,
+                    max_result_rows,
+                )?
+            } else {
+                let plan = self.optimize(Plan::Scan(Box::new(entry.scan.clone())));
+                let rows = collect(&plan, runtime, usize::MAX)?;
+                self.audit_policy_decisions(session, source, &plan)?;
+                rows
+            };
+            if rows.is_empty() {
+                continue;
+            }
+            let coll_display = if coll.schema == crate::catalog::DEFAULT_SCHEMA {
+                coll.name.clone()
+            } else {
+                coll.qualified_name()
+            };
+
+            for row in &rows {
+                runtime.budget.check_deadline()?;
+                let mut analyzed_fields = Vec::with_capacity(searchable_fields.len());
+                for (idx, &(pos, _, _, _)) in searchable_fields.iter().enumerate() {
+                    if let Some(text_val) = crate::fulltext::text_of(&row[pos]) {
+                        analyzed_fields.push((
+                            idx,
+                            crate::fulltext::analyze_rich(text_val),
+                            text_val,
+                        ));
+                    }
+                }
+                if analyzed_fields.is_empty() {
+                    continue;
+                }
+                let eval_refs: Vec<(&crate::fulltext::RichAnalyzed, f64)> = analyzed_fields
+                    .iter()
+                    .map(|&(idx, ref analyzed, _)| (analyzed, searchable_fields[idx].3))
+                    .collect();
+                let Some((total_score, best_slot)) =
+                    crate::fulltext::eval_cross_field_rich(&eval_refs, &parsed_query)
+                else {
+                    continue;
+                };
+                let (best_field_idx, _, best_field_text) = analyzed_fields[best_slot];
+                let best_field = searchable_fields[best_field_idx].1.clone();
+                let snippet = crate::search::snippet_partial(best_field_text, query_str, 160)?;
+                let id = format_primary_key_value(row, &pk_positions);
+                let document = format_permitted_document_json(row, &permitted_fields);
+                all_hits.push(SearchHitRow {
+                    collection: coll_display.clone(),
+                    id,
+                    field: best_field,
+                    score: total_score,
+                    snippet,
+                    document,
+                });
+            }
+        }
+
+        all_hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.collection.cmp(&b.collection))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let paged: Vec<Row> = all_hits
+            .into_iter()
+            .skip(skip)
+            .take(take)
+            .map(|hit| {
+                vec![
+                    Value::Text(Arc::from(hit.collection)),
+                    Value::Text(Arc::from(hit.id)),
+                    Value::Text(Arc::from(hit.field)),
+                    Value::F64(hit.score),
+                    Value::Text(Arc::from(hit.snippet)),
+                    Value::Text(Arc::from(hit.document)),
+                ]
+            })
+            .collect();
+        Ok(QueryResult::of_rows(&columns, paged))
+    }
+
+    fn execute_suggest(
+        &self,
+        suggest: &BoundSuggest,
+        catalog: &Catalog,
+        session: &Session,
+        source: &str,
+        runtime: &Runtime<'_>,
+    ) -> SpydResult<QueryResult> {
+        let take: usize = match &suggest.take {
+            None => 10,
+            Some(expr) => match crate::types::Number::of(&expr.eval(&[], &runtime.context)?) {
+                Some(crate::types::Number::Integer(n)) if (1..=100).contains(&n) => n as usize,
+                _ => {
+                    return Err(QueryError::TypeError(
+                        "`take` in `suggest` must be an integer between 1 and 100".to_owned(),
+                    )
+                    .into());
+                }
+            },
+        };
+        let columns = [
+            column("term", DataType::Text),
+            column("collection", DataType::Text),
+            column("documents", DataType::U64),
+            column("frequency", DataType::U64),
+        ];
+        let prefix_val = suggest.prefix.eval(&[], &runtime.context)?;
+        if matches!(prefix_val, Value::Null) {
+            return Ok(QueryResult::of_rows(&columns, Vec::new()));
+        }
+        let Some(raw_prefix) = crate::fulltext::text_of(&prefix_val) else {
+            return Err(QueryError::TypeError("the `suggest` prefix must be text".to_owned()).into());
+        };
+        let folded_prefix = crate::text_analysis::normalize_folded(raw_prefix);
+        if folded_prefix.is_empty() {
+            return Ok(QueryResult::of_rows(&columns, Vec::new()));
+        }
+
+        struct SuggestRow {
+            term: String,
+            collection: String,
+            documents: u64,
+            frequency: u64,
+        }
+        let mut out: Vec<SuggestRow> = Vec::new();
+        let mut read_budget = 0usize;
+
+        for entry in &suggest.collections {
+            runtime.budget.check_deadline()?;
+            let coll = &entry.collection;
+            let mut searchable: Vec<(usize, u16)> = Vec::new();
+            for (pos, col) in entry.scan.columns.iter().enumerate() {
+                if !col.encrypted
+                    && security::may_select_field(catalog, session, &coll.name, &col.name)
+                    && matches!(
+                        col.ty,
+                        crate::types::Type::Data(DataType::String { .. } | DataType::Text)
+                    )
+                {
+                    searchable.push((pos, entry.scan.field_ids[pos]));
+                }
+            }
+            if searchable.is_empty() {
+                continue;
+            }
+            let coll_display = if coll.schema == crate::catalog::DEFAULT_SCHEMA {
+                coll.name.clone()
+            } else {
+                coll.qualified_name()
+            };
+
+            let no_row_policy = entry.scan.security_filter.is_none()
+                && entry.scan.masks.is_empty()
+                && entry.scan.audit_rules.is_empty();
+            let codec = RowCodec::new(Arc::clone(coll)).with_tenant(runtime.tenant);
+            let mut indexed_slots = Vec::with_capacity(searchable.len());
+            let mut all_indexed = no_row_policy;
+            if all_indexed {
+                for &(_, fid) in &searchable {
+                    let Some((idx, ord)) = crate::plan::find_fulltext_index(coll, fid) else {
+                        all_indexed = false;
+                        break;
+                    };
+                    if !crate::fulltext::has_natural_postings(runtime.engine, &codec, &idx)? {
+                        // Distinguish genuinely empty index vs un-backfilled legacy index cleanly.
+                        all_indexed = false;
+                        break;
+                    }
+                    indexed_slots.push((idx, ord));
+                }
+            }
+
+            let mut term_counts: HashMap<String, (u64, u64)> = HashMap::new();
+            if all_indexed {
+                for (idx, ord) in &indexed_slots {
+                    let slot_counts = crate::exec::prefix_term_counts_from_index(
+                        runtime,
+                        &codec,
+                        idx,
+                        *ord,
+                        &folded_prefix,
+                        &mut read_budget,
+                    )?;
+                    for (term, (docs, freq)) in slot_counts {
+                        term_counts
+                            .entry(term)
+                            .and_modify(|(d, f)| {
+                                *d = d.saturating_add(docs);
+                                *f = f.saturating_add(freq);
+                            })
+                            .or_insert((docs, freq));
+                    }
+                }
+            } else {
+                let plan = self.optimize(Plan::Scan(Box::new(entry.scan.clone())));
+                let rows = collect(&plan, runtime, usize::MAX)?;
+                self.audit_policy_decisions(session, source, &plan)?;
+                for row in &rows {
+                    runtime.budget.check_deadline()?;
+                    let mut doc_terms: HashSet<String> = HashSet::new();
+                    for &(pos, _) in &searchable {
+                        let Some(text_val) = crate::fulltext::text_of(&row[pos]) else {
+                            continue;
+                        };
+                        for tok in crate::fulltext::tokenize(text_val) {
+                            let folded = crate::text_analysis::normalize_folded(&tok.term);
+                            if !folded.is_empty() && folded.starts_with(&folded_prefix) {
+                                let entry = term_counts.entry(folded.clone()).or_insert((0, 0));
+                                entry.1 = entry.1.saturating_add(1);
+                                if doc_terms.insert(folded) {
+                                    entry.0 = entry.0.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (term, (documents, frequency)) in term_counts {
+                out.push(SuggestRow {
+                    term,
+                    collection: coll_display.clone(),
+                    documents,
+                    frequency,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            b.documents
+                .cmp(&a.documents)
+                .then_with(|| b.frequency.cmp(&a.frequency))
+                .then_with(|| a.term.cmp(&b.term))
+                .then_with(|| a.collection.cmp(&b.collection))
+        });
+        out.truncate(take);
+        let rows = out
+            .into_iter()
+            .map(|r| {
+                vec![
+                    Value::Text(Arc::from(r.term)),
+                    Value::Text(Arc::from(r.collection)),
+                    Value::U64(r.documents),
+                    Value::U64(r.frequency),
+                ]
+            })
+            .collect();
+        Ok(QueryResult::of_rows(&columns, rows))
+    }
+}
+
+fn format_primary_key_value(row: &[Value], pk_positions: &[usize]) -> String {
+    if pk_positions.is_empty() {
+        return "[restricted]".to_owned();
+    }
+    if pk_positions.len() == 1 {
+        return crate::types::display(&row[pk_positions[0]]);
+    }
+    pk_positions
+        .iter()
+        .map(|&pos| crate::types::display(&row[pos]))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn format_permitted_document_json(row: &[Value], permitted_fields: &[(usize, String)]) -> String {
+    let mut map = serde_json::Map::with_capacity(permitted_fields.len());
+    for (pos, name) in permitted_fields {
+        map.insert(name.clone(), crate::types::to_json(&row[*pos]));
+    }
+    serde_json::Value::Object(map).to_string()
 }
 
 fn column(name: &str, data_type: DataType) -> Column {
@@ -10038,6 +10517,8 @@ pub fn statement_need(statement: &crate::ast::Statement) -> StatementNeed {
         return match &statement.kind {
             StatementKind::Query(_) => StatementNeed::CurrentRead,
             StatementKind::Explain { .. } => StatementNeed::CurrentRead,
+            StatementKind::GlobalSearch(_) => StatementNeed::CurrentRead,
+            StatementKind::Suggest(_) => StatementNeed::CurrentRead,
             _ => StatementNeed::Write,
         };
     };

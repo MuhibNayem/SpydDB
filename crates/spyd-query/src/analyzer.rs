@@ -315,6 +315,37 @@ pub enum Bound {
     NextVal {
         name: Name,
     },
+    GlobalSearch(BoundGlobalSearch),
+    Suggest(BoundSuggest),
+}
+
+/// One target collection selected for `search` or `suggest`, paired with its
+/// security-enforced scan (RLS filter, masks, policy audit rules).
+#[derive(Debug, Clone)]
+pub struct AnalyzedSearchCollection {
+    pub collection: Arc<CollectionSchema>,
+    pub scan: Scan,
+}
+
+/// Analyzed cross-collection `search` statement.
+#[derive(Debug, Clone)]
+pub struct BoundGlobalSearch {
+    pub query: Expr,
+    pub explicit_targets: Vec<String>,
+    pub collections: Vec<AnalyzedSearchCollection>,
+    pub boosts: Vec<(String, Expr)>,
+    pub min_match: Option<Expr>,
+    pub take: Option<Expr>,
+    pub skip: Option<Expr>,
+}
+
+/// Analyzed cross-collection `suggest` statement.
+#[derive(Debug, Clone)]
+pub struct BoundSuggest {
+    pub prefix: Expr,
+    pub explicit_targets: Vec<String>,
+    pub collections: Vec<AnalyzedSearchCollection>,
+    pub take: Option<Expr>,
 }
 
 /// What `system | ...` reports on.
@@ -1613,6 +1644,8 @@ impl<'a> Analyzer<'a> {
                 if_exists: *if_exists,
             }),
             StatementKind::Merge(merge) => self.merge_statement(merge),
+            StatementKind::GlobalSearch(search) => self.global_search(search),
+            StatementKind::Suggest(suggest) => self.suggest_statement(suggest),
             StatementKind::CreateRole(role) => Ok(Bound::CreateRole(role.clone())),
             StatementKind::CreateRulePolicy(policy) => Ok(Bound::CreateRulePolicy(policy.clone())),
             StatementKind::Policy(policy) => Ok(Bound::CreatePolicy(policy.clone())),
@@ -1627,6 +1660,215 @@ impl<'a> Analyzer<'a> {
             ),
         }
     }
+
+    fn global_search(&mut self, stmt: &crate::ast::GlobalSearchStatement) -> SpydResult<Bound> {
+        let query = self.expression(&stmt.query, &[])?;
+        if !matches!(
+            query.ty,
+            Type::Null | Type::Data(DataType::String { .. } | DataType::Text)
+        ) {
+            return Err(self.error(stmt.query.span, "the `search` query must be text"));
+        }
+        let mut seen_boosts = std::collections::HashSet::new();
+        let mut boosts = Vec::with_capacity(stmt.boosts.len());
+        for entry in &stmt.boosts {
+            if !seen_boosts.insert(entry.field.value.clone()) {
+                return Err(self.error(
+                    entry.field.span,
+                    format!("duplicate field `{}` in `boost` clause", entry.field.value),
+                ));
+            }
+            let w = self.expression(&entry.weight, &[])?;
+            let valid_type = matches!(&w.ty, Type::Null)
+                || matches!(&w.ty, Type::Data(dt) if is_numeric_type(dt));
+            if !valid_type {
+                return Err(self.error(
+                    entry.weight.span,
+                    format!("boost weight for `{}` must be a number", entry.field.value),
+                ));
+            }
+            if let Expr::Literal(val) = &w.expr
+                && let Some(num) = Number::of(val).map(Number::to_f64)
+                && (!num.is_finite() || num <= 0.0 || num > 1000.0)
+            {
+                return Err(self.error(
+                    entry.weight.span,
+                    "field boost weights must be finite and in (0, 1000]",
+                ));
+            }
+            boosts.push((entry.field.value.clone(), w.expr));
+        }
+        let mut check_int = |expr: &Option<Expression>, name: &str| -> SpydResult<Option<Expr>> {
+            let Some(expr) = expr else {
+                return Ok(None);
+            };
+            let typed = self.expression(expr, &[])?;
+            let ok = matches!(&typed.ty, Type::Null)
+                || matches!(&typed.ty, Type::Data(dt) if is_integer_type(dt));
+            if !ok {
+                return Err(self.error(expr.span, format!("`{name}` must be an integer")));
+            }
+            Ok(Some(typed.expr))
+        };
+        let min_match = check_int(&stmt.min_match, "min_match")?;
+        let take = check_int(&stmt.take, "take")?;
+        let skip = check_int(&stmt.skip, "skip")?;
+        let (explicit_targets, collections) = self.resolve_search_targets(&stmt.targets)?;
+        Ok(Bound::GlobalSearch(BoundGlobalSearch {
+            query: query.expr,
+            explicit_targets,
+            collections,
+            boosts,
+            min_match,
+            take,
+            skip,
+        }))
+    }
+
+    fn suggest_statement(&mut self, stmt: &crate::ast::SuggestStatement) -> SpydResult<Bound> {
+        let prefix = self.expression(&stmt.prefix, &[])?;
+        if !matches!(
+            prefix.ty,
+            Type::Null | Type::Data(DataType::String { .. } | DataType::Text)
+        ) {
+            return Err(self.error(stmt.prefix.span, "the `suggest` prefix must be text"));
+        }
+        let take = if let Some(expr) = &stmt.take {
+            let typed = self.expression(expr, &[])?;
+            let ok = matches!(&typed.ty, Type::Null)
+                || matches!(&typed.ty, Type::Data(dt) if is_integer_type(dt));
+            if !ok {
+                return Err(self.error(expr.span, "`take` must be an integer"));
+            }
+            Some(typed.expr)
+        } else {
+            None
+        };
+        let (explicit_targets, collections) = self.resolve_search_targets(&stmt.targets)?;
+        Ok(Bound::Suggest(BoundSuggest {
+            prefix: prefix.expr,
+            explicit_targets,
+            collections,
+            take,
+        }))
+    }
+
+    fn resolve_search_targets(
+        &mut self,
+        targets: &[crate::ast::SearchTarget],
+    ) -> SpydResult<(Vec<String>, Vec<AnalyzedSearchCollection>)> {
+        let mut explicit_targets = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut chosen: Vec<Arc<CollectionSchema>> = Vec::new();
+        if targets.is_empty() {
+            for collection in self.catalog.collections() {
+                if seen_ids.insert(collection.id) {
+                    chosen.push(Arc::clone(collection));
+                }
+            }
+        } else {
+            for target in targets {
+                if !target.is_wildcard {
+                    let name = match &target.schema {
+                        Some(schema) => Name::qualified(
+                            Name::new(schema.clone(), target.span),
+                            target.pattern.clone(),
+                            target.span,
+                        ),
+                        None => Name::new(target.pattern.clone(), target.span),
+                    };
+                    let collection = self.collection(&name)?;
+                    explicit_targets.push(collection.qualified_name());
+                    if seen_ids.insert(collection.id) {
+                        chosen.push(collection);
+                    }
+                } else {
+                    match &target.schema {
+                        Some(schema) => {
+                            if !self.catalog.schema_exists(schema) {
+                                return Err(self.error(
+                                    target.span,
+                                    format!("there is no schema `{schema}`"),
+                                ));
+                            }
+                            for collection in self.catalog.collections_in(schema) {
+                                if glob_match(&target.pattern, &collection.name)
+                                    && seen_ids.insert(collection.id)
+                                {
+                                    chosen.push(Arc::clone(collection));
+                                }
+                            }
+                        }
+                        None if target.pattern == "*" => {
+                            for collection in self.catalog.collections() {
+                                if seen_ids.insert(collection.id) {
+                                    chosen.push(Arc::clone(collection));
+                                }
+                            }
+                        }
+                        None => {
+                            for collection in
+                                self.catalog.collections_in(crate::catalog::DEFAULT_SCHEMA)
+                            {
+                                if glob_match(&target.pattern, &collection.name)
+                                    && seen_ids.insert(collection.id)
+                                {
+                                    chosen.push(Arc::clone(collection));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        chosen.sort_by_key(|a| a.qualified_name());
+        let mut secured = Vec::with_capacity(chosen.len());
+        for collection in chosen {
+            let Plan::Scan(scan) = self.secure_scan(scan_of(collection))? else {
+                return Err(SpydError::Internal(
+                    "expected a scan plan for collection".to_owned(),
+                ));
+            };
+            secured.push(AnalyzedSearchCollection {
+                collection: Arc::clone(&scan.collection),
+                scan: *scan,
+            });
+        }
+        Ok((explicit_targets, secured))
+    }
+}
+
+/// Glob match supporting `*` wildcards (matches any sequence of characters).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut match_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+impl<'a> Analyzer<'a> {
+    // ------------------------------------------------------------ queries
 
     // ------------------------------------------------------------ queries
 
@@ -6952,6 +7194,156 @@ impl<'a> Analyzer<'a> {
                 self.expect_text(&typed[1], arguments[1].span)?;
                 (Function::Match, Type::bool())
             }
+            "partial_match" => {
+                arity(2, 2)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (Function::PartialMatch, Type::bool())
+            }
+            "partial_score" => {
+                arity(2, 2)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                (Function::PartialScore, Type::Data(DataType::F64))
+            }
+            "should_match" => {
+                arity(3, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                self.expect_integer(&typed[2], arguments[2].span)?;
+                if let Expr::Literal(value) = &typed[2].expr
+                    && let Some(Number::Integer(min_m)) = Number::of(value)
+                    && min_m < 1
+                {
+                    return Err(self.error(
+                        arguments[2].span,
+                        "`should_match` minimum match count must be at least 1".to_owned(),
+                    ));
+                }
+                (Function::ShouldMatch, Type::bool())
+            }
+            "multi_match" | "multi_score" => {
+                arity(3, 1 + crate::catalog::MAX_KEY_FIELDS * 2)?;
+                if (typed.len() - 1) % 2 != 0 {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "`{word}` takes `(query, field1, boost1, ...)` in field/boost pairs"
+                        ),
+                    ));
+                }
+                self.expect_text(&typed[0], arguments[0].span)?;
+                for (chunk, expr_chunk) in typed[1..]
+                    .chunks_exact(2)
+                    .zip(arguments[1..].chunks_exact(2))
+                {
+                    self.expect_text(&chunk[0], expr_chunk[0].span)?;
+                    self.expect_number(&chunk[1], expr_chunk[1].span)?;
+                    if let Expr::Literal(value) = &chunk[1].expr
+                        && let Some(n) = Number::of(value)
+                    {
+                        let b = n.to_f64();
+                        if !b.is_finite() || b <= 0.0 || b > 1000.0 {
+                            return Err(self.error(
+                                expr_chunk[1].span,
+                                "boost weight must be finite and in (0, 1000]".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                if word == "multi_match" {
+                    (Function::MultiMatch, Type::bool())
+                } else {
+                    (Function::MultiScore, Type::Data(DataType::F64))
+                }
+            }
+            "fuzzy_match" => {
+                arity(2, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                if let Some((arg, expr)) = typed.get(2).zip(arguments.get(2)) {
+                    self.expect_integer(arg, expr.span)?;
+                    if let Expr::Literal(value) = &arg.expr
+                        && let Some(Number::Integer(d)) = Number::of(value)
+                        && (d < 0 || d > crate::text_analysis::MAX_FUZZY_DISTANCE as i128)
+                    {
+                        return Err(self.error(
+                            expr.span,
+                            format!(
+                                "`fuzzy_match` edit distance must be between 0 and {}",
+                                crate::text_analysis::MAX_FUZZY_DISTANCE
+                            ),
+                        ));
+                    }
+                }
+                (Function::FuzzyMatch, Type::bool())
+            }
+            "phrase_match" => {
+                arity(2, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                if let Some((arg, expr)) = typed.get(2).zip(arguments.get(2)) {
+                    self.expect_integer(arg, expr.span)?;
+                    if let Expr::Literal(value) = &arg.expr
+                        && let Some(Number::Integer(s)) = Number::of(value)
+                        && (s < 0 || s > i128::from(crate::fulltext::MAX_PHRASE_SLOP))
+                    {
+                        return Err(self.error(
+                            expr.span,
+                            format!(
+                                "`phrase_match` slop must be between 0 and {}",
+                                crate::fulltext::MAX_PHRASE_SLOP
+                            ),
+                        ));
+                    }
+                }
+                (Function::PhraseMatch, Type::bool())
+            }
+            "synonym_match" => {
+                arity(3, 3)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_text(argument, expression.span)?;
+                }
+                (Function::SynonymMatch, Type::bool())
+            }
+            "rrf" => {
+                arity(2, 3)?;
+                self.expect_number(&typed[0], arguments[0].span)?;
+                self.expect_number(&typed[1], arguments[1].span)?;
+                if let Some((arg, expr)) = typed.get(2).zip(arguments.get(2)) {
+                    self.expect_number(arg, expr.span)?;
+                    if let Expr::Literal(value) = &arg.expr
+                        && let Some(n) = Number::of(value)
+                        && (!n.to_f64().is_finite() || n.to_f64() <= 0.0)
+                    {
+                        return Err(self.error(
+                            expr.span,
+                            "`rrf` smoothing constant `k` must be > 0".to_owned(),
+                        ));
+                    }
+                }
+                (Function::Rrf, Type::Data(DataType::F64))
+            }
+            "hybrid_score" => {
+                arity(2, 3)?;
+                self.expect_number(&typed[0], arguments[0].span)?;
+                self.expect_number(&typed[1], arguments[1].span)?;
+                if let Some((arg, expr)) = typed.get(2).zip(arguments.get(2)) {
+                    self.expect_number(arg, expr.span)?;
+                    if let Expr::Literal(value) = &arg.expr
+                        && let Some(n) = Number::of(value)
+                    {
+                        let a = n.to_f64();
+                        if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                            return Err(self.error(
+                                expr.span,
+                                "`hybrid_score` alpha must be in [0.0, 1.0]".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                (Function::HybridScore, Type::Data(DataType::F64))
+            }
             "score" => {
                 arity(2, 2)?;
                 self.expect_text(&typed[0], arguments[0].span)?;
@@ -6975,6 +7367,56 @@ impl<'a> Analyzer<'a> {
                     ));
                 };
                 (function, Type::Data(DataType::Text))
+            }
+            "highlight_natural" => {
+                arity(2, 4)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_text(argument, expression.span)?;
+                }
+                let function = if typed.len() == 2 {
+                    Function::HighlightNatural
+                } else if typed.len() == 4 {
+                    Function::HighlightNaturalWith
+                } else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`highlight_natural` takes a text and a query, or a text, a query, and \
+                         opening/closing markup strings",
+                    ));
+                };
+                (function, Type::Data(DataType::Text))
+            }
+            "snippet_natural" => {
+                arity(3, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                self.expect_integer(&typed[2], arguments[2].span)?;
+                (Function::SnippetNatural, Type::Data(DataType::Text))
+            }
+            "highlight_partial" => {
+                arity(2, 4)?;
+                for (argument, expression) in typed.iter().zip(arguments) {
+                    self.expect_text(argument, expression.span)?;
+                }
+                let function = if typed.len() == 2 {
+                    Function::HighlightPartial
+                } else if typed.len() == 4 {
+                    Function::HighlightPartialWith
+                } else {
+                    return Err(self.error(
+                        arguments[0].span,
+                        "`highlight_partial` takes a text and a query, or a text, a query, and \
+                         opening/closing markup strings",
+                    ));
+                };
+                (function, Type::Data(DataType::Text))
+            }
+            "snippet_partial" => {
+                arity(3, 3)?;
+                self.expect_text(&typed[0], arguments[0].span)?;
+                self.expect_text(&typed[1], arguments[1].span)?;
+                self.expect_integer(&typed[2], arguments[2].span)?;
+                (Function::SnippetPartial, Type::Data(DataType::Text))
             }
             "vector_dot" => {
                 arity(2, 2)?;
@@ -7218,6 +7660,22 @@ impl<'a> Analyzer<'a> {
                     "contains_token",
                     "match",
                     "search",
+                    "should_match",
+                    "multi_match",
+                    "multi_score",
+                    "partial_match",
+                    "partial_score",
+                    "fuzzy_match",
+                    "phrase_match",
+                    "synonym_match",
+                    "highlight",
+                    "highlight_natural",
+                    "highlight_partial",
+                    "snippet",
+                    "snippet_natural",
+                    "snippet_partial",
+                    "rrf",
+                    "hybrid_score",
                     "score",
                     "nearest",
                     "contains",

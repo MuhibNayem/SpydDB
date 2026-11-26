@@ -402,6 +402,8 @@ impl<'a> Transaction<'a> {
                 | crate::ast::StatementKind::Explain { .. }
                 | crate::ast::StatementKind::Merge(_)
                 | crate::ast::StatementKind::CallProcedure { .. }
+                | crate::ast::StatementKind::GlobalSearch(_)
+                | crate::ast::StatementKind::Suggest(_)
         ) {
             return self.database.run_on_store(Execution {
                 session,

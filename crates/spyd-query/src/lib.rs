@@ -58,6 +58,7 @@ pub mod store;
 pub mod stream;
 pub mod streamjob;
 mod subquery;
+pub mod text_analysis;
 pub mod token;
 mod transaction;
 pub mod type_catalog;

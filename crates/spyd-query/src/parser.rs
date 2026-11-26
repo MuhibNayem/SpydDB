@@ -536,6 +536,22 @@ impl Parser<'_> {
                     name: self.object_name("a collection")?,
                 }
             }
+            _ if self.at_word("search")
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::Pipe | TokenKind::Dot | TokenKind::End | TokenKind::Semicolon
+                ) =>
+            {
+                StatementKind::GlobalSearch(Box::new(self.global_search()?))
+            }
+            _ if self.at_word("suggest")
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::Pipe | TokenKind::Dot | TokenKind::End | TokenKind::Semicolon
+                ) =>
+            {
+                StatementKind::Suggest(self.suggest_statement()?)
+            }
             _ if self.transaction_word().is_some() => {
                 let kind = self.transaction_word().unwrap_or(StatementKind::Begin);
                 self.advance();
@@ -548,6 +564,199 @@ impl Parser<'_> {
             kind,
             span: self.since(start),
         })
+    }
+
+    fn search_clause_expr(&mut self) -> SpydResult<Expression> {
+        self.nested(|parser| parser.binary_expression(Power::Sum))
+    }
+
+    fn global_search(&mut self) -> SpydResult<GlobalSearchStatement> {
+        let start = self.peek().span;
+        self.advance(); // `search`
+        let query = self.search_clause_expr()?;
+        let mut targets = Vec::new();
+        let mut saw_targets = false;
+        let mut boosts = Vec::new();
+        let mut saw_boosts = false;
+        let mut min_match = None;
+        let mut take = None;
+        let mut skip = None;
+        loop {
+            if self.eat_keyword(Keyword::In) || self.eat_word("in") {
+                if saw_targets {
+                    return Err(self.error_at(self.peek().span, "duplicate `in` clause in `search`"));
+                }
+                saw_targets = true;
+                targets = self.search_targets()?;
+            } else if self.eat_word("boost") {
+                if saw_boosts {
+                    return Err(self.error_at(self.peek().span, "duplicate `boost` clause in `search`"));
+                }
+                saw_boosts = true;
+                boosts = self.search_boosts()?;
+            } else if self.eat_word("min_match") {
+                if min_match.is_some() {
+                    return Err(self.error_at(self.peek().span, "duplicate `min_match` clause in `search`"));
+                }
+                min_match = Some(self.search_clause_expr()?);
+            } else if self.eat_keyword(Keyword::Take) || self.eat_word("limit") {
+                if take.is_some() {
+                    return Err(self.error_at(self.peek().span, "duplicate `take` clause in `search`"));
+                }
+                take = Some(self.search_clause_expr()?);
+            } else if self.eat_keyword(Keyword::Skip) || self.eat_word("offset") {
+                if skip.is_some() {
+                    return Err(self.error_at(self.peek().span, "duplicate `skip` clause in `search`"));
+                }
+                skip = Some(self.search_clause_expr()?);
+            } else {
+                break;
+            }
+        }
+        Ok(GlobalSearchStatement {
+            query,
+            targets,
+            boosts,
+            min_match,
+            take,
+            skip,
+            span: self.since(start),
+        })
+    }
+
+    fn suggest_statement(&mut self) -> SpydResult<SuggestStatement> {
+        let start = self.peek().span;
+        self.advance(); // `suggest`
+        let prefix = self.search_clause_expr()?;
+        let mut targets = Vec::new();
+        let mut saw_targets = false;
+        let mut take = None;
+        loop {
+            if self.eat_keyword(Keyword::In) || self.eat_word("in") {
+                if saw_targets {
+                    return Err(self.error_at(self.peek().span, "duplicate `in` clause in `suggest`"));
+                }
+                saw_targets = true;
+                targets = self.search_targets()?;
+            } else if self.eat_keyword(Keyword::Take) || self.eat_word("limit") {
+                if take.is_some() {
+                    return Err(self.error_at(self.peek().span, "duplicate `take` clause in `suggest`"));
+                }
+                take = Some(self.search_clause_expr()?);
+            } else {
+                break;
+            }
+        }
+        Ok(SuggestStatement {
+            prefix,
+            targets,
+            take,
+            span: self.since(start),
+        })
+    }
+
+    fn search_targets(&mut self) -> SpydResult<Vec<SearchTarget>> {
+        self.expect(&TokenKind::LeftParen, "`(`")?;
+        if self.at(&TokenKind::RightParen) {
+            return self.unexpected("at least one collection name or pattern");
+        }
+        let mut targets = vec![self.search_target()?];
+        while self.eat(&TokenKind::Comma) {
+            targets.push(self.search_target()?);
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(targets)
+    }
+
+    fn search_target(&mut self) -> SpydResult<SearchTarget> {
+        if let TokenKind::String(text) = self.kind().clone() {
+            let span = self.advance().span;
+            if text.is_empty() {
+                return Err(self.error_at(span, "search target pattern must not be empty"));
+            }
+            let (schema, pattern) = if let Some((s, p)) = text.split_once('.') {
+                if s.is_empty() || p.is_empty() || s.contains('*') {
+                    return Err(self.error_at(span, format!("invalid search target `{text}`")));
+                }
+                (Some(s.to_owned()), p.to_owned())
+            } else {
+                (None, text)
+            };
+            let is_wildcard = pattern.contains('*');
+            return Ok(SearchTarget {
+                schema,
+                pattern,
+                is_wildcard,
+                span,
+            });
+        }
+        let start = self.peek().span;
+        let Some(first) = self.search_target_fragment() else {
+            return self.unexpected("a collection name or wildcard pattern");
+        };
+        let mut schema = None;
+        let mut pattern = first;
+        let mut last_end = self.tokens[self.position - 1].span.end;
+        loop {
+            let tok = self.peek();
+            if tok.kind == TokenKind::Dot && schema.is_none() && !pattern.contains('*') && tok.span.start == last_end {
+                schema = Some(std::mem::take(&mut pattern));
+                self.advance();
+                let Some(next) = self.search_target_fragment() else {
+                    return self.unexpected("a collection name or wildcard pattern after `.`");
+                };
+                pattern.push_str(&next);
+                last_end = self.tokens[self.position - 1].span.end;
+                continue;
+            }
+            if tok.span.start != last_end {
+                break;
+            }
+            let Some(frag) = self.search_target_fragment() else {
+                break;
+            };
+            pattern.push_str(&frag);
+            last_end = self.tokens[self.position - 1].span.end;
+        }
+        let is_wildcard = pattern.contains('*');
+        Ok(SearchTarget {
+            schema,
+            pattern,
+            is_wildcard,
+            span: self.since(start),
+        })
+    }
+
+    fn search_target_fragment(&mut self) -> Option<String> {
+        let frag = match self.kind().clone() {
+            TokenKind::Identifier { name, .. } => name,
+            TokenKind::Keyword(kw) => kw.as_str().to_owned(),
+            TokenKind::Star => "*".to_owned(),
+            TokenKind::Minus => "-".to_owned(),
+            TokenKind::Integer(n) => n.to_string(),
+            _ => return None,
+        };
+        self.advance();
+        Some(frag)
+    }
+
+    fn search_boosts(&mut self) -> SpydResult<Vec<SearchFieldBoost>> {
+        self.expect(&TokenKind::LeftParen, "`(`")?;
+        if self.at(&TokenKind::RightParen) {
+            return self.unexpected("at least one `field: weight` entry");
+        }
+        let mut boosts = Vec::new();
+        loop {
+            let field = self.word_name("a field name")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let weight = self.expression()?;
+            boosts.push(SearchFieldBoost { field, weight });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen, "`)`")?;
+        Ok(boosts)
     }
 
     /// `begin`, `commit`, or `rollback` as a statement of its own, and not as

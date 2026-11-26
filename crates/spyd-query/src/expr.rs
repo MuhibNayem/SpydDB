@@ -323,6 +323,39 @@ pub enum Function {
     MlScore,
     /// `ml_class(json, field, ...)`: the class a logistic model assigns.
     MlClass,
+    /// `should_match(text, query, min_should_match)` requires at least `min_should_match`
+    /// positive clauses of `query` to match.
+    ShouldMatch,
+    /// `multi_match(query, field1, boost1, ...)` searches across weighted text fields.
+    MultiMatch,
+    /// `multi_score(query, field1, boost1, ...)` scores across weighted text fields.
+    MultiScore,
+    /// `fuzzy_match(text, query [, max_distance])` matches with typo tolerance.
+    FuzzyMatch,
+    /// `phrase_match(text, phrase [, slop])` matches ordered/slop phrases.
+    PhraseMatch,
+    /// `highlight_natural(text, query)` marks natural/fuzzy/prefix/phrase matches with `<em>`.
+    HighlightNatural,
+    /// `highlight_natural(text, query, before, after)` marks natural matches with custom tags.
+    HighlightNaturalWith,
+    /// `snippet_natural(text, query, characters)` cuts a contextual window around natural matches.
+    SnippetNatural,
+    /// `highlight_partial(text, query)` marks exact/stem/prefix/substring/wildcard hits with `<em>`.
+    HighlightPartial,
+    /// `highlight_partial(text, query, before, after)` marks partial matches with custom tags.
+    HighlightPartialWith,
+    /// `snippet_partial(text, query, characters)` cuts a contextual window around partial matches.
+    SnippetPartial,
+    /// `synonym_match(text, query, rules)` matches using `a => b, c` synonym expansion rules.
+    SynonymMatch,
+    /// `rrf(rank1, rank2 [, k])`: Reciprocal Rank Fusion over two candidate ranks.
+    Rrf,
+    /// `hybrid_score(text_score, vector_sim [, alpha])`: normalized weighted hybrid fusion score.
+    HybridScore,
+    /// `partial_match(text, query)` matches exact/stem, edge-prefix, substring infix, and wildcards.
+    PartialMatch,
+    /// `partial_score(text, query)` computes tiered relevance across exact/stem, prefix, and infix.
+    PartialScore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1572,6 +1605,107 @@ fn call(
                 Value::F64(model.score(&features)?)
             });
         }
+        Function::MultiMatch | Function::MultiScore => {
+            if values.len() < 3 || !(values.len() - 1).is_multiple_of(2) {
+                return Err(error(
+                    "`multi_match` / `multi_score` requires `(query, field1, boost1, ...)`",
+                ));
+            }
+            if matches!(values[0], Value::Null) {
+                return Ok(if function == Function::MultiMatch {
+                    Value::Bool(false)
+                } else {
+                    Value::F64(0.0)
+                });
+            }
+            let query_str = text_of(&values[0])
+                .ok_or_else(|| error("the first argument of `multi_match` must be text"))?;
+            let Some(parsed) = crate::fulltext::parse_query(query_str)? else {
+                return Ok(if function == Function::MultiMatch {
+                    Value::Bool(false)
+                } else {
+                    Value::F64(0.0)
+                });
+            };
+            let mut matched_any = false;
+            let mut total_score = 0.0f64;
+            for pair in values[1..].chunks_exact(2) {
+                if matches!(pair[0], Value::Null) {
+                    continue;
+                }
+                let field_text = text_of(&pair[0])
+                    .ok_or_else(|| error("every field in `multi_match` must be text"))?;
+                let boost = Number::of(&pair[1])
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("every boost weight in `multi_match` must be a number"))?;
+                if !boost.is_finite() || boost <= 0.0 || boost > 1000.0 {
+                    return Err(error("field boost weights must be finite and in (0, 1000]"));
+                }
+                let analyzed = crate::fulltext::analyze_rich(field_text);
+                let (ok, s) = crate::fulltext::eval_rich_analyzed(&analyzed, &parsed);
+                if ok {
+                    matched_any = true;
+                    total_score += s * boost;
+                }
+            }
+            return Ok(if function == Function::MultiMatch {
+                Value::Bool(matched_any)
+            } else {
+                Value::F64(total_score)
+            });
+        }
+        Function::Rrf => {
+            let k = match values.get(2) {
+                Some(Value::Null) | None => 60.0,
+                Some(v) => Number::of(v)
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("`rrf` smoothing constant `k` must be a number"))?,
+            };
+            if !k.is_finite() || k <= 0.0 {
+                return Err(error("`rrf` smoothing constant `k` must be > 0"));
+            }
+            let mut sum = 0.0f64;
+            for rank_val in &values[..2] {
+                if matches!(rank_val, Value::Null) {
+                    continue;
+                }
+                let r = Number::of(rank_val)
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("`rrf` rank arguments must be numbers"))?;
+                if r.is_finite() && r >= 0.0 {
+                    sum += 1.0 / (k + r);
+                }
+            }
+            return Ok(Value::F64(sum));
+        }
+        Function::HybridScore => {
+            let alpha = match values.get(2) {
+                Some(Value::Null) | None => 0.5,
+                Some(v) => Number::of(v)
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("`hybrid_score` weight `alpha` must be a number"))?,
+            };
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return Err(error("`hybrid_score` weight `alpha` must be in [0.0, 1.0]"));
+            }
+            let text_score = if matches!(values[0], Value::Null) {
+                0.0
+            } else {
+                Number::of(&values[0])
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("`hybrid_score` text score must be a number"))?
+                    .max(0.0)
+            };
+            let vec_sim = if matches!(values[1], Value::Null) {
+                0.0
+            } else {
+                Number::of(&values[1])
+                    .map(Number::to_f64)
+                    .ok_or_else(|| error("`hybrid_score` vector similarity must be a number"))?
+            };
+            let norm_text = text_score / (1.0 + text_score);
+            return Ok(Value::F64(alpha * norm_text + (1.0 - alpha) * vec_sim));
+        }
         _ => {}
     }
     if values.iter().any(|value| matches!(value, Value::Null)) {
@@ -1950,12 +2084,92 @@ fn call(
             let query = text_of(&values[1]).ok_or_else(|| error("`match` needs two strings"))?;
             Value::Bool(crate::fulltext::matches(haystack, query))
         }
+        Function::ShouldMatch => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`should_match` needs text arguments"))?;
+            let min_match = match Number::of(&values[2]) {
+                Some(Number::Integer(n)) if n >= 1 => {
+                    usize::try_from(n).unwrap_or(crate::fulltext::MAX_QUERY_CLAUSES)
+                }
+                _ => {
+                    return Err(error(
+                        "`should_match` minimum match count must be a positive whole number",
+                    ));
+                }
+            };
+            Value::Bool(crate::fulltext::matches_with_min(
+                haystack, query, min_match,
+            )?)
+        }
+        Function::FuzzyMatch => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`fuzzy_match` needs text arguments"))?;
+            let max_dist = match values.get(2) {
+                None => None,
+                Some(v) => match Number::of(v) {
+                    Some(Number::Integer(d)) if d >= 0 => {
+                        Some(usize::try_from(d).unwrap_or(usize::MAX))
+                    }
+                    _ => {
+                        return Err(error(
+                            "`fuzzy_match` edit distance must be a non-negative whole number",
+                        ));
+                    }
+                },
+            };
+            Value::Bool(crate::fulltext::matches_fuzzy(haystack, query, max_dist)?)
+        }
+        Function::PhraseMatch => {
+            let haystack = string()?;
+            let phrase =
+                text_of(&values[1]).ok_or_else(|| error("`phrase_match` needs text arguments"))?;
+            let slop = match values.get(2) {
+                None => 0u32,
+                Some(v) => match Number::of(v) {
+                    Some(Number::Integer(s)) if s >= 0 => {
+                        u32::try_from(s).unwrap_or(u32::MAX)
+                    }
+                    _ => return Err(error("`phrase_match` slop must be a non-negative integer")),
+                },
+            };
+            Value::Bool(crate::fulltext::matches_phrase(haystack, phrase, slop)?)
+        }
+        Function::SynonymMatch => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`synonym_match` needs text query"))?;
+            let rules =
+                text_of(&values[2]).ok_or_else(|| error("`synonym_match` needs synonym rules"))?;
+            let synonyms = crate::search::Synonyms::parse(rules)?;
+            let clauses = synonyms.clauses(query);
+            Value::Bool(crate::search::matches_clauses(haystack, &clauses))
+        }
         Function::Score => {
-            return Err(error(
-                "the score of a full-text match is computed by the scan that reads a full-text \
-                 index, so it can only order that scan: write `where match(field, \"query\")` and \
-                 `sort score(field, \"query\")`, with the same field and query",
-            ));
+            let haystack = string()?;
+            let query = text_of(&values[1]).ok_or_else(|| error("`score` needs two strings"))?;
+            let score = match crate::fulltext::parse_query(query)? {
+                Some(node) => crate::fulltext::score_text_query(haystack, &node),
+                None => 0.0,
+            };
+            Value::F64(score)
+        }
+        Function::PartialMatch => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`partial_match` needs two strings"))?;
+            Value::Bool(crate::fulltext::matches_partial(haystack, query))
+        }
+        Function::PartialScore => {
+            let haystack = string()?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`partial_score` needs two strings"))?;
+            let score = match crate::fulltext::parse_partial_query(query)? {
+                Some(node) => crate::fulltext::score_text_query(haystack, &node),
+                None => 0.0,
+            };
+            Value::F64(score)
         }
         Function::VectorDot => {
             let left = vector(&values[0])?;
@@ -2008,8 +2222,85 @@ fn call(
             };
             text(crate::search::snippet(haystack, query, characters)?)
         }
-        Function::MlScore | Function::MlClass => {
-            unreachable!("`ml_score` is evaluated before the null rule")
+        Function::HighlightNatural => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`highlight_natural` needs two strings"))?;
+            text(crate::search::highlight_natural(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::default(),
+            )?)
+        }
+        Function::HighlightNaturalWith => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`highlight_natural` needs two strings"))?;
+            let before = text_of(&values[2])
+                .ok_or_else(|| error("`highlight_natural` needs markup strings"))?;
+            let after = text_of(&values[3])
+                .ok_or_else(|| error("`highlight_natural` needs markup strings"))?;
+            text(crate::search::highlight_natural(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::tags(before, after),
+            )?)
+        }
+        Function::SnippetNatural => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`snippet_natural` needs two strings"))?;
+            let characters = match Number::of(&values[2]) {
+                Some(Number::Integer(characters)) if characters >= 0 => {
+                    usize::try_from(characters).unwrap_or(usize::MAX)
+                }
+                _ => return Err(error("`snippet_natural` needs a whole number of characters")),
+            };
+            text(crate::search::snippet_natural(haystack, query, characters)?)
+        }
+        Function::HighlightPartial => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`highlight_partial` needs two strings"))?;
+            text(crate::search::highlight_partial(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::default(),
+            )?)
+        }
+        Function::HighlightPartialWith => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`highlight_partial` needs two strings"))?;
+            let before = text_of(&values[2])
+                .ok_or_else(|| error("`highlight_partial` needs markup strings"))?;
+            let after = text_of(&values[3])
+                .ok_or_else(|| error("`highlight_partial` needs markup strings"))?;
+            text(crate::search::highlight_partial(
+                haystack,
+                query,
+                &crate::search::HighlightOptions::tags(before, after),
+            )?)
+        }
+        Function::SnippetPartial => {
+            let haystack = string()?;
+            let query = text_of(&values[1])
+                .ok_or_else(|| error("`snippet_partial` needs two strings"))?;
+            let characters = match Number::of(&values[2]) {
+                Some(Number::Integer(characters)) if characters >= 0 => {
+                    usize::try_from(characters).unwrap_or(usize::MAX)
+                }
+                _ => return Err(error("`snippet_partial` needs a whole number of characters")),
+            };
+            text(crate::search::snippet_partial(haystack, query, characters)?)
+        }
+        Function::MlScore
+        | Function::MlClass
+        | Function::MultiMatch
+        | Function::MultiScore
+        | Function::Rrf
+        | Function::HybridScore => {
+            unreachable!("evaluated before the null rule")
         }
         Function::Nearest => {
             return Err(error(

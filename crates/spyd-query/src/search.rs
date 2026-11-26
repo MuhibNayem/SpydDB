@@ -118,7 +118,9 @@ fn split(text: &str) -> Vec<Segment> {
     let mut word = String::new();
     let mut position = 0u32;
     for character in text.chars() {
-        if character.is_alphanumeric() {
+        if character.is_alphanumeric()
+            || (!word.is_empty() && crate::text_analysis::is_combining_diacritic(character))
+        {
             if !separators.is_empty() {
                 segments.push(Segment {
                     text: std::mem::take(&mut separators),
@@ -298,6 +300,458 @@ pub fn highlight_segments(text: &str, query: &str) -> Vec<Segment> {
         }
     }
     segments
+}
+
+#[derive(Debug, Clone)]
+enum HighlightMatcher {
+    Natural(String),
+    Prefix(String),
+    Wildcard(String),
+    Partial { raw: String, natural: String },
+    Fuzzy { term: String, max_distance: usize },
+    PhrasePos(HashSet<u32>),
+}
+
+fn collect_positive_clauses<'a>(
+    node: &'a fulltext::QueryNode,
+    out: &mut Vec<&'a fulltext::QueryNode>,
+) {
+    match node {
+        fulltext::QueryNode::Term { .. }
+        | fulltext::QueryNode::Phrase { .. }
+        | fulltext::QueryNode::Prefix { .. }
+        | fulltext::QueryNode::Wildcard { .. }
+        | fulltext::QueryNode::Partial { .. }
+        | fulltext::QueryNode::Fuzzy { .. } => out.push(node),
+        fulltext::QueryNode::And(items) | fulltext::QueryNode::Or(items) => {
+            for item in items {
+                collect_positive_clauses(item, out);
+            }
+        }
+        fulltext::QueryNode::Should { clauses, .. } => {
+            for clause in clauses {
+                collect_positive_clauses(clause, out);
+            }
+        }
+        fulltext::QueryNode::Not(_) => {}
+    }
+}
+
+fn build_highlight_matchers_from_node(
+    text: &str,
+    parsed: &fulltext::QueryNode,
+) -> SpydResult<Vec<HighlightMatcher>> {
+    let mut nodes = Vec::new();
+    collect_positive_clauses(parsed, &mut nodes);
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_phrase = nodes
+        .iter()
+        .any(|n| matches!(n, fulltext::QueryNode::Phrase { .. }));
+    let doc_analyzed = if has_phrase {
+        Some(fulltext::analyze_natural(text))
+    } else {
+        None
+    };
+
+    let mut matchers = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            fulltext::QueryNode::Term { natural, .. } => {
+                matchers.push(HighlightMatcher::Natural(natural.clone()));
+            }
+            fulltext::QueryNode::Prefix { prefix, .. } => {
+                matchers.push(HighlightMatcher::Prefix(prefix.clone()));
+            }
+            fulltext::QueryNode::Wildcard { pattern, .. } => {
+                matchers.push(HighlightMatcher::Wildcard(pattern.clone()));
+            }
+            fulltext::QueryNode::Partial { raw, natural, .. } => {
+                matchers.push(HighlightMatcher::Partial {
+                    raw: raw.clone(),
+                    natural: natural.clone(),
+                });
+            }
+            fulltext::QueryNode::Fuzzy {
+                term,
+                max_distance,
+                ..
+            } => {
+                matchers.push(HighlightMatcher::Fuzzy {
+                    term: term.clone(),
+                    max_distance: *max_distance,
+                });
+            }
+            fulltext::QueryNode::Phrase { terms, slop, .. } => {
+                if let Some(analyzed) = &doc_analyzed {
+                    let mut slices: Vec<&[u32]> = Vec::with_capacity(terms.len());
+                    let mut ok = true;
+                    for t in terms {
+                        if let Some(pos) = analyzed.term(t) {
+                            slices.push(pos);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let (_, positions) = fulltext::phrase_matched_positions(&slices, *slop);
+                        if !positions.is_empty() {
+                            matchers.push(HighlightMatcher::PhrasePos(positions));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(matchers)
+}
+
+fn merge_byte_spans(mut spans: Vec<(usize, usize)>, max_len: usize) -> Vec<(usize, usize)> {
+    spans.retain(|&(s, e)| s < e && e <= max_len);
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+fn render_segment_spans(
+    text: &str,
+    spans: &[(usize, usize)],
+    options: &HighlightOptions,
+    out: &mut String,
+) {
+    if spans.is_empty() {
+        out.push_str(text);
+        return;
+    }
+    let mut cursor = 0usize;
+    for &(s, e) in spans {
+        if s > cursor {
+            out.push_str(&text[cursor..s]);
+        }
+        out.push_str(&options.before);
+        out.push_str(&text[s..e]);
+        out.push_str(&options.after);
+        cursor = e;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+}
+
+fn segment_match_spans(
+    position: u32,
+    word: &str,
+    matchers: &[HighlightMatcher],
+) -> Vec<(usize, usize)> {
+    let mut folded_info: Option<crate::text_analysis::FoldedWithOffsets> = None;
+    let mut natural: Option<String> = None;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for matcher in matchers {
+        match matcher {
+            HighlightMatcher::Natural(target) => {
+                let f = folded_info.get_or_insert_with(|| {
+                    crate::text_analysis::fold_diacritics_with_offsets(word)
+                });
+                let n = natural
+                    .get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
+                if n == target {
+                    spans.push((0, word.len()));
+                }
+            }
+            HighlightMatcher::Prefix(prefix) => {
+                let f = folded_info.get_or_insert_with(|| {
+                    crate::text_analysis::fold_diacritics_with_offsets(word)
+                });
+                if f.folded.starts_with(prefix.as_str())
+                    && let Some(span) = f.orig_span_for_bytes(0, prefix.len())
+                {
+                    spans.push(span);
+                }
+            }
+            HighlightMatcher::Wildcard(pattern) => {
+                let f = folded_info.get_or_insert_with(|| {
+                    crate::text_analysis::fold_diacritics_with_offsets(word)
+                });
+                for (cs, ce) in fulltext::wildcard_match_spans(pattern, &f.folded) {
+                    if let Some(span) = f.orig_span_for_chars(cs, ce) {
+                        spans.push(span);
+                    }
+                }
+            }
+            HighlightMatcher::Partial { raw, natural: nat } => {
+                let f = folded_info.get_or_insert_with(|| {
+                    crate::text_analysis::fold_diacritics_with_offsets(word)
+                });
+                let n = natural
+                    .get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
+                if f.folded == *raw || n == nat {
+                    spans.push((0, word.len()));
+                    continue;
+                }
+                let raw_chars = raw.chars().count();
+                if raw_chars >= 3 {
+                    let mut from = 0usize;
+                    while from < f.folded.len() {
+                        let Some(rel) = f.folded[from..].find(raw.as_str()) else {
+                            break;
+                        };
+                        let hit_start = from + rel;
+                        let hit_end = hit_start + raw.len();
+                        if let Some(span) = f.orig_span_for_bytes(hit_start, hit_end) {
+                            spans.push(span);
+                        }
+                        let step = f.folded[hit_start..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8);
+                        from = hit_start + step;
+                    }
+                } else if raw_chars == 2 && f.folded.starts_with(raw.as_str())
+                    && let Some(span) = f.orig_span_for_bytes(0, raw.len())
+                {
+                    spans.push(span);
+                }
+            }
+            HighlightMatcher::Fuzzy { term, max_distance } => {
+                let f = folded_info.get_or_insert_with(|| {
+                    crate::text_analysis::fold_diacritics_with_offsets(word)
+                });
+                if crate::text_analysis::damerau_levenshtein_bounded(
+                    &f.folded,
+                    term,
+                    *max_distance,
+                )
+                .is_some()
+                {
+                    spans.push((0, word.len()));
+                }
+            }
+            HighlightMatcher::PhrasePos(positions) => {
+                if positions.contains(&position) {
+                    spans.push((0, word.len()));
+                }
+            }
+        }
+    }
+    merge_byte_spans(spans, word.len())
+}
+
+fn char_window_bytes(text: &str, char_start: usize, char_end: usize) -> (usize, usize) {
+    let mut b_start = text.len();
+    let mut b_end = text.len();
+    for (idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if idx == char_start {
+            b_start = byte_idx;
+        }
+        if idx == char_end {
+            b_end = byte_idx;
+            break;
+        }
+    }
+    if char_start >= char_end {
+        return (b_start, b_start);
+    }
+    (b_start, b_end)
+}
+
+fn highlight_from_node(
+    text: &str,
+    parsed: Option<&fulltext::QueryNode>,
+    options: &HighlightOptions,
+) -> SpydResult<String> {
+    let Some(parsed) = parsed else {
+        return Ok(text.to_owned());
+    };
+    let matchers = build_highlight_matchers_from_node(text, parsed)?;
+    if matchers.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let segments = split(text);
+    let mut seg_spans: Vec<(Segment, Vec<(usize, usize)>)> = segments
+        .into_iter()
+        .map(|segment| {
+            let spans = match segment.position {
+                Some(position) => segment_match_spans(position, &segment.text, &matchers),
+                None => Vec::new(),
+            };
+            (segment, spans)
+        })
+        .collect();
+    let first = seg_spans.iter().position(|(_, spans)| !spans.is_empty());
+    if options.window != 0
+        && let Some(first) = first
+    {
+        let words_before = seg_spans[..first]
+            .iter()
+            .filter(|(segment, _)| segment.position.is_some())
+            .count();
+        if words_before > options.window {
+            let drop_words = words_before - options.window;
+            let mut dropped = 0usize;
+            let mut start = 0usize;
+            while start < seg_spans.len() && dropped < drop_words {
+                if seg_spans[start].0.position.is_some() {
+                    dropped += 1;
+                }
+                start += 1;
+            }
+            while start < seg_spans.len() && seg_spans[start].0.position.is_none() {
+                start += 1;
+            }
+            seg_spans.drain(..start);
+        }
+    }
+    let mut rendered = String::with_capacity(text.len() + 32);
+    for (segment, spans) in &seg_spans {
+        render_segment_spans(&segment.text, spans, options, &mut rendered);
+    }
+    Ok(rendered)
+}
+
+fn snippet_from_node(
+    text: &str,
+    parsed: Option<&fulltext::QueryNode>,
+    characters: usize,
+) -> SpydResult<String> {
+    let options = HighlightOptions::default();
+    if characters == 0 {
+        return Ok(String::new());
+    }
+    if text.chars().count() <= characters {
+        return highlight_from_node(text, parsed, &options);
+    }
+    let Some(parsed_node) = parsed else {
+        let head: String = text.chars().take(characters).collect();
+        return Ok(head);
+    };
+    let matchers = build_highlight_matchers_from_node(text, parsed_node)?;
+    if matchers.is_empty() {
+        let head: String = text.chars().take(characters).collect();
+        return Ok(head);
+    }
+    let segments = split(text);
+    let Some((first, first_spans)) = segments.iter().enumerate().find_map(|(idx, segment)| {
+        let pos = segment.position?;
+        let spans = segment_match_spans(pos, &segment.text, &matchers);
+        (!spans.is_empty()).then_some((idx, spans))
+    }) else {
+        let head: String = text.chars().take(characters).collect();
+        return Ok(head);
+    };
+
+    let first_tok = &segments[first].text;
+    let first_chars = first_tok.chars().count();
+    if first_chars > characters {
+        let (m_bs, m_be) = first_spans[0];
+        let m_cs = first_tok[..m_bs].chars().count();
+        let m_ce = m_cs + first_tok[m_bs..m_be].chars().count();
+        let match_len = (m_ce - m_cs).max(1);
+        let (win_cs, win_ce) = if match_len >= characters {
+            (m_cs, (m_cs + characters).min(first_chars))
+        } else {
+            let pad = (characters - match_len) / 2;
+            let mut cs = m_cs.saturating_sub(pad);
+            let ce = (cs + characters).min(first_chars);
+            if ce - cs < characters {
+                cs = ce.saturating_sub(characters);
+            }
+            (cs, ce)
+        };
+        let (wb_start, wb_end) = char_window_bytes(first_tok, win_cs, win_ce);
+        let local_spans: Vec<(usize, usize)> = first_spans
+            .iter()
+            .filter_map(|&(s, e)| {
+                let ls = s.max(wb_start);
+                let le = e.min(wb_end);
+                (ls < le).then_some((ls - wb_start, le - wb_start))
+            })
+            .collect();
+        let mut answer = String::new();
+        if first > 0 || wb_start > 0 {
+            answer.push('…');
+        }
+        render_segment_spans(&first_tok[wb_start..wb_end], &local_spans, &options, &mut answer);
+        if wb_end < first_tok.len() || first + 1 < segments.len() {
+            answer.push('…');
+        }
+        return Ok(answer);
+    }
+
+    let before_budget = characters / 2;
+    let mut before = String::new();
+    let mut index = first;
+    while index > 0 {
+        let segment = &segments[index - 1];
+        if before.chars().count() + segment.text.chars().count() > before_budget {
+            break;
+        }
+        before.insert_str(0, &segment.text);
+        index -= 1;
+    }
+    let cut_before = index > 0;
+    let after_budget = characters.saturating_sub(before.chars().count() + first_chars);
+    let mut after = String::new();
+    let mut index = first + 1;
+    while index < segments.len() {
+        let segment = &segments[index];
+        if after.chars().count() + segment.text.chars().count() > after_budget {
+            break;
+        }
+        after.push_str(&segment.text);
+        index += 1;
+    }
+    let body = format!("{before}{first_tok}{after}");
+    let marked = highlight_from_node(body.trim(), parsed, &options)?;
+    let mut answer = String::new();
+    if cut_before && !marked.starts_with(char::is_whitespace) {
+        answer.push('…');
+    }
+    answer.push_str(marked.trim());
+    if index < segments.len() {
+        answer.push('…');
+    }
+    Ok(answer)
+}
+
+/// Natural-language variant of [`highlight`], marking words whose stemmed,
+/// diacritic-folded, fuzzy, prefix, wildcard, or phrase forms satisfy positive clauses
+/// of `query`.
+pub fn highlight_natural(text: &str, query: &str, options: &HighlightOptions) -> SpydResult<String> {
+    let parsed = fulltext::parse_query(query)?;
+    highlight_from_node(text, parsed.as_ref(), options)
+}
+
+/// Natural-language variant of [`snippet`], centering on the first natural,
+/// phrase, prefix, wildcard, or fuzzy match of `query`.
+pub fn snippet_natural(text: &str, query: &str, characters: usize) -> SpydResult<String> {
+    let parsed = fulltext::parse_query(query)?;
+    snippet_from_node(text, parsed.as_ref(), characters)
+}
+
+/// Partial-matching variant of [`highlight_natural`], marking stemmed, prefix,
+/// infix-substring, and wildcard hits.
+pub fn highlight_partial(text: &str, query: &str, options: &HighlightOptions) -> SpydResult<String> {
+    let parsed = fulltext::parse_partial_query(query)?;
+    highlight_from_node(text, parsed.as_ref(), options)
+}
+
+/// Partial-matching variant of [`snippet_natural`], centering on the first partial,
+/// prefix, infix-substring, wildcard, fuzzy, or phrase hit.
+pub fn snippet_partial(text: &str, query: &str, characters: usize) -> SpydResult<String> {
+    let parsed = fulltext::parse_partial_query(query)?;
+    snippet_from_node(text, parsed.as_ref(), characters)
 }
 
 // ------------------------------------------------------------- suggestions
@@ -924,5 +1378,119 @@ mod tests {
         let context = Context::new(&[], 0);
         let row = fields.extend(&[Value::I64(5)], &context).unwrap();
         assert_eq!(row, [Value::I64(5), Value::I64(15)]);
+    }
+
+    #[test]
+    fn natural_highlight_and_snippet_mark_stems_diacritics_fuzzy_prefix_and_phrases() {
+        assert_eq!(
+            highlight_natural("Cars, Café crème, running fast", "car cafe runs", &HighlightOptions::default()).unwrap(),
+            "<em>Cars</em>, <em>Café</em> crème, <em>running</em> fast"
+        );
+        assert_eq!(
+            highlight_natural("Fast database analytics engine", "databse~ analyt*", &HighlightOptions::default()).unwrap(),
+            "Fast <em>database</em> <em>analyt</em>ics engine"
+        );
+        assert_eq!(
+            highlight_natural("fox and quick brown fox jumps", "\"fox jumps\"", &HighlightOptions::default()).unwrap(),
+            "fox and quick brown <em>fox</em> <em>jumps</em>"
+        );
+        let snip = snippet_natural(
+            "alpha beta gamma delta epsilon zeta running databases theta iota kappa",
+            "database",
+            36,
+        )
+        .unwrap();
+        assert!(snip.contains("<em>databases</em>"), "unexpected snippet: {snip}");
+    }
+
+    #[test]
+    fn partial_highlight_and_snippet_mark_prefixes_substrings_and_wildcards() {
+        assert_eq!(
+            highlight_partial(
+                "Fast PostgreSQL database asynchronous storage",
+                "base chron stor",
+                &HighlightOptions::default(),
+            )
+            .unwrap(),
+            "Fast PostgreSQL data<em>base</em> asyn<em>chron</em>ous <em>stor</em>age"
+        );
+        assert_eq!(
+            highlight_partial(
+                "Distributed microengine written in Rust",
+                "*engine r?st",
+                &HighlightOptions::default(),
+            )
+            .unwrap(),
+            "Distributed micro<em>engine</em> written in <em>Rust</em>"
+        );
+        assert_eq!(
+            highlight_partial("alpha a apple", "a", &HighlightOptions::default()).unwrap(),
+            "alpha <em>a</em> apple"
+        );
+        assert_eq!(
+            highlight_partial("alpha a apple", "a*", &HighlightOptions::default()).unwrap(),
+            "<em>a</em>lpha <em>a</em> <em>a</em>pple"
+        );
+        let snip = snippet_partial(
+            "alpha beta gamma delta asynchronous epsilon zeta",
+            "chron",
+            30,
+        )
+        .unwrap();
+        assert!(
+            snip.contains("asyn<em>chron</em>ous"),
+            "unexpected partial snippet: {snip}"
+        );
+    }
+
+    #[test]
+    fn partial_highlight_handles_unicode_ligatures_merges_custom_tags_and_long_tokens() {
+        assert_eq!(
+            highlight_partial("Café", "afe", &HighlightOptions::default()).unwrap(),
+            "C<em>afé</em>"
+        );
+        assert_eq!(
+            highlight_partial("Cafe\u{0301}", "afe", &HighlightOptions::default()).unwrap(),
+            "C<em>afe\u{0301}</em>"
+        );
+        assert_eq!(
+            highlight_partial("Straße", "strass", &HighlightOptions::default()).unwrap(),
+            "<em>Straße</em>"
+        );
+        assert_eq!(
+            highlight_partial("Straße", "stras", &HighlightOptions::default()).unwrap(),
+            "<em>Straß</em>e"
+        );
+        assert_eq!(
+            highlight_partial("Æther", "aeth", &HighlightOptions::default()).unwrap(),
+            "<em>Æth</em>er"
+        );
+        assert_eq!(
+            highlight_partial("database", "data base", &HighlightOptions::default()).unwrap(),
+            "<em>database</em>"
+        );
+        assert_eq!(
+            highlight_partial("database", "data tab", &HighlightOptions::default()).unwrap(),
+            "<em>datab</em>ase"
+        );
+        assert_eq!(
+            highlight_partial("ababa", "aba", &HighlightOptions::default()).unwrap(),
+            "<em>ababa</em>"
+        );
+        assert_eq!(
+            highlight_partial("Databases", "base", &HighlightOptions::tags("<mark>", "</mark>"))
+                .unwrap(),
+            "Data<mark>base</mark>s"
+        );
+        assert_eq!(
+            highlight_partial("trusting", "*r?st*", &HighlightOptions::default()).unwrap(),
+            "t<em>rust</em>ing"
+        );
+        let long_tok = "abcdefghijklmnochronpqrstuvwxyz0123456789";
+        let snip = snippet_partial(long_tok, "chron", 16).unwrap();
+        assert!(
+            snip.contains("<em>chron</em>") && snip.starts_with('…') && snip.ends_with('…'),
+            "unexpected long-token snippet: {snip}"
+        );
     }
 }

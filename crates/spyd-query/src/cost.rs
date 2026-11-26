@@ -408,7 +408,7 @@ pub fn cost_of(access: &Access, scan: &Scan, statistics: &CollectionStatistics) 
         // A full-text, vector or geo index answers an order or a set that the
         // statistics of the collection do not describe, so it is charged by the
         // rows it is known to answer, which is what its own access carries.
-        Access::FullText { .. } => Cost {
+        Access::FullText { .. } | Access::MultiFullText { .. } => Cost {
             rows: kept,
             work: kept as f64 * INDEX_ROW + 1.0,
         },
@@ -515,7 +515,7 @@ fn access_name(access: &Access) -> &'static str {
         Access::Index { .. } => "an index",
         Access::Ordered { .. } => "an ordered index",
         Access::Intersect { .. } => "an intersection",
-        Access::FullText { .. } => "a full-text index",
+        Access::FullText { .. } | Access::MultiFullText { .. } => "a full-text index",
         Access::Vector { .. } => "a vector index",
         Access::Geo { .. } => "a geo index",
     }

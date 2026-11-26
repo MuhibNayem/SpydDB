@@ -2361,11 +2361,13 @@ impl CollectionSchema {
                      unique; it answers `match`, not equality",
                 ));
             }
-            if definition.fields.len() != 1 {
+            if definition.fields.is_empty() || definition.fields.len() > MAX_KEY_FIELDS {
                 return Err(semantic_error(
                     source,
                     name.span,
-                    "a full-text index reads exactly one text field",
+                    format!(
+                        "a full-text index reads between 1 and {MAX_KEY_FIELDS} text fields"
+                    ),
                 ));
             }
         }
@@ -8190,9 +8192,9 @@ fn validate_loaded(schema: &CollectionSchema) -> Result<(), String> {
             }
         }
         if index.kind.is_fulltext() {
-            if index.fields.len() != 1 {
+            if index.fields.is_empty() || index.fields.len() > MAX_KEY_FIELDS {
                 return Err(format!(
-                    "the full-text index `{}` does not read exactly one field",
+                    "the full-text index `{}` does not read between 1 and {MAX_KEY_FIELDS} fields",
                     index.name
                 ));
             }
@@ -8202,20 +8204,22 @@ fn validate_loaded(schema: &CollectionSchema) -> Result<(), String> {
                     index.name
                 ));
             }
-            let field = schema
-                .field_by_id(index.fields[0])
-                .expect("the field was checked above");
-            if field.encrypted {
-                return Err(format!(
-                    "the full-text index `{}` reads an encrypted field",
-                    index.name
-                ));
-            }
-            if !matches!(field.data_type, DataType::String { .. } | DataType::Text) {
-                return Err(format!(
-                    "the full-text index `{}` reads a field of type {}, which holds no words",
-                    index.name, field.data_type
-                ));
+            for &field_id in &index.fields {
+                let field = schema
+                    .field_by_id(field_id)
+                    .expect("the field was checked above");
+                if field.encrypted {
+                    return Err(format!(
+                        "the full-text index `{}` reads an encrypted field",
+                        index.name
+                    ));
+                }
+                if !matches!(field.data_type, DataType::String { .. } | DataType::Text) {
+                    return Err(format!(
+                        "the full-text index `{}` reads a field of type {}, which holds no words",
+                        index.name, field.data_type
+                    ));
+                }
             }
         }
         if index.kind.is_vector() {

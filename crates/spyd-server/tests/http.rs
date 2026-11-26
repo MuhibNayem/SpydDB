@@ -1054,3 +1054,124 @@ fn a_prepared_write_is_executed() {
     assert_eq!(counted.json()["rows"], serde_json::json!([[3]]));
     handle.shutdown();
 }
+
+#[test]
+fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
+    let directory = TempDir::new().unwrap();
+    let db = Arc::new(Database::open(&engine(directory.path())).unwrap());
+    db.execute(
+        "create collection articles { id: u64 primary, owner: string(40), title: string(120), body: text, index ft on (title, body) using fulltext }",
+    )
+    .unwrap();
+    db.execute(
+        "create collection secrets { id: u64 primary, note: text, index ft_s on note using fulltext }",
+    )
+    .unwrap();
+    db.execute("create role search_reader { grant select on collection(articles) }")
+        .unwrap();
+    db.execute("policy alice_only on articles { filter: session.user == row.owner }")
+        .unwrap();
+    db.execute(
+        r#"articles | insert [
+            { id: 1, owner: "alice", title: "Café Storage Engine", body: "Overview note" },
+            { id: 2, owner: "alice", title: "Other", body: "Distributed engine running queries" },
+            { id: 3, owner: "bob", title: "Engine secret", body: "Hidden from alice" }
+        ]"#,
+    )
+    .unwrap();
+    db.execute(r#"secrets | insert { id: 10, note: "engine internal" }"#)
+        .unwrap();
+
+    let handle = Server::start(
+        db,
+        engine(directory.path()),
+        configuration(vec![identity("alice-token", "alice", &["search_reader"])]),
+    )
+    .unwrap();
+    let addr = address(&handle);
+
+    // Unauthenticated rejected
+    assert_eq!(
+        post_json(addr, "/v1/search", None, r#"{"query":"engine"}"#).status,
+        401
+    );
+
+    // Invalid inputs fail closed with 400
+    assert_eq!(
+        post_json(
+            addr,
+            "/v1/search",
+            Some("alice-token"),
+            r#"{"query":"engine","take":5000}"#,
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post_json(
+            addr,
+            "/v1/search",
+            Some("alice-token"),
+            r#"{"query":"engine","collections":["bad;drop"]}"#,
+        )
+        .status,
+        400
+    );
+
+    // Explicit forbidden collection -> 403 PermissionDenied
+    assert_eq!(
+        post_json(
+            addr,
+            "/v1/search",
+            Some("alice-token"),
+            r#"{"query":"engine","collections":["secrets"]}"#,
+        )
+        .status,
+        403
+    );
+
+    // Boosted search over permitted collection only sees alice's RLS rows
+    let ok = post_json(
+        addr,
+        "/v1/search",
+        Some("alice-token"),
+        r#"{"query":"engine","boost":{"title":5.0,"body":1.0},"take":10}"#,
+    );
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+    let payload = ok.json();
+    assert_eq!(payload["total"], 2);
+    let hits = payload["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["collection"], "articles");
+    assert_eq!(hits[0]["id"], "1");
+    assert_eq!(hits[0]["field"], "title");
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("<em>Engine</em>"));
+    assert_eq!(hits[0]["document"]["owner"], "alice");
+    assert_eq!(hits[1]["id"], "2");
+
+    // Partial edge-prefix ("stor" -> Storage) and infix substring ("ribut" -> Distributed)
+    let partial_prefix = post_json(
+        addr,
+        "/v1/search",
+        Some("alice-token"),
+        r#"{"query":"stor","boost":{"title":5.0,"body":1.0},"take":10}"#,
+    );
+    assert_eq!(partial_prefix.status, 200);
+    let p_hits = partial_prefix.json()["hits"].as_array().unwrap().clone();
+    assert_eq!(p_hits.len(), 1);
+    assert_eq!(p_hits[0]["id"], "1");
+    assert!(p_hits[0]["snippet"].as_str().unwrap().contains("<em>Stor</em>age"));
+
+    let partial_infix = post_json(
+        addr,
+        "/v1/search",
+        Some("alice-token"),
+        r#"{"query":"ribut","take":10}"#,
+    );
+    assert_eq!(partial_infix.status, 200);
+    let i_hits = partial_infix.json()["hits"].as_array().unwrap().clone();
+    assert_eq!(i_hits.len(), 1);
+    assert_eq!(i_hits[0]["id"], "2");
+    assert!(i_hits[0]["snippet"].as_str().unwrap().contains("Dist<em>ribut</em>ed"));
+
+    handle.shutdown();
+}

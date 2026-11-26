@@ -495,10 +495,77 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
         | Bound::CreateSequence { .. }
         | Bound::DropSequence { .. }
         | Bound::NextVal { .. } => require(catalog, session, "manage", "database", "security"),
+        Bound::GlobalSearch(search) => authorize_global_targets(
+            catalog,
+            session,
+            &search.explicit_targets,
+            search.collections.iter().map(|c| c.collection.as_ref()),
+        ),
+        Bound::Suggest(suggest) => authorize_global_targets(
+            catalog,
+            session,
+            &suggest.explicit_targets,
+            suggest.collections.iter().map(|c| c.collection.as_ref()),
+        ),
         Bound::CreateRole(_) | Bound::CreatePolicy(_) | Bound::CreateRulePolicy(_) => {
             require(catalog, session, "manage", "database", "security")
         }
     }
+}
+
+/// Authorize `search` / `suggest` requests against explicit and global targets.
+fn authorize_global_targets<'a>(
+    catalog: &Catalog,
+    session: &Session,
+    explicit_targets: &[String],
+    collections: impl Iterator<Item = &'a crate::catalog::CollectionSchema>,
+) -> SpydResult<()> {
+    if session.is_system() {
+        return Ok(());
+    }
+    let list: Vec<&crate::catalog::CollectionSchema> = collections.collect();
+    for target in explicit_targets {
+        let coll = list
+            .iter()
+            .find(|c| c.qualified_name() == *target || c.name == *target);
+        let permitted = match coll {
+            Some(c) => c
+                .fields
+                .iter()
+                .any(|f| field_allowed(catalog, session, "select", &c.name, &f.name)),
+            None => allowed(catalog, session, "select", "collection", target),
+        };
+        if !permitted {
+            return Err(denied(format!(
+                "`{}` needs the `select` privilege on collection `{target}`",
+                session.user
+            )));
+        }
+    }
+    if explicit_targets.is_empty() && !list.is_empty() {
+        let any_readable = list.iter().any(|c| {
+            c.fields
+                .iter()
+                .any(|f| field_allowed(catalog, session, "select", &c.name, &f.name))
+        });
+        if !any_readable {
+            return Err(denied(format!(
+                "`{}` needs the `select` privilege on at least one collection",
+                session.user
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `session` has `select` permission on `field` of `collection`.
+pub(crate) fn may_select_field(
+    catalog: &Catalog,
+    session: &Session,
+    collection: &str,
+    field: &str,
+) -> bool {
+    session.is_system() || field_allowed(catalog, session, "select", collection, field)
 }
 
 /// Authorize the body of a trigger under `session`.

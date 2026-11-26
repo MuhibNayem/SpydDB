@@ -63,6 +63,31 @@ impl SortKey {
     }
 }
 
+/// Mode of a single-field full-text index probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullTextKind {
+    /// Rich query (`match(field, query)`).
+    Match,
+    /// Minimum-should-match query (`should_match(field, query, min)`).
+    ShouldMatch,
+    /// Phrase / proximity query (`phrase_match(field, phrase [, slop])`).
+    PhraseMatch,
+    /// Typo-tolerant fuzzy query (`fuzzy_match(field, query [, max_dist])`).
+    FuzzyMatch,
+    /// Elasticsearch-style partial query (`partial_match(field, query)`).
+    PartialMatch,
+}
+
+/// One boosted field inside [`Access::MultiFullText`].
+#[derive(Debug, Clone)]
+pub struct MultiFullTextField {
+    pub position: usize,
+    pub field_id: u16,
+    pub boost: Expr,
+    pub index: IndexSchema,
+    pub field_ordinal: Option<u8>,
+}
+
 /// The rows of a collection that a scan reads.
 #[derive(Debug, Clone)]
 pub enum Access {
@@ -72,11 +97,20 @@ pub enum Access {
     Primary(KeyRange),
     /// The rows that the entries of an index in a range point to.
     Index { index: IndexSchema, range: KeyRange },
-    /// The rows that hold every term of `query` in the field of a full-text
-    /// index. `rank` names the order in which the scan delivers them when a
-    /// sort asks for the score; `Some(true)` is descending.
+    /// The rows that satisfy `query` in a field of a full-text index. `rank`
+    /// names the order in which the scan delivers them when a sort asks for
+    /// the score; `Some(true)` is descending.
     FullText {
         index: IndexSchema,
+        field_ordinal: Option<u8>,
+        query: Expr,
+        extra: Option<Expr>,
+        kind: FullTextKind,
+        rank: Option<bool>,
+    },
+    /// Multi-field weighted full-text probe (`multi_match` / `multi_score`).
+    MultiFullText {
+        fields: Vec<MultiFullTextField>,
         query: Expr,
         rank: Option<bool>,
     },
@@ -2284,6 +2318,11 @@ fn model_function(expr: &Expr) -> bool {
             found |= matches!(
                 function,
                 Function::Match
+                    | Function::ShouldMatch
+                    | Function::FuzzyMatch
+                    | Function::PhraseMatch
+                    | Function::MultiMatch
+                    | Function::PartialMatch
                     | Function::Nearest
                     | Function::GeoWithin
                     | Function::GeoRadius
@@ -2495,7 +2534,10 @@ fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Pl
                     // property of the query's terms, which no segment bound
                     // describes, and its own choice above already prefers it
                     // unless a unique point lookup wins.
-                    if !matches!(scan.access, Access::FullText { .. }) {
+                    if !matches!(
+                        scan.access,
+                        Access::FullText { .. } | Access::MultiFullText { .. }
+                    ) {
                         let mut cheapest = scan.access.clone();
                         let mut cheapest_work =
                             crate::cost::cost_of(&cheapest, &scan, stats).work;
@@ -2518,53 +2560,144 @@ fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Pl
     }
 }
 
-/// The full-text index that answers the `match` predicate of `scan`, if the
-/// predicate names a column of the scan and the collection holds an index of
-/// it.
+pub(crate) fn find_fulltext_index(
+    collection: &CollectionSchema,
+    field_id: u16,
+) -> Option<(IndexSchema, Option<u8>)> {
+    if let Some(index) = collection.indexes.iter().find(|index| {
+        !index.building && index.kind.is_fulltext() && index.fields.as_slice() == [field_id]
+    }) {
+        return Some((index.clone(), None));
+    }
+    collection.indexes.iter().find_map(|index| {
+        if !index.building && index.kind.is_fulltext() && index.fields.len() > 1 {
+            index
+                .fields
+                .iter()
+                .position(|&id| id == field_id)
+                .and_then(|ord| u8::try_from(ord).ok())
+                .map(|ord| (index.clone(), Some(ord)))
+        } else {
+            None
+        }
+    })
+}
+
+/// The full-text index that answers a full-text predicate of `scan` when the
+/// referenced column(s) are plaintext and covered by full-text index(es).
 fn fulltext_access(scan: &Scan) -> Option<Access> {
     let filter = scan.filter.as_ref()?;
     for conjunct in conjuncts(filter) {
         let Expr::Call {
-            function: crate::expr::Function::Match,
+            function,
             arguments,
         } = conjunct
         else {
             continue;
         };
-        let [Expr::Column { position, .. }, query] = arguments.as_slice() else {
-            continue;
-        };
-        // The query has to be the same for every row: a score that a row
-        // computed for itself cannot be answered by a postings list.
-        if query.reads_row() {
-            continue;
+        match function {
+            crate::expr::Function::Match
+            | crate::expr::Function::ShouldMatch
+            | crate::expr::Function::PhraseMatch
+            | crate::expr::Function::FuzzyMatch
+            | crate::expr::Function::PartialMatch => {
+                let kind = match function {
+                    crate::expr::Function::Match => FullTextKind::Match,
+                    crate::expr::Function::ShouldMatch => FullTextKind::ShouldMatch,
+                    crate::expr::Function::PhraseMatch => FullTextKind::PhraseMatch,
+                    crate::expr::Function::FuzzyMatch => FullTextKind::FuzzyMatch,
+                    crate::expr::Function::PartialMatch => FullTextKind::PartialMatch,
+                    _ => unreachable!(),
+                };
+                let Some(Expr::Column { position, .. }) = arguments.first() else {
+                    continue;
+                };
+                let Some(query) = arguments.get(1) else {
+                    continue;
+                };
+                let extra = arguments.get(2).cloned();
+                if query.reads_row() || extra.as_ref().is_some_and(Expr::reads_row) {
+                    continue;
+                }
+                let Some(&field) = scan.field_ids.get(*position) else {
+                    continue;
+                };
+                if scan
+                    .collection
+                    .field_by_id(field)
+                    .is_none_or(|f| f.encrypted)
+                {
+                    continue;
+                }
+                let Some((index, field_ordinal)) = find_fulltext_index(&scan.collection, field)
+                else {
+                    continue;
+                };
+                return Some(Access::FullText {
+                    index,
+                    field_ordinal,
+                    query: query.clone(),
+                    extra,
+                    kind,
+                    rank: None,
+                });
+            }
+            crate::expr::Function::MultiMatch => {
+                let Some(query) = arguments.first() else {
+                    continue;
+                };
+                if query.reads_row() || arguments.len() < 3 || (arguments.len() - 1) % 2 != 0 {
+                    continue;
+                }
+                let mut fields = Vec::with_capacity((arguments.len() - 1) / 2);
+                let mut all_indexed = true;
+                for pair in arguments[1..].chunks_exact(2) {
+                    let Expr::Column { position, .. } = &pair[0] else {
+                        all_indexed = false;
+                        break;
+                    };
+                    let boost = &pair[1];
+                    if boost.reads_row() {
+                        all_indexed = false;
+                        break;
+                    }
+                    let Some(&field_id) = scan.field_ids.get(*position) else {
+                        all_indexed = false;
+                        break;
+                    };
+                    if scan
+                        .collection
+                        .field_by_id(field_id)
+                        .is_none_or(|f| f.encrypted)
+                    {
+                        all_indexed = false;
+                        break;
+                    }
+                    let Some((index, field_ordinal)) =
+                        find_fulltext_index(&scan.collection, field_id)
+                    else {
+                        all_indexed = false;
+                        break;
+                    };
+                    fields.push(MultiFullTextField {
+                        position: *position,
+                        field_id,
+                        boost: boost.clone(),
+                        index,
+                        field_ordinal,
+                    });
+                }
+                if !all_indexed || fields.is_empty() {
+                    continue;
+                }
+                return Some(Access::MultiFullText {
+                    fields,
+                    query: query.clone(),
+                    rank: None,
+                });
+            }
+            _ => continue,
         }
-        let Some(&field) = scan.field_ids.get(*position) else {
-            continue;
-        };
-        if scan
-            .collection
-            .field_by_id(field)
-            .is_none_or(|field| field.encrypted)
-        {
-            continue;
-        }
-        let Some(index) = scan
-            .collection
-            .indexes
-            .iter()
-            .find(|index| {
-                !index.building && index.kind.is_fulltext() && index.fields.as_slice() == [field]
-            })
-            .cloned()
-        else {
-            continue;
-        };
-        return Some(Access::FullText {
-            index,
-            query: query.clone(),
-            rank: None,
-        });
     }
     None
 }
@@ -2572,12 +2705,6 @@ fn fulltext_access(scan: &Scan) -> Option<Access> {
 /// Rank the scan under a sort whose only key is the score of the same
 /// full-text match, and drop the sort: the scan delivers the rows in the
 /// order that the sort would have put them in.
-///
-/// The score is a property of the whole collection, not of a row: it needs
-/// the frequency of each query term among all documents, and the average
-/// length of a document. Only the scan that reads the postings has those
-/// numbers, so a score anywhere else in a plan stays a call that fails with
-/// an explanation rather than a number that would be wrong.
 fn rank_fulltext_sorts(plan: Plan) -> Plan {
     match plan {
         Plan::Sort { input, keys, limit } => {
@@ -2585,8 +2712,12 @@ fn rank_fulltext_sorts(plan: Plan) -> Plan {
             match input {
                 Plan::Scan(mut scan) => {
                     if let Some(descending) = fulltext_rank(&scan, &keys) {
-                        if let Access::FullText { rank, .. } = &mut scan.access {
-                            *rank = Some(descending);
+                        match &mut scan.access {
+                            Access::FullText { rank, .. }
+                            | Access::MultiFullText { rank, .. } => {
+                                *rank = Some(descending);
+                            }
+                            _ => {}
                         }
                         let scan = Plan::Scan(scan);
                         return match limit {
@@ -2616,36 +2747,80 @@ fn rank_fulltext_sorts(plan: Plan) -> Plan {
 }
 
 /// The order in which the score of `keys` asks for the full-text scan of
-/// `scan`, when the key names the same field and the same query.
+/// `scan`, when the key names the same field(s) and the same query.
 fn fulltext_rank(scan: &Scan, keys: &[SortKey]) -> Option<bool> {
     let [key] = keys else {
         return None;
     };
-    let Access::FullText {
-        index,
-        query,
-        rank: None,
-    } = &scan.access
-    else {
-        return None;
-    };
     let Expr::Call {
-        function: crate::expr::Function::Score,
+        function,
         arguments,
     } = &key.expr
     else {
         return None;
     };
-    let [Expr::Column { position, .. }, scored] = arguments.as_slice() else {
-        return None;
-    };
-    if scan.field_ids.get(*position) != index.fields.first() {
-        return None;
+    match (&scan.access, function) {
+        (
+            Access::FullText {
+                index,
+                field_ordinal,
+                query,
+                kind,
+                rank: None,
+                ..
+            },
+            crate::expr::Function::Score | crate::expr::Function::PartialScore,
+        ) if matches!(
+            (kind, function),
+            (
+                FullTextKind::PartialMatch,
+                crate::expr::Function::PartialScore
+            ) | (
+                FullTextKind::Match
+                    | FullTextKind::ShouldMatch
+                    | FullTextKind::PhraseMatch
+                    | FullTextKind::FuzzyMatch,
+                crate::expr::Function::Score
+            )
+        ) => {
+            let [Expr::Column { position, .. }, scored] = arguments.as_slice() else {
+                return None;
+            };
+            let indexed_field = match field_ordinal {
+                Some(ord) => index.fields.get(*ord as usize),
+                None => index.fields.first(),
+            };
+            if scan.field_ids.get(*position) != indexed_field {
+                return None;
+            }
+            if !same_expr(scored, query) {
+                return None;
+            }
+            Some(key.descending)
+        }
+        (
+            Access::MultiFullText {
+                fields,
+                query,
+                rank: None,
+            },
+            crate::expr::Function::MultiScore,
+        ) => {
+            if arguments.len() != 1 + fields.len() * 2 || !same_expr(&arguments[0], query) {
+                return None;
+            }
+            for (field, pair) in fields.iter().zip(arguments[1..].chunks_exact(2)) {
+                let Expr::Column { position, .. } = &pair[0] else {
+                    return None;
+                };
+                if *position != field.position || !same_expr(&pair[1], &field.boost) {
+                    return None;
+                }
+            }
+            Some(key.descending)
+        }
+        _ => None,
     }
-    if !same_expr(scored, query) {
-        return None;
-    }
-    Some(key.descending)
 }
 
 /// Whether two expressions compute the same value without reading a row.
@@ -2699,8 +2874,10 @@ fn delivers(input: &Plan, keys: &[SortKey]) -> bool {
         Plan::Scan(scan) => scan,
         _ => return false,
     };
-    if matches!(scan.access, Access::Index { .. } | Access::FullText { .. })
-        || keys.len() > scan.collection.primary_key.len()
+    if matches!(
+        scan.access,
+        Access::Index { .. } | Access::FullText { .. } | Access::MultiFullText { .. }
+    ) || keys.len() > scan.collection.primary_key.len()
     {
         return false;
     }
@@ -3117,7 +3294,30 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
                         metric.as_str()
                     )
                 }
-                Access::FullText { index, query, rank } => {
+                Access::FullText {
+                    index,
+                    field_ordinal,
+                    query,
+                    rank,
+                    ..
+                } => {
+                    let query = match query {
+                        Expr::Literal(Value::String(text) | Value::Text(text)) => {
+                            format!(" for \"{text}\"")
+                        }
+                        _ => String::new(),
+                    };
+                    let field_tag = field_ordinal
+                        .map(|ord| format!(" field #{ord}"))
+                        .unwrap_or_default();
+                    let order = match rank {
+                        Some(true) => ", ranked high to low",
+                        Some(false) => ", ranked low to high",
+                        None => "",
+                    };
+                    format!("full-text index {}{field_tag}{query}{order}", index.name)
+                }
+                Access::MultiFullText { fields, query, rank } => {
                     let query = match query {
                         Expr::Literal(Value::String(text) | Value::Text(text)) => {
                             format!(" for \"{text}\"")
@@ -3129,7 +3329,10 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
                         Some(false) => ", ranked low to high",
                         None => "",
                     };
-                    format!("full-text index {}{query}{order}", index.name)
+                    format!(
+                        "multi-field full-text ({} fields){query}{order}",
+                        fields.len()
+                    )
                 }
             };
             let _ = writeln!(
