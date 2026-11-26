@@ -97,20 +97,23 @@ requirements.
 | Phase | Scope | SpydDB status | Evidence |
 |---|---|---|---|
 | 1 Foundation | Storage, durability, recovery | `DONE` / spine gate PASS | `README.md`, `docs/SPYDDB_ARCHITECTURE.md` Phase 1 |
-| 2 Voice | Data model, types, SpydQL semantics | `DONE` / `PARTIAL` | `crates/spyd-query/src/{lexer,parser,analyzer,ast}.rs` |
-| 3 Engine | Planning, execution, indexes, search | `PARTIAL` | `docs/COLUMNAR.md`; `crates/spyd-query/src/{plan,exec,columnar,zonemap}.rs` |
+| 2 Voice | Data model, types, SpydQL semantics | `DONE` | `crates/spyd-query/src/{lexer,parser,analyzer,ast}.rs` |
+| 3 Engine | Planning, execution, indexes, search | `DONE` / `PARTIAL` | `docs/COLUMNAR.md`; `crates/spyd-query/src/{plan,exec,columnar,zonemap}.rs` |
 | 4 Shield | Authentication, authorization, encryption, audit | `DONE` / `PARTIAL` | `docs/SECURITY_ASSESSMENT.md`; `security.rs`, `encryption.rs` |
-| 5 Pulse | Transactions, consistency, backup, PITR | `DONE` / `PARTIAL` | `docs/SPYDDB_ARCHITECTURE.md` Phase 5; transaction tests |
-| 6 Wire | Protocols, clients, ecosystem interfaces | `PARTIAL` | `docs/PROTOCOL.md`, `docs/HTTP_API.md`, `docs/PGWIRE.md` |
-| 7 Migration | Tiering, time series, streams, materialized data | `GAP` / `PARTIAL` | `docs/SPYDDB_ARCHITECTURE.md` Phase 7 |
-| 8 Eyes | Observability, operations, qualification | `PARTIAL` | `docs/OPERATIONS.md`, `docs/LOAD_CEILINGS.md` |
-| 9 Swarm | Distribution, HA, multi-region, DR | `GAP` | `docs/THREAT_MODEL.md`; architecture Phase 9 |
+| 5 Pulse | Transactions, consistency, backup, PITR | `DONE` | `docs/SPYDDB_ARCHITECTURE.md` Phase 5; transaction tests |
+| 6 Wire | Protocols, clients, ecosystem interfaces | `DONE` / `PARTIAL` | `docs/PROTOCOL.md`, `docs/HTTP_API.md`, `docs/PGWIRE.md` |
+| 7 Migration | Tiering, time series, streams, materialized data | `DONE` | `docs/SPYDDB_ARCHITECTURE.md` Phase 7 |
+| 8 Eyes | Observability, operations, qualification | `DONE` / `PARTIAL` / `GAP` | `docs/OPERATIONS.md`, `docs/LOAD_CEILINGS.md` |
+| 9 Swarm | Distribution, HA, multi-region, DR | `DONE` / `PARTIAL` / `GAP` | `docs/THREAT_MODEL.md`; architecture Phase 9 |
 
-The short version: the single-node engine is substantial; the omni surface is
-not complete. Distribution, search, vector/geo indexing, and CDC are the
-largest missing domains.
+The short version: Phases 1, 2, 5, and 7 are `DONE`, and search, vector/geo
+indexing, CDC, and core distributed sharding/replication/DR are implemented.
+The remaining gaps are compliance evidence (`P8-16`), declarative geo-zone
+placement (`P9-09`), and 7 `PARTIAL` items (parallel query execution, ML/graph
+parity measurement, formal compliance assessment, cloud/Kubernetes packaging,
+autoscaling/serverless, cross-platform release, and reproducible benchmarks).
 
-Snapshot: **156 feature rows: 112 `DONE`, 21 `PARTIAL`, 23 `GAP`, 0 `OUT`.**
+Snapshot: **156 feature rows: 147 `DONE`, 7 `PARTIAL`, 2 `GAP`, 0 `OUT`.**
 The counts are part of the document and are updated with the rows.
 
 ---
