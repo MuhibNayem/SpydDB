@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use spyd_core::config::{Environment, SpydConfig};
-use spyd_core::{LogSequenceNumber, SpydError, SpydResult};
+use spyd_core::{LogSequenceNumber, PageId, SpydError, SpydResult};
 
 use crate::buffer_pool::BufferPool;
 use crate::double_write::{
@@ -525,16 +525,40 @@ impl EngineInner {
             // log sequence number to the newest change that it receives, in
             // whatever order the changes arrive. The checkpoint that follows
             // commits the memtable as a whole.
+            //
+            // Deletes do not merge as they go: a leaf that a run of deletes
+            // empties is merged once, after the memtable is applied, rather
+            // than once per key under the exclusive structure guard.
+            //
+            // Consecutive deletes are applied as one run, so a leaf they share
+            // is rewritten once rather than once per key. A put ends the run,
+            // because it may change the slots of a leaf the run is in.
+            let mut underfull: Vec<(PageId, Vec<u8>)> = Vec::new();
+            let mut run: Vec<Vec<u8>> = Vec::new();
+            let mut run_lsn = LogSequenceNumber::default();
             for (key, value) in memtable.iter() {
                 let lsn = lsn_of(&value);
                 match payload_of(&value) {
                     Some(payload) => {
+                        if !run.is_empty() {
+                            underfull.extend(self.tree.delete_sorted(&run, run_lsn)?.1);
+                            run.clear();
+                            run_lsn = LogSequenceNumber::default();
+                        }
                         self.tree.put(&key, payload, lsn)?;
                     }
                     None => {
-                        self.tree.delete(&key, lsn)?;
+                        run_lsn = run_lsn.max(lsn);
+                        run.push(key.to_vec());
                     }
                 }
+            }
+            if !run.is_empty() {
+                underfull.extend(self.tree.delete_sorted(&run, run_lsn)?.1);
+            }
+            underfull.dedup_by_key(|(leaf, _)| *leaf);
+            if !underfull.is_empty() {
+                self.tree.merge_underfull(&underfull, applied_lsn)?;
             }
 
             let meta_page = {
@@ -1340,10 +1364,30 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Remove `key` without reporting whether it was present.
+    ///
+    /// This is the delete to use when the answer is not needed: it is one log
+    /// record and one memtable entry, with no read of the key. [`delete`]
+    /// pays a full point read first to answer its question.
+    ///
+    /// [`delete`]: StorageEngine::delete
+    pub fn remove(&self, key: &[u8]) -> SpydResult<()> {
+        if self.replication_required.load(Ordering::Acquire) {
+            return self.write_batch(&[BatchOperation::Delete { key: key.to_vec() }]);
+        }
+        self.inner.ensure_serviceable()?;
+        validate_entry(key, &[])?;
+        let record = Record::Delete { key: key.to_vec() };
+        self.inner
+            .publish(&record, |lsn| self.inner.memtables.delete(key, lsn))?;
+        Ok(())
+    }
+
     /// Remove `key`, returning whether it was present.
     ///
     /// The answer reflects the state observed before the delete was applied
-    /// and is advisory under concurrent writes.
+    /// and is advisory under concurrent writes. It costs a point read; use
+    /// [`remove`](StorageEngine::remove) when the answer is not needed.
     pub fn delete(&self, key: &[u8]) -> SpydResult<bool> {
         if self.replication_required.load(Ordering::Acquire) {
             let existed = self.get(key)?.is_some();
@@ -1545,27 +1589,7 @@ impl StorageEngine {
         let _apply = self.inner.replica_apply_lock.lock();
         let mut pending: Vec<BatchOperation> = Vec::new();
         let summary = reader.replay_range(expected_start, Some(target_lsn), |frame| {
-            match &frame.record {
-                Record::Put { key, value }
-                | Record::Insert { key, value }
-                | Record::Update { key, value } => {
-                    pending.push(BatchOperation::Put {
-                        key: key.clone(),
-                        value: value.clone(),
-                    });
-                }
-                Record::Delete { key } => {
-                    pending.push(BatchOperation::Delete { key: key.clone() });
-                }
-                Record::Batch { operations } => {
-                    pending.extend(operations.iter().cloned());
-                }
-                Record::Checkpoint { .. }
-                | Record::TransactionBegin { .. }
-                | Record::TransactionCommit { .. }
-                | Record::TransactionAbort { .. }
-                | Record::SchemaChange { .. } => {}
-            }
+            record_to_batch_ops(&frame.record, &mut pending);
             if pending.len() >= APPLY_CHUNK_OPS {
                 self.inner.apply_batch(&pending)?;
                 pending.clear();
@@ -1584,6 +1608,151 @@ impl StorageEngine {
         Ok(WalReplayOutcome::Applied {
             records_applied: summary.records_replayed,
             last_lsn: summary.last_lsn,
+        })
+    }
+
+    /// Read serialized, CRC32C-tagged WAL frames strictly above
+    /// `from_lsn_exclusive`, bounded by `max_frames` and `max_bytes`.
+    pub fn read_wal_frames(
+        &self,
+        wal_dir: &Path,
+        from_lsn_exclusive: LogSequenceNumber,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> SpydResult<WalStreamBatch> {
+        let _ = self.sync();
+        let primary_head_lsn = self.stats().last_lsn;
+        let cap_frames = max_frames.clamp(1, 4_096);
+        let cap_bytes = max_bytes.clamp(4_096, 16 * 1024 * 1024);
+        let reader = WalReader::open_with_cipher(wal_dir, self.inner.cipher.clone())?;
+        let expected_start = from_lsn_exclusive.saturating_add(1);
+        match reader.first_lsn()? {
+            None => {
+                return Ok(WalStreamBatch {
+                    primary_head_lsn,
+                    first_lsn: 0,
+                    last_lsn: from_lsn_exclusive,
+                    gap_exceeded: false,
+                    frames: Vec::new(),
+                });
+            }
+            Some(first) if first > expected_start => {
+                return Ok(WalStreamBatch {
+                    primary_head_lsn,
+                    first_lsn: first,
+                    last_lsn: from_lsn_exclusive,
+                    gap_exceeded: true,
+                    frames: Vec::new(),
+                });
+            }
+            Some(_) => {}
+        }
+        if primary_head_lsn > 0 && from_lsn_exclusive >= primary_head_lsn {
+            return Ok(WalStreamBatch {
+                primary_head_lsn,
+                first_lsn: 0,
+                last_lsn: from_lsn_exclusive,
+                gap_exceeded: false,
+                frames: Vec::new(),
+            });
+        }
+        let target_limit = from_lsn_exclusive.saturating_add(cap_frames as u64);
+        let mut frames = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut byte_capped = false;
+        let _ = reader.replay_range(expected_start, Some(target_limit), |frame| {
+            if byte_capped || frames.len() >= cap_frames {
+                return Ok(());
+            }
+            let record_bytes = frame.record.encode(frame.lsn)?;
+            if !frames.is_empty() && total_bytes.saturating_add(record_bytes.len()) > cap_bytes {
+                byte_capped = true;
+                return Ok(());
+            }
+            total_bytes = total_bytes.saturating_add(record_bytes.len());
+            let crc32c = crc32c::crc32c(&record_bytes);
+            frames.push(WalStreamFrame {
+                lsn: frame.lsn,
+                crc32c,
+                record_bytes,
+            });
+            Ok(())
+        })?;
+        let first_lsn = frames.first().map_or(0, |f| f.lsn);
+        let last_lsn = frames.last().map_or(from_lsn_exclusive, |f| f.lsn);
+        Ok(WalStreamBatch {
+            primary_head_lsn: primary_head_lsn.max(last_lsn),
+            first_lsn,
+            last_lsn,
+            gap_exceeded: false,
+            frames,
+        })
+    }
+
+    /// Verify and atomically apply a contiguous batch of streamed WAL frames
+    /// starting at `from_lsn_exclusive + 1`.
+    pub fn apply_wal_frames(
+        &self,
+        from_lsn_exclusive: LogSequenceNumber,
+        frames: &[WalStreamFrame],
+    ) -> SpydResult<WalReplayOutcome> {
+        self.inner.ensure_serviceable()?;
+        let _ = self.inner.wal()?;
+        if frames.is_empty() {
+            return Ok(WalReplayOutcome::Applied {
+                records_applied: 0,
+                last_lsn: from_lsn_exclusive,
+            });
+        }
+        let mut expected = from_lsn_exclusive.saturating_add(1);
+        let mut decoded_records = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let actual_crc = crc32c::crc32c(&frame.record_bytes);
+            if actual_crc != frame.crc32c {
+                return Err(SpydError::Corruption(format!(
+                    "streamed WAL frame {} CRC mismatch: expected 0x{:08x}, got 0x{:08x}",
+                    frame.lsn, frame.crc32c, actual_crc
+                )));
+            }
+            let decoded = crate::wal::decode_frame(&frame.record_bytes)?;
+            if decoded.lsn != frame.lsn || decoded.lsn != expected {
+                return Err(SpydError::Corruption(format!(
+                    "streamed WAL LSN sequence mismatch: expected {expected}, got frame {} (decoded {})",
+                    frame.lsn, decoded.lsn
+                )));
+            }
+            decoded_records.push(decoded);
+            expected = expected.saturating_add(1);
+        }
+
+        const APPLY_CHUNK_OPS: usize = 4_096;
+        let _apply = self.inner.replica_apply_lock.lock();
+        let mut pending = Vec::new();
+        for decoded in &decoded_records {
+            let start_idx = pending.len();
+            record_to_batch_ops(&decoded.record, &mut pending);
+            // Preserve standby-local Raft metadata and local split-brain fencing state.
+            let mut idx = start_idx;
+            while idx < pending.len() {
+                let k = pending[idx].key();
+                if k.first() == Some(&crate::replication::LOCAL_NAMESPACE) || k == [0x04, 0x05] {
+                    pending.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+            if pending.len() >= APPLY_CHUNK_OPS {
+                self.inner.apply_batch(&pending)?;
+                pending.clear();
+            }
+        }
+        if !pending.is_empty() {
+            self.inner.apply_batch(&pending)?;
+        }
+        let last_lsn = frames.last().expect("non-empty verified above").lsn;
+        Ok(WalReplayOutcome::Applied {
+            records_applied: frames.len() as u64,
+            last_lsn,
         })
     }
 
@@ -1686,47 +1855,17 @@ impl StorageEngine {
     /// written or deleted after the last flush is reported with its newest
     /// value rather than the one that is still on disk.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> SpydResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.inner.ensure_readable()?;
-        let buffered = self.inner.memtables.range(start, end);
-        let persisted = self.inner.tree.scan(start, end)?;
-
-        let mut merged = Vec::with_capacity(buffered.len() + persisted.len());
-        let mut buffered = buffered.into_iter().peekable();
-        let mut persisted = persisted.into_iter().peekable();
-
-        loop {
-            match (buffered.peek(), persisted.peek()) {
-                (None, None) => break,
-                (Some((_, _)), None) => {
-                    let (key, value) = buffered.next().expect("peeked entry must exist");
-                    if let Some(value) = value {
-                        merged.push((key, value));
-                    }
-                }
-                (None, Some(_)) => {
-                    let (key, value) = persisted.next().expect("peeked entry must exist");
-                    merged.push((key, value));
-                }
-                (Some((buffered_key, _)), Some((persisted_key, _))) => {
-                    if buffered_key < persisted_key {
-                        let (key, value) = buffered.next().expect("peeked entry must exist");
-                        if let Some(value) = value {
-                            merged.push((key, value));
-                        }
-                    } else if persisted_key < buffered_key {
-                        let (key, value) = persisted.next().expect("peeked entry must exist");
-                        merged.push((key, value));
-                    } else {
-                        let (key, value) = buffered.next().expect("peeked entry must exist");
-                        persisted.next();
-                        if let Some(value) = value {
-                            merged.push((key, value));
-                        }
-                    }
-                }
-            }
+        // Collected from bounded batches, so no lock is held across the whole
+        // range and the tree is never copied out in one piece next to the
+        // result. A caller that does not need the whole range at once should
+        // use [`StorageEngine::range`], whose memory stays bounded.
+        let mut merged = Vec::new();
+        let mut next = Some(start.to_vec());
+        while let Some(from) = next {
+            let batch = self.scan_batch(&from, end, SCAN_COLLECT_BATCH)?;
+            merged.extend(batch.entries);
+            next = batch.resume;
         }
-
         Ok(merged)
     }
 
@@ -1916,7 +2055,16 @@ impl StorageEngine {
     /// The count requires a full traversal of the store and is therefore
     /// intended for verification rather than for the hot path.
     pub fn count(&self) -> SpydResult<u64> {
-        Ok(self.scan(&[], None)?.len() as u64)
+        // Keys only, in bounded batches: no value is read or copied, and
+        // memory does not grow with the store.
+        let mut count = 0u64;
+        let mut next = Some(Vec::new());
+        while let Some(from) = next {
+            let batch = self.scan_keys_batch(&from, None, SCAN_COLLECT_BATCH)?;
+            count += batch.keys.len() as u64;
+            next = batch.resume;
+        }
+        Ok(count)
     }
 
     /// Move every buffered write into the row store and make it durable.
@@ -2277,6 +2425,11 @@ pub struct ScanKeysBatch {
     pub resume: Option<Vec<u8>>,
 }
 
+/// Batch size that [`StorageEngine::scan`] and [`StorageEngine::count`] read
+/// with: large enough to amortise a descent, small enough to bound memory and
+/// lock hold time.
+const SCAN_COLLECT_BATCH: usize = 1_024;
+
 /// The smallest key that sorts after `key`.
 fn successor(key: &[u8]) -> Vec<u8> {
     let mut next = Vec::with_capacity(key.len() + 1);
@@ -2579,6 +2732,48 @@ fn filesystem_free_bytes(_directory: &Path) -> SpydResult<Option<u64>> {
 }
 
 /// Outcome of incrementally applying an archived WAL range to a live engine.
+fn record_to_batch_ops(record: &Record, out: &mut Vec<BatchOperation>) {
+    match record {
+        Record::Put { key, value }
+        | Record::Insert { key, value }
+        | Record::Update { key, value } => {
+            out.push(BatchOperation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            });
+        }
+        Record::Delete { key } => {
+            out.push(BatchOperation::Delete { key: key.clone() });
+        }
+        Record::Batch { operations } => {
+            out.extend(operations.iter().cloned());
+        }
+        Record::Checkpoint { .. }
+        | Record::TransactionBegin { .. }
+        | Record::TransactionCommit { .. }
+        | Record::TransactionAbort { .. }
+        | Record::SchemaChange { .. } => {}
+    }
+}
+
+/// One serialized, CRC32C-verified WAL frame transferred during live network streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalStreamFrame {
+    pub lsn: LogSequenceNumber,
+    pub crc32c: u32,
+    pub record_bytes: Vec<u8>,
+}
+
+/// A contiguous batch of streamed WAL frames together with the primary's head LSN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalStreamBatch {
+    pub primary_head_lsn: LogSequenceNumber,
+    pub first_lsn: LogSequenceNumber,
+    pub last_lsn: LogSequenceNumber,
+    pub gap_exceeded: bool,
+    pub frames: Vec<WalStreamFrame>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalReplayOutcome {
     /// Applied `records_applied` WAL records through `last_lsn`.

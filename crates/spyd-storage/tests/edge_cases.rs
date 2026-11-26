@@ -381,7 +381,7 @@ fn replay_stops_at_a_corrupt_record_and_keeps_earlier_ones() {
 
     let path = dir.path().join("spyd-wal-00000000000000000000.log");
     let mut bytes = std::fs::read(&path).unwrap();
-    let corrupt_at = bytes.len() - 3;
+    let corrupt_at = common::logical_end(&path) - 3;
     bytes[corrupt_at] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
 
@@ -413,7 +413,8 @@ fn a_torn_tail_does_not_fail_the_replay() {
 
     let path = dir.path().join("spyd-wal-00000000000000000000.log");
     let mut bytes = std::fs::read(&path).unwrap();
-    bytes.extend_from_slice(&[0x80, 0x80, 0x80]);
+    let end = common::logical_end(&path);
+    bytes[end..end + 3].copy_from_slice(&[0x80, 0x80, 0x80]);
     std::fs::write(&path, &bytes).unwrap();
 
     let reader = WalReader::open(dir.path()).unwrap();

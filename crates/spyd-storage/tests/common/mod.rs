@@ -96,3 +96,19 @@ pub fn adversarial_key(rng: &mut Rng, len: usize) -> Vec<u8> {
 pub fn distinct_key(rng: &mut Rng, len: usize) -> Vec<u8> {
     rng.bytes(len)
 }
+
+/// The offset just behind the last complete record of a log segment.
+///
+/// Segments are zero-filled ahead of the writer, so the end of the records
+/// is found by reading them, not from the length of the file; a crash or a
+/// damaged byte lands there, not at the end of the zeros.
+#[allow(dead_code)]
+pub fn logical_end(segment: &std::path::Path) -> usize {
+    use spyd_storage::wal::segment::{SEGMENT_HEADER_SIZE, SegmentRead, SegmentReader};
+    let mut end = SEGMENT_HEADER_SIZE;
+    let mut reader = SegmentReader::open(segment).unwrap();
+    while let SegmentRead::Record(frame) = reader.read_record().unwrap() {
+        end += frame.len();
+    }
+    end
+}

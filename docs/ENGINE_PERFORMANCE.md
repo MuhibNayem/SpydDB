@@ -2512,3 +2512,86 @@ A declaration that names `note, id` while the file writes `id, tenant, amount,
 note` answers the note in the note column and the id in the id column, which a
 reader going by position would invert. An empty CSV field reads as null, which is
 what the stored row holds, rather than as zero.
+
+## Storage write path: deletes, log preallocation, bounded scans
+
+Three costs on the storage engine's write and scan paths were measured and
+fixed at their cause.
+
+### Deletes
+
+`StorageEngine::delete` answers whether the key existed, which costs a full
+point read before the delete is logged. `StorageEngine::remove` is the same
+delete without the answer: one log record and one memtable entry. Callers that
+ignore the answer use `remove`.
+
+At flush, a delete used to remove one slot and then compact the whole page,
+for every key, and to rebalance the tree under its exclusive structure guard
+whenever a leaf became underfull. Consecutive deletes are now applied as one
+run per leaf (`BTree::delete_sorted`): the slots are removed together and the
+page is compacted once (`SlottedPage::remove_many`). A leaf the run left
+underfull is merged once afterwards (`BTree::merge_underfull`), repeatedly
+until it is no longer underfull or no sibling can take it, so a run of emptied
+leaves collapses exactly as before.
+
+Debug build, 200,000 keys (`tests/delete_path.rs`, `delete_timings`):
+
+| | before | after |
+|---|---|---|
+| issuing the deletes | 1.78 s (`delete`) | 0.70 s (`remove`) |
+| flushing them | 5.37 s | 3.72 s, the same as flushing 200,000 puts |
+
+### Log segment preallocation
+
+Each log append used to grow the segment file, so every `fdatasync` also
+committed the filesystem journal for the size change. Segments are now
+zero-filled ahead of the writer in 1 MiB chunks (capped at the segment size).
+An append overwrites blocks that are already written, so a sync makes data
+durable without a metadata commit; the file grows, and the journal is
+committed, once per mebibyte rather than once per sync. The zeros are
+written, not reserved with `fallocate`: a reserved range is "unwritten" to
+ext4 and XFS, and the first write into it would still commit metadata at the
+next sync.
+
+An all-zero record header marks the clean end of the log; a real header is
+never all zeros, because its sequence number is at least one and it carries a
+checksum. When the log opens, the bytes behind the last record that verifies
+are either the preallocated zeros, which is the normal state, or the remains
+of a torn append, which are overwritten with zeros (not truncated), so the
+space stays allocated and nothing stale can be read behind the end of the log.
+Preallocating the whole 64 MiB segment was tried and rejected: every database,
+including every tenant database a server creates, would hold a full segment of
+zeros from the moment it opens.
+
+Measured on the project's NVMe ext4 disk (not the memory-backed `/tmp`, where a
+sync costs nothing), with other workloads sharing the device:
+
+| measurement | result |
+|---|---|
+| raw `fdatasync` after an append that grows the file | 13.87 ms (72/s) |
+| raw `fdatasync` after overwriting zero-filled blocks | 8.82 ms (113/s) |
+| engine, one writer, `WalDurability::Sync` | 7.3 ms per put (137/s) |
+| engine, 16 writers, group commit | 988 puts/s |
+
+Preallocation makes each sync about 1.6 times cheaper on this disk. A single
+durable writer is now bounded by the device's cache flush, not by the
+filesystem journal: the engine's per-put time is at the raw sync floor. More
+throughput comes from group commit, which shares one sync among concurrent
+writers. The timings are `durable_single_writer_throughput` and
+`durable_concurrent_writer_throughput` in `crates/spyd-storage/tests/delete_path.rs`.
+
+### Bounded scans
+
+`StorageEngine::scan` used to copy the whole range out of the tree under one
+shared structure guard, next to its result; it now collects from bounded
+`scan_batch` calls with no lock held between them. `StorageEngine::count` used
+to materialise every key and value; it now counts keys from bounded
+`scan_keys_batch` calls and reads no value. Callers that do not need the whole
+range at once use `StorageEngine::range`, whose memory stays bounded.
+
+### Known cost
+
+Preparing a distributed transaction checks every key range it scanned for a
+newer commit while holding the commit clock, so the check is ordered with
+every commit. A transaction that scanned a very large range delays other
+commits for the length of that check.

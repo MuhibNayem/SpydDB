@@ -812,6 +812,92 @@ impl BTree {
         Ok(true)
     }
 
+    /// Remove a run of keys, in ascending order, without merging.
+    ///
+    /// Keys that land in the same leaf are removed from it together, with one
+    /// rewrite of the page. It answers how many keys were present and every
+    /// non-root leaf the run left underfull, once each, for
+    /// [`BTree::merge_underfull`].
+    pub fn delete_sorted(
+        &self,
+        keys: &[Vec<u8>],
+        lsn: LogSequenceNumber,
+    ) -> SpydResult<(usize, Vec<(PageId, Vec<u8>)>)> {
+        let _structure = self.structure.read();
+        let mut removed = 0usize;
+        let mut underfull = Vec::new();
+        let mut index = 0usize;
+        while index < keys.len() {
+            let descent = self.descend(&keys[index])?;
+            let mut run_end = index + 1;
+            while run_end < keys.len() && self.descend(&keys[run_end])?.leaf_id == descent.leaf_id {
+                run_end += 1;
+            }
+            let leaf_guard = self.pool.fetch(descent.leaf_id)?;
+            let mut leaf = leaf_guard.write();
+            let mut slots = Vec::with_capacity(run_end - index);
+            for key in &keys[index..run_end] {
+                if let SlotPosition::Found(slot) = leaf.find_slot(key)? {
+                    slots.push(slot);
+                }
+            }
+            if !slots.is_empty() {
+                slots.sort_unstable();
+                slots.dedup();
+                removed += slots.len();
+                leaf.remove_many(&slots)?;
+                leaf.bump_version();
+                leaf.raise_lsn(lsn);
+                self.pool.mark_dirty(descent.leaf_id)?;
+                if !descent.ancestors.is_empty() && leaf.used_space() < MERGE_TRIGGER {
+                    underfull.push((descent.leaf_id, keys[index].clone()));
+                }
+            }
+            index = run_end;
+        }
+        Ok((removed, underfull))
+    }
+
+    /// Merge the leaves that [`BTree::delete_sorted`] left underfull.
+    ///
+    /// `pending` names each leaf once, with a key it held. A leaf is merged
+    /// until it is no longer underfull or no sibling can take it, so a run of
+    /// emptied leaves collapses as it would have under one delete at a time,
+    /// at the cost of one structure change per leaf rather than per key.
+    pub fn merge_underfull(
+        &self,
+        pending: &[(PageId, Vec<u8>)],
+        lsn: LogSequenceNumber,
+    ) -> SpydResult<()> {
+        for (_, key) in pending {
+            // Each merge shrinks the tree by a page; a page count bounds the
+            // rounds even if a sibling keeps refusing.
+            for _ in 0..64 {
+                if !self.leaf_underfull(key)? {
+                    break;
+                }
+                let before = self.free_list().count;
+                self.rebalance(key, lsn)?;
+                if self.free_list().count == before {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the non-root leaf that would hold `key` is underfull.
+    fn leaf_underfull(&self, key: &[u8]) -> SpydResult<bool> {
+        let _structure = self.structure.read();
+        let descent = self.descend(key)?;
+        if descent.ancestors.is_empty() {
+            return Ok(false);
+        }
+        let leaf_guard = self.pool.fetch(descent.leaf_id)?;
+        let leaf = leaf_guard.read();
+        Ok(leaf.used_space() < MERGE_TRIGGER)
+    }
+
     /// Merge the underfull nodes on the path to `key` with their siblings.
     ///
     /// The entries of the right page of a pair move into the left page, the

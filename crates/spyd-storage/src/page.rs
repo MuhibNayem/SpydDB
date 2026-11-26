@@ -636,6 +636,41 @@ impl Page {
         self.compact()
     }
 
+    /// Remove the slots at `indices` (ascending, distinct) and compact once.
+    ///
+    /// The result is what removing them one at a time gives, but the tuple
+    /// region is rewritten a single time instead of once per slot, which is
+    /// what makes a run of deletes in one leaf linear rather than quadratic.
+    pub fn remove_many(&mut self, indices: &[u16]) -> SpydResult<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let count = self.slot_count();
+        if indices.windows(2).any(|pair| pair[0] >= pair[1])
+            || indices.last().is_some_and(|last| *last >= count)
+        {
+            return Err(SpydError::InvalidArgument(format!(
+                "slot indices to remove must be ascending, distinct and below {count}"
+            )));
+        }
+        let mut kept = Vec::with_capacity(count as usize - indices.len());
+        let mut removing = indices.iter().peekable();
+        for index in 0..count {
+            if removing.peek() == Some(&&index) {
+                removing.next();
+                continue;
+            }
+            let (start, end) = self.slot_bounds(index)?;
+            kept.push((start as u16, (end - start) as u16));
+        }
+        for (index, (offset, len)) in kept.iter().enumerate() {
+            self.write_slot(index as u16, *offset, *len);
+        }
+        self.bytes[OFFSET_SLOT_COUNT..OFFSET_SLOT_COUNT + 2]
+            .copy_from_slice(&(kept.len() as u16).to_le_bytes());
+        self.compact()
+    }
+
     /// Rewrite the tuple region so that no dead space remains.
     ///
     /// Every slot is resolved through the bounds check that the readers of a

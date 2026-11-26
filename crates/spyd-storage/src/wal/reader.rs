@@ -445,10 +445,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         write_sample(dir.path());
 
+        // Damage the last byte of the last record. The segment is zero-filled
+        // ahead of the writer, so the end of the records is found by reading
+        // them, not from the length of the file.
         let path = dir.path().join(segment::segment_file_name(0));
+        let mut end = segment::SEGMENT_HEADER_SIZE;
+        let mut segment_reader = segment::SegmentReader::open(&path).unwrap();
+        while let segment::SegmentRead::Record(frame) = segment_reader.read_record().unwrap() {
+            end += frame.len();
+        }
         let mut bytes = std::fs::read(&path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
+        bytes[end - 1] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();
 
         let reader = WalReader::open(dir.path()).unwrap();

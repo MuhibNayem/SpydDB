@@ -481,7 +481,9 @@ impl SegmentReader {
         while filled < RECORD_HEADER_SIZE {
             match self.reader.read(&mut header[filled..])? {
                 0 => {
-                    return Ok(if filled == 0 {
+                    // Zeros before the end of the file are the unused part
+                    // of a preallocated segment, not a torn record.
+                    return Ok(if header[..filled].iter().all(|byte| *byte == 0) {
                         SegmentRead::EndOfSegment
                     } else {
                         SegmentRead::TornTail
@@ -489,6 +491,13 @@ impl SegmentReader {
                 }
                 read => filled += read,
             }
+        }
+        // A segment is zero-filled to its full size when it is created, so
+        // appends overwrite allocated blocks and a sync commits data only. A
+        // record header is never all zeros (its sequence number is at least
+        // one and it carries a checksum), so one marks the end of the log.
+        if header.iter().all(|byte| *byte == 0) {
+            return Ok(SegmentRead::EndOfSegment);
         }
 
         let payload_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;

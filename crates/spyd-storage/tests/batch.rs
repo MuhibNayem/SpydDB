@@ -127,12 +127,22 @@ fn a_torn_batch_is_dropped_whole() {
 
     // Cut the batch record anywhere past its first byte: a crash in the
     // middle of the append leaves that.
+    // The segment is zero-filled ahead of the writer, so a torn append leaves
+    // the end of the record as zeros rather than a shorter file: the end of
+    // the records is found by reading them.
     let segment = wal_segment(&snapshot);
     let bytes = std::fs::read(&segment).unwrap();
+    let mut end = spyd_storage::wal::segment::SEGMENT_HEADER_SIZE;
+    let mut reader = spyd_storage::wal::segment::SegmentReader::open(&segment).unwrap();
+    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap() {
+        end += frame.len();
+    }
     for cut in [1usize, 24, 500, 10_000] {
         let torn = directory.path().join(format!("torn-{cut}"));
         copy_directory(&snapshot, &torn);
-        std::fs::write(wal_segment(&torn), &bytes[..bytes.len() - cut]).unwrap();
+        let mut torn_bytes = bytes.clone();
+        torn_bytes[end - cut..end].fill(0);
+        std::fs::write(wal_segment(&torn), &torn_bytes).unwrap();
 
         let engine = StorageEngine::open(&config(&torn)).unwrap();
         assert!(engine.recovery().truncated_tail, "cut {cut}");

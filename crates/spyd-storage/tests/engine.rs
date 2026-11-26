@@ -5,6 +5,8 @@
 //! tail, a store that was interrupted during initialisation, and writes that
 //! were still in the log when the process died.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -401,11 +403,13 @@ fn a_torn_log_tail_does_not_hide_the_records_before_it() {
         copy_directory(&live, &snapshot);
     }
 
-    // Append a partial frame, which is what a crash in the middle of an
-    // append leaves behind.
+    // Write a partial frame behind the last record, which is what a crash
+    // in the middle of an append leaves. The segment is zero-filled ahead of
+    // the writer, so that place is the logical end, not the end of the file.
     let segment = wal_segment(&snapshot);
     let mut bytes = std::fs::read(&segment).unwrap();
-    bytes.extend_from_slice(&[0xAB; 37]);
+    let end = common::logical_end(&segment);
+    bytes[end..end + 37].fill(0xAB);
     std::fs::write(&segment, &bytes).unwrap();
 
     let engine = StorageEngine::open(&config(&snapshot)).unwrap();

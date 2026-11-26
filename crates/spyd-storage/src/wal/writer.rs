@@ -156,9 +156,9 @@ impl WalWriter {
         crate::security::create_private_directory(directory)?;
 
         let segments = segment::list_segments(directory)?;
-        let (next_lsn, repair) = prepare_log(&segments, minimum_lsn)?;
+        let (next_lsn, repair, valid_end) = prepare_log(&segments, minimum_lsn)?;
         let segments = segment::list_segments(directory)?;
-        let active = open_active_segment(directory, &segments)?;
+        let active = open_active_segment(directory, &segments, valid_end, config.segment_size)?;
         let segment_files = Arc::new(AtomicUsize::new(segments.len().max(1)));
 
         let shared = Arc::new(Shared {
@@ -462,7 +462,7 @@ impl Drop for WalWriter {
 fn prepare_log(
     segments: &[SegmentInfo],
     minimum_lsn: LogSequenceNumber,
-) -> SpydResult<(LogSequenceNumber, LogRepair)> {
+) -> SpydResult<(LogSequenceNumber, LogRepair, u64)> {
     let mut repair = LogRepair {
         recovered_headers: segments
             .iter()
@@ -473,14 +473,14 @@ fn prepare_log(
     };
 
     let Some(last) = segments.last() else {
-        return Ok((minimum_lsn + 1, repair));
+        return Ok((minimum_lsn + 1, repair, SEGMENT_HEADER_SIZE as u64));
     };
 
     if last.size_bytes < SEGMENT_HEADER_SIZE as u64 {
         let next_lsn = next_lsn_after(segments, minimum_lsn)?;
         rewrite_segment_header(last, next_lsn)?;
         repair.rewritten_headers = 1;
-        return Ok((next_lsn, repair));
+        return Ok((next_lsn, repair, SEGMENT_HEADER_SIZE as u64));
     }
 
     let scan = scan_segment(&last.path)?;
@@ -489,18 +489,69 @@ fn prepare_log(
         None => next_lsn_after(segments, minimum_lsn)?,
     };
 
+    // Behind the last record that verifies there is either the zeros of a
+    // preallocated segment, which is the normal state, or the remains of a
+    // torn or unreadable record. Those remains are overwritten with zeros, so
+    // the space stays allocated and nothing stale can ever be read behind
+    // the end of the log.
     if scan.valid_end < last.size_bytes {
-        truncate_segment(&last.path, scan.valid_end)?;
-        repair.discarded_bytes = last.size_bytes - scan.valid_end;
-        log::warn!(
-            "discarded {} bytes from the tail of the log segment {}, which ended in a torn or \
-             unreadable record",
-            repair.discarded_bytes,
-            last.path.display()
-        );
+        let damaged = damaged_tail_bytes(&last.path, scan.valid_end)?;
+        if damaged > 0 {
+            zero_segment_tail(&last.path, scan.valid_end, last.size_bytes)?;
+            repair.discarded_bytes = damaged;
+            log::warn!(
+                "discarded {} bytes from the tail of the log segment {}, which ended in a torn \
+                 or unreadable record",
+                repair.discarded_bytes,
+                last.path.display()
+            );
+        }
     }
 
-    Ok((next_lsn, repair))
+    Ok((next_lsn, repair, scan.valid_end))
+}
+
+/// How many bytes behind `from` are not zero: the remains of a damaged record.
+fn damaged_tail_bytes(path: &Path, from: u64) -> SpydResult<u64> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut offset = from;
+    let mut last_nonzero = None;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if let Some(position) = buffer[..read].iter().rposition(|byte| *byte != 0) {
+            last_nonzero = Some(offset + position as u64);
+        }
+        offset += read as u64;
+    }
+    Ok(last_nonzero.map_or(0, |last| last + 1 - from))
+}
+
+/// Overwrite `[from, to)` of a segment with zeros and make it durable.
+fn zero_segment_tail(path: &Path, from: u64, to: u64) -> SpydResult<()> {
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    write_zeros(&mut file, to.saturating_sub(from))?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Write `count` zero bytes at the current position.
+fn write_zeros(file: &mut File, count: u64) -> SpydResult<()> {
+    const CHUNK: usize = 1024 * 1024;
+    let zeros = vec![0u8; CHUNK.min(count as usize).max(1)];
+    let mut left = count;
+    while left > 0 {
+        let step = left.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..step])?;
+        left -= step as u64;
+    }
+    Ok(())
 }
 
 /// The records that a scan of a segment found.
@@ -559,15 +610,6 @@ fn next_lsn_after(
     }
 
     Ok(minimum_lsn + 1)
-}
-
-/// Cut a segment back to the given length.
-fn truncate_segment(path: &Path, length: u64) -> SpydResult<()> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(length)?;
-    file.sync_all()?;
-
-    Ok(())
 }
 
 /// Give a segment whose header was interrupted a header that verifies again.
@@ -703,17 +745,23 @@ fn write_batch(
         segment.file.sync_all()?;
         let previous_segment_id = segment.segment_id;
         let next_segment_id = previous_segment_id + 1;
-        let mut file =
-            create_segment_file(directory, next_segment_id, previous_segment_id, first_lsn)?;
-        file.seek(SeekFrom::End(0))?;
+        let file = create_segment_file(
+            directory,
+            next_segment_id,
+            previous_segment_id,
+            first_lsn,
+            segment_size,
+        )?;
         *segment = ActiveSegment {
             file,
             segment_id: next_segment_id,
             bytes_written: SEGMENT_HEADER_SIZE as u64,
+            allocated: initial_allocation(segment_size),
         };
         segments.fetch_add(1, Ordering::AcqRel);
     }
 
+    segment.reserve(data.len() as u64, segment_size)?;
     segment.file.write_all(data)?;
     segment.bytes_written += data.len() as u64;
 
@@ -728,40 +776,95 @@ struct ActiveSegment {
     file: File,
     segment_id: u64,
     bytes_written: u64,
+    /// The zero-filled length of the file; writes below it change no
+    /// filesystem metadata.
+    allocated: u64,
 }
 
-/// Open the segment that the log appends to.
+impl ActiveSegment {
+    /// Make sure `[bytes_written, bytes_written + len)` is allocated,
+    /// extending the zeros by at least one chunk, and sync the new length.
+    fn reserve(&mut self, len: u64, segment_size: u64) -> SpydResult<()> {
+        let needed = self.bytes_written + len;
+        if needed <= self.allocated {
+            return Ok(());
+        }
+        let target = needed.max((self.allocated + PREALLOCATION_CHUNK).min(segment_size));
+        self.file.seek(SeekFrom::Start(self.allocated))?;
+        write_zeros(&mut self.file, target - self.allocated)?;
+        self.file.sync_all()?;
+        self.allocated = target;
+        self.file.seek(SeekFrom::Start(self.bytes_written))?;
+        Ok(())
+    }
+}
+
+/// Open the segment that the log appends to, positioned at `valid_end`, the
+/// end of its last record that verifies.
 ///
-/// The tail of the segment was already cut back to the last record that
-/// verifies when the log was opened, so appending behind the end of the file
-/// places the new records where a reader will reach them.
-fn open_active_segment(directory: &Path, segments: &[SegmentInfo]) -> SpydResult<ActiveSegment> {
+/// Anything behind that point is zeros (a preallocated chunk, or a damaged
+/// tail that the open already zeroed); the first append that passes the end
+/// of the file extends it by a chunk.
+fn open_active_segment(
+    directory: &Path,
+    segments: &[SegmentInfo],
+    valid_end: u64,
+    segment_size: u64,
+) -> SpydResult<ActiveSegment> {
+    // `segment_size` sizes the first chunk of a new segment.
     match segments.last() {
         Some(last) => {
             let mut file = OpenOptions::new().read(true).write(true).open(&last.path)?;
-            file.seek(SeekFrom::End(0))?;
+            let allocated = file.metadata()?.len().max(valid_end);
+            file.seek(SeekFrom::Start(valid_end))?;
             Ok(ActiveSegment {
                 file,
                 segment_id: last.segment_id,
-                bytes_written: last.size_bytes,
+                bytes_written: valid_end,
+                allocated,
             })
         }
         None => {
-            let file = create_segment_file(directory, 0, segment::NO_PREVIOUS_SEGMENT, 1)?;
+            let file =
+                create_segment_file(directory, 0, segment::NO_PREVIOUS_SEGMENT, 1, segment_size)?;
             Ok(ActiveSegment {
                 file,
                 segment_id: 0,
                 bytes_written: SEGMENT_HEADER_SIZE as u64,
+                allocated: initial_allocation(segment_size),
             })
         }
     }
 }
 
+/// How far ahead of the write position a segment is zero-filled.
+///
+/// Each extension is one metadata commit at the next sync; every sync in
+/// between overwrites blocks that are already allocated and commits data
+/// only. A chunk rather than the whole segment keeps an idle database (and
+/// every tenant database) from holding a full segment of zeros.
+const PREALLOCATION_CHUNK: u64 = 1024 * 1024;
+
+/// The zero-filled length of a new segment: one chunk, within the segment.
+fn initial_allocation(segment_size: u64) -> u64 {
+    segment_size
+        .min(SEGMENT_HEADER_SIZE as u64 + PREALLOCATION_CHUNK)
+        .max(SEGMENT_HEADER_SIZE as u64)
+}
+
+/// Create a segment, zero-filled for its first chunk, positioned for the
+/// first record.
+///
+/// The zeros are written, not reserved: a reserved range is "unwritten" to
+/// the filesystem, and the first write into it would still commit metadata
+/// at every sync. With the blocks written once here, an append overwrites
+/// allocated data and `fdatasync` makes it durable without a journal commit.
 fn create_segment_file(
     directory: &Path,
     segment_id: u64,
     previous_segment_id: u64,
     first_lsn: LogSequenceNumber,
+    segment_size: u64,
 ) -> SpydResult<File> {
     let path = directory.join(segment::segment_file_name(segment_id));
     let mut file = crate::security::open_private_file(&path)?;
@@ -774,7 +877,12 @@ fn create_segment_file(
         spyd_core::util::wall_clock_us(),
     );
     file.write_all(&header.encode())?;
+    write_zeros(
+        &mut file,
+        initial_allocation(segment_size) - SEGMENT_HEADER_SIZE as u64,
+    )?;
     file.sync_all()?;
+    file.seek(SeekFrom::Start(SEGMENT_HEADER_SIZE as u64))?;
 
     Ok(file)
 }
@@ -813,6 +921,129 @@ mod tests {
 
         assert_eq!(second, first + 1);
         writer.close().unwrap();
+    }
+
+    fn small_segments(durability: WalDurability) -> WalConfig {
+        WalConfig {
+            segment_size: 64 * 1024,
+            ..config(durability)
+        }
+    }
+
+    fn insert(writer: &WalWriter, key: &str) -> LogSequenceNumber {
+        writer
+            .append(&Record::Insert {
+                key: key.as_bytes().to_vec(),
+                value: b"v".to_vec(),
+            })
+            .unwrap()
+    }
+
+    fn replayed_keys(directory: &Path) -> (Vec<Vec<u8>>, bool) {
+        let reader = crate::wal::reader::WalReader::open(directory).unwrap();
+        let mut keys = Vec::new();
+        let summary = reader
+            .replay(1, |frame| {
+                if let Some(key) = frame.record.key() {
+                    keys.push(key.to_vec());
+                }
+                Ok(())
+            })
+            .unwrap();
+        (keys, summary.truncated_tail)
+    }
+
+    #[test]
+    fn a_segment_is_preallocated_and_reopens_at_its_logical_end() {
+        let dir = TempDir::new().unwrap();
+        let cfg = small_segments(WalDurability::Sync);
+        {
+            let writer = WalWriter::open(dir.path(), &cfg).unwrap();
+            insert(&writer, "a");
+            insert(&writer, "b");
+            writer.close().unwrap();
+        }
+        let segment = dir.path().join(segment::segment_file_name(0));
+        assert_eq!(
+            std::fs::metadata(&segment).unwrap().len(),
+            initial_allocation(cfg.segment_size),
+            "the segment is zero-filled ahead of the writer"
+        );
+        // Reopening appends right behind the last record, not behind the zeros.
+        {
+            let writer = WalWriter::open(dir.path(), &cfg).unwrap();
+            assert_eq!(writer.repair().discarded_bytes, 0, "zeros are not damage");
+            assert_eq!(insert(&writer, "c"), 3);
+            writer.close().unwrap();
+        }
+        let (keys, torn) = replayed_keys(dir.path());
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        assert!(!torn);
+        assert_eq!(
+            std::fs::metadata(&segment).unwrap().len(),
+            initial_allocation(cfg.segment_size)
+        );
+    }
+
+    #[test]
+    fn a_torn_record_in_a_preallocated_segment_is_zeroed_and_the_log_continues() {
+        let dir = TempDir::new().unwrap();
+        let cfg = small_segments(WalDurability::Sync);
+        let end_of_b = {
+            let writer = WalWriter::open(dir.path(), &cfg).unwrap();
+            insert(&writer, "a");
+            insert(&writer, "b");
+            writer.close().unwrap();
+            scan_segment(&dir.path().join(segment::segment_file_name(0)))
+                .unwrap()
+                .valid_end
+        };
+        // A crash tore the next record: half a header behind the last one.
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join(segment::segment_file_name(0)))
+                .unwrap();
+            file.seek(SeekFrom::Start(end_of_b)).unwrap();
+            file.write_all(&[0x2A, 0, 0, 0, 0x99, 0x17, 0, 1, 2, 3]).unwrap();
+            file.sync_all().unwrap();
+        }
+        {
+            let writer = WalWriter::open(dir.path(), &cfg).unwrap();
+            assert_eq!(writer.repair().discarded_bytes, 10, "only the torn bytes are discarded");
+            assert_eq!(insert(&writer, "c"), 3);
+            writer.close().unwrap();
+        }
+        let (keys, torn) = replayed_keys(dir.path());
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        assert!(!torn, "the repaired log reads cleanly to its end");
+    }
+
+    #[test]
+    fn rotation_preallocates_each_new_segment() {
+        let dir = TempDir::new().unwrap();
+        let cfg = small_segments(WalDurability::Sync);
+        let writer = WalWriter::open(dir.path(), &cfg).unwrap();
+        let big = vec![7u8; 8 * 1024];
+        for index in 0..20u32 {
+            writer
+                .append(&Record::Insert {
+                    key: index.to_be_bytes().to_vec(),
+                    value: big.clone(),
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let segments = segment::list_segments(dir.path()).unwrap();
+        assert!(segments.len() >= 3, "the log rotated");
+        for info in &segments {
+            assert!(
+                info.size_bytes >= initial_allocation(cfg.segment_size).min(cfg.segment_size),
+                "segment {} is preallocated",
+                info.segment_id
+            );
+        }
+        assert_eq!(replayed_keys(dir.path()).0.len(), 20);
     }
 
     #[test]
