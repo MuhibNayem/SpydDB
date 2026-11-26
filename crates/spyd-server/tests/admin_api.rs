@@ -90,9 +90,17 @@ struct Fixture {
 }
 
 fn start(encrypted: bool) -> Fixture {
+    start_with_backup_location(encrypted, false)
+}
+
+fn start_with_backup_location(encrypted: bool, inside_store: bool) -> Fixture {
     let root = TempDir::new().unwrap();
     let data = root.path().join("data");
-    let backups = root.path().join("backups");
+    let backups = if inside_store {
+        data.join("backups")
+    } else {
+        root.path().join("backups")
+    };
     let keys = root.path().join("keys");
     std::fs::create_dir_all(&backups).unwrap();
     std::fs::create_dir_all(&keys).unwrap();
@@ -306,4 +314,291 @@ fn column_and_storage_keys_rotate_online() {
         reopened.execute("secrets | count").unwrap().rows,
         vec![vec![spyd_core::types::datum::Value::U64(10)]]
     );
+}
+
+#[test]
+fn restore_does_not_block_registry_reads_or_publish_a_partial_database() {
+    use spyd_server::Databases;
+    use std::sync::mpsc;
+    let root = TempDir::new().unwrap();
+    let mut config = SpydConfig::default();
+    config.storage.data_dir = root.path().join("primary");
+    config.buffer_pool.pool_size_pages = 128;
+    let source = Arc::new(Database::open(&config).unwrap());
+    let registry = Databases::new("primary", source.clone())
+        .with_factory(root.path().join("databases"), config);
+    let (started, entered) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    let (resolved, result) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let restoring_registry = &registry;
+        let worker = scope.spawn(move || {
+            restoring_registry.restore_database("restoring", |directory, config| {
+                std::fs::write(directory.join("partial-marker"), b"unpublished")?;
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+                Database::open(config)
+            })
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(|| {
+            let visible = registry.get("primary").is_some();
+            let partial = registry.database_for("restoring").is_some();
+            let create = registry.create_database("restoring", &source).is_err();
+            let drop = registry.drop_database("restoring").is_err();
+            resolved.send((visible, partial, create, drop)).unwrap();
+        });
+        let observed = result.recv_timeout(Duration::from_secs(2));
+        // Release even if the regression blocks the resolver, so a failed test
+        // cannot leave a scoped worker waiting forever.
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap().is_ok());
+        assert_eq!(observed.unwrap(), (true, false, true, true));
+    });
+    assert!(registry.get("restoring").is_some());
+}
+
+#[test]
+fn failed_and_panicking_restores_release_the_name_and_owned_directory() {
+    use spyd_server::Databases;
+    let root = TempDir::new().unwrap();
+    let mut config = SpydConfig::default();
+    config.storage.data_dir = root.path().join("primary");
+    config.buffer_pool.pool_size_pages = 128;
+    let source = Arc::new(Database::open(&config).unwrap());
+    let directory = root.path().join("databases");
+    let registry = Databases::new("primary", source).with_factory(directory.clone(), config);
+    assert!(
+        registry
+            .restore_database("reusable", |path, _| {
+                std::fs::write(path.join("partial"), b"partial")?;
+                Err(spyd_core::SpydError::Internal("restore failed".into()))
+            })
+            .is_err()
+    );
+    assert!(!directory.join("reusable").exists());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = registry.restore_database("reusable", |_, _| panic!("interrupted restore"));
+    }));
+    assert!(panic.is_err());
+    assert!(!directory.join("reusable").exists());
+    registry
+        .restore_database("reusable", |_, config| Database::open(config))
+        .unwrap();
+    let existing = directory.join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("keep"), b"keep").unwrap();
+    assert!(
+        registry
+            .restore_database("existing", |_, _| panic!("must not run"))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(existing.join("keep")).unwrap(), b"keep");
+}
+
+#[test]
+fn interrupted_restore_is_not_opened_by_a_new_registry() {
+    use spyd_server::Databases;
+    let root = TempDir::new().unwrap();
+    let mut config = SpydConfig::default();
+    config.storage.data_dir = root.path().join("primary");
+    config.buffer_pool.pool_size_pages = 128;
+    let source = Arc::new(Database::open(&config).unwrap());
+    let directory = root.path().join("databases");
+    std::fs::create_dir_all(directory.join("restoring")).unwrap();
+    std::fs::create_dir(directory.join(".restoring.restoring")).unwrap();
+    let registry = Databases::new("primary", source.clone()).with_factory(directory, config);
+    assert!(registry.database_for("restoring").is_none());
+    assert!(registry.create_database("restoring", &source).is_err());
+    assert!(registry.database_for("primary").is_some());
+}
+
+#[test]
+fn wal_archive_names_are_exclusive_even_for_empty_existing_directories() {
+    let fixture = start(false);
+    std::fs::create_dir(fixture.backups.join("empty")).unwrap();
+    let reply = call(
+        fixture.address,
+        "POST",
+        "/v1/admin/wal/archive",
+        ADMIN,
+        None,
+        Some(json!({"name": "empty"})),
+    );
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert!(
+        fixture
+            .backups
+            .join("empty")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let first = call(
+        fixture.address,
+        "POST",
+        "/v1/admin/wal/archive",
+        ADMIN,
+        None,
+        Some(json!({"name": "once"})),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    let manifest = std::fs::read(fixture.backups.join("once/wal.json")).unwrap();
+    let second = call(
+        fixture.address,
+        "POST",
+        "/v1/admin/wal/archive",
+        ADMIN,
+        None,
+        Some(json!({"name": "once"})),
+    );
+    assert_eq!(second.status, 409, "{}", second.text());
+    assert_eq!(
+        std::fs::read(fixture.backups.join("once/wal.json")).unwrap(),
+        manifest
+    );
+    fixture.server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_roots_reject_external_and_dangling_symlinks_and_do_not_list_them() {
+    use std::os::unix::fs::symlink;
+    let fixture = start(true);
+    let outside = TempDir::new().unwrap();
+    std::fs::write(
+        outside.path().join("backup.json"),
+        br#"{"secret":"must-not-leak"}"#,
+    )
+    .unwrap();
+    key_file(&outside.path().join("external.key"), 0x66);
+    symlink(outside.path(), fixture.backups.join("escape")).unwrap();
+    symlink(
+        outside.path().join("missing"),
+        fixture.backups.join("dangling"),
+    )
+    .unwrap();
+    symlink(
+        outside.path().join("external.key"),
+        fixture.keys.join("escape.key"),
+    )
+    .unwrap();
+    for name in ["escape", "dangling"] {
+        for route in [
+            "/v1/admin/backups",
+            "/v1/admin/backups/verify",
+            "/v1/admin/wal/archive",
+        ] {
+            let reply = call(
+                fixture.address,
+                "POST",
+                route,
+                ADMIN,
+                None,
+                Some(json!({"name": name})),
+            );
+            assert_eq!(reply.status, 403, "{route}: {}", reply.text());
+        }
+        let reply = call(
+            fixture.address,
+            "POST",
+            "/v1/admin/restore",
+            ADMIN,
+            None,
+            Some(json!({"backup":name,"database":"escaped"})),
+        );
+        assert_eq!(reply.status, 403, "{}", reply.text());
+    }
+    let reply = call(
+        fixture.address,
+        "POST",
+        "/v1/admin/keys/storage/rotate",
+        ADMIN,
+        None,
+        Some(json!({"key_file":"escape.key"})),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    // A real directory with a symlink manifest must not leak JSON either.
+    std::fs::create_dir(fixture.backups.join("manifest-link")).unwrap();
+    symlink(
+        outside.path().join("backup.json"),
+        fixture.backups.join("manifest-link/backup.json"),
+    )
+    .unwrap();
+    let reply = call(
+        fixture.address,
+        "GET",
+        "/v1/admin/backups",
+        ADMIN,
+        None,
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(!reply.text().contains("must-not-leak"));
+    assert!(reply.json()["backups"].as_array().unwrap().is_empty());
+    assert!(!outside.path().join("wal.json").exists());
+    fixture.server.shutdown();
+}
+
+#[test]
+fn failed_backup_and_archive_remove_only_the_new_owned_destination() {
+    let fixture = start_with_backup_location(false, true);
+    for route in ["/v1/admin/backups", "/v1/admin/wal/archive"] {
+        let reply = call(
+            fixture.address,
+            "POST",
+            route,
+            ADMIN,
+            None,
+            Some(json!({"name":"fails"})),
+        );
+        assert_ne!(reply.status, 200, "{}", reply.text());
+        assert!(!fixture.backups.join("fails").exists());
+        // Failure released the reservation rather than leaving an unusable
+        // partial archive that would make every subsequent attempt conflict.
+        let again = call(
+            fixture.address,
+            "POST",
+            route,
+            ADMIN,
+            None,
+            Some(json!({"name":"fails"})),
+        );
+        assert_ne!(again.status, 409, "{}", again.text());
+        assert!(!fixture.backups.join("fails").exists());
+    }
+    fixture.server.shutdown();
+}
+
+#[test]
+fn racing_archive_creators_never_remove_the_winners_files() {
+    let fixture = start(false);
+    let barrier = std::sync::Barrier::new(2);
+    let replies = std::thread::scope(|scope| {
+        let requests: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    call(
+                        fixture.address,
+                        "POST",
+                        "/v1/admin/wal/archive",
+                        ADMIN,
+                        None,
+                        Some(json!({"name":"racing"})),
+                    )
+                })
+            })
+            .collect();
+        requests
+            .into_iter()
+            .map(|request| request.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut statuses: Vec<_> = replies.iter().map(|reply| reply.status).collect();
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    assert!(fixture.backups.join("racing/wal.json").is_file());
+    fixture.server.shutdown();
 }

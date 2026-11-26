@@ -102,3 +102,8 @@ pub use replication::{
 pub use spyd_storage::{WalReplayOutcome, WalStreamBatch, WalStreamFrame};
 pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
 pub use transaction::Transaction;
+
+mod row_lock;
+pub use row_lock::LockPolicy;
+
+mod delta;

@@ -515,6 +515,12 @@ pub enum Plan {
         arguments: Vec<Expr>,
         body: std::sync::Arc<crate::udf_exec::TableFunctionBody>,
     },
+    LockRows {
+        input: Box<Plan>,
+        collection: Arc<CollectionSchema>,
+        key_fields: Vec<usize>,
+        policy: crate::LockPolicy,
+    },
     Filter {
         input: Box<Plan>,
         condition: Expr,
@@ -664,7 +670,8 @@ impl Plan {
             | Plan::WorkingTable { columns, .. }
             | Plan::Recursive { columns, .. } => columns,
             Plan::SetOperation { left, .. } => left.columns(),
-            Plan::Filter { input, .. }
+            Plan::LockRows { input, .. }
+            | Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
             | Plan::Distinct { input } => input.columns(),
@@ -704,7 +711,8 @@ impl Plan {
         match self {
             Plan::External { .. } | Plan::TableFunction { .. } => visit(),
             Plan::Scan(_) | Plan::Values { .. } | Plan::WorkingTable { .. } => {}
-            Plan::Filter { input, .. }
+            Plan::LockRows { input, .. }
+            | Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
@@ -728,7 +736,8 @@ impl Plan {
             | Plan::Values { .. }
             | Plan::External { .. }
             | Plan::TableFunction { .. } => 0,
-            Plan::Filter { input, .. }
+            Plan::LockRows { input, .. }
+            | Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
@@ -756,7 +765,8 @@ impl Plan {
             | Plan::WorkingTable { .. }
             | Plan::External { .. }
             | Plan::TableFunction { .. } => {}
-            Plan::Filter { input, .. }
+            Plan::LockRows { input, .. }
+            | Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
@@ -1386,7 +1396,8 @@ fn plan_still_correlated(plan: &Plan) -> bool {
                 || take.as_ref().is_some_and(expression_still_correlated)
                 || plan_still_correlated(input)
         }
-        Plan::Distinct { input }
+        Plan::LockRows { input, .. }
+        | Plan::Distinct { input }
         | Plan::Count { input, .. }
         | Plan::Window { input, .. }
         | Plan::Unnest { input, .. } => plan_still_correlated(input),
@@ -1485,7 +1496,8 @@ fn shift_outer_levels(plan: &mut Plan, from: usize) {
             }
             shift_outer_levels(input, from);
         }
-        Plan::Distinct { input }
+        Plan::LockRows { input, .. }
+        | Plan::Distinct { input }
         | Plan::Count { input, .. }
         | Plan::Window { input, .. }
         | Plan::Unnest { input, .. } => shift_outer_levels(input, from),
@@ -1948,6 +1960,17 @@ fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
         | Plan::Values { .. }
         | Plan::External { .. }
         | Plan::TableFunction { .. } => plan,
+        Plan::LockRows {
+            input,
+            collection,
+            key_fields,
+            policy,
+        } => Plan::LockRows {
+            input: Box::new(rewrite(*input)),
+            collection,
+            key_fields,
+            policy,
+        },
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(rewrite(*input)),
             condition,
@@ -3144,6 +3167,13 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             }
             mark_needed(input, used);
         }
+        Plan::LockRows {
+            input, key_fields, ..
+        } => {
+            let mut used = used;
+            used.extend(key_fields.iter().copied());
+            mark_needed(input, used);
+        }
         Plan::Limit { input, .. } => mark_needed(input, used),
         Plan::Distinct { input } => {
             let width = input.columns().len();
@@ -3411,6 +3441,10 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
         }
         Plan::Values { rows, .. } => {
             let _ = writeln!(out, "{indent}values, {} rows", rows.len());
+        }
+        Plan::LockRows { input, policy, .. } => {
+            let _ = writeln!(out, "{indent}lock rows ({policy:?})");
+            describe(input, depth + 1, out);
         }
         Plan::Filter { input, .. } => {
             let _ = writeln!(out, "{indent}filter");

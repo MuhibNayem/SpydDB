@@ -245,6 +245,11 @@ pub enum QueryError {
     /// A transaction's write set conflicts with a newer committed version.
     SerializationConflict(String),
 
+    /// A row lock could not be acquired immediately or before its deadline.
+    LockUnavailable(String),
+    /// A cycle of transaction lock waits was detected.
+    DeadlockDetected(String),
+
     /// A prepared statement's cached plan is stale; prepare it again.
     PreparedStatementExpired,
 }
@@ -274,6 +279,8 @@ impl fmt::Display for QueryError {
             QueryError::SerializationConflict(msg) => {
                 write!(f, "serialization conflict: {msg}")
             }
+            QueryError::LockUnavailable(msg) => write!(f, "lock unavailable: {msg}"),
+            QueryError::DeadlockDetected(msg) => write!(f, "deadlock detected: {msg}"),
             QueryError::PreparedStatementExpired => {
                 write!(f, "the prepared statement has expired; prepare it again")
             }

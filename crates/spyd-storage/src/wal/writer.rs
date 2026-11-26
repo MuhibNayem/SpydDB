@@ -68,6 +68,7 @@ struct WalState {
     /// asynchronous mode it only moves when [`WalWriter::sync`] forces the log
     /// to the disk, or when the log is closed.
     durable_lsn: LogSequenceNumber,
+    durable_groups: u64,
 
     /// Set when a caller of [`WalWriter::sync`] waits for the log to be forced
     /// to the disk.
@@ -169,6 +170,7 @@ impl WalWriter {
                 active_first_lsn: next_lsn,
                 synced_lsn: next_lsn - 1,
                 durable_lsn: next_lsn - 1,
+                durable_groups: 0,
                 sync_requested: false,
                 next_lsn,
                 failure: None,
@@ -329,6 +331,11 @@ impl WalWriter {
     pub(crate) fn inject_failure(&self, failure: &str) {
         self.shared.state.lock().failure = Some(failure.to_owned());
         self.shared.sync_signal.notify_all();
+    }
+
+    /// Number of nonempty WAL groups successfully synchronized since open.
+    pub fn durable_groups(&self) -> u64 {
+        self.shared.state.lock().durable_groups
     }
 
     /// Sequence number of the last record that is durable.
@@ -697,6 +704,9 @@ fn flusher_loop(
                 Ok(()) => {
                     state.synced_lsn = target_lsn;
                     if synchronise {
+                        if target_lsn > state.durable_lsn {
+                            state.durable_groups = state.durable_groups.saturating_add(1);
+                        }
                         state.durable_lsn = target_lsn;
                     }
                 }

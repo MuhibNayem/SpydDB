@@ -3667,7 +3667,15 @@ impl<'a> Cursor<'a> {
 }
 
 fn transaction_error(error: SpydError) -> SqlError {
-    if matches!(error, SpydError::Replication { .. }) {
+    if matches!(
+        error,
+        SpydError::Replication { .. }
+            | SpydError::Query(
+                spyd_core::error::QueryError::SerializationConflict(_)
+                    | spyd_core::error::QueryError::LockUnavailable(_)
+                    | spyd_core::error::QueryError::DeadlockDetected(_)
+            )
+    ) {
         engine_error(error)
     } else {
         SqlError::new("25000", error.to_string())
@@ -3680,6 +3688,15 @@ fn engine_error(error: SpydError) -> SqlError {
             message,
             outcome_unknown,
         } => SqlError::new(if outcome_unknown { "08007" } else { "57P03" }, message),
+        SpydError::Query(spyd_core::error::QueryError::SerializationConflict(message)) => {
+            SqlError::new("40001", message)
+        }
+        SpydError::Query(spyd_core::error::QueryError::LockUnavailable(message)) => {
+            SqlError::new("55P03", message)
+        }
+        SpydError::Query(spyd_core::error::QueryError::DeadlockDetected(message)) => {
+            SqlError::new("40P01", message)
+        }
         SpydError::Query(query) => {
             let message = query.to_string();
             let code = if message.contains("does not exist") {

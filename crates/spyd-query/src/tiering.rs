@@ -202,7 +202,7 @@ impl Database {
                 vec![self.lock_of(collection.id)]
             };
             let Some(_collections): Option<Vec<_>> =
-                locks.iter().map(|lock| lock.try_lock()).collect()
+                locks.iter().map(|lock| lock.try_write()).collect()
             else {
                 return Ok(busy());
             };
@@ -713,7 +713,7 @@ mod tests {
         drop(catalog);
         let id = db.catalog.load().collection_str("busy").unwrap().id;
         let lock = db.lock_of(id);
-        let collection = lock.lock();
+        let collection = lock.write();
         assert!(
             db.migrate_storage(None, "busy", policy, &mut cursor)
                 .unwrap()

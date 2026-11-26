@@ -3848,6 +3848,17 @@ impl Parser<'_> {
 
     fn word_operation(&mut self, word: &str) -> SpydResult<OperationKind> {
         let kind = match word {
+            "lock_rows" => {
+                self.advance();
+                let policy = if self.eat_word("nowait") {
+                    crate::LockPolicy::NoWait
+                } else if self.eat_word("skip_locked") {
+                    crate::LockPolicy::SkipLocked
+                } else {
+                    crate::LockPolicy::default()
+                };
+                OperationKind::ForUpdate(policy)
+            }
             "extend" => {
                 self.advance();
                 OperationKind::Extend(self.projection_list(true)?)

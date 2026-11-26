@@ -1392,6 +1392,7 @@ type Lifecycles = Arc<parking_lot::RwLock<HashMap<String, Arc<crate::lifecycle::
 pub struct Databases {
     default_name: String,
     entries: Arc<parking_lot::RwLock<HashMap<String, Arc<Database>>>>,
+    in_progress: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     factory: Option<Arc<DatabaseFactory>>,
     workload_quotas: Arc<parking_lot::RwLock<Vec<WorkloadQuota>>>,
     /// The lifecycle of each database it opened: when it was last used, and
@@ -1401,9 +1402,41 @@ pub struct Databases {
     lifecycle_config: crate::lifecycle::LifecycleConfig,
 }
 
+struct DatabaseNameReservation<'a> {
+    names: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
+    name: String,
+}
+impl Drop for DatabaseNameReservation<'_> {
+    fn drop(&mut self) {
+        self.names.lock().remove(&self.name);
+    }
+}
+
 struct DatabaseFactory {
     root: PathBuf,
     config: SpydConfig,
+}
+
+impl DatabaseFactory {
+    fn restore_marker(&self, name: &str) -> PathBuf {
+        self.root.join(format!(".{name}.restoring"))
+    }
+
+    fn reject_interrupted_restore(&self, name: &str) -> std::result::Result<(), String> {
+        match std::fs::symlink_metadata(self.restore_marker(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(format!("database `{name}` has an unfinished restore")),
+            Err(error) => Err(format!(
+                "cannot inspect restore state for database `{name}`: {error}"
+            )),
+        }
+    }
+
+    fn sync_registry_directory(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        std::fs::File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
 }
 
 fn apply_workload_query_limits(database: &Database, quota: &WorkloadQuota) {
@@ -1424,6 +1457,7 @@ impl Databases {
         Databases {
             default_name,
             entries: Arc::new(parking_lot::RwLock::new(entries)),
+            in_progress: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             factory: None,
             lifecycles: None,
             lifecycle_config: crate::lifecycle::LifecycleConfig::default(),
@@ -1566,6 +1600,9 @@ impl Databases {
     /// This is what a request calls. It answers `None` when there is no such
     /// database, which a caller reports as it does today.
     pub fn database_for(&self, name: &str) -> Option<Arc<Database>> {
+        if !valid_database_name(name) {
+            return None;
+        }
         // A database first asked for after the lifecycle was enabled joins one
         // now, so a registry with a factory behaves the same for every name
         // rather than only the ones it opened at start.
@@ -1579,7 +1616,14 @@ impl Databases {
                         // that already exists is a database. Creating one here
                         // would make every typo a new empty database, which is
                         // what "not found" must not mean.
+                        let _reservation = self.reserve_name(name).ok()?;
+                        // Another lazy opener may have finished while this
+                        // request waited for the short reservation latch.
+                        if let Some(database) = self.get(name) {
+                            return Some(database);
+                        }
                         let factory = self.factory.as_ref()?;
+                        factory.reject_interrupted_restore(name).ok()?;
                         if !factory.root.join(name).is_dir() {
                             return None;
                         }
@@ -1643,6 +1687,22 @@ impl Databases {
         self.factory.as_ref().map(|factory| factory.config.clone())
     }
 
+    fn reserve_name(&self, name: &str) -> std::result::Result<DatabaseNameReservation<'_>, String> {
+        if !valid_database_name(name) {
+            return Err(format!("`{name}` is not a valid database name"));
+        }
+        let mut names = self.in_progress.lock();
+        if !names.insert(name.to_owned()) {
+            return Err(format!(
+                "database `{name}` already has an operation in progress"
+            ));
+        }
+        Ok(DatabaseNameReservation {
+            names: &self.in_progress,
+            name: name.to_owned(),
+        })
+    }
+
     /// Create the database `name` by restoring into its directory, then serve it.
     ///
     /// `restore` receives the new database's directory and engine
@@ -1662,28 +1722,44 @@ impl Databases {
             .factory
             .as_ref()
             .ok_or_else(|| "the server has no database directory".to_owned())?;
-        let mut entries = self.entries.write();
-        if entries.contains_key(name) {
+        let _reservation = self.reserve_name(name)?;
+        if self.entries.read().contains_key(name) {
             return Err(format!("database `{name}` already exists"));
         }
         let directory = factory.root.join(name);
-        if directory.exists() {
-            return Err(format!("the directory of database `{name}` already exists"));
-        }
         std::fs::create_dir_all(&factory.root)
             .map_err(|error| format!("the database directory cannot be created: {error}"))?;
+        // A durable sibling marker also fences a partial directory after
+        // process death. It leaves the destination itself empty for restore.
+        let marker = crate::new_directory::NewDirectory::create(&factory.restore_marker(name))
+            .map_err(|error| {
+                format!("cannot reserve restore state for database `{name}`: {error}")
+            })?;
+        factory
+            .sync_registry_directory()
+            .map_err(|error| error.to_string())?;
+        let owned = crate::new_directory::NewDirectory::create(&directory).map_err(|error| {
+            format!("the directory of database `{name}` cannot be reserved: {error}")
+        })?;
         let config = engine_with_data_dir(&factory.config, directory.clone());
         let database = match restore(&directory, &config) {
             Ok(database) => Arc::new(database),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&directory);
-                return Err(error.to_string());
-            }
+            Err(error) => return Err(error.to_string()),
         };
-        for quota in self.workload_quotas.read().iter() {
+        marker.remove().map_err(|error| error.to_string())?;
+        factory
+            .sync_registry_directory()
+            .map_err(|error| error.to_string())?;
+        let workload_quotas = self.workload_quotas.read();
+        for quota in workload_quotas.iter() {
             apply_workload_query_limits(&database, quota);
         }
+        let mut entries = self.entries.write();
+        if entries.contains_key(name) {
+            return Err(format!("database `{name}` was registered during restore"));
+        }
         entries.insert(name.to_owned(), Arc::clone(&database));
+        owned.keep();
         Ok(database)
     }
 
@@ -1699,6 +1775,8 @@ impl Databases {
             .factory
             .as_ref()
             .ok_or_else(|| "the server has no database directory".to_owned())?;
+        let _reservation = self.reserve_name(name)?;
+        factory.reject_interrupted_restore(name)?;
         let workload_quotas = self.workload_quotas.read().clone();
         let mut entries = self.entries.write();
         if entries.contains_key(name) {
@@ -1727,6 +1805,7 @@ impl Databases {
             .factory
             .as_ref()
             .ok_or_else(|| "the server has no database directory".to_owned())?;
+        let _reservation = self.reserve_name(name)?;
         let mut entries = self.entries.write();
         let Some(database) = entries.get(name) else {
             return Err(format!("database `{name}` does not exist"));
@@ -4798,3 +4877,5 @@ mod tests {
         assert!(protocol::read_frame(&mut wire.as_slice(), 32).is_err());
     }
 }
+
+mod new_directory;

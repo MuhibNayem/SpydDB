@@ -1268,3 +1268,92 @@ fn pgwire_answers_the_catalog_relations_a_client_probes() {
     let procedures = simple(&mut reader, "SELECT proname FROM pg_proc");
     assert_no_error(&procedures);
 }
+
+#[test]
+fn locking_select_skips_busy_rows_and_nowait_reports_lock_not_available() {
+    let directory = TempDir::new().unwrap();
+    let (server, port) = start(directory.path());
+    let mut owner = connect_as(port, "admin", "admin-secret");
+    let mut worker = connect_as(port, "admin", "admin-secret");
+    let mut reader = connect(port);
+
+    let begin = simple(&mut owner, "BEGIN");
+    assert_eq!(begin.last().unwrap().1, b"T");
+    let lock = simple(&mut owner, "SELECT id FROM items WHERE id = 1 FOR UPDATE");
+    assert!(lock.iter().any(|(kind, _)| *kind == b'D'), "{lock:?}");
+
+    let begin = simple(&mut worker, "BEGIN");
+    assert_eq!(begin.last().unwrap().1, b"T");
+    let skipped = extended(
+        &mut worker,
+        "SELECT value FROM items ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+    );
+    let data = skipped
+        .iter()
+        .find(|(kind, _)| *kind == b'D')
+        .expect("unlocked row");
+    assert!(data.1.ends_with(b"20"), "{skipped:?}");
+    let update = simple(&mut worker, "UPDATE items SET value = 21 WHERE id = 2");
+    assert!(update.iter().any(|(kind, _)| *kind == b'C'), "{update:?}");
+    let committed = simple(&mut worker, "COMMIT");
+    assert!(
+        committed.iter().any(|(kind, _)| *kind == b'C'),
+        "{committed:?}"
+    );
+
+    let busy = simple(
+        &mut worker,
+        "SELECT id FROM items WHERE id = 1 FOR UPDATE NOWAIT",
+    );
+    assert!(
+        busy.iter().any(|(kind, bytes)| {
+            *kind == b'E' && bytes.windows(7).any(|part| part == b"C55P03\0")
+        }),
+        "{busy:?}"
+    );
+    let denied = simple(&mut reader, "SELECT id FROM items FOR UPDATE");
+    assert!(
+        denied.iter().any(|(kind, bytes)| {
+            *kind == b'E' && bytes.windows(7).any(|part| part == b"C42501\0")
+        }),
+        "{denied:?}"
+    );
+
+    simple(&mut owner, "ROLLBACK");
+    let unlocked = simple(
+        &mut worker,
+        "SELECT id FROM items WHERE id = 1 FOR UPDATE NOWAIT",
+    );
+    assert!(
+        unlocked.iter().any(|(kind, _)| *kind == b'D'),
+        "{unlocked:?}"
+    );
+    drop((owner, worker, reader));
+    server.shutdown();
+}
+
+#[test]
+fn pgwire_balance_delta_applies_one_bounded_update() {
+    let directory = TempDir::new().unwrap();
+    let (server, port) = start(directory.path());
+    let mut admin = connect_as(port, "admin", "admin-secret");
+    let rejected = simple(
+        &mut admin,
+        "UPDATE items SET value = balance_delta(value, 0, 100, -11, 11) WHERE id = 1",
+    );
+    assert!(
+        rejected.iter().any(|(kind, _)| *kind == b'E'),
+        "{rejected:?}"
+    );
+    let applied = extended(
+        &mut admin,
+        "UPDATE items SET value = balance_delta(value, 0, 100, -4, 9, -2) WHERE id = 1 RETURNING value",
+    );
+    assert_eq!(
+        data_rows(&applied),
+        vec![vec![Some("13".into())]],
+        "{applied:?}"
+    );
+    drop(admin);
+    server.shutdown();
+}

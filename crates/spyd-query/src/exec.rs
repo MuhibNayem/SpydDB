@@ -343,6 +343,7 @@ fn plan_label(plan: &Plan) -> String {
         Plan::Values { .. } => "values".to_owned(),
         Plan::External { table, .. } => format!("external {}", table.display()),
         Plan::TableFunction { name, .. } => format!("table_function {name}"),
+        Plan::LockRows { .. } => "lock rows".to_owned(),
         Plan::Filter { .. } => "filter".to_owned(),
         Plan::Project { .. } => "project".to_owned(),
         Plan::Sort { .. } => "sort".to_owned(),
@@ -693,6 +694,17 @@ fn open_unprofiled<'a>(
         Plan::TableFunction {
             arguments, body, ..
         } => Box::new(TableFunctionOperator::open(arguments, body, runtime)?),
+        Plan::LockRows {
+            input,
+            collection,
+            policy,
+            ..
+        } => Box::new(LockRowsOperator {
+            input: open(input, runtime)?,
+            codec: RowCodec::new(collection.clone()).with_tenant(runtime.tenant),
+            runtime,
+            policy: *policy,
+        }),
         Plan::Filter { input, condition } => Box::new(FilterOperator {
             input: open(input, runtime)?,
             condition,
@@ -1810,6 +1822,13 @@ fn partition_bounds(
 
 /// The keys `[start, end)` that a range of the key over `fields` reads,
 /// under `prefix`, or `None` when it reads nothing.
+pub(crate) fn exact_key_value(value: &Value, ty: &DataType) -> Option<Value> {
+    match bound_of(value, ty, Side::Equal) {
+        Bound::Value(value) => Some(value),
+        Bound::Empty | Bound::Open => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn key_bounds(
     prefix: Vec<u8>,
@@ -7407,6 +7426,27 @@ struct ValuesOperator<'a> {
 impl Operator for ValuesOperator<'_> {
     fn next(&mut self) -> SpydResult<Option<Row>> {
         Ok(self.rows.next().cloned())
+    }
+}
+
+struct LockRowsOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    codec: RowCodec,
+    runtime: &'a Runtime<'a>,
+    policy: crate::LockPolicy,
+}
+
+impl Operator for LockRowsOperator<'_> {
+    fn next(&mut self) -> SpydResult<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            self.runtime.budget.check_deadline()?;
+            let key = self.codec.row_key(&row)?;
+            let check = || self.runtime.budget.check_deadline();
+            if self.runtime.engine.lock_row(&key, self.policy, &check)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -13302,6 +13342,17 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
         | Plan::Values { .. }
         | Plan::External { .. }
         | Plan::TableFunction { .. } => plan.clone(),
+        Plan::LockRows {
+            input,
+            collection,
+            key_fields,
+            policy,
+        } => Plan::LockRows {
+            input: Box::new(bind_work_table(input, working, rows)),
+            collection: collection.clone(),
+            key_fields: key_fields.clone(),
+            policy: *policy,
+        },
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(bind_work_table(input, working, rows)),
             condition: condition.clone(),

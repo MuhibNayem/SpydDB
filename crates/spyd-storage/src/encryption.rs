@@ -256,12 +256,16 @@ fn read_key_file(path: &Path) -> SpydResult<[u8; KEY_SIZE]> {
         })?;
         return decode_key(value.as_bytes(), variable);
     }
-    let mut file = File::open(path).map_err(|error| {
+    let file = File::open(path).map_err(|error| {
         SpydError::InvalidArgument(format!(
             "cannot open storage encryption key {}: {error}",
             path.display()
         ))
     })?;
+    read_key_from_file(file, path)
+}
+
+pub(crate) fn read_key_from_file(mut file: File, path: &Path) -> SpydResult<[u8; KEY_SIZE]> {
     let mut key = [0u8; KEY_SIZE];
     file.read_exact(&mut key).map_err(|error| {
         key.zeroize();

@@ -40,6 +40,29 @@ pub trait Store: Send + Sync {
     }
     fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()>;
 
+    /// Publish under validation locks, then wait after releasing those locks.
+    /// Stores without a split durability API keep the synchronous behavior.
+    fn write_batch_deferred(
+        &self,
+        operations: &[BatchOperation],
+    ) -> SpydResult<spyd_storage::WriteCompletion> {
+        self.write_batch(operations)?;
+        Ok(spyd_storage::WriteCompletion::ready())
+    }
+
+    /// Acquire a row lock on a transaction overlay.
+    fn lock_row(
+        &self,
+        _key: &[u8],
+        _policy: crate::LockPolicy,
+        _check: &dyn Fn() -> SpydResult<()>,
+    ) -> SpydResult<bool> {
+        Err(spyd_core::error::QueryError::Execution(
+            "FOR UPDATE requires a transaction overlay".into(),
+        )
+        .into())
+    }
+
     /// Push a named savepoint onto the uncommitted write overlay, if this store
     /// supports nested overlay savepoints. Non-overlay stores return `Ok(false)`.
     fn overlay_savepoint(&self, _name: &str) -> SpydResult<bool> {
@@ -84,5 +107,12 @@ impl Store for StorageEngine {
 
     fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()> {
         StorageEngine::write_batch(self, operations)
+    }
+
+    fn write_batch_deferred(
+        &self,
+        operations: &[BatchOperation],
+    ) -> SpydResult<spyd_storage::WriteCompletion> {
+        StorageEngine::write_batch_deferred(self, operations)
     }
 }

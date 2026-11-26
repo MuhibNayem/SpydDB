@@ -278,7 +278,7 @@ impl PreparedStatement {
 
     /// Whether the prepared statement is a read-only query.
     pub fn is_query(&self) -> bool {
-        matches!(self.bound, Bound::Query(_))
+        self.read_only && matches!(self.bound, Bound::Query(_))
     }
 
     /// Columns returned by a prepared read, or an empty list for another kind
@@ -576,7 +576,7 @@ pub struct Database {
     /// The next transaction identifier.
     next_transaction: AtomicU64,
     /// The lock of every collection, by identifier, held by its writes.
-    collection_locks: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
+    collection_locks: Mutex<HashMap<u32, Arc<RwLock<()>>>>,
     sequences: Mutex<HashMap<u32, Sequence>>,
     active: Mutex<HashMap<u64, Active>>,
     next_query: AtomicU64,
@@ -1523,7 +1523,8 @@ impl Database {
             | Bound::GlobalSearch(_)
             | Bound::Suggest(_) => true,
             _ => false,
-        } && written_collection(&statement).is_none();
+        } && written_collection(&statement).is_none()
+            && !matches!(&statement.kind, StatementKind::Query(query) if query.lock_policy().is_some());
         self.finish_replica(
             &replica,
             Ok(PreparedStatement {
@@ -1636,6 +1637,11 @@ impl Database {
         }
         if prepared.catalog_generation != self.catalog_generation.load(Ordering::Acquire) {
             return Err(QueryError::PreparedStatementExpired.into());
+        }
+        if !prepared.is_query() {
+            return Err(
+                QueryError::Execution("only a read-only query can be streamed".into()).into(),
+            );
         }
         let Bound::Query(query) = &prepared.bound else {
             return Err(
@@ -1797,11 +1803,10 @@ impl Database {
     /// conflict detection enforced at commit time.
     pub fn begin(&self) -> crate::transaction::Transaction<'_> {
         let backup = self.backup_lock.read_recursive();
-        let (_replica, begin_error) = match self.enter_replica() {
+        let (_replica, begin_error) = match self.enter_replica_read() {
             Ok(guard) => (guard, None),
             Err(error) => (None, Some(error)),
         };
-        let snapshot = self.clock.current();
         let (catalog, generation) = {
             let _catalog = self.catalog_lock.read();
             (
@@ -1810,7 +1815,7 @@ impl Database {
             )
         };
         let id = self.next_transaction.fetch_add(1, Ordering::Relaxed);
-        self.serialization.begin(id, snapshot);
+        let snapshot = self.serialization.begin_current(id, &self.clock);
         let overlay = crate::transaction::Overlay::new(
             &self.engine,
             &self.clock,
@@ -2364,7 +2369,7 @@ impl Database {
     /// The copy is deleted whether verification succeeds or fails.
     pub fn verify_backup(source: &Path, config: &SpydConfig) -> SpydResult<BackupVerification> {
         let manifest: BackupManifest = serde_json::from_slice(
-            &std::fs::read(source.join("backup.json")).map_err(|error| {
+            &read_backup_metadata(&source.join("backup.json")).map_err(|error| {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
@@ -2468,9 +2473,7 @@ impl Database {
             ));
         }
         let _backup = self.backup_lock.write();
-        if destination.starts_with(&self.data_directory)
-            || self.data_directory.starts_with(destination)
-        {
+        if paths_overlap(destination, &self.data_directory)? {
             return Err(SpydError::Internal(
                 "a backup destination cannot contain or be inside the store".to_owned(),
             ));
@@ -2769,9 +2772,7 @@ impl Database {
 
     fn archive_wal_snapshot(&self, destination: &Path, refresh: bool) -> SpydResult<u64> {
         let _backup = self.backup_lock.write();
-        if destination.starts_with(&self.data_directory)
-            || self.data_directory.starts_with(destination)
-        {
+        if paths_overlap(destination, &self.data_directory)? {
             return Err(SpydError::Internal(
                 "a WAL archive cannot contain or be inside the store".to_owned(),
             ));
@@ -3277,7 +3278,7 @@ impl Database {
         config: &SpydConfig,
     ) -> SpydResult<Database> {
         let base: BackupManifest = serde_json::from_slice(
-            &std::fs::read(base_backup.join("backup.json")).map_err(|error| {
+            &read_backup_metadata(&base_backup.join("backup.json")).map_err(|error| {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
@@ -3287,7 +3288,7 @@ impl Database {
         require_backup_keys(&base, config)?;
         verify_backup_checksum(base_backup, &base)?;
         let archive: WalArchiveManifest = serde_json::from_slice(
-            &std::fs::read(wal_archive.join("wal.json")).map_err(|error| {
+            &read_backup_metadata(&wal_archive.join("wal.json")).map_err(|error| {
                 SpydError::Internal(format!("the WAL manifest cannot be read: {error}"))
             })?,
         )
@@ -3374,7 +3375,7 @@ impl Database {
         config: &SpydConfig,
     ) -> SpydResult<spyd_storage::WalReplayOutcome> {
         let archive: WalArchiveManifest = serde_json::from_slice(
-            &std::fs::read(wal_archive.join("wal.json")).map_err(|error| {
+            &read_backup_metadata(&wal_archive.join("wal.json")).map_err(|error| {
                 SpydError::Internal(format!("the WAL manifest cannot be read: {error}"))
             })?,
         )
@@ -3493,7 +3494,7 @@ impl Database {
         config: &SpydConfig,
     ) -> SpydResult<Database> {
         let manifest: BackupManifest = serde_json::from_slice(
-            &std::fs::read(source.join("backup.json")).map_err(|error| {
+            &read_backup_metadata(&source.join("backup.json")).map_err(|error| {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
@@ -3614,7 +3615,28 @@ impl Database {
         named: &HashMap<String, Value>,
         cancellation: Option<&crate::CancellationToken>,
     ) -> SpydResult<QueryResult> {
-        let _backup = self.backup_lock.read_recursive();
+        if matches!(&statement.kind, StatementKind::Query(query) if query.lock_policy().is_some()) {
+            let mut transaction = self.begin();
+            let result = transaction.execute_locking(
+                session,
+                statement,
+                source,
+                positional,
+                named,
+                cancellation,
+            )?;
+            transaction.commit()?;
+            return Ok(result);
+        }
+        let maintenance = matches!(statement.kind, StatementKind::Maintain);
+        let _exclusive_backup = if maintenance {
+            Some(self.backup_lock.try_write().ok_or_else(|| {
+                QueryError::LockUnavailable("maintenance requires open snapshots to finish".into())
+            })?)
+        } else {
+            None
+        };
+        let _backup = (!maintenance).then(|| self.backup_lock.read_recursive());
         let is_read_only = matches!(
             statement.kind,
             StatementKind::Query(_) | StatementKind::GlobalSearch(_) | StatementKind::Suggest(_)
@@ -3681,10 +3703,9 @@ impl Database {
     ) -> SpydResult<QueryResult> {
         let mut last_error = None;
         for _ in 0..self.limits.retry_attempts.max(1) {
-            let snapshot = self.clock.current();
             let (catalog, generation) = self.catalog_snapshot();
             let id = self.next_transaction.fetch_add(1, Ordering::Relaxed);
-            self.serialization.begin(id, snapshot);
+            let snapshot = self.serialization.begin_current(id, &self.clock);
             let overlay = crate::transaction::Overlay::new(
                 &self.engine,
                 &self.clock,
@@ -3726,6 +3747,7 @@ impl Database {
                 Vec::new(),
                 false,
                 false,
+                cancellation,
             ) {
                 Ok(()) => return Ok(result),
                 Err(error)
@@ -3748,6 +3770,74 @@ impl Database {
     /// Run one write statement through a private overlay and the serialization
     /// graph, so an autocommit write is a one-statement serializable
     /// transaction rather than a path around SSI.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_balance_update(
+        &self,
+        session: &Session,
+        collection: &str,
+        primary: &[Value],
+        field: &str,
+        delta: i64,
+        lower: i64,
+        upper: i64,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SpydResult<bool> {
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let result = (|| {
+            let _catalog = self.catalog_lock.read_recursive();
+            let catalog = self.catalog.load();
+            let schema = catalog
+                .collection_str(collection)
+                .ok_or_else(|| QueryError::CollectionNotFound(collection.into()))?;
+            if !catalog
+                .triggers_for(
+                    schema,
+                    TriggerEvent::Update,
+                    TriggerTiming::Before,
+                    self.tenant_of(session),
+                )
+                .is_empty()
+                || !catalog
+                    .triggers_for(
+                        schema,
+                        TriggerEvent::Update,
+                        TriggerTiming::After,
+                        self.tenant_of(session),
+                    )
+                    .is_empty()
+            {
+                return Err(QueryError::TypeError(
+                    "batched balance updates require a collection without update triggers".into(),
+                )
+                .into());
+            }
+            if catalog
+                .policies_for(schema)
+                .any(|policy| policy.masks.iter().any(|mask| mask.field == field))
+            {
+                return Err(QueryError::TypeError(
+                    "a masked field cannot be adjusted as a balance".into(),
+                )
+                .into());
+            }
+            let source = crate::delta::update_source(schema, field, primary.len())?;
+            let statement = parse_statement(&source)?;
+            let mut parameters = primary.to_vec();
+            parameters.extend([Value::I64(lower), Value::I64(upper), Value::I64(delta)]);
+            let result = self.run_autocommit_write(
+                session,
+                &statement,
+                &source,
+                &parameters,
+                &HashMap::new(),
+                cancellation,
+            )?;
+            Ok(result.affected == 1)
+        })();
+        self.finish_replica(&replica, result)
+    }
+
     fn run_autocommit_write(
         &self,
         session: &Session,
@@ -3759,7 +3849,7 @@ impl Database {
     ) -> SpydResult<QueryResult> {
         // Keep the catalog stable (shared read lock against DDL) and follow the
         // same lock order as DDL: catalog, then collection, then the overlay commit.
-        let _catalog = self.catalog_lock.read();
+        let _catalog = self.catalog_lock.read_recursive();
         let Some(name) = written_collection(statement) else {
             return Err(SpydError::Internal(
                 "an autocommit write has no collection".to_owned(),
@@ -3772,17 +3862,43 @@ impl Database {
                 "a missing collection was analyzed".to_owned(),
             ));
         };
+        let planned = (|| {
+            let (bound, parameters) = analyze_as(
+                statement,
+                &catalog,
+                source,
+                session,
+                self.tenant_of(session),
+            )?;
+            security::authorize(&catalog, session, &bound)?;
+            let values = bind(&parameters, positional, named)?;
+            let point = self.autocommit_point_key(&bound, &values, session)?;
+            Ok::<_, SpydError>((bound, values, point))
+        })();
+        let (bound, values, point) = match planned {
+            Ok(plan) => plan,
+            Err(error) => return self.run_audited(session, statement, source, || Err(error)),
+        };
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        // Broad writes and maintenance retain an exclusive collection gate.
+        // Exact primary-key writes share it and queue only on their own row.
         let mut last_error = None;
         for _ in 0..self.limits.retry_attempts.max(1) {
-            // The collection lock serializes writers of this collection, so
-            // the snapshot is the latest committed state for every row this
-            // statement can change.
-            let snapshot = self.clock.current();
+            // Acquire the hot-row queue before choosing a snapshot, so a
+            // waiter evaluates its update against the preceding durable value.
             let generation = self.catalog_generation.load(Ordering::Acquire);
             let id = self.next_transaction.fetch_add(1, Ordering::Relaxed);
-            self.serialization.begin(id, snapshot);
+            if let Some(key) = &point {
+                self.serialization.row_locks.acquire(
+                    id,
+                    key,
+                    crate::LockPolicy::default(),
+                    cancellation,
+                )?;
+            }
+            let _point_gate = point.as_ref().map(|_| lock.read());
+            let _broad_gate = point.is_none().then(|| lock.write());
+            let snapshot = self.serialization.begin_current(id, &self.clock);
             let overlay = crate::transaction::Overlay::new(
                 &self.engine,
                 &self.clock,
@@ -3793,17 +3909,17 @@ impl Database {
                 &self.serialization,
                 id,
             );
-            let result = self.run_on_store(Execution {
-                session,
-                store: &overlay,
-                statement,
-                source,
-                positional,
-                named,
-                cancellation,
-                catalog: Some(&catalog),
-                collection_locked: true,
-                cache_context: None,
+            let result = self.run_audited(session, statement, source, || {
+                self.execute_bound(
+                    &bound,
+                    &catalog,
+                    source,
+                    &values,
+                    session,
+                    &overlay,
+                    cancellation,
+                    None,
+                )
             });
             let result = match result {
                 Ok(result) => result,
@@ -3812,6 +3928,13 @@ impl Database {
                     return Err(error);
                 }
             };
+            // The overlay already holds the read and write footprint. Keep
+            // the catalog stable but release the collection gate before a
+            // row wait or WAL wait. A row owner may need the gate to finish
+            // its next statement. Validation still detects concurrent changes
+            // to shared counters, constraints, or scanned ranges.
+            drop(_point_gate);
+            drop(_broad_gate);
             match self.commit_transaction(
                 overlay,
                 id,
@@ -3820,13 +3943,10 @@ impl Database {
                 Vec::new(),
                 false,
                 true,
+                cancellation,
             ) {
                 Ok(()) => return Ok(result),
-                Err(error)
-                    if error.to_string().contains("catalog changed")
-                        || error.to_string().contains("after its snapshot")
-                        || error.to_string().contains("cycle") =>
-                {
+                Err(error @ SpydError::Query(QueryError::SerializationConflict(_))) => {
                     self.serialization.abort(id);
                     last_error = Some(error);
                 }
@@ -3839,21 +3959,117 @@ impl Database {
         Err(last_error.expect("a serialization conflict was recorded"))
     }
 
+    fn autocommit_point_key(
+        &self,
+        bound: &Bound,
+        values: &[Value],
+        session: &Session,
+    ) -> SpydResult<Option<Vec<u8>>> {
+        let tenant = self.tenant_of(session);
+        let context = Context {
+            parameters: values,
+            now: Self::now(),
+            token_key: None,
+            tenant,
+            outer: &[],
+            subqueries: None,
+        };
+        if let Bound::Insert(insert) = bound {
+            let [crate::analyzer::RowSource::Fields(row)] = insert.rows.as_slice() else {
+                return Ok(None);
+            };
+            if insert.upsert.is_some()
+                || insert.collection.uses_segment_store()
+                || insert
+                    .collection
+                    .live_fields()
+                    .any(|field| field.auto_increment)
+            {
+                return Ok(None);
+            }
+            let codec = RowCodec::new(insert.collection.clone()).with_tenant(tenant);
+            let mut primary = Vec::new();
+            for position in &codec.key {
+                let Some(expr @ (crate::expr::Expr::Literal(_) | crate::expr::Expr::Parameter(_))) =
+                    &row[*position]
+                else {
+                    return Ok(None);
+                };
+                let ty = &codec.fields[*position].1;
+                let Some(value) = crate::exec::exact_key_value(&expr.eval(&[], &context)?, ty)
+                else {
+                    return Ok(None);
+                };
+                crate::keys::encode_value(
+                    &mut primary,
+                    &value,
+                    ty,
+                    crate::keys::Direction::Ascending,
+                )?;
+            }
+            return codec.row_key_from_primary(&primary).map(Some);
+        }
+        let target = match bound {
+            Bound::Update(update) => update.target.clone(),
+            Bound::Delete(delete) => delete.target.clone(),
+            _ => return Ok(None),
+        }
+        .optimize();
+        fn scan(plan: &Plan) -> Option<&crate::plan::Scan> {
+            match plan {
+                Plan::Scan(scan) => Some(scan),
+                Plan::Filter { input, .. }
+                | Plan::Sort { input, .. }
+                | Plan::Limit { input, .. } => scan(input),
+                _ => None,
+            }
+        }
+        let Some(scan) = scan(&target) else {
+            return Ok(None);
+        };
+        let crate::plan::Access::Primary(range) = &scan.access else {
+            return Ok(None);
+        };
+        let codec = RowCodec::new(scan.collection.clone()).with_tenant(self.tenant_of(session));
+        if range.equal.len() != codec.key.len()
+            || range.equal.iter().any(|expr| {
+                !matches!(
+                    expr,
+                    crate::expr::Expr::Literal(_) | crate::expr::Expr::Parameter(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let mut primary = Vec::new();
+        for (expr, position) in range.equal.iter().zip(&codec.key) {
+            let ty = &codec.fields[*position].1;
+            let Some(value) = crate::exec::exact_key_value(&expr.eval(&[], &context)?, ty) else {
+                return Ok(None);
+            };
+            crate::keys::encode_value(&mut primary, &value, ty, crate::keys::Direction::Ascending)?;
+        }
+        codec.row_key_from_primary(&primary).map(Some)
+    }
+
     /// Run a statement against `store` without taking the session locks.
     /// Only a transaction calls this directly.
     pub(crate) fn run_on_store(&self, execution: Execution<'_>) -> SpydResult<QueryResult> {
-        let Execution {
-            session,
-            statement,
-            source,
-            positional,
-            named,
-            cancellation,
-            store,
-            catalog,
-            collection_locked,
-            cache_context,
-        } = execution;
+        self.run_audited(
+            execution.session,
+            execution.statement,
+            execution.source,
+            || self.dispatch(execution),
+        )
+    }
+
+    fn run_audited(
+        &self,
+        session: &Session,
+        statement: &Statement,
+        source: &str,
+        execute: impl FnOnce() -> SpydResult<QueryResult>,
+    ) -> SpydResult<QueryResult> {
         let id = self.next_query.fetch_add(1, Ordering::Relaxed);
         let text: String = source[statement.span.start..statement.span.end]
             .chars()
@@ -3881,18 +4097,7 @@ impl Database {
             self.active.lock().remove(&id);
             return Err(error);
         }
-        let result = self.dispatch(Execution {
-            session,
-            store,
-            statement,
-            source,
-            positional,
-            named,
-            cancellation,
-            catalog,
-            collection_locked,
-            cache_context,
-        });
+        let result = execute();
         self.active.lock().remove(&id);
         let outcome = if result.is_ok() { "ok" } else { "error" };
         self.audit(session, action, &text, outcome, durable)?;
@@ -4065,7 +4270,7 @@ impl Database {
                     ));
                 };
                 let lock = self.lock_of(collection.id);
-                let _guard = lock.lock();
+                let _guard = lock.write();
                 if selected_catalog.is_none() {
                     let current = self.catalog.load_full();
                     if current.collection(name).map(|collection| collection.id)
@@ -4171,7 +4376,7 @@ impl Database {
                     };
                 };
                 let lock = self.lock_of(collection.id);
-                let _collection = lock.lock();
+                let _collection = lock.write();
                 let change = self
                     .catalog
                     .load()
@@ -7326,12 +7531,12 @@ impl Database {
 
     // ------------------------------------------------------------ locking
 
-    fn lock_of(&self, collection: u32) -> Arc<Mutex<()>> {
+    fn lock_of(&self, collection: u32) -> Arc<RwLock<()>> {
         Arc::clone(
             self.collection_locks
                 .lock()
                 .entry(collection)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
     }
 
@@ -7352,10 +7557,13 @@ impl Database {
         pending: Vec<crate::transaction::PendingReclaim>,
         catalog_changed: bool,
         catalog_locked: bool,
+        cancellation: Option<&crate::CancellationToken>,
     ) -> SpydResult<()> {
         let writes = overlay.has_writes();
-        let _catalog_read = (!catalog_locked && !catalog_changed).then(|| self.catalog_lock.read());
-        let _catalog_write = (!catalog_locked && catalog_changed).then(|| self.catalog_lock.write());
+        let _catalog_read =
+            (!catalog_locked && !catalog_changed).then(|| self.catalog_lock.read_recursive());
+        let _catalog_write =
+            (!catalog_locked && catalog_changed).then(|| self.catalog_lock.write());
         if (catalog_changed || writes)
             && self.catalog_generation.load(Ordering::Acquire) != base_generation
         {
@@ -7369,13 +7577,32 @@ impl Database {
         let reads = commit_parts.reads.clone();
         let ranges = commit_parts.ranges.clone();
         let write_keys = commit_parts.writes.clone();
-        self.serialization
-            .commit_with_sets(id, reads, ranges, write_keys, || {
-                crate::failpoints::hit("before-wal-commit");
-                let result = commit_parts.commit_with_image(catalog_changed.then_some(&catalog));
-                crate::failpoints::hit("after-wal-commit");
-                result
-            })?;
+        let mut ordered_keys: Vec<_> = write_keys.iter().collect();
+        ordered_keys.sort();
+        for key in ordered_keys {
+            self.serialization.row_locks.acquire(
+                id,
+                key,
+                if catalog_changed {
+                    crate::LockPolicy::NoWait
+                } else {
+                    crate::LockPolicy::default()
+                },
+                cancellation,
+            )?;
+        }
+        let completion =
+            self.serialization
+                .publish_with_sets(id, reads, ranges, write_keys, || {
+                    crate::failpoints::hit("before-wal-commit");
+                    let completion =
+                        commit_parts.publish_with_image(catalog_changed.then_some(&catalog))?;
+                    Ok((completion.sequence, completion))
+                })?;
+        let durable = completion.wait();
+        self.serialization.finish(id);
+        durable?;
+        crate::failpoints::hit("after-wal-commit");
         if catalog_changed {
             self.catalog.store(Arc::new(catalog));
             self.catalog_generation.fetch_add(1, Ordering::Release);
@@ -8177,6 +8404,13 @@ impl Database {
             key: crate::distributed::intent_key(transaction),
             value: bytes,
         }];
+        let footprint = intent.footprint();
+        let owner = self.next_transaction.fetch_add(1, Ordering::Relaxed);
+        let row_locks = &self.serialization.row_locks;
+        let _reservation = row_locks.reserve(owner);
+        for key in &footprint.writes {
+            row_locks.acquire(owner, key, crate::LockPolicy::NoWait, None)?;
+        }
         let view = VersionedStore::latest(&self.engine, &self.clock);
         if intent.catalog_changed {
             // The schema the intent was built against must still be current,
@@ -8190,10 +8424,10 @@ impl Database {
                 )
                 .into());
             }
-            view.prepare(transaction, intent.footprint(), intent.snapshot, &persist)?;
+            view.prepare(transaction, footprint, intent.snapshot, &persist)?;
         } else {
             let _catalog = self.catalog_lock.read();
-            view.prepare(transaction, intent.footprint(), intent.snapshot, &persist)?;
+            view.prepare(transaction, footprint, intent.snapshot, &persist)?;
         }
         Ok(PrepareOutcome::Prepared)
     }
@@ -8681,7 +8915,7 @@ impl Database {
                 .expect("the collection is missing"));
         };
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        let _collection = lock.write();
         // The counter moves with the collection, so identifiers keep rising.
         let sequence = match self.sequences.lock().get(&collection.id) {
             Some(sequence) => *sequence,
@@ -8743,7 +8977,7 @@ impl Database {
         let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        let _collection = lock.write();
 
         let catalog = self.catalog.load_full();
         let current = catalog
@@ -8877,7 +9111,7 @@ impl Database {
         let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        let _collection = lock.write();
         self.build_index(collection_name, definition, source)?;
         Ok(QueryResult::of_message(format!(
             "created index {} on {}",
@@ -8978,7 +9212,7 @@ impl Database {
         let _catalog = self.catalog_lock.write();
         let collection = self.existing(collection_name, source)?;
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        let _collection = lock.write();
         if collection.index(&name.value).is_none() && if_exists {
             return Ok(QueryResult::of_message(format!(
                 "index {} does not exist",
@@ -9035,7 +9269,7 @@ impl Database {
         let _catalog = self.catalog_lock.write();
         let collection = self.existing(&alter.name, source)?;
         let lock = self.lock_of(collection.id);
-        let _collection = lock.lock();
+        let _collection = lock.write();
         for change in &alter.changes {
             if let CollectionChange::AddIndex(index) = change {
                 self.build_index(&alter.name, index, source)?;
@@ -10090,8 +10324,47 @@ fn index_report(catalog: &Catalog) -> QueryResult {
     QueryResult::of_rows(&columns, rows)
 }
 
+// Resolve aliases and relative configuration before comparing paths. A new
+// target may not exist yet, so resolve its nearest existing ancestor.
+fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.file_name().ok_or(error)?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(resolved_path(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn paths_overlap(first: &Path, second: &Path) -> SpydResult<bool> {
+    let first = resolved_path(first)?;
+    let second = resolved_path(second)?;
+    Ok(first.starts_with(&second) || second.starts_with(&first))
+}
+
+fn read_backup_metadata(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX_METADATA: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    spyd_storage::security::open_regular_file(path)?
+        .take((MAX_METADATA + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_METADATA {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "backup metadata exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn copy_private_file(source: &Path, destination: &Path) -> SpydResult<()> {
-    let mut input = std::fs::File::open(source)?;
+    let mut input = spyd_storage::security::open_regular_file(source)?;
     let mut output = spyd_storage::security::open_private_file(destination)?;
     std::io::copy(&mut input, &mut output)?;
     output.sync_all()?;
@@ -10210,7 +10483,7 @@ fn verify_backup_checksum(source: &Path, manifest: &BackupManifest) -> SpydResul
     if manifest.format < 2 {
         return Ok(());
     }
-    let expected = std::fs::read(source.join(BACKUP_CHECKSUM_FILE)).map_err(|error| {
+    let expected = read_backup_metadata(&source.join(BACKUP_CHECKSUM_FILE)).map_err(|error| {
         SpydError::Internal(format!(
             "the backup checksum {} cannot be read: {error}",
             source.join(BACKUP_CHECKSUM_FILE).display()
@@ -10290,7 +10563,7 @@ fn copy_wal_archive(source: &Path, destination: &Path) -> SpydResult<()> {
         temp_name.push(".tmp");
         let temporary_path = destination.join(temp_name);
         let copy_result = (|| -> std::io::Result<()> {
-            let mut reader = std::fs::File::open(entry.path())?;
+            let mut reader = spyd_storage::security::open_regular_file(&entry.path())?;
             let mut writer = spyd_storage::security::open_private_file(&temporary_path)
                 .map_err(std::io::Error::other)?;
             std::io::copy(&mut reader, &mut writer)?;
@@ -10999,6 +11272,7 @@ pub fn statement_need(statement: &crate::ast::Statement) -> StatementNeed {
                 | OperationKind::Upsert { .. }
                 | OperationKind::Set(_)
                 | OperationKind::Delete
+                | OperationKind::ForUpdate(_)
         )
     });
     if writes {

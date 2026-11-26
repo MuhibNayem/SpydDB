@@ -343,6 +343,15 @@ pub struct Query {
 }
 
 impl Query {
+    pub(crate) fn lock_policy(&self) -> Option<crate::LockPolicy> {
+        self.operations
+            .iter()
+            .find_map(|operation| match operation.kind {
+                OperationKind::ForUpdate(policy) => Some(policy),
+                _ => None,
+            })
+    }
+
     /// A pipeline without common table expressions.
     pub fn pipeline(source: Source, operations: Vec<Operation>, span: Span) -> Query {
         Query {
@@ -524,6 +533,8 @@ pub struct Assignment {
 /// What an operation does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperationKind {
+    /// Lock selected base rows before applying a result limit.
+    ForUpdate(crate::LockPolicy),
     /// `where <predicate>`.
     Where(Expression),
     /// `pick <expr> [as name], ...`: keep only these.

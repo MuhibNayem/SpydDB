@@ -22,6 +22,7 @@ pub mod wal;
 pub use access::{AccessTracker, HOT_ACCESS_THRESHOLD, MAX_TRACKED_PAGES, PageAccess};
 pub use buffer_pool::{Arena, BufferPool, PageGuard};
 pub use double_write::{DoubleWriteBuffer, StagedCheckpoint};
+pub use engine::WriteCompletion;
 pub use engine::{
     EngineStats, MAX_BATCH_PAYLOAD, MAX_TUPLE_SIZE, RangeIter, RecoveryReport, ScanBatch,
     ScanKeysBatch, StorageEngine, WalReplayOutcome, WalStreamBatch, WalStreamFrame,

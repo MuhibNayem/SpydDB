@@ -6334,6 +6334,58 @@ impl<'a> Analyzer<'a> {
                     columns,
                 }
             }
+            OperationKind::ForUpdate(policy) => {
+                if self.writing {
+                    return Err(
+                        self.error(span, "lock rows in a separate SELECT before updating them")
+                    );
+                }
+                fn base_scan(plan: &Plan) -> Option<&Scan> {
+                    match plan {
+                        Plan::Scan(scan) if scan.materialized.is_none() && !scan.downsample => {
+                            Some(scan)
+                        }
+                        Plan::Filter { input, .. } | Plan::Sort { input, .. } => base_scan(input),
+                        _ => None,
+                    }
+                }
+                let scan = base_scan(&plan)
+                    .ok_or_else(|| self.error(span, "FOR UPDATE requires a base collection"))?;
+                let key_fields: Vec<_> = scan
+                    .collection
+                    .primary_key
+                    .iter()
+                    .map(|id| {
+                        scan.field_ids
+                            .iter()
+                            .position(|field| field == id)
+                            .expect("base scan carries the full collection schema")
+                    })
+                    .collect();
+                if let Some(session) = self.session
+                    && !session.is_system()
+                {
+                    crate::security::require_any_field(
+                        self.catalog,
+                        session,
+                        "update",
+                        &scan.collection,
+                    )?;
+                }
+                if scan
+                    .masks
+                    .iter()
+                    .any(|(position, _)| key_fields.contains(position))
+                {
+                    return Err(self.error(span, "FOR UPDATE cannot use a masked primary key"));
+                }
+                Plan::LockRows {
+                    collection: scan.collection.clone(),
+                    input: Box::new(plan),
+                    key_fields,
+                    policy: *policy,
+                }
+            }
             OperationKind::Where(condition) => {
                 let condition = self.condition(condition, plan.columns())?;
                 self.check_encrypted_predicate(&condition, plan.columns(), operation.span)?;
@@ -9094,6 +9146,18 @@ impl<'a> Analyzer<'a> {
                 };
                 (function, Type::bool())
             }
+            "balance_delta" => {
+                arity(4, 1027)?;
+                let signed = Typed::new(Expr::Literal(Value::I64(0)), Type::Data(DataType::I64));
+                for (argument, expression) in typed.iter_mut().zip(arguments) {
+                    self.expect_integer(argument, expression.span)?;
+                    if let Expr::Parameter(index) = argument.expr {
+                        let parameter = Typed::new(Expr::Parameter(index), argument.ty.clone());
+                        *argument = self.meet(&signed, parameter, expression.span)?.1;
+                    }
+                }
+                (Function::BalanceDelta, Type::Data(DataType::I64))
+            }
             "abs" => {
                 arity(1, 1)?;
                 let ty = self.expect_number(&typed[0], arguments[0].span)?;
@@ -10312,6 +10376,7 @@ fn operation_reads_name(operation: &Operation, name: &str) -> bool {
         | OperationKind::Count
         | OperationKind::Delete
         | OperationKind::Consistency(_)
+        | OperationKind::ForUpdate(_)
         | OperationKind::Stats(_)
         | OperationKind::Queries(_) => false,
     }

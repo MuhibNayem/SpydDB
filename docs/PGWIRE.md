@@ -138,3 +138,34 @@ low-latency wire path, not evidence of market leadership.
   statement-time expressions are evaluated again for that chunk;
 - credentials are reloadable through the existing server handle, but existing
   PostgreSQL connections keep their authenticated session.
+
+
+### Locking reads
+
+Standalone servers support `SELECT ... FOR UPDATE` over one base table.
+Run the locking read and its update in the same transaction. Locks release on
+commit or rollback. Rolling back to a savepoint releases locks taken after it.
+
+`NOWAIT` returns SQLSTATE `55P03` when a candidate is locked.
+`SKIP LOCKED` scans past busy rows before applying the result limit, which
+lets queue workers claim different rows. A skipped candidate does not enter
+the transaction's read set. Regular locking reads retain snapshot semantics
+and can return `40001` if a selected row changed after the snapshot.
+A lock wait cycle returns `40P01`.
+
+Locking requires SELECT access and UPDATE access on at least one field of
+the table. Rows still pass row policies before locking. Queries with masked
+primary keys, joins, aggregation, or other lock strengths are refused.
+
+
+In a point update, `balance_delta(balance, minimum, maximum, delta, ...)`
+computes one new signed 64-bit balance. It checks the starting value and each
+intermediate balance for overflow and range violations. The update writes one
+version when it commits, and a failed check leaves the row unchanged. The
+function is also available in SpydQL.
+
+```sql
+UPDATE accounts
+SET balance = balance_delta(balance, 0, 10000, -25, 10)
+WHERE id = 42;
+```

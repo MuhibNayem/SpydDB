@@ -31,6 +31,7 @@ use spyd_core::{SpydError, SpydResult};
 struct Node {
     snapshot: u64,
     commit: Option<u64>,
+    pending: bool,
     reads: HashSet<Vec<u8>>,
     ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     writes: HashSet<Vec<u8>>,
@@ -59,10 +60,12 @@ struct Graph {
 #[derive(Default)]
 pub(crate) struct SerializationGraph {
     graph: Mutex<Graph>,
+    pub(crate) row_locks: crate::row_lock::RowLocks,
 }
 
 impl SerializationGraph {
     /// Register a transaction that is taking its snapshot.
+    #[cfg(test)]
     pub(crate) fn begin(&self, id: u64, snapshot: u64) {
         let mut graph = self.graph.lock();
         collect_garbage(&mut graph);
@@ -71,6 +74,7 @@ impl SerializationGraph {
             Node {
                 snapshot,
                 commit: None,
+                pending: false,
                 reads: HashSet::new(),
                 ranges: Vec::new(),
                 writes: HashSet::new(),
@@ -109,6 +113,7 @@ impl SerializationGraph {
 
     /// Forget a transaction that rolled back or was dropped.
     pub(crate) fn abort(&self, id: u64) {
+        self.row_locks.release(id);
         let mut graph = self.graph.lock();
         graph.nodes.remove(&id);
         graph.edges.remove(&id);
@@ -126,20 +131,24 @@ impl SerializationGraph {
         id: u64,
         commit: impl FnOnce() -> SpydResult<u64>,
     ) -> SpydResult<()> {
-        self.commit_with_sets(id, HashSet::new(), Vec::new(), HashSet::new(), commit)
+        self.publish_with_sets(id, HashSet::new(), Vec::new(), HashSet::new(), || {
+            commit().map(|seq| (seq, ()))
+        })?;
+        self.finish(id);
+        Ok(())
     }
 
     /// Merge the transaction's local read/range/write sets into the graph,
     /// check for an rw-antidependency cycle, and run `commit` under the
     /// serialization lock.
-    pub(crate) fn commit_with_sets(
+    pub(crate) fn publish_with_sets<T>(
         &self,
         id: u64,
         reads: HashSet<Vec<u8>>,
         ranges: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         writes: HashSet<Vec<u8>>,
-        commit: impl FnOnce() -> SpydResult<u64>,
-    ) -> SpydResult<()> {
+        commit: impl FnOnce() -> SpydResult<(u64, T)>,
+    ) -> SpydResult<T> {
         let mut graph = self.graph.lock();
         let Some(mut node) = graph.nodes.get(&id).cloned() else {
             return Err(SpydError::Internal(
@@ -153,7 +162,7 @@ impl SerializationGraph {
             }
         }
         node.writes.extend(writes);
-        let mut proposed: Vec<(u64, u64)> = Vec::new();
+        let mut proposed: HashMap<u64, HashSet<u64>> = HashMap::new();
         for (other_id, other) in &graph.nodes {
             if *other_id == id {
                 continue;
@@ -161,29 +170,18 @@ impl SerializationGraph {
             // The other transaction read a key that this transaction writes:
             // it must come first.
             if other.reads_any(&node.writes) {
-                proposed.push((*other_id, id));
+                proposed.entry(*other_id).or_default().insert(id);
             }
             // This transaction read a key that the other transaction writes.
             if node.reads_any(&other.writes) {
                 if other.commit.is_some_and(|commit| commit <= node.snapshot) {
-                    proposed.push((*other_id, id));
+                    proposed.entry(*other_id).or_default().insert(id);
                 } else {
-                    proposed.push((id, *other_id));
+                    proposed.entry(id).or_default().insert(*other_id);
                 }
             }
         }
-        let mut edges = graph.edges.clone();
-        for (from, to) in &proposed {
-            edges.entry(*from).or_default().insert(*to);
-        }
-        let allowed: HashSet<u64> = graph
-            .nodes
-            .iter()
-            .filter_map(|(node_id, node)| {
-                (node.commit.is_some() || *node_id == id).then_some(*node_id)
-            })
-            .collect();
-        if reaches(&edges, id, &allowed) {
+        if reaches(&graph, &proposed, id) {
             graph.nodes.remove(&id);
             graph.edges.remove(&id);
             for outgoing in graph.edges.values_mut() {
@@ -196,7 +194,7 @@ impl SerializationGraph {
             )
             .into());
         }
-        let sequence = match commit() {
+        let (sequence, completion) = match commit() {
             Ok(sequence) => sequence,
             Err(error) => {
                 graph.nodes.remove(&id);
@@ -208,11 +206,54 @@ impl SerializationGraph {
                 return Err(error);
             }
         };
-        graph.edges = edges;
+        for (from, targets) in proposed {
+            graph.edges.entry(from).or_default().extend(targets);
+        }
         node.commit = Some(sequence);
+        node.pending = true;
         graph.nodes.insert(id, node);
         collect_garbage(&mut graph);
-        Ok(())
+        Ok(completion)
+    }
+
+    pub(crate) fn finish(&self, id: u64) {
+        self.row_locks.release(id);
+        let mut graph = self.graph.lock();
+        if let Some(node) = graph.nodes.get_mut(&id) {
+            node.pending = false;
+        }
+        collect_garbage(&mut graph);
+    }
+
+    pub(crate) fn rebase_pristine(&self, id: u64, clock: &crate::versioned::CommitClock) -> u64 {
+        let mut graph = self.graph.lock();
+        let snapshot = clock.current();
+        if let Some(node) = graph.nodes.get_mut(&id) {
+            debug_assert!(
+                node.reads.is_empty() && node.writes.is_empty() && node.ranges.is_empty()
+            );
+            node.snapshot = snapshot;
+        }
+        snapshot
+    }
+
+    /// Capture visibility and register atomically against graph collection.
+    pub(crate) fn begin_current(&self, id: u64, clock: &crate::versioned::CommitClock) -> u64 {
+        let mut graph = self.graph.lock();
+        let snapshot = clock.current();
+        collect_garbage(&mut graph);
+        graph.nodes.insert(
+            id,
+            Node {
+                snapshot,
+                commit: None,
+                pending: false,
+                reads: HashSet::new(),
+                ranges: Vec::new(),
+                writes: HashSet::new(),
+            },
+        );
+        snapshot
     }
 }
 
@@ -221,7 +262,7 @@ fn collect_garbage(graph: &mut Graph) {
     let Some(min_active) = graph
         .nodes
         .values()
-        .filter(|node| node.commit.is_none())
+        .filter(|node| node.commit.is_none() || node.pending)
         .map(|node| node.snapshot)
         .min()
     else {
@@ -238,7 +279,8 @@ fn collect_garbage(graph: &mut Graph) {
             .nodes
             .iter()
             .filter_map(|(&id, node)| {
-                let committed_before_oldest = node.commit.is_some_and(|commit| commit <= min_active);
+                let committed_before_oldest =
+                    !node.pending && node.commit.is_some_and(|commit| commit <= min_active);
                 (committed_before_oldest && !has_incoming.contains(&id)).then_some(id)
             })
             .collect();
@@ -252,18 +294,26 @@ fn collect_garbage(graph: &mut Graph) {
     }
 }
 
-fn reaches(edges: &HashMap<u64, HashSet<u64>>, start: u64, allowed: &HashSet<u64>) -> bool {
+fn reaches(graph: &Graph, proposed: &HashMap<u64, HashSet<u64>>, start: u64) -> bool {
     let mut seen = HashSet::new();
     let mut stack = vec![start];
     while let Some(node) = stack.pop() {
-        let Some(outgoing) = edges.get(&node) else {
-            continue;
-        };
+        let outgoing = graph
+            .edges
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .chain(proposed.get(&node).into_iter().flatten());
         for next in outgoing {
             if *next == start {
                 return true;
             }
-            if allowed.contains(next) && seen.insert(*next) {
+            if graph
+                .nodes
+                .get(next)
+                .is_some_and(|node| node.commit.is_some())
+                && seen.insert(*next)
+            {
                 stack.push(*next);
             }
         }

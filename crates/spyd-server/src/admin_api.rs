@@ -92,7 +92,84 @@ fn confined(
             None,
         ));
     }
-    Ok(root.join(name))
+    let root = root.canonicalize().map_err(|error| {
+        error_response(
+            500,
+            "root_unavailable",
+            &format!("`{label}` cannot be resolved: {error}"),
+            Some(request_id),
+            None,
+        )
+    })?;
+    let path = root.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(error_response(
+                403,
+                "unsafe_path",
+                "symbolic-link entries are not allowed",
+                Some(request_id),
+                None,
+            ));
+        }
+        Ok(_) => {
+            let resolved = path.canonicalize().map_err(|error| {
+                error_response(
+                    403,
+                    "unsafe_path",
+                    &error.to_string(),
+                    Some(request_id),
+                    None,
+                )
+            })?;
+            if !resolved.starts_with(&root) {
+                return Err(error_response(
+                    403,
+                    "unsafe_path",
+                    "entry escapes its configured root",
+                    Some(request_id),
+                    None,
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error_response(
+                500,
+                "path_unreadable",
+                &error.to_string(),
+                Some(request_id),
+                None,
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn reserve_destination(
+    path: &Path,
+    conflict: &str,
+    request_id: &str,
+) -> Result<crate::new_directory::NewDirectory, HttpResponse> {
+    crate::new_directory::NewDirectory::create(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            error_response(
+                409,
+                conflict,
+                "the destination already exists",
+                Some(request_id),
+                None,
+            )
+        } else {
+            error_response(
+                500,
+                "destination_unavailable",
+                &error.to_string(),
+                Some(request_id),
+                None,
+            )
+        }
+    })
 }
 
 fn backup_root(context: &HttpContext) -> Option<PathBuf> {
@@ -119,9 +196,18 @@ fn engine_config(
 }
 
 fn read_manifest(directory: &Path) -> Option<JsonValue> {
-    std::fs::read(directory.join("backup.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    read_manifest_file(&directory.join("backup.json"))
+}
+
+fn read_manifest_file(path: &Path) -> Option<JsonValue> {
+    use std::io::Read;
+    let file = spyd_storage::security::open_regular_file(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[derive(Deserialize)]
@@ -162,14 +248,12 @@ pub(crate) fn backups_list(
             continue;
         };
         let path = entry.path();
-        if !valid_entry_name(&name) || !path.is_dir() {
+        if !valid_entry_name(&name) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         if let Some(manifest) = read_manifest(&path) {
             backups.push(json!({ "name": name, "manifest": manifest }));
-        } else if let Ok(bytes) = std::fs::read(path.join("wal.json"))
-            && let Ok(manifest) = serde_json::from_slice::<JsonValue>(&bytes)
-        {
+        } else if let Some(manifest) = read_manifest_file(&path.join("wal.json")) {
             archives.push(json!({ "name": name, "manifest": manifest }));
         }
     }
@@ -193,24 +277,24 @@ pub(crate) fn backup_create(
         Ok(input) => input,
         Err(response) => return response,
     };
-    let destination = match confined(backup_root(context).as_deref(), "backup_root", &input.name, request_id) {
+    let destination = match confined(
+        backup_root(context).as_deref(),
+        "backup_root",
+        &input.name,
+        request_id,
+    ) {
         Ok(path) => path,
         Err(response) => return response,
     };
-    if destination.exists() {
-        return error_response(
-            409,
-            "backup_exists",
-            &format!("the backup `{}` already exists", input.name),
-            Some(request_id),
-            None,
-        );
-    }
+    let owned = match reserve_destination(&destination, "backup_exists", request_id) {
+        Ok(owned) => owned,
+        Err(response) => return response,
+    };
     let started = std::time::Instant::now();
     if let Err(error) = database.backup_to(&destination) {
-        let _ = std::fs::remove_dir_all(&destination);
         return fail(&error, request_id);
     }
+    owned.keep();
     HttpResponse::json_value(
         200,
         &json!({
@@ -277,12 +361,24 @@ pub(crate) fn wal_archive(
         Ok(input) => input,
         Err(response) => return response,
     };
-    let destination = match confined(backup_root(context).as_deref(), "backup_root", &input.name, request_id) {
+    let destination = match confined(
+        backup_root(context).as_deref(),
+        "backup_root",
+        &input.name,
+        request_id,
+    ) {
         Ok(path) => path,
         Err(response) => return response,
     };
+    let owned = match reserve_destination(&destination, "archive_exists", request_id) {
+        Ok(owned) => owned,
+        Err(response) => return response,
+    };
     match database.archive_wal_to(&destination) {
-        Ok(last_lsn) => HttpResponse::json_value(200, &json!({ "name": input.name, "last_lsn": last_lsn })),
+        Ok(last_lsn) => {
+            owned.keep();
+            HttpResponse::json_value(200, &json!({ "name": input.name, "last_lsn": last_lsn }))
+        }
         Err(error) => fail(&error, request_id),
     }
 }
@@ -456,7 +552,10 @@ pub(crate) fn storage_key_rotate(
         Ok(path) => path,
         Err(response) => return response,
     };
-    match database.engine().rotate_storage_key_from_file(&key_file) {
+    match database
+        .engine()
+        .rotate_storage_key_from_regular_file(&key_file)
+    {
         Ok(pages) => HttpResponse::json_value(
             200,
             &json!({

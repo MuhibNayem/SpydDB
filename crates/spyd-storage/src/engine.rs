@@ -313,6 +313,29 @@ pub(crate) struct EngineInner {
     failure: Mutex<Option<String>>,
 }
 
+/// A published write whose configured durability point has not yet been awaited.
+/// Publication is visible to raw storage readers; MVCC callers must retain a
+/// separate durable visibility frontier until `wait` succeeds.
+#[must_use = "wait for durability before acknowledging the write"]
+pub struct WriteCompletion {
+    pending: Option<(Arc<EngineInner>, LogSequenceNumber)>,
+}
+impl WriteCompletion {
+    /// A synchronous store has already completed its durability obligation.
+    pub fn ready() -> Self {
+        Self { pending: None }
+    }
+    pub fn wait(self) -> SpydResult<()> {
+        if let Some((inner, lsn)) = self.pending {
+            inner
+                .wal()?
+                .wait_until_durable(lsn)
+                .inspect_err(|error| inner.record_failure(error))?;
+        }
+        Ok(())
+    }
+}
+
 impl EngineInner {
     pub(crate) fn apply_batch(&self, operations: &[BatchOperation]) -> SpydResult<()> {
         self.ensure_serviceable()?;
@@ -329,10 +352,17 @@ impl EngineInner {
         if operations.is_empty() {
             return Ok(());
         }
+        let lsn = self.stage_batch(operations)?;
+        self.wal()?
+            .wait_until_durable(lsn)
+            .inspect_err(|error| self.record_failure(error))
+    }
+
+    fn stage_batch(&self, operations: &[BatchOperation]) -> SpydResult<LogSequenceNumber> {
         let record = Record::Batch {
             operations: operations.to_vec(),
         };
-        self.publish(&record, |lsn| {
+        self.publish_pending(&record, |lsn| {
             for operation in operations {
                 match operation {
                     BatchOperation::Put { key, value } => self.memtables.put(key, value, lsn)?,
@@ -690,6 +720,17 @@ impl EngineInner {
         record: &Record,
         apply: impl FnOnce(LogSequenceNumber) -> SpydResult<()>,
     ) -> SpydResult<()> {
+        let lsn = self.publish_pending(record, apply)?;
+        self.wal()?
+            .wait_until_durable(lsn)
+            .inspect_err(|error| self.record_failure(error))
+    }
+
+    fn publish_pending(
+        &self,
+        record: &Record,
+        apply: impl FnOnce(LogSequenceNumber) -> SpydResult<()>,
+    ) -> SpydResult<LogSequenceNumber> {
         // The quota is checked before the record reaches the log, so that a
         // write that is refused never leaves a record behind that the store
         // will not apply. A write that is refused after it reached the log
@@ -707,9 +748,7 @@ impl EngineInner {
             lsn
         };
 
-        self.wal()?
-            .wait_until_durable(lsn)
-            .inspect_err(|error| self.record_failure(error))
+        Ok(lsn)
     }
 
     /// Refuse a write that would grow the store past its limit.
@@ -1421,6 +1460,15 @@ impl StorageEngine {
     /// [`MAX_BATCH_PAYLOAD`] bytes is refused whole, and so is one that holds
     /// an invalid entry. An empty batch does nothing.
     pub fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()> {
+        self.write_batch_deferred(operations)?.wait()
+    }
+
+    /// Publish a local WAL batch without waiting under a caller's validation
+    /// lock. Replicated writes retain their synchronous consensus contract.
+    pub fn write_batch_deferred(
+        &self,
+        operations: &[BatchOperation],
+    ) -> SpydResult<WriteCompletion> {
         if let Some(reason) = &self.replication_probe_error {
             return Err(SpydError::Corruption(format!(
                 "cannot verify the cluster binding: {reason}"
@@ -1428,7 +1476,7 @@ impl StorageEngine {
         }
         self.inner.ensure_serviceable()?;
         if operations.is_empty() {
-            return Ok(());
+            return Ok(WriteCompletion::ready());
         }
         let mut payload = 4usize;
         for operation in operations {
@@ -1459,7 +1507,8 @@ impl StorageEngine {
                 })
                 .inspect_err(|_| {
                     self.replication_fault_epoch.fetch_add(1, Ordering::AcqRel);
-                });
+                })
+                .map(|()| WriteCompletion::ready());
         }
         if self.replication_required.load(Ordering::Acquire) {
             return Err(SpydError::InvalidArgument(
@@ -1467,7 +1516,10 @@ impl StorageEngine {
                     .to_owned(),
             ));
         }
-        self.inner.apply_batch(operations)
+        let lsn = self.inner.stage_batch(operations)?;
+        Ok(WriteCompletion {
+            pending: Some((self.inner.clone(), lsn)),
+        })
     }
 
     /// Install a consensus writer for a permanently cluster-bound store.
@@ -2255,6 +2307,13 @@ impl StorageEngine {
         self.rotate_storage_key(cipher.active_key())
     }
 
+    /// Rotate from a regular file below a server-managed key directory.
+    pub fn rotate_storage_key_from_regular_file(&self, path: &Path) -> SpydResult<u64> {
+        let file = crate::security::open_regular_file(path)?;
+        let key = crate::encryption::read_key_from_file(file, path)?;
+        self.rotate_storage_key(key)
+    }
+
     /// Remove the closed log after a full checkpoint.
     ///
     /// This is deliberately callable only after [`StorageEngine::close`] has
@@ -2336,6 +2395,14 @@ impl StorageEngine {
     /// The bounded per-page access history maintained by the buffer pool.
     pub fn access_stats(&self) -> Vec<crate::access::PageAccess> {
         self.inner.pool.access_stats()
+    }
+
+    /// WAL groups synchronized since the writer opened.
+    pub fn durable_wal_groups(&self) -> u64 {
+        self.inner
+            .wal
+            .as_ref()
+            .map_or(0, |wal| wal.durable_groups())
     }
 
     /// Snapshot of the engine counters.

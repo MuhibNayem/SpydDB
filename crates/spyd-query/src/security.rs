@@ -899,7 +899,7 @@ fn require_field(
     }
 }
 
-fn require_any_field(
+pub(crate) fn require_any_field(
     catalog: &Catalog,
     session: &Session,
     privilege: &str,
@@ -1139,6 +1139,7 @@ fn plan_scans(plan: &Plan, out: &mut Vec<ScanFields>) {
             }
         }
         Plan::Values { .. } => {}
+        Plan::LockRows { input, .. } => plan_scans(input, out),
         Plan::Filter { input, condition } => {
             plan_scans(input, out);
             expression_scans(condition, out);
@@ -1271,6 +1272,7 @@ fn plan_collections(plan: &Plan, out: &mut Vec<String>) {
             }
         }
         Plan::Values { .. } => {}
+        Plan::LockRows { input, .. } => plan_collections(input, out),
         Plan::Filter { input, condition } => {
             plan_collections(input, out);
             expression_collections(condition, out);

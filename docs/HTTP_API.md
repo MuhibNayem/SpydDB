@@ -232,13 +232,21 @@ starting with `.`). An endpoint whose root is not configured answers
 | `GET /v1/admin/backups` | | Lists base backups (with their `backup.json`) and WAL archives (with their `wal.json`) in `backup_root`. |
 | `POST /v1/admin/backups` | `{"name"}` | Takes an online base backup into `backup_root/<name>`. An existing name is `409`. |
 | `POST /v1/admin/backups/verify` | `{"name"}` | Opens a temporary copy read-only and decodes every row and segment; answers the sequence, time and row count. |
-| `POST /v1/admin/wal/archive` | `{"name"}` | Copies a consistent prefix of the live log into `backup_root/<name>`; answers `last_lsn`. |
+| `POST /v1/admin/wal/archive` | `{"name"}` | Copies a consistent prefix of the live log into a new `backup_root/<name>` and returns `last_lsn`. An existing name returns `409`, including an empty directory. |
 | `POST /v1/admin/restore` | `{"backup", "wal_archive"?, "lsn"? , "time_us"?, "database"}` | Restores into a **new** database and serves it under `database`. With `wal_archive`, rolls the backup forward to exactly `lsn`; without, restores the backup's history to `lsn` or `time_us`. A name that exists is `409`; it never overwrites a live database. |
 | `GET /v1/admin/audit/verify` | | Verifies the hash-chained audit log read-only: the manifest, every sealed segment, every join, and the active segment. `200 {"verified": true, "chain": {...}}`, or `409 {"verified": false}` with the break. |
 | `POST /v1/admin/keys/column/rotate` | | A new column-encryption key; every encrypted value is re-encrypted under it online. |
 | `POST /v1/admin/keys/column/retire` | | Drops column keys after proving no stored value needs them. |
 | `POST /v1/admin/keys/storage/rotate` | `{"key_file"}` | Re-encrypts every page under `key_root/<key_file>` online. Before the next restart, set `storage.encryption_key_path` to the new key and keep the old one in `storage.encryption_old_key_paths`. |
 | `POST /v1/admin/keys/storage/retire` | | Checkpoints, then drops old storage keys after proving no page or log record needs them. It is refused while the active log segment still holds records written under the old key; retry after the log rolls over. |
+
+Backup and key entry names cannot be symbolic links. A restore reserves its
+destination name until completion. Other databases remain available while the
+restore copies files and replays the WAL. If the process dies mid-restore,
+the leftover destination stays unavailable. Its sibling `.<name>.restoring`
+marker prevents the server from opening it until the partial directory and
+marker are reviewed and removed. Backup and WAL archive requests
+reserve new directories atomically and remove their partial output on failure.
 
 A base backup of a Raft-replicated database is refused
 (`cluster backups require consensus snapshot coordination`): a consistent

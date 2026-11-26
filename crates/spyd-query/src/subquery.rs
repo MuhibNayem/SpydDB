@@ -162,6 +162,17 @@ pub(crate) fn resolve(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
 
 fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
     Ok(match plan {
+        Plan::LockRows {
+            input,
+            collection,
+            key_fields,
+            policy,
+        } => Plan::LockRows {
+            input: Box::new(resolve_plan(*input, runtime)?),
+            collection,
+            key_fields,
+            policy,
+        },
         // An external table holds no expression, so no subquery can be in it.
         Plan::External { columns, table } => Plan::External { columns, table },
         Plan::TableFunction {

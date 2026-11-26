@@ -229,6 +229,8 @@ pub enum Function {
     /// Deterministic keyed pseudonymization for masking.
     Tokenize,
     Abs,
+    /// Apply signed deltas in order, requiring each intermediate balance to fit.
+    BalanceDelta,
     Round,
     Floor,
     Ceil,
@@ -1575,6 +1577,7 @@ fn call(
     // Functions of several values that look past nulls.
     match function {
         Function::Now => return Ok(Value::Timestamp(context.now)),
+        Function::BalanceDelta => return crate::delta::evaluate(values),
         Function::Coalesce => {
             return Ok(values
                 .iter()
@@ -2327,7 +2330,11 @@ fn call(
                  and a whole-number k, and combine other conditions with `and` rather than `or`",
             ));
         }
-        Function::Now | Function::Coalesce | Function::NullIf | Function::Concat => {
+        Function::Now
+        | Function::Coalesce
+        | Function::NullIf
+        | Function::Concat
+        | Function::BalanceDelta => {
             unreachable!("handled above")
         }
     })

@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::{Mutex, RwLockReadGuard};
 use spyd_core::SpydResult;
@@ -52,6 +53,9 @@ pub(crate) struct Overlay<'a> {
     snapshot: u64,
     state: Mutex<OverlayState>,
     max_bytes: usize,
+    row_locks: &'a crate::row_lock::RowLocks,
+    id: u64,
+    skip_locked_collection: AtomicU32,
 }
 
 /// Extracted write/read sets ready for atomic commit-time SSI validation.
@@ -66,15 +70,15 @@ pub(crate) struct OverlayCommit<'a> {
     pub(crate) writes: HashSet<Vec<u8>>,
 }
 
-impl OverlayCommit<'_> {
-    pub(crate) fn commit_with_image(
+impl<'a> OverlayCommit<'a> {
+    pub(crate) fn publish_with_image(
         &self,
         catalog: Option<&crate::catalog::Catalog>,
-    ) -> SpydResult<u64> {
+    ) -> SpydResult<crate::versioned::PublishedCommit<'a>> {
         if self.operations.is_empty() {
-            return Ok(self.clock.current());
+            return Ok(crate::versioned::PublishedCommit::read_only(self.clock));
         }
-        VersionedStore::new(self.base, self.clock, self.snapshot).commit_with_extra(
+        VersionedStore::new(self.base, self.clock, self.snapshot).publish_with_extra(
             &self.operations,
             Some(self.snapshot),
             &self.reads_vec,
@@ -99,8 +103,8 @@ impl<'a> Overlay<'a> {
         clock: &'a CommitClock,
         snapshot: u64,
         max_bytes: usize,
-        _serialization: &'a crate::serialization::SerializationGraph,
-        _id: u64,
+        serialization: &'a crate::serialization::SerializationGraph,
+        id: u64,
     ) -> Overlay<'a> {
         Overlay {
             base,
@@ -114,6 +118,9 @@ impl<'a> Overlay<'a> {
                 overlay_savepoints: Vec::new(),
             }),
             max_bytes,
+            row_locks: &serialization.row_locks,
+            id,
+            skip_locked_collection: AtomicU32::new(0),
         }
     }
 
@@ -187,6 +194,24 @@ impl<'a> Overlay<'a> {
         (operations, state.reads.into_iter().collect(), state.ranges)
     }
 
+    fn track_read(&self, key: &[u8]) -> bool {
+        if key.first() != Some(&DATA_NAMESPACE) {
+            return false;
+        }
+        let skipped = self.skip_locked_collection.load(Ordering::Relaxed);
+        if skipped == 0 {
+            return true;
+        }
+        let collection = if key.get(1..5) == Some(&[0; 4])
+            && key.get(5) == Some(&crate::catalog::TENANT_ROW_MARKER)
+        {
+            key.get(14..18)
+        } else {
+            key.get(1..5)
+        };
+        collection != Some(skipped.to_be_bytes().as_slice())
+    }
+
     fn read_view(&self) -> VersionedStore<'a> {
         VersionedStore::new(self.base, self.clock, self.snapshot)
     }
@@ -198,7 +223,7 @@ impl Store for Overlay<'_> {
             return Ok(value.clone());
         }
         let value = self.read_view().get(key)?;
-        if key.first() == Some(&DATA_NAMESPACE) {
+        if self.track_read(key) {
             self.state.lock().reads.insert(key.to_vec());
         }
         Ok(value)
@@ -208,7 +233,7 @@ impl Store for Overlay<'_> {
         let limit = limit.max(1);
         let overlay: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
             let mut state = self.state.lock();
-            if start.first() == Some(&DATA_NAMESPACE) {
+            if self.track_read(start) {
                 let range = (start.to_vec(), end.map(Vec::from));
                 if !state.ranges.contains(&range) {
                     state.ranges.push(range);
@@ -227,7 +252,7 @@ impl Store for Overlay<'_> {
         {
             let mut state = self.state.lock();
             for (key, _) in &base.entries {
-                if key.first() == Some(&DATA_NAMESPACE) {
+                if self.track_read(key) {
                     state.reads.insert(key.clone());
                 }
             }
@@ -259,6 +284,45 @@ impl Store for Overlay<'_> {
             entries: all,
             resume,
         })
+    }
+
+    fn lock_row(
+        &self,
+        key: &[u8],
+        policy: crate::LockPolicy,
+        check: &dyn Fn() -> SpydResult<()>,
+    ) -> SpydResult<bool> {
+        let marker = self.row_locks.marker(self.id);
+        if !self
+            .row_locks
+            .acquire_checked(self.id, key, policy, check)?
+        {
+            return Ok(false);
+        }
+        if self.clock.prepared_write_holder(key).is_some() {
+            self.row_locks.release_after(self.id, marker);
+            if policy == crate::LockPolicy::SkipLocked {
+                return Ok(false);
+            }
+            return Err(QueryError::LockUnavailable(
+                "row is held by a prepared distributed transaction".into(),
+            )
+            .into());
+        }
+        if let Err(error) = self.read_view().check_conflict(key, Some(self.snapshot)) {
+            self.row_locks.release_after(self.id, marker);
+            if policy == crate::LockPolicy::SkipLocked
+                && matches!(
+                    error,
+                    spyd_core::SpydError::Query(QueryError::SerializationConflict(_))
+                )
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        self.state.lock().reads.insert(key.to_vec());
+        Ok(true)
     }
 
     fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()> {
@@ -347,6 +411,7 @@ struct Savepoint {
     catalog: crate::catalog::Catalog,
     pending_len: usize,
     catalog_changed: bool,
+    lock_marker: usize,
 }
 
 /// Removes an unfinished transaction from the graph when it is dropped.
@@ -432,11 +497,23 @@ impl<'a> Transaction<'a> {
     ) -> SpydResult<crate::QueryResult> {
         self.check_replica_epoch()?;
         let database = self.database;
-        let replica = database
-            .enter_replica()
-            .inspect_err(|_| self.failed = true)?;
+        // Collection pipelines only stage changes in the transaction overlay.
+        // They can share the leader's guard until publication at COMMIT.
+        let statement = self.statement(source);
+        let overlay_only = statement.as_ref().is_ok_and(|statement| {
+            crate::statement_need(statement) != crate::StatementNeed::Write
+                || matches!(&statement.kind, crate::ast::StatementKind::Query(query)
+                    if matches!(query.source, crate::ast::Source::Collection(_))
+                        && query.lock_policy().is_none())
+        });
+        let replica = if overlay_only {
+            database.enter_replica_read()
+        } else {
+            database.enter_replica()
+        }
+        .inspect_err(|_| self.failed = true)?;
         self.check_replica_epoch()?;
-        let result = self.execute_checked(session, source, parameters, cancellation);
+        let result = self.execute_checked(session, statement, source, parameters, cancellation);
         let succeeded = result.is_ok();
         let result = database.finish_replica(&replica, result);
         if succeeded && result.is_err() {
@@ -480,6 +557,12 @@ impl<'a> Transaction<'a> {
                 cache_context: None,
             });
         }
+        if self.overlay.row_locks.marker(self.graph.id) != 0 {
+            return Err(QueryError::Execution(
+                "row locks cannot be combined with transactional DDL".into(),
+            )
+            .into());
+        }
         self.database.transaction_ddl(
             session,
             &self.overlay,
@@ -494,6 +577,7 @@ impl<'a> Transaction<'a> {
     fn execute_checked(
         &mut self,
         session: &Session,
+        statement: SpydResult<crate::ast::Statement>,
         source: &str,
         parameters: &[Value],
         cancellation: Option<&CancellationToken>,
@@ -504,7 +588,7 @@ impl<'a> Transaction<'a> {
             )
             .into());
         }
-        let statement = self.statement(source)?;
+        let statement = statement?;
         if matches!(
             statement.kind,
             crate::ast::StatementKind::CallProcedure { .. }
@@ -517,7 +601,18 @@ impl<'a> Transaction<'a> {
                 cancellation,
             );
         }
-        let result = self.execute_statement(session, &statement, source, parameters, cancellation);
+        let result = match &statement.kind {
+            crate::ast::StatementKind::Query(query) if query.lock_policy().is_some() => self
+                .execute_locking(
+                    session,
+                    &statement,
+                    source,
+                    parameters,
+                    &HashMap::new(),
+                    cancellation,
+                ),
+            _ => self.execute_statement(session, &statement, source, parameters, cancellation),
+        };
         if result.is_err() {
             self.failed = true;
         }
@@ -610,15 +705,17 @@ impl<'a> Transaction<'a> {
             .into());
         }
         self.check_replica_epoch()?;
-        let database = self.database;
-        let replica = database
-            .enter_replica()
-            .inspect_err(|_| self.failed = true)?;
-        self.check_replica_epoch()?;
         let statement = self.statement(source)?;
-        if !matches!(statement.kind, crate::ast::StatementKind::Query(_)) {
+        if !matches!(&statement.kind, crate::ast::StatementKind::Query(query) if query.lock_policy().is_none())
+            || crate::statement_need(&statement) == crate::StatementNeed::Write
+        {
             return Ok(None);
         }
+        let database = self.database;
+        let replica = database
+            .enter_replica_read()
+            .inspect_err(|_| self.failed = true)?;
+        self.check_replica_epoch()?;
         let named = HashMap::new();
         let result = self.database.run_on_store_stream(
             Execution {
@@ -640,6 +737,143 @@ impl<'a> Transaction<'a> {
             self.failed = true;
         }
         result
+    }
+
+    pub(crate) fn execute_locking(
+        &mut self,
+        session: &Session,
+        statement: &crate::ast::Statement,
+        source: &str,
+        parameters: &[Value],
+        named: &HashMap<String, Value>,
+        cancellation: Option<&CancellationToken>,
+    ) -> SpydResult<crate::QueryResult> {
+        if self.database.engine().replication_required() {
+            return Err(
+                QueryError::Execution("FOR UPDATE requires a standalone database".into()).into(),
+            );
+        }
+        if self.catalog_changed {
+            return Err(QueryError::Execution(
+                "row locks cannot be combined with transactional DDL".into(),
+            )
+            .into());
+        }
+        let crate::ast::StatementKind::Query(query) = &statement.kind else {
+            unreachable!("locking query")
+        };
+        // Ignore candidate scans of this table, but keep dependencies on
+        // other tables read by predicates and row policies.
+        let skipped = match &query.source {
+            crate::ast::Source::Collection(name)
+                if query.lock_policy() == Some(crate::LockPolicy::SkipLocked) =>
+            {
+                self.catalog
+                    .collection(name)
+                    .map_or(0, |collection| collection.id)
+            }
+            _ => 0,
+        };
+        self.overlay
+            .skip_locked_collection
+            .store(skipped, Ordering::Relaxed);
+        let result = self.database.run_on_store(Execution {
+            session,
+            statement,
+            source,
+            positional: parameters,
+            named,
+            cancellation,
+            store: &self.overlay,
+            catalog: Some(&self.catalog),
+            collection_locked: false,
+            cache_context: None,
+        });
+        self.overlay
+            .skip_locked_collection
+            .store(0, Ordering::Relaxed);
+        result
+    }
+
+    /// Lock a complete primary key until commit, rollback, drop, or rollback
+    /// past the acquiring savepoint. This is a trusted embedded primitive,
+    /// like `Database::engine`; it does not authorize an untrusted session.
+    /// A first locking read establishes its snapshot after waiting, eliminating
+    /// hot-row retries. A transaction that already observed data keeps its
+    /// original snapshot and may still fail serializable validation.
+    pub fn lock_primary(
+        &mut self,
+        collection: &str,
+        primary: &[Value],
+        policy: crate::LockPolicy,
+        cancellation: Option<&CancellationToken>,
+    ) -> SpydResult<bool> {
+        self.check_replica_epoch()?;
+        if self.failed {
+            return Err(QueryError::SerializationConflict("transaction is aborted".into()).into());
+        }
+        if self.database.engine().replication_required() {
+            return Err(QueryError::Execution("transaction-held row locks need replicated lock ownership; use a standalone participant".into()).into());
+        }
+        if self.catalog_changed {
+            return Err(QueryError::Execution(
+                "row locks cannot be combined with transactional DDL".into(),
+            )
+            .into());
+        }
+        let schema = self
+            .catalog
+            .collection_str(collection)
+            .ok_or_else(|| QueryError::CollectionNotFound(collection.into()))?
+            .clone();
+        let codec = crate::exec::RowCodec::new(schema);
+        if primary.len() != codec.key.len() {
+            return Err(QueryError::TypeError(
+                "row locking requires the complete primary key".into(),
+            )
+            .into());
+        }
+        let mut encoded = Vec::new();
+        for (value, position) in primary.iter().zip(&codec.key) {
+            let ty = &codec.fields[*position].1;
+            crate::keys::encode_value(
+                &mut encoded,
+                &crate::types::coerce(value, ty)?,
+                ty,
+                crate::keys::Direction::Ascending,
+            )?;
+        }
+        let key = codec.row_key_from_primary(&encoded)?;
+        let marker = self.overlay.row_locks.marker(self.graph.id);
+        let locked = self
+            .overlay
+            .row_locks
+            .acquire(self.graph.id, &key, policy, cancellation)
+            .inspect_err(|_| self.failed = true)?;
+        if locked && self.overlay.clock.prepared_write_holder(&key).is_some() {
+            self.overlay.row_locks.release_after(self.graph.id, marker);
+            if policy == crate::LockPolicy::SkipLocked {
+                return Ok(false);
+            }
+            self.failed = true;
+            return Err(QueryError::LockUnavailable(
+                "row is held by a prepared distributed transaction".into(),
+            )
+            .into());
+        }
+        if locked {
+            let state = self.overlay.state.lock();
+            let pristine =
+                state.writes.is_empty() && state.reads.is_empty() && state.ranges.is_empty();
+            drop(state);
+            if pristine {
+                self.overlay.snapshot = self
+                    .database
+                    .serialization
+                    .rebase_pristine(self.graph.id, self.overlay.clock);
+            }
+        }
+        Ok(locked)
     }
 
     /// Establish a savepoint at the current transaction state.
@@ -670,6 +904,7 @@ impl<'a> Transaction<'a> {
             catalog: self.catalog.clone(),
             pending_len: self.pending.len(),
             catalog_changed: self.catalog_changed,
+            lock_marker: self.database.serialization.row_locks.marker(self.graph.id),
         });
         Ok(())
     }
@@ -688,6 +923,10 @@ impl<'a> Transaction<'a> {
         let pending_len = self.savepoints[index].pending_len;
         let catalog_changed = self.savepoints[index].catalog_changed;
         self.overlay.restore(&overlay);
+        self.database
+            .serialization
+            .row_locks
+            .release_after(self.graph.id, self.savepoints[index].lock_marker);
         self.catalog = catalog;
         self.pending.truncate(pending_len);
         self.catalog_changed = catalog_changed;
@@ -741,6 +980,7 @@ impl<'a> Transaction<'a> {
             self.pending,
             self.catalog_changed,
             false,
+            None,
         );
         if result.is_ok() {
             let point = if self.catalog_changed {

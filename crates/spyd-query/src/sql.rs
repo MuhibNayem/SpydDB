@@ -548,12 +548,25 @@ fn translate_query_with_vars(
     query: &Query,
     vars: &HashSet<String>,
 ) -> Result<Command, SqlError> {
-    if query.with.is_some() || query.fetch.is_some() || !query.locks.is_empty() {
-        return Err(SqlError::unsupported("WITH, FETCH, or locking"));
+    if query.with.is_some() || query.fetch.is_some() {
+        return Err(SqlError::unsupported("WITH or FETCH"));
     }
+    let lock = match query.locks.as_slice() {
+        [] => None,
+        [lock] if lock.lock_type == LockType::Update && lock.of.is_none() => Some(lock.nonblock),
+        _ => return Err(SqlError::unsupported("this SELECT locking clause")),
+    };
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(SqlError::unsupported("set operations"));
     };
+    if lock.is_some()
+        && (select.from.len() != 1
+            || !select.from[0].joins.is_empty()
+            || select.distinct.is_some()
+            || select.having.is_some())
+    {
+        return Err(SqlError::unsupported("FOR UPDATE requires one base table"));
+    }
     if select.from.is_empty() {
         return constant_select(session, catalog, select);
     }
@@ -562,6 +575,9 @@ fn translate_query_with_vars(
         .iter()
         .any(|table| relation_is_catalog(&table.relation))
     {
+        if lock.is_some() {
+            return Err(SqlError::unsupported("locking system catalogs"));
+        }
         return Ok(Command::Catalog(query.to_string()));
     }
 
@@ -582,7 +598,11 @@ fn translate_query_with_vars(
             .any(|item| item_expr(item).is_some_and(|expr| has_aggregate(expr, catalog)));
     // Keep source columns available to ORDER BY in a non-aggregate SELECT;
     // the final projection must not erase a non-selected sort expression.
-    let deferred_projection = !aggregate && select.distinct.is_none() && query.order_by.is_some();
+    if lock.is_some() && aggregate {
+        return Err(SqlError::unsupported("FOR UPDATE with aggregation"));
+    }
+    let deferred_projection =
+        !aggregate && select.distinct.is_none() && (query.order_by.is_some() || lock.is_some());
     if aggregate {
         if !group.is_empty() {
             source.push_str(" | group by ");
@@ -680,6 +700,13 @@ fn translate_query_with_vars(
             };
             source.push_str(&context.expr(expression)?);
         }
+    }
+    if let Some(policy) = lock {
+        source.push_str(match policy {
+            Some(NonBlock::Nowait) => " | lock_rows nowait",
+            Some(NonBlock::SkipLocked) => " | lock_rows skip_locked",
+            None => " | lock_rows",
+        });
     }
     if deferred_projection
         && !matches!(

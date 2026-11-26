@@ -56,6 +56,32 @@ pub fn create_private_directory(path: &Path) -> SpydResult<()> {
     Ok(())
 }
 
+/// Open a regular file without following a symbolic link at its leaf.
+/// Use this for server-managed paths that must never read a special file.
+pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Open a file, creating it with owner-only permissions when it is missing.
 pub fn open_private_file(path: &Path) -> SpydResult<File> {
     let mut options = OpenOptions::new();

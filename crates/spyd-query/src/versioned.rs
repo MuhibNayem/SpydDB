@@ -6,12 +6,13 @@
 //! below it. Catalog and sequence keys are deliberately not versioned: they
 //! are changed by the catalog and sequence protocols, not by row transactions.
 //!
-//! A commit holds the commit clock while it reads the current version list,
-//! appends its version, and writes the new clock value in the same storage
-//! batch. A transaction commit also checks that every key it wrote still has
-//! no version newer than its snapshot; that is the write-write conflict test.
+//! Each commit validates and publishes its changes and clock record in sequence
+//! order. Local commits can then share a WAL durability wait. Snapshot readers
+//! see only the completed prefix. Superseded versions are written to history
+//! so a hot key only rewrites its current version.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -37,8 +38,9 @@ const HISTORY_MARKER: u8 = b'H';
 /// Namespace of out-of-line value chunks.
 const VALUE_NAMESPACE: u8 = 0x7C;
 const VALUE_MARKER: u8 = b'V';
-/// A data key keeps at most this many recent versions inline.
-const HEAD_VERSIONS: usize = 16;
+/// Keep the current version in the mutable head; append superseded versions
+/// once to history. Existing multi-version heads migrate on their next write.
+const HEAD_VERSIONS: usize = 1;
 /// The inline head is also bounded by bytes, leaving room for the key.
 const HEAD_BYTES: usize = 4_096;
 /// Values up to this size stay inline in a version.
@@ -114,6 +116,9 @@ impl PreparedLocks {
 /// The durable allocator for commit sequence numbers.
 pub(crate) struct CommitClock {
     next: Mutex<u64>,
+    /// The durable, published prefix. Allocation may run ahead while multiple
+    /// local WAL records share a flush; snapshots must never use that suffix.
+    durable: AtomicU64,
     floor: Mutex<u64>,
     /// Footprints of prepared distributed transactions. It is read or changed
     /// only while `next` is held, so it is ordered with every commit.
@@ -146,6 +151,7 @@ impl CommitClock {
         };
         Ok(CommitClock {
             next: Mutex::new(next.max(1)),
+            durable: AtomicU64::new(next.max(1) - 1),
             floor: Mutex::new(floor),
             prepared: Mutex::new(PreparedLocks::default()),
         })
@@ -156,16 +162,29 @@ impl CommitClock {
         let next = *loaded.next.lock();
         let floor = *loaded.floor.lock();
         *self.next.lock() = next;
+        self.durable
+            .store(next.saturating_sub(1), Ordering::Release);
         *self.floor.lock() = floor;
         Ok(())
     }
 
     pub(crate) fn current(&self) -> u64 {
-        self.next.lock().saturating_sub(1)
+        self.durable.load(Ordering::Acquire)
     }
 
     pub(crate) fn floor(&self) -> u64 {
         *self.floor.lock()
+    }
+
+    /// Find the prepared participant that is entitled to write this key.
+    pub(crate) fn prepared_write_holder(&self, key: &[u8]) -> Option<u64> {
+        let _next = self.next.lock();
+        let prepared = self.prepared.lock();
+        prepared
+            .holders
+            .iter()
+            .find(|(_, footprint)| footprint.writes.contains(key))
+            .map(|(&holder, _)| holder)
     }
 
     /// How many distributed transactions are prepared and undecided here.
@@ -239,6 +258,12 @@ fn history_key(hash: &[u8; 32], sequence: u64) -> Vec<u8> {
     key.push(HISTORY_MARKER);
     key.extend_from_slice(hash);
     key.extend_from_slice(&sequence.to_be_bytes());
+    key
+}
+
+fn history_owner_key(hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = vec![HISTORY_NAMESPACE, b'K'];
+    key.extend_from_slice(hash);
     key
 }
 
@@ -578,7 +603,7 @@ fn encode_head(versions: &[Version], history_head: u64) -> SpydResult<Vec<u8>> {
 }
 
 fn decode_head(raw: &[u8]) -> SpydResult<Head> {
-    let (mut input, tagged) = if is_head(raw) {
+    let (mut input, tagged) = if raw.starts_with(HEAD_MAGIC) {
         (&raw[HEAD_MAGIC.len()..], true)
     } else if raw.starts_with(HEAD_V2_MAGIC) {
         (&raw[HEAD_V2_MAGIC.len()..], false)
@@ -693,6 +718,7 @@ fn decode_history(raw: &[u8]) -> SpydResult<HistoryEntry> {
 /// under both its count and byte budgets. The chain is linked newest to
 /// oldest, so an old snapshot can follow it without scanning the namespace.
 fn spill_head(
+    base: &dyn Store,
     key: &[u8],
     versions: &mut Vec<Version>,
     history_head: u64,
@@ -711,7 +737,18 @@ fn spill_head(
     }
     let digest = key_hash(key);
     let mut previous = history_head;
-    let mut operations = Vec::with_capacity(start);
+    let mut operations = Vec::with_capacity(start + 1);
+    let owner = history_owner_key(&digest);
+    match base.get(&owner)? {
+        None => operations.push(BatchOperation::Put {
+            key: owner,
+            value: key.to_vec(),
+        }),
+        Some(existing) if existing != key => {
+            return Err(corrupt("history owner does not match its key hash"));
+        }
+        Some(_) => {}
+    }
     for version in &versions[..start] {
         operations.push(BatchOperation::Put {
             key: history_key(&digest, version.sequence),
@@ -721,6 +758,37 @@ fn spill_head(
     }
     versions.drain(..start);
     Ok((operations, previous))
+}
+
+/// A logically published transaction, waiting for its durable visibility point.
+pub(crate) struct PublishedCommit<'a> {
+    clock: &'a CommitClock,
+    pub(crate) sequence: u64,
+    completion: spyd_storage::WriteCompletion,
+    owner: Option<u64>,
+}
+impl<'a> PublishedCommit<'a> {
+    pub(crate) fn read_only(clock: &'a CommitClock) -> Self {
+        Self {
+            clock,
+            sequence: clock.current(),
+            completion: spyd_storage::WriteCompletion::ready(),
+            owner: None,
+        }
+    }
+    pub(crate) fn wait(self) -> SpydResult<u64> {
+        self.completion.wait()?;
+        // Local WAL publication follows allocation order. Durability of this
+        // LSN therefore proves the complete earlier sequence prefix durable,
+        // even when its caller has not been scheduled to acknowledge it yet.
+        self.clock
+            .durable
+            .fetch_max(self.sequence, Ordering::AcqRel);
+        if let Some(owner) = self.owner {
+            self.clock.prepared.lock().holders.remove(&owner);
+        }
+        Ok(self.sequence)
+    }
 }
 
 /// A read view over the store at one commit sequence.
@@ -787,16 +855,39 @@ impl<'a> VersionedStore<'a> {
         extra: impl FnOnce(u64) -> SpydResult<Vec<BatchOperation>>,
         owner: Option<u64>,
     ) -> SpydResult<u64> {
-        // Hold the commit-clock lock across both read-set conflict validation
-        // and write-set batch application so a concurrent commit cannot race
-        // between validation and sequence assignment (TOCTOU).
+        self.publish_as(operations, conflict_snapshot, reads, extra, owner)?
+            .wait()
+    }
+
+    pub(crate) fn publish_with_extra(
+        &self,
+        operations: &[BatchOperation],
+        conflict_snapshot: Option<u64>,
+        reads: &[Vec<u8>],
+        extra: impl FnOnce(u64) -> SpydResult<Vec<BatchOperation>>,
+    ) -> SpydResult<PublishedCommit<'a>> {
+        self.publish_as(operations, conflict_snapshot, reads, extra, None)
+    }
+
+    pub(crate) fn publish_as(
+        &self,
+        operations: &[BatchOperation],
+        conflict_snapshot: Option<u64>,
+        reads: &[Vec<u8>],
+        extra: impl FnOnce(u64) -> SpydResult<Vec<BatchOperation>>,
+        owner: Option<u64>,
+    ) -> SpydResult<PublishedCommit<'a>> {
+        // Validation, sequence assignment and memtable publication stay atomic.
+        // The durability wait happens after this lock is released.
         let mut next = self.clock.next.lock();
+        // Written keys are checked while loading the head they will replace.
+        // This avoids a second get and decode on the usual read/modify/write.
+        let written: HashSet<&[u8]> = operations.iter().map(operation_key).collect();
         if let Some(snapshot) = conflict_snapshot {
             for key in reads {
-                if !is_data(key) {
-                    continue;
+                if is_data(key) && !written.contains(key.as_slice()) {
+                    self.check_conflict(key, Some(snapshot))?;
                 }
-                self.check_conflict(key, Some(snapshot))?;
             }
         }
         let sequence = *next;
@@ -825,8 +916,8 @@ impl<'a> VersionedStore<'a> {
         for operation in &all {
             match operation {
                 BatchOperation::Delete { key } if is_data(key) => {
-                    self.check_conflict(key, conflict_snapshot)?;
-                    let (mut versions, history_head) = self.version_state(key)?;
+                    let (mut versions, history_head) =
+                        self.version_state(key, conflict_snapshot)?;
                     self.externalize_large_versions(&mut versions)?;
                     versions.push(Version {
                         sequence,
@@ -834,7 +925,8 @@ impl<'a> VersionedStore<'a> {
                         tombstone: true,
                         value: StoredValue::Inline(Vec::new()),
                     });
-                    let (mut history, history_head) = spill_head(key, &mut versions, history_head)?;
+                    let (mut history, history_head) =
+                        spill_head(self.base, key, &mut versions, history_head)?;
                     batch.push(BatchOperation::Put {
                         key: key.clone(),
                         value: encode_head(&versions, history_head)?,
@@ -842,8 +934,8 @@ impl<'a> VersionedStore<'a> {
                     batch.append(&mut history);
                 }
                 BatchOperation::Put { key, value } if is_data(key) => {
-                    self.check_conflict(key, conflict_snapshot)?;
-                    let (mut versions, history_head) = self.version_state(key)?;
+                    let (mut versions, history_head) =
+                        self.version_state(key, conflict_snapshot)?;
                     self.externalize_large_versions(&mut versions)?;
                     versions.push(Version {
                         sequence,
@@ -851,7 +943,8 @@ impl<'a> VersionedStore<'a> {
                         tombstone: false,
                         value: externalize(self.base, value)?,
                     });
-                    let (mut history, history_head) = spill_head(key, &mut versions, history_head)?;
+                    let (mut history, history_head) =
+                        spill_head(self.base, key, &mut versions, history_head)?;
                     batch.push(BatchOperation::Put {
                         key: key.clone(),
                         value: encode_head(&versions, history_head)?,
@@ -872,12 +965,14 @@ impl<'a> VersionedStore<'a> {
             key: CLOCK_KEY.to_vec(),
             value: sequence.saturating_add(1).to_le_bytes().to_vec(),
         });
-        self.base.write_batch(&batch)?;
+        let completion = self.base.write_batch_deferred(&batch)?;
         *next = sequence.saturating_add(1);
-        if let Some(owner) = owner {
-            self.clock.prepared.lock().holders.remove(&owner);
-        }
-        Ok(sequence)
+        Ok(PublishedCommit {
+            clock: self.clock,
+            sequence,
+            completion,
+            owner,
+        })
     }
 
     /// Validate a distributed transaction's footprint, persist its intent,
@@ -959,33 +1054,25 @@ impl<'a> VersionedStore<'a> {
         Ok(())
     }
 
-    fn check_conflict(&self, key: &[u8], snapshot: Option<u64>) -> SpydResult<()> {
+    pub(crate) fn check_conflict(&self, key: &[u8], snapshot: Option<u64>) -> SpydResult<()> {
         let Some(snapshot) = snapshot else {
             return Ok(());
         };
         let Some(raw) = self.base.get(key)? else {
             return Ok(());
         };
-        let latest = latest_sequence(&raw)?;
-        if latest.is_some_and(|latest| latest > snapshot) {
-            return Err(QueryError::SerializationConflict(format!(
-                "the transaction touched a key that was committed after its snapshot \
-                 ({latest:?} > {snapshot})"
-            ))
-            .into());
-        }
-        Ok(())
+        check_sequence_conflict(latest_sequence(&raw)?, snapshot)
     }
 
     /// The inline head and the newest historical sequence for a key.
-    fn version_state(&self, key: &[u8]) -> SpydResult<(Vec<Version>, u64)> {
-        match self.base.get(key)? {
+    fn version_state(&self, key: &[u8], snapshot: Option<u64>) -> SpydResult<(Vec<Version>, u64)> {
+        let (versions, history_head) = match self.base.get(key)? {
             Some(raw) if is_head(&raw) => {
                 let head = decode_head(&raw)?;
-                Ok((head.versions, head.history_head))
+                (head.versions, head.history_head)
             }
-            Some(raw) if raw.starts_with(MAGIC) => Ok((versions(&raw), 0)),
-            Some(raw) => Ok((
+            Some(raw) if raw.starts_with(MAGIC) => (versions(&raw), 0),
+            Some(raw) => (
                 vec![Version {
                     sequence: 0,
                     time: 0,
@@ -993,9 +1080,16 @@ impl<'a> VersionedStore<'a> {
                     value: StoredValue::Inline(raw),
                 }],
                 0,
-            )),
-            None => Ok((Vec::new(), 0)),
+            ),
+            None => (Vec::new(), 0),
+        };
+        if let Some(snapshot) = snapshot {
+            check_sequence_conflict(
+                versions.iter().map(|version| version.sequence).max(),
+                snapshot,
+            )?;
         }
+        Ok((versions, history_head))
     }
 
     fn externalize_large_versions(&self, versions: &mut [Version]) -> SpydResult<()> {
@@ -1107,6 +1201,17 @@ impl Store for VersionedStore<'_> {
 
 fn is_data(key: &[u8]) -> bool {
     key.first() == Some(&DATA_NAMESPACE)
+}
+
+fn check_sequence_conflict(latest: Option<u64>, snapshot: u64) -> SpydResult<()> {
+    if latest.is_some_and(|latest| latest > snapshot) {
+        return Err(QueryError::SerializationConflict(format!(
+            "the transaction touched a key that was committed after its snapshot \
+                 ({latest:?} > {snapshot})"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn operation_key(operation: &BatchOperation) -> &[u8] {
@@ -1409,87 +1514,133 @@ fn keep_versions(all: &[Version], horizon: u64) -> Vec<Version> {
         .collect()
 }
 
-/// Remove history entries that no snapshot at or above `horizon` can need.
-/// The newest entry below the horizon is kept: a snapshot exactly at the
-/// horizon can still select it. Older entries are deleted; the chain's
-/// previous link may then point at a deleted older entry, but a reader at or
-/// above the horizon stops at the kept entry and never follows it.
+/// Collect immutable history with bounded scan/write batches. The caller
+/// excludes writers and snapshots below `horizon` (the database backup guard).
+/// New heads record their owner key so history already covered by an inline
+/// floor version can be unlinked and completely reclaimed. Legacy histories
+/// without owner metadata conservatively retain the newest entry below floor.
 pub(crate) fn collect_history(base: &dyn Store, horizon: u64) -> SpydResult<u64> {
+    struct Pending<'a> {
+        base: &'a dyn Store,
+        operations: Vec<BatchOperation>,
+        size: usize,
+    }
+    impl Pending<'_> {
+        fn flush(&mut self) -> SpydResult<()> {
+            if !self.operations.is_empty() {
+                self.base.write_batch(&self.operations)?;
+                self.operations.clear();
+                self.size = 4;
+            }
+            Ok(())
+        }
+        fn push(&mut self, operation: BatchOperation) -> SpydResult<()> {
+            let encoded = operation.encoded_len();
+            if self.size + encoded > spyd_storage::MAX_BATCH_PAYLOAD / 2 {
+                self.flush()?;
+            }
+            self.size += encoded;
+            self.operations.push(operation);
+            Ok(())
+        }
+        fn cut(&mut self, key: &[u8]) -> SpydResult<()> {
+            let raw = self
+                .base
+                .get(key)?
+                .ok_or_else(|| corrupt("a history entry is missing"))?;
+            let entry = decode_history(&raw)?;
+            if entry.previous != 0 {
+                let version = Version {
+                    sequence: history_sequence(key).expect("history key"),
+                    time: entry.time,
+                    tombstone: entry.tombstone,
+                    value: entry.value,
+                };
+                self.push(BatchOperation::Put {
+                    key: key.to_vec(),
+                    value: encode_history(&version, 0)?,
+                })?;
+            }
+            Ok(())
+        }
+    }
+    // The newest entry in the current bounded run remains in the chain.
+    // Queue its predecessor-link cut ahead of every deletion. WAL replay
+    // therefore cannot leave a retained entry pointing to a removed record.
+    fn discard_older(pending: &mut Pending<'_>, run: &mut Vec<Vec<u8>>) -> SpydResult<u64> {
+        let Some(newest) = run.pop() else {
+            return Ok(0);
+        };
+        let count = run.len() as u64;
+        if count != 0 {
+            pending.cut(&newest)?;
+            for key in run.drain(..) {
+                pending.push(BatchOperation::Delete { key })?;
+            }
+        }
+        run.push(newest);
+        Ok(count)
+    }
     let (start, end) = history_range();
-    let mut resume = None;
-    let mut current: Option<[u8; 32]> = None;
-    let mut below: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut deletes = Vec::new();
+    let mut next = start;
+    let mut current = None;
+    let mut covered = false;
+    let mut run = Vec::new();
+    let mut pending = Pending {
+        base,
+        operations: Vec::new(),
+        size: 4,
+    };
     let mut changed = 0u64;
     loop {
-        let batch = base.scan_batch(resume.as_deref().unwrap_or(&start), Some(&end), 512)?;
-        for (key, _) in batch.entries {
+        let batch = base.scan_keys_batch(&next, Some(&end), 256)?;
+        for key in batch.keys {
             let Some(sequence) = history_sequence(&key) else {
                 continue;
             };
             let hash: [u8; 32] = key[2..34]
                 .try_into()
-                .map_err(|_| corrupt("a history key is damaged"))?;
+                .map_err(|_| corrupt("damaged history key"))?;
             if current != Some(hash) {
-                flush_history(base, &mut below, &mut deletes, &mut changed)?;
+                changed += discard_older(&mut pending, &mut run)?;
+                run.clear();
                 current = Some(hash);
+                covered = false;
+                if let Some(owner) = base.get(&history_owner_key(&hash))? {
+                    if key_hash(&owner) != hash {
+                        return Err(corrupt("damaged history owner"));
+                    }
+                    if let Some(raw) = base.get(&owner)?
+                        && is_head(&raw)
+                    {
+                        let head = decode_head(&raw)?;
+                        covered = head.versions.iter().any(|v| v.sequence <= horizon);
+                        if covered && head.history_head != 0 {
+                            pending.push(BatchOperation::Put {
+                                key: owner,
+                                value: encode_head(&head.versions, 0)?,
+                            })?;
+                        }
+                    }
+                }
             }
             if sequence < horizon {
-                below.push((sequence, key));
+                if covered {
+                    pending.push(BatchOperation::Delete { key })?;
+                    changed += 1;
+                } else {
+                    run.push(key);
+                }
             }
         }
-        if !deletes.is_empty() {
-            base.write_batch(&deletes)?;
-            deletes.clear();
-        }
+        changed += discard_older(&mut pending, &mut run)?;
+        pending.flush()?;
         match batch.resume {
-            Some(next) => resume = Some(next),
+            Some(resume) => next = resume,
             None => break,
         }
     }
-    flush_history(base, &mut below, &mut deletes, &mut changed)?;
-    if !deletes.is_empty() {
-        base.write_batch(&deletes)?;
-    }
     Ok(changed)
-}
-
-fn flush_history(
-    base: &dyn Store,
-    below: &mut Vec<(u64, Vec<u8>)>,
-    deletes: &mut Vec<BatchOperation>,
-    changed: &mut u64,
-) -> SpydResult<()> {
-    let Some(newest) = below.iter().map(|(sequence, _)| *sequence).max() else {
-        return Ok(());
-    };
-    for (sequence, key) in below.drain(..) {
-        if sequence == newest {
-            // The kept entry is the oldest version a snapshot at the floor
-            // can still see. Cut its predecessor link so a read never follows
-            // a deleted entry.
-            let raw = base
-                .get(&key)?
-                .ok_or_else(|| corrupt("a version history entry is missing"))?;
-            let entry = decode_history(&raw)?;
-            if entry.previous != 0 {
-                let version = Version {
-                    sequence,
-                    time: entry.time,
-                    tombstone: entry.tombstone,
-                    value: entry.value,
-                };
-                deletes.push(BatchOperation::Put {
-                    key,
-                    value: encode_history(&version, 0)?,
-                });
-            }
-        } else {
-            deletes.push(BatchOperation::Delete { key });
-            *changed = changed.saturating_add(1);
-        }
-    }
-    Ok(())
 }
 
 /// Store a materialised large value as one sequence-zero version head. A
@@ -1727,7 +1878,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[derive(Default)]
-    struct Memory {
+    pub(super) struct Memory {
         map: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     }
 
@@ -1873,13 +2024,14 @@ mod tests {
         );
         assert!(value_entries(&store) >= 10);
 
-        let collected = collect(&raw, clock.current()).unwrap().unwrap();
+        let collected = collect(&raw, clock.current()).unwrap().unwrap_or(raw);
         store
             .write_batch(&[BatchOperation::Put {
                 key: key.clone(),
                 value: collected,
             }])
             .unwrap();
+        collect_history(&store, clock.current()).unwrap();
         let removed = collect_values(&store).unwrap();
         assert_eq!(removed, 5);
         assert_eq!(value_entries(&store), 5);
@@ -1997,7 +2149,7 @@ mod tests {
         }
         let key = data_key();
         let raw = store.get(&key).unwrap().unwrap();
-        let collected = collect(&raw, 30).unwrap().unwrap();
+        let collected = collect(&raw, 30).unwrap().unwrap_or(raw);
         store
             .write_batch(&[BatchOperation::Put {
                 key: key.clone(),
@@ -2005,7 +2157,7 @@ mod tests {
             }])
             .unwrap();
         let removed = collect_history(&store, 30).unwrap();
-        assert_eq!(removed, 23);
+        assert_eq!(removed, 28);
         let raw = store.get(&key).unwrap().unwrap();
         let reader = VersionReader::new(&store);
         assert_eq!(
@@ -2013,10 +2165,10 @@ mod tests {
             Some(b"v30".to_vec())
         );
         assert_eq!(
-            reader.visible_at_sequence(&key, &raw, 24).unwrap(),
-            Some(b"v24".to_vec())
+            reader.visible_at_sequence(&key, &raw, 29).unwrap(),
+            Some(b"v29".to_vec())
         );
-        assert_eq!(reader.visible_at_sequence(&key, &raw, 23).unwrap(), None);
+        assert_eq!(reader.visible_at_sequence(&key, &raw, 28).unwrap(), None);
     }
 
     #[test]
@@ -2132,5 +2284,66 @@ mod tests {
             &crate::catalog::sequence_key(7)
         ));
         assert!(!crate::catalog::is_sequence_key(b"something else"));
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    #[test]
+    fn independent_publications_do_not_advance_snapshot_visibility_before_wait() {
+        let store = super::tests::Memory::default();
+        let clock = CommitClock::load(&store).unwrap();
+        let first_key = vec![DATA_NAMESPACE, 1];
+        let second_key = vec![DATA_NAMESPACE, 2];
+        let first = VersionedStore::new(&store, &clock, 0)
+            .publish_with_extra(
+                &[BatchOperation::Put {
+                    key: first_key.clone(),
+                    value: b"first".to_vec(),
+                }],
+                Some(0),
+                &[],
+                |_| Ok(vec![]),
+            )
+            .unwrap();
+        let second = VersionedStore::new(&store, &clock, 0)
+            .publish_with_extra(
+                &[BatchOperation::Put {
+                    key: second_key.clone(),
+                    value: b"second".to_vec(),
+                }],
+                Some(0),
+                &[],
+                |_| Ok(vec![]),
+            )
+            .unwrap();
+        assert_eq!(clock.current(), 0);
+        assert_eq!(
+            VersionedStore::latest(&store, &clock)
+                .get(&first_key)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            VersionedStore::latest(&store, &clock)
+                .get(&second_key)
+                .unwrap(),
+            None
+        );
+        second.wait().unwrap();
+        assert_eq!(clock.current(), 2);
+        assert_eq!(
+            VersionedStore::latest(&store, &clock)
+                .get(&first_key)
+                .unwrap(),
+            Some(b"first".to_vec())
+        );
+        first.wait().unwrap();
+        assert_eq!(
+            clock.current(),
+            2,
+            "completion cannot move the durable prefix backwards"
+        );
     }
 }
