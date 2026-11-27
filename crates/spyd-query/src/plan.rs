@@ -488,6 +488,15 @@ impl GroupingSets {
     }
 }
 
+/// One base relation locked by a `Plan::LockRows` node.
+#[derive(Debug, Clone)]
+pub struct RowLockTarget {
+    pub collection: Arc<CollectionSchema>,
+    pub key_fields: Vec<usize>,
+    pub mode: crate::LockMode,
+    pub policy: crate::LockPolicy,
+}
+
 /// A query plan.
 #[derive(Debug, Clone)]
 pub enum Plan {
@@ -517,9 +526,7 @@ pub enum Plan {
     },
     LockRows {
         input: Box<Plan>,
-        collection: Arc<CollectionSchema>,
-        key_fields: Vec<usize>,
-        policy: crate::LockPolicy,
+        targets: Vec<RowLockTarget>,
     },
     Filter {
         input: Box<Plan>,
@@ -572,29 +579,32 @@ pub enum Plan {
     },
     /// The nodes a walk reaches, one row per node.
     ///
-    /// The walk starts from the nodes that the input names in `from` and
-    /// follows the edges the input's collection holds, up to `hops` times. It
-    /// reads the whole edge relation once, because a traversal from a node may
-    /// follow any edge and the graph cannot be known from part of it — a
-    /// filter the statement writes above the walk therefore selects the nodes
-    /// it answers for, not the edges it reads.
+    /// The walk starts from `start` (when present) or from the nodes that `input`
+    /// names in `from`, following edges in `direction` up to `hops` times. When
+    /// `graph_index` is attached, execution uses [`crate::graph_index::PersistentGraphReader`]
+    /// directly without scanning the edge table.
     Walk {
-        /// The rows whose `from` value names a node to start from.
         input: Box<Plan>,
-        /// The whole edge relation, which is the graph the walk follows.
-        ///
-        /// It is a second plan rather than a filter of the first because the
-        /// two are different questions: `input` names the nodes the statement
-        /// asks about, and this names the edges the walk may follow. A filter
-        /// written below a walk selects the first, never the second.
         edges: Box<Plan>,
-        /// The column of `edges` that names where an edge starts.
         from: usize,
-        /// The column of `edges` that names where an edge ends.
         to: usize,
-        /// The column of `edges` holding an edge's weight.
         weight: Option<usize>,
+        direction: crate::ml::GraphDirection,
+        start: Option<Expr>,
         hops: Expr,
+        graph_index: Option<(Arc<CollectionSchema>, IndexSchema)>,
+        columns: Vec<Column>,
+    },
+    /// Graph algorithms over an edge relation (`shortest_path`, `graph_degree`,
+    /// `pagerank`, `components`, `strongly_connected_components`, `graph_communities`,
+    /// `graph_betweenness`, `graph_closeness`, `graph_triangles`).
+    GraphAlgo {
+        input: Box<Plan>,
+        edges: Box<Plan>,
+        from: usize,
+        to: usize,
+        algo: BoundGraphAlgo,
+        graph_index: Option<(Arc<CollectionSchema>, IndexSchema)>,
         columns: Vec<Column>,
     },
     /// One row for every element of an array, with the element appended.
@@ -653,6 +663,165 @@ pub enum Plan {
     },
 }
 
+/// Analyzed specification for a [`Plan::GraphAlgo`] node.
+#[derive(Debug, Clone)]
+pub enum BoundGraphAlgo {
+    ShortestPath {
+        direction: crate::ml::GraphDirection,
+        start: Option<Expr>,
+        target: Expr,
+        max_hops: Option<Expr>,
+        weight: Option<usize>,
+    },
+    Degree {
+        node: Option<Expr>,
+    },
+    PageRank {
+        damping: Option<Expr>,
+        tolerance: Option<Expr>,
+        iterations: Option<Expr>,
+    },
+    Components,
+    StronglyConnectedComponents,
+    Communities {
+        iterations: Option<Expr>,
+    },
+    Betweenness {
+        normalized: Option<Expr>,
+    },
+    Closeness,
+    Triangles,
+}
+
+impl BoundGraphAlgo {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            BoundGraphAlgo::ShortestPath { .. } => "shortest_path",
+            BoundGraphAlgo::Degree { .. } => "graph_degree",
+            BoundGraphAlgo::PageRank { .. } => "pagerank",
+            BoundGraphAlgo::Components => "components",
+            BoundGraphAlgo::StronglyConnectedComponents => "strongly_connected_components",
+            BoundGraphAlgo::Communities { .. } => "graph_communities",
+            BoundGraphAlgo::Betweenness { .. } => "graph_betweenness",
+            BoundGraphAlgo::Closeness => "graph_closeness",
+            BoundGraphAlgo::Triangles => "graph_triangles",
+        }
+    }
+
+    pub(crate) fn weight_column(&self) -> Option<usize> {
+        match self {
+            BoundGraphAlgo::ShortestPath { weight, .. } => *weight,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn visit_exprs(&self, visit: &mut impl FnMut(&Expr)) {
+        match self {
+            BoundGraphAlgo::ShortestPath {
+                start,
+                target,
+                max_hops,
+                ..
+            } => {
+                if let Some(e) = start {
+                    visit(e);
+                }
+                visit(target);
+                if let Some(e) = max_hops {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Degree { node } => {
+                if let Some(e) = node {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::PageRank {
+                damping,
+                tolerance,
+                iterations,
+            } => {
+                if let Some(e) = damping {
+                    visit(e);
+                }
+                if let Some(e) = tolerance {
+                    visit(e);
+                }
+                if let Some(e) = iterations {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Communities { iterations } => {
+                if let Some(e) = iterations {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Betweenness { normalized } => {
+                if let Some(e) = normalized {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Components
+            | BoundGraphAlgo::StronglyConnectedComponents
+            | BoundGraphAlgo::Closeness
+            | BoundGraphAlgo::Triangles => {}
+        }
+    }
+
+    pub(crate) fn visit_exprs_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
+        match self {
+            BoundGraphAlgo::ShortestPath {
+                start,
+                target,
+                max_hops,
+                ..
+            } => {
+                if let Some(e) = start {
+                    visit(e);
+                }
+                visit(target);
+                if let Some(e) = max_hops {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Degree { node } => {
+                if let Some(e) = node {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::PageRank {
+                damping,
+                tolerance,
+                iterations,
+            } => {
+                if let Some(e) = damping {
+                    visit(e);
+                }
+                if let Some(e) = tolerance {
+                    visit(e);
+                }
+                if let Some(e) = iterations {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Communities { iterations } => {
+                if let Some(e) = iterations {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Betweenness { normalized } => {
+                if let Some(e) = normalized {
+                    visit(e);
+                }
+            }
+            BoundGraphAlgo::Components
+            | BoundGraphAlgo::StronglyConnectedComponents
+            | BoundGraphAlgo::Closeness
+            | BoundGraphAlgo::Triangles => {}
+        }
+    }
+}
+
 impl Plan {
     /// The columns of the rows that the plan produces.
     pub fn columns(&self) -> &[Column] {
@@ -667,6 +836,7 @@ impl Plan {
             | Plan::Window { columns, .. }
             | Plan::Unnest { columns, .. }
             | Plan::Walk { columns, .. }
+            | Plan::GraphAlgo { columns, .. }
             | Plan::WorkingTable { columns, .. }
             | Plan::Recursive { columns, .. } => columns,
             Plan::SetOperation { left, .. } => left.columns(),
@@ -720,8 +890,11 @@ impl Plan {
             | Plan::Count { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
-            | Plan::Unnest { input, .. }
-            | Plan::Walk { input, .. } => input.visit_external(visit),
+            | Plan::Unnest { input, .. } => input.visit_external(visit),
+            Plan::Walk { input, edges, .. } | Plan::GraphAlgo { input, edges, .. } => {
+                input.visit_external(visit);
+                edges.visit_external(visit);
+            }
             _ => {}
         }
     }
@@ -745,8 +918,10 @@ impl Plan {
             | Plan::Count { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
-            | Plan::Unnest { input, .. }
-            | Plan::Walk { input, .. } => input.work_tables(recursive),
+            | Plan::Unnest { input, .. } => input.work_tables(recursive),
+            Plan::Walk { input, edges, .. } | Plan::GraphAlgo { input, edges, .. } => {
+                input.work_tables(recursive) + edges.work_tables(recursive)
+            }
             Plan::Join { left, right, .. } | Plan::SetOperation { left, right, .. } => {
                 left.work_tables(recursive) + right.work_tables(recursive)
             }
@@ -775,7 +950,7 @@ impl Plan {
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
             | Plan::Unnest { input, .. } => input.visit_scans(visit),
-            Plan::Walk { input, edges, .. } => {
+            Plan::Walk { input, edges, .. } | Plan::GraphAlgo { input, edges, .. } => {
                 input.visit_scans(visit);
                 edges.visit_scans(visit);
             }
@@ -829,6 +1004,7 @@ impl Plan {
         let plan = decorrelate(self);
         let plan = push_filters(plan);
         let mut plan = choose_access(plan, statistics);
+        plan = attach_graph_indexes(plan);
         plan = rank_fulltext_sorts(plan);
         plan = drop_delivered_sorts(plan);
         plan = limit_sorts(plan);
@@ -845,6 +1021,99 @@ impl Plan {
         let width = plan.columns().len();
         mark_needed(&mut plan, (0..width).collect());
         plan
+    }
+}
+
+/// Inspect whether `edges` is an unobstructed single-collection scan carrying
+/// a ready `IndexKind::Graph` covering `(from, to[, weight])`. Returns `None`
+/// whenever RLS, masks, audit rules, or user filters apply so execution safely
+/// falls back to the row-filtered scan.
+fn find_usable_graph_index(
+    edges: &Plan,
+    from: usize,
+    to: usize,
+    weight: Option<usize>,
+) -> Option<(Arc<CollectionSchema>, IndexSchema)> {
+    let Plan::Scan(scan) = edges else {
+        return None;
+    };
+    if scan.filter.is_some() || scan.materialized.is_some() || scan.reads_every_row() {
+        return None;
+    }
+    let from_fid = *scan.field_ids.get(from)?;
+    let to_fid = *scan.field_ids.get(to)?;
+    let weight_fid = match weight {
+        Some(pos) => Some(*scan.field_ids.get(pos)?),
+        None => None,
+    };
+    scan.collection
+        .indexes
+        .iter()
+        .find(|index| {
+            !index.building
+                && index.kind.is_graph()
+                && index.fields.len() >= 2
+                && index.fields[0] == from_fid
+                && index.fields[1] == to_fid
+                && weight_fid.is_none_or(|wf| index.fields.get(2) == Some(&wf))
+        })
+        .cloned()
+        .map(|index| (Arc::clone(&scan.collection), index))
+}
+
+fn attach_graph_indexes(plan: Plan) -> Plan {
+    match plan {
+        Plan::Walk {
+            input,
+            edges,
+            from,
+            to,
+            weight,
+            direction,
+            start,
+            hops,
+            columns,
+            ..
+        } => {
+            let input = Box::new(attach_graph_indexes(*input));
+            let edges = Box::new(attach_graph_indexes(*edges));
+            let graph_index = find_usable_graph_index(&edges, from, to, weight);
+            Plan::Walk {
+                input,
+                edges,
+                from,
+                to,
+                weight,
+                direction,
+                start,
+                hops,
+                graph_index,
+                columns,
+            }
+        }
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            columns,
+            ..
+        } => {
+            let input = Box::new(attach_graph_indexes(*input));
+            let edges = Box::new(attach_graph_indexes(*edges));
+            let graph_index = find_usable_graph_index(&edges, from, to, algo.weight_column());
+            Plan::GraphAlgo {
+                input,
+                edges,
+                from,
+                to,
+                algo,
+                graph_index,
+                columns,
+            }
+        }
+        other => map_inputs(other, attach_graph_indexes),
     }
 }
 
@@ -868,7 +1137,10 @@ fn push_filters(plan: Plan) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
             columns,
         } => Plan::Walk {
             input: Box::new(push_filters(*input)),
@@ -876,7 +1148,27 @@ fn push_filters(plan: Plan) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
+            columns,
+        },
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            columns,
+        } => Plan::GraphAlgo {
+            input: Box::new(push_filters(*input)),
+            edges: Box::new(push_filters_outside(*edges)),
+            from,
+            to,
+            algo,
+            graph_index,
             columns,
         },
         Plan::Filter { input, condition } => {
@@ -927,7 +1219,10 @@ fn push_filters_outside(plan: Plan) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
             columns,
         } => Plan::Walk {
             input: Box::new(push_filters_outside(*input)),
@@ -935,7 +1230,27 @@ fn push_filters_outside(plan: Plan) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
+            columns,
+        },
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            columns,
+        } => Plan::GraphAlgo {
+            input: Box::new(push_filters_outside(*input)),
+            edges: Box::new(push_filters_outside(*edges)),
+            from,
+            to,
+            algo,
+            graph_index,
             columns,
         },
         other => map_inputs(other, push_filters_outside),
@@ -1428,11 +1743,27 @@ fn plan_still_correlated(plan: &Plan) -> bool {
             plan_still_correlated(base) || plan_still_correlated(step)
         }
         Plan::Walk {
-            input, edges, hops, ..
+            input,
+            edges,
+            start,
+            hops,
+            ..
         } => {
-            expression_still_correlated(hops)
+            start.as_ref().is_some_and(expression_still_correlated)
+                || expression_still_correlated(hops)
                 || plan_still_correlated(input)
                 || plan_still_correlated(edges)
+        }
+        Plan::GraphAlgo {
+            input, edges, algo, ..
+        } => {
+            let mut corr = false;
+            algo.visit_exprs(&mut |e| {
+                if expression_still_correlated(e) {
+                    corr = true;
+                }
+            });
+            corr || plan_still_correlated(input) || plan_still_correlated(edges)
         }
     }
 }
@@ -1522,16 +1853,28 @@ fn shift_outer_levels(plan: &mut Plan, from: usize) {
             shift_outer_levels(step, from);
         }
         Plan::Walk {
-            input, edges, hops, ..
+            input,
+            edges,
+            start,
+            hops,
+            ..
         } => {
+            if let Some(start) = start {
+                shift(start);
+            }
             shift(hops);
             shift_outer_levels(input, from);
             shift_outer_levels(edges, from);
         }
-        Plan::Scan(_)
-        | Plan::Values { .. }
-        | Plan::External { .. }
-        | Plan::WorkingTable { .. } => {}
+        Plan::GraphAlgo {
+            input, edges, algo, ..
+        } => {
+            algo.visit_exprs_mut(&mut |e| shift(e));
+            shift_outer_levels(input, from);
+            shift_outer_levels(edges, from);
+        }
+        Plan::Scan(_) | Plan::Values { .. } | Plan::External { .. } | Plan::WorkingTable { .. } => {
+        }
         Plan::TableFunction { arguments, .. } => {
             for argument in arguments {
                 shift(argument);
@@ -1960,16 +2303,9 @@ fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
         | Plan::Values { .. }
         | Plan::External { .. }
         | Plan::TableFunction { .. } => plan,
-        Plan::LockRows {
-            input,
-            collection,
-            key_fields,
-            policy,
-        } => Plan::LockRows {
+        Plan::LockRows { input, targets } => Plan::LockRows {
             input: Box::new(rewrite(*input)),
-            collection,
-            key_fields,
-            policy,
+            targets,
         },
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(rewrite(*input)),
@@ -1990,7 +2326,10 @@ fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
             columns,
         } => Plan::Walk {
             input: Box::new(rewrite(*input)),
@@ -1998,7 +2337,27 @@ fn map_inputs<F: Fn(Plan) -> Plan + Copy>(plan: Plan, rewrite: F) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
+            columns,
+        },
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            columns,
+        } => Plan::GraphAlgo {
+            input: Box::new(rewrite(*input)),
+            edges: Box::new(rewrite(*edges)),
+            from,
+            to,
+            algo,
+            graph_index,
             columns,
         },
         Plan::Unnest {
@@ -2337,9 +2696,31 @@ fn geo_access(scan: &mut Scan) -> Option<Access> {
                 true,
             )
         }
+        Function::GeoContains => {
+            let [Expr::Column { position, .. }, lat, lng] = arguments.as_slice() else {
+                return None;
+            };
+            (
+                GeoQuery::Contains {
+                    lat: lat.clone(),
+                    lng: lng.clone(),
+                },
+                *position,
+                false,
+            )
+        }
         _ => return None,
     };
     let field_id = *scan.field_ids.get(field)?;
+    // A polygon field is indexed by covers, which answer only `geo_contains`;
+    // a point field by its point, which answers every other geo query.
+    let polygon = scan
+        .collection
+        .field_by_id(field_id)
+        .is_some_and(|field| field.data_type == spyd_core::types::datum::DataType::GeoPolygon);
+    if polygon != matches!(query, GeoQuery::Contains { .. }) {
+        return None;
+    }
     let index = if !scan.reads_every_row() {
         scan.collection
             .indexes
@@ -2447,8 +2828,9 @@ fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Pl
                 scan.filter = None;
                 return Plan::Scan(scan);
             }
-            // `geo_near` is an order as well, and `geo_within` and
-            // `geo_radius` narrow a scan through the cells of a geo index.
+            // `geo_near` is an order as well; `geo_within` and `geo_radius`
+            // narrow a scan through the cells of a geo index, and
+            // `geo_contains` through the covers of a polygon index.
             if let Some(access) = geo_access(&mut scan) {
                 let clear = matches!(
                     access,
@@ -2581,9 +2963,9 @@ fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Pl
                 // and the shape-based choice would be discarded for the wrong
                 // reason. The comparison therefore requires statistics that
                 // were actually read.
-                if let Some(stats) = statistics.and_then(|stats| {
-                    stats.get(&scan.collection.id).map(|one| one.as_ref())
-                }) && stats.rows > 0
+                if let Some(stats) = statistics
+                    .and_then(|stats| stats.get(&scan.collection.id).map(|one| one.as_ref()))
+                    && stats.rows > 0
                 {
                     // A full-text index is not compared here: its cost is a
                     // property of the query's terms, which no segment bound
@@ -2594,8 +2976,7 @@ fn choose_access(plan: Plan, statistics: Option<&crate::cost::Statistics>) -> Pl
                         Access::FullText { .. } | Access::MultiFullText { .. }
                     ) {
                         let mut cheapest = scan.access.clone();
-                        let mut cheapest_work =
-                            crate::cost::cost_of(&cheapest, &scan, stats).work;
+                        let mut cheapest_work = crate::cost::cost_of(&cheapest, &scan, stats).work;
                         for candidate in candidates.iter().chain(std::iter::once(&Access::Full)) {
                             let work = crate::cost::cost_of(candidate, &scan, stats).work;
                             if work < cheapest_work {
@@ -2768,8 +3149,7 @@ fn rank_fulltext_sorts(plan: Plan) -> Plan {
                 Plan::Scan(mut scan) => {
                     if let Some(descending) = fulltext_rank(&scan, &keys) {
                         match &mut scan.access {
-                            Access::FullText { rank, .. }
-                            | Access::MultiFullText { rank, .. } => {
+                            Access::FullText { rank, .. } | Access::MultiFullText { rank, .. } => {
                                 *rank = Some(descending);
                             }
                             _ => {}
@@ -2837,7 +3217,8 @@ fn fulltext_rank(scan: &Scan, keys: &[SortKey]) -> Option<bool> {
                     | FullTextKind::FuzzyMatch,
                 crate::expr::Function::Score
             )
-        ) => {
+        ) =>
+        {
             let [Expr::Column { position, .. }, scored] = arguments.as_slice() else {
                 return None;
             };
@@ -3009,7 +3390,11 @@ fn ordered_scan_for(input: &Plan, keys: &[SortKey], wanted: Expr) -> Option<Plan
     // every key has to ask for the direction the index stores.
     let mut best: Option<(IndexSchema, Vec<SortKey>)> = None;
     for index in &scan.collection.indexes {
-        if index.kind.is_fulltext() || index.kind.is_vector() || index.kind.is_geo() {
+        if index.kind.is_fulltext()
+            || index.kind.is_vector()
+            || index.kind.is_geo()
+            || index.kind.is_graph()
+        {
             continue;
         }
         if keys.len() > index.fields.len() {
@@ -3167,11 +3552,11 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             }
             mark_needed(input, used);
         }
-        Plan::LockRows {
-            input, key_fields, ..
-        } => {
+        Plan::LockRows { input, targets } => {
             let mut used = used;
-            used.extend(key_fields.iter().copied());
+            for target in targets {
+                used.extend(target.key_fields.iter().copied());
+            }
             mark_needed(input, used);
         }
         Plan::Limit { input, .. } => mark_needed(input, used),
@@ -3206,18 +3591,49 @@ fn mark_needed(plan: &mut Plan, used: Vec<usize>) {
             mark_needed(left, on_left);
             mark_needed(right, on_right);
         }
-        Plan::Walk { input, edges, .. } => {
-            // The starts are the columns the pipeline above reads. The edge
-            // relation is read whole, because the walk needs every field of
-            // every edge whatever the pipeline asks for.
-            let width = input.columns().len();
-            let read: Vec<usize> = used
+        Plan::Walk {
+            input,
+            edges,
+            from,
+            to,
+            weight,
+            start,
+            hops,
+            ..
+        } => {
+            let mut in_read: Vec<usize> = used
                 .into_iter()
-                .filter(|&position| position < width)
+                .filter(|&position| position < input.columns().len())
                 .collect();
-            mark_needed(input, read);
-            let width = edges.columns().len();
-            mark_needed(edges, (0..width).collect());
+            if let Some(expr) = start {
+                expr.columns(&mut in_read);
+            } else {
+                in_read.push(*from);
+            }
+            hops.columns(&mut in_read);
+            mark_needed(input, in_read);
+            let mut edge_read = vec![*from, *to];
+            if let Some(w) = weight {
+                edge_read.push(*w);
+            }
+            mark_needed(edges, edge_read);
+        }
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            ..
+        } => {
+            let mut in_read = Vec::new();
+            algo.visit_exprs(&mut |e| e.columns(&mut in_read));
+            mark_needed(input, in_read);
+            let mut edge_read = vec![*from, *to];
+            if let Some(w) = algo.weight_column() {
+                edge_read.push(w);
+            }
+            mark_needed(edges, edge_read);
         }
         Plan::Unnest {
             input, expression, ..
@@ -3385,7 +3801,11 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
                     };
                     format!("full-text index {}{field_tag}{query}{order}", index.name)
                 }
-                Access::MultiFullText { fields, query, rank } => {
+                Access::MultiFullText {
+                    fields,
+                    query,
+                    rank,
+                } => {
                     let query = match query {
                         Expr::Literal(Value::String(text) | Value::Text(text)) => {
                             format!(" for \"{text}\"")
@@ -3442,8 +3862,12 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
         Plan::Values { rows, .. } => {
             let _ = writeln!(out, "{indent}values, {} rows", rows.len());
         }
-        Plan::LockRows { input, policy, .. } => {
-            let _ = writeln!(out, "{indent}lock rows ({policy:?})");
+        Plan::LockRows { input, targets } => {
+            let summary: Vec<String> = targets
+                .iter()
+                .map(|t| format!("{} {:?} {:?}", t.collection.name, t.mode, t.policy))
+                .collect();
+            let _ = writeln!(out, "{indent}lock rows ({})", summary.join(", "));
             describe(input, depth + 1, out);
         }
         Plan::Filter { input, .. } => {
@@ -3512,12 +3936,39 @@ fn describe(plan: &Plan, depth: usize, out: &mut String) {
             edges,
             from,
             to,
+            graph_index,
             ..
         } => {
             let columns = edges.columns();
             let start = columns.get(*from).map(|c| c.name.as_str()).unwrap_or("?");
             let end = columns.get(*to).map(|c| c.name.as_str()).unwrap_or("?");
-            let _ = writeln!(out, "{indent}walk {start} -> {end}");
+            let mode = if graph_index.is_some() {
+                " (graph index)"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "{indent}walk{mode} {start} -> {end}");
+            describe(input, depth + 1, out);
+        }
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            ..
+        } => {
+            let columns = edges.columns();
+            let start = columns.get(*from).map(|c| c.name.as_str()).unwrap_or("?");
+            let end = columns.get(*to).map(|c| c.name.as_str()).unwrap_or("?");
+            let indexed = graph_index.is_some()
+                && matches!(
+                    algo,
+                    BoundGraphAlgo::ShortestPath { .. } | BoundGraphAlgo::Degree { .. }
+                );
+            let mode = if indexed { " (graph index)" } else { "" };
+            let _ = writeln!(out, "{indent}{}{} {start} -> {end}", algo.label(), mode);
             describe(input, depth + 1, out);
         }
         Plan::Window {

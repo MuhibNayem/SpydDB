@@ -9,10 +9,12 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use spyd_core::config::SpydConfig;
 use spyd_core::config::NetworkConfig;
+use spyd_core::config::SpydConfig;
 use spyd_query::Database;
-use spyd_server::protocol::{Request, Response, decode_response, encode_request, read_frame, write_frame};
+use spyd_server::protocol::{
+    Request, Response, decode_response, encode_request, read_frame, write_frame,
+};
 use spyd_server::{ClientIdentity, ReplicaRole, Server, ServerConfig};
 
 fn configuration(directory: &std::path::Path) -> SpydConfig {
@@ -62,8 +64,12 @@ fn start(
     database
         .execute("create role writer { grant select, insert on collection(events) }")
         .unwrap();
-    let handle =
-        Server::start(Arc::clone(&database), configuration(directory), server_config).unwrap();
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory),
+        server_config,
+    )
+    .unwrap();
     let port = handle.address().port();
     std::mem::forget(database);
     (handle, port)
@@ -81,7 +87,10 @@ fn query(address: SocketAddr, sql: &str) -> Response {
     write_frame(&mut stream, &body).unwrap();
     let body = read_frame(&mut stream, 1024 * 1024).unwrap();
     assert!(
-        matches!(decode_response(&body).unwrap(), Response::Authenticated { .. }),
+        matches!(
+            decode_response(&body).unwrap(),
+            Response::Authenticated { .. }
+        ),
         "the replica refused authentication"
     );
     let body = encode_request(&Request::Query {
@@ -122,10 +131,7 @@ fn a_replica_answers_an_eventual_read_from_what_it_has_applied() {
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let response = query(
-        address,
-        "events | consistency eventual | pick id, label",
-    );
+    let response = query(address, "events | consistency eventual | pick id, label");
     assert_eq!(
         rows(&response),
         1,
@@ -171,7 +177,10 @@ fn a_replica_refuses_a_write_instead_of_storing_a_row_of_its_own() {
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let message = refusal(&query(address, "events | insert { id: 2, label: \"local\" }"));
+    let message = refusal(&query(
+        address,
+        "events | insert { id: 2, label: \"local\" }",
+    ));
     assert!(
         message.contains("does not accept writes"),
         "the replica accepted a write: {message}"
@@ -199,10 +208,7 @@ fn a_replica_cannot_be_written_to_by_adding_an_eventual_clause() {
         }),
     );
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let message = refusal(&query(
-        address,
-        "events | consistency eventual | delete",
-    ));
+    let message = refusal(&query(address, "events | consistency eventual | delete"));
     assert!(
         message.contains("does not accept writes"),
         "a write hid behind a consistency clause: {message}"

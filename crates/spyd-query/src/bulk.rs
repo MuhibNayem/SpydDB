@@ -122,10 +122,9 @@ pub fn encode(format: &CopyFormat, columns: &[CopyColumn], rows: &[Vec<Value>]) 
 // ------------------------------------------------------------------ Arrow
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, StringArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, StringArray,
+    TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType as ArrowType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -203,7 +202,6 @@ impl Columnar {
             Columnar::Orc => orc_type(data_type),
         }
     }
-
 }
 
 fn arrow_schema(kind: Columnar, columns: &[CopyColumn]) -> Result<Schema> {
@@ -429,16 +427,18 @@ fn arrow_array(physical: &ArrowType, values: &[Value]) -> Result<ArrayRef> {
                     Value::Decimal {
                         mantissa,
                         scale: held,
-                    } => Some(rescale(*mantissa, *held, u8::try_from(*scale).unwrap_or(0))?),
+                    } => Some(rescale(
+                        *mantissa,
+                        *held,
+                        u8::try_from(*scale).unwrap_or(0),
+                    )?),
                     other => return mismatched(physical, other),
                 });
             }
             Arc::new(
                 Decimal128Array::from(out)
                     .with_precision_and_scale(*precision, *scale)
-                    .map_err(|error| {
-                        DecodeError::Damaged(format!("a decimal column: {error}"))
-                    })?,
+                    .map_err(|error| DecodeError::Damaged(format!("a decimal column: {error}")))?,
             ) as ArrayRef
         }
         ArrowType::FixedSizeBinary(16) => {
@@ -527,28 +527,29 @@ fn arrow_value(column: &dyn Array, row: usize) -> Result<Value> {
         ArrowType::Float32 => Value::F32(as_array!(Float32Array, "a Float32Array").value(row)),
         ArrowType::Float64 => Value::F64(as_array!(Float64Array, "a Float64Array").value(row)),
         ArrowType::Utf8 => Value::Text(as_array!(StringArray, "a StringArray").value(row).into()),
-        ArrowType::LargeUtf8 => {
-            Value::Text(as_array!(LargeStringArray, "a LargeStringArray").value(row).into())
-        }
-        ArrowType::Binary => {
-            Value::Bytes(Arc::from(as_array!(BinaryArray, "a BinaryArray").value(row)))
-        }
-        ArrowType::LargeBinary => {
-            Value::Bytes(Arc::from(as_array!(LargeBinaryArray, "a LargeBinaryArray").value(row)))
-        }
+        ArrowType::LargeUtf8 => Value::Text(
+            as_array!(LargeStringArray, "a LargeStringArray")
+                .value(row)
+                .into(),
+        ),
+        ArrowType::Binary => Value::Bytes(Arc::from(
+            as_array!(BinaryArray, "a BinaryArray").value(row),
+        )),
+        ArrowType::LargeBinary => Value::Bytes(Arc::from(
+            as_array!(LargeBinaryArray, "a LargeBinaryArray").value(row),
+        )),
         ArrowType::Date32 => Value::Date(as_array!(Date32Array, "a Date32Array").value(row)),
         ArrowType::Timestamp(unit, _) => {
             let micros = match unit {
-                TimeUnit::Second => {
-                    as_array!(TimestampSecondArray, "a second timestamp")
-                        .value(row)
-                        .saturating_mul(1_000_000)
-                }
-                TimeUnit::Millisecond => {
-                    as_array!(arrow::array::TimestampMillisecondArray, "a millisecond timestamp")
-                        .value(row)
-                        .saturating_mul(1_000)
-                }
+                TimeUnit::Second => as_array!(TimestampSecondArray, "a second timestamp")
+                    .value(row)
+                    .saturating_mul(1_000_000),
+                TimeUnit::Millisecond => as_array!(
+                    arrow::array::TimestampMillisecondArray,
+                    "a millisecond timestamp"
+                )
+                .value(row)
+                .saturating_mul(1_000),
                 TimeUnit::Microsecond => {
                     as_array!(TimestampMicrosecondArray, "a microsecond timestamp").value(row)
                 }
@@ -591,7 +592,11 @@ fn batch_rows(batch: &RecordBatch) -> Result<Vec<Vec<Value>>> {
 }
 
 fn column_names(schema: &Schema) -> Vec<String> {
-    schema.fields().iter().map(|field| field.name().clone()).collect()
+    schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect()
 }
 
 /// Reorder a file's columns to the statement's order and make each cell the
@@ -693,8 +698,10 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
             Some(wide) => Ok(wide),
             None => match &text {
                 Some(text) => text.parse::<u128>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a {label}: a copied column of \
-                                                  {data_type} holds one"))
+                    DecodeError::Damaged(format!(
+                        "`{text}` is not a {label}: a copied column of \
+                                                  {data_type} holds one"
+                    ))
                 }),
                 None => damaged(format!(
                     "a column declared {data_type} holds a value of another type: {value}"
@@ -707,8 +714,10 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
             Some(wide) => Ok(wide),
             None => match &text {
                 Some(text) => text.parse::<i128>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a {label}: a copied column of \
-                                                  {data_type} holds one"))
+                    DecodeError::Damaged(format!(
+                        "`{text}` is not a {label}: a copied column of \
+                                                  {data_type} holds one"
+                    ))
                 }),
                 None => damaged(format!(
                     "a column declared {data_type} holds a value of another type: {value}"
@@ -748,9 +757,10 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
             Value::F32(number) => Value::F32(*number),
             Value::F64(number) => Value::F32(*number as f32),
             other => match as_text(other) {
-                Some(text) => Value::F32(text.parse::<f32>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a float"))
-                })?),
+                Some(text) => Value::F32(
+                    text.parse::<f32>()
+                        .map_err(|_| DecodeError::Damaged(format!("`{text}` is not a float")))?,
+                ),
                 None => return mismatched_type(data_type, &value),
             },
         },
@@ -758,9 +768,10 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
             Value::F64(number) => Value::F64(*number),
             Value::F32(number) => Value::F64(f64::from(*number)),
             other => match as_text(other) {
-                Some(text) => Value::F64(text.parse::<f64>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a float"))
-                })?),
+                Some(text) => Value::F64(
+                    text.parse::<f64>()
+                        .map_err(|_| DecodeError::Damaged(format!("`{text}` is not a float")))?,
+                ),
                 None => return mismatched_type(data_type, &value),
             },
         },
@@ -794,9 +805,9 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
                 DecodeError::Damaged(format!("a value does not fit a column of {data_type}"))
             })?,
             None => match &text {
-                Some(text) => text.parse::<i64>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a timestamp"))
-                })?,
+                Some(text) => text
+                    .parse::<i64>()
+                    .map_err(|_| DecodeError::Damaged(format!("`{text}` is not a timestamp")))?,
                 None => return mismatched_type(data_type, &value),
             },
         }),
@@ -805,18 +816,19 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
                 DecodeError::Damaged(format!("a value does not fit a column of {data_type}"))
             })?,
             None => match &text {
-                Some(text) => text.parse::<i32>().map_err(|_| {
-                    DecodeError::Damaged(format!("`{text}` is not a date"))
-                })?,
+                Some(text) => text
+                    .parse::<i32>()
+                    .map_err(|_| DecodeError::Damaged(format!("`{text}` is not a date")))?,
                 None => return mismatched_type(data_type, &value),
             },
         }),
         DataType::Uuid => match &value {
             Value::Uuid(bytes) => Value::Uuid(*bytes),
             other => match as_text(other) {
-                Some(text) => Value::Uuid(spyd_core::types::uuid::parse(&text).ok_or_else(
-                    || DecodeError::Damaged(format!("`{text}` is not a uuid")),
-                )?),
+                Some(text) => Value::Uuid(
+                    spyd_core::types::uuid::parse(&text)
+                        .ok_or_else(|| DecodeError::Damaged(format!("`{text}` is not a uuid")))?,
+                ),
                 None => return mismatched_type(data_type, &value),
             },
         },
@@ -824,7 +836,9 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
             Value::Json(document) => Value::Json(document.clone()),
             other => match as_text(other) {
                 Some(text) => Value::Json(serde_json::from_str(&text).map_err(|error| {
-                    DecodeError::Damaged(format!("a JSON column holds text that is not JSON: {error}"))
+                    DecodeError::Damaged(format!(
+                        "a JSON column holds text that is not JSON: {error}"
+                    ))
                 })?),
                 None => return mismatched_type(data_type, &value),
             },
@@ -832,11 +846,13 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
         DataType::Xml => match &value {
             Value::Xml(text) => Value::Xml(text.clone()),
             other => match as_text(other) {
-                Some(text) => Value::Xml(
-                    spyd_core::types::xml::Xml::parse(&text).map_err(|error| {
-                        DecodeError::Damaged(format!("an XML column holds text that is not XML: {error}"))
-                    })?,
-                ),
+                Some(text) => {
+                    Value::Xml(spyd_core::types::xml::Xml::parse(&text).map_err(|error| {
+                        DecodeError::Damaged(format!(
+                            "an XML column holds text that is not XML: {error}"
+                        ))
+                    })?)
+                }
                 None => return mismatched_type(data_type, &value),
             },
         },
@@ -850,9 +866,8 @@ fn coerce(value: Value, data_type: &DataType) -> Result<Value> {
 
 /// A narrowed value, or an error saying the value does not fit the column.
 fn fitting<T, E>(narrowed: std::result::Result<T, E>, data_type: &DataType) -> Result<T> {
-    narrowed.map_err(|_| {
-        DecodeError::Damaged(format!("a value does not fit a column of {data_type}"))
-    })
+    narrowed
+        .map_err(|_| DecodeError::Damaged(format!("a value does not fit a column of {data_type}")))
 }
 
 fn mismatched_type<T>(data_type: &DataType, value: &Value) -> Result<T> {
@@ -926,15 +941,16 @@ fn decode_orc(data: &[u8], columns: &[CopyColumn]) -> Result<Vec<Vec<Value>>> {
     }
     // The ORC reader takes its own byte type rather than a `Read`, which is
     // what makes a stripe a slice of the file rather than a copy.
-    let reader = ArrowReaderBuilder::try_new(bytes::Bytes::copy_from_slice(data)).map_err(
-        |error| DecodeError::Damaged(format!("the ORC reader cannot open the file: {error}")),
-    )?;
+    let reader =
+        ArrowReaderBuilder::try_new(bytes::Bytes::copy_from_slice(data)).map_err(|error| {
+            DecodeError::Damaged(format!("the ORC reader cannot open the file: {error}"))
+        })?;
     let names = column_names(reader.schema().as_ref());
     let reader = reader.build();
     let mut rows = Vec::new();
     for batch in reader {
-        let batch = batch
-            .map_err(|error| DecodeError::Damaged(format!("an ORC stripe: {error}")))?;
+        let batch =
+            batch.map_err(|error| DecodeError::Damaged(format!("an ORC stripe: {error}")))?;
         rows.extend(batch_rows(&batch)?);
     }
     project(&names, rows, columns)
@@ -1032,12 +1048,18 @@ fn avro_type(data_type: &DataType) -> Result<serde_json::Value> {
 
     Ok(match data_type {
         DataType::Bool => json!("boolean"),
-        DataType::U8 | DataType::U16 | DataType::U32 | DataType::I8 | DataType::I16
+        DataType::U8
+        | DataType::U16
+        | DataType::U32
+        | DataType::I8
+        | DataType::I16
         | DataType::I32 => json!("int"),
         DataType::U64 | DataType::I64 => json!("long"),
         DataType::F32 => json!("float"),
         DataType::F64 => json!("double"),
-        DataType::String { .. } | DataType::Text | DataType::Xml | DataType::Json => json!("string"),
+        DataType::String { .. } | DataType::Text | DataType::Xml | DataType::Json => {
+            json!("string")
+        }
         DataType::Bytes => json!("bytes"),
         DataType::Timestamp => json!({ "type": "long", "logicalType": "timestamp-micros" }),
         DataType::Date => json!({ "type": "int", "logicalType": "date" }),
@@ -1063,7 +1085,10 @@ fn avro_schema(columns: &[CopyColumn]) -> Result<apache_avro::Schema> {
         .iter()
         .map(|column| {
             let mut field = serde_json::Map::new();
-            field.insert("name".to_owned(), serde_json::Value::String(column.name.clone()));
+            field.insert(
+                "name".to_owned(),
+                serde_json::Value::String(column.name.clone()),
+            );
             // Avro has no nullable type of its own: a null is the first branch
             // of a union, so every field is `["null", <type>]`.
             field.insert(
@@ -1138,10 +1163,7 @@ fn avro_scale(schema: &apache_avro::Schema) -> Option<u8> {
     }
 }
 
-fn avro_value(
-    value: &apache_avro::types::Value,
-    decimal_scale: Option<u8>,
-) -> Result<Value> {
+fn avro_value(value: &apache_avro::types::Value, decimal_scale: Option<u8>) -> Result<Value> {
     use apache_avro::types::Value as Avro;
 
     Ok(match value {
@@ -1231,10 +1253,7 @@ fn encode_avro(columns: &[CopyColumn], rows: &[Vec<Value>]) -> Result<Vec<u8>> {
             // one and a null is branch zero.
             let held = match value {
                 Value::Null => Avro::Union(0, Box::new(Avro::Null)),
-                other => Avro::Union(
-                    1,
-                    Box::new(avro_of(&column.data_type, other)?),
-                ),
+                other => Avro::Union(1, Box::new(avro_of(&column.data_type, other)?)),
             };
             fields.push((column.name.clone(), held));
         }
@@ -1402,7 +1421,9 @@ fn protobuf_message(body: &[u8], columns: &[CopyColumn]) -> Result<Vec<Value>> {
                 let (length, next) = varint(body, at)?;
                 at = next;
                 let end = at.checked_add(length as usize).ok_or_else(|| {
-                    DecodeError::Damaged("a length-delimited field runs past the message".to_owned())
+                    DecodeError::Damaged(
+                        "a length-delimited field runs past the message".to_owned(),
+                    )
                 })?;
                 if end > body.len() {
                     return damaged("a length-delimited field runs past the message");
@@ -1465,11 +1486,9 @@ fn bytes_to_value(data_type: &DataType, bytes: &[u8]) -> Result<Value> {
         DataType::String { .. } | DataType::Text | DataType::Xml => {
             Value::Text(String::from_utf8_lossy(bytes).into_owned().into())
         }
-        DataType::Json => Value::Json(
-            serde_json::from_slice(bytes).map_err(|error| {
-                DecodeError::Damaged(format!("a JSON field that is not JSON: {error}"))
-            })?,
-        ),
+        DataType::Json => Value::Json(serde_json::from_slice(bytes).map_err(|error| {
+            DecodeError::Damaged(format!("a JSON field that is not JSON: {error}"))
+        })?),
         DataType::Bytes => Value::Bytes(Arc::from(bytes)),
         DataType::Decimal { .. } => {
             let text = std::str::from_utf8(bytes)
@@ -1479,7 +1498,10 @@ fn bytes_to_value(data_type: &DataType, bytes: &[u8]) -> Result<Value> {
         }
         DataType::Uuid => {
             if bytes.len() != 16 {
-                return damaged(format!("a uuid field is {} bytes rather than 16", bytes.len()));
+                return damaged(format!(
+                    "a uuid field is {} bytes rather than 16",
+                    bytes.len()
+                ));
             }
             let mut uuid = [0u8; 16];
             uuid.copy_from_slice(bytes);
@@ -1498,7 +1520,9 @@ where
     T: TryFrom<u64>,
 {
     T::try_from(raw).map_err(|_| {
-        DecodeError::Damaged(format!("the Protobuf value {raw} does not fit its column's type"))
+        DecodeError::Damaged(format!(
+            "the Protobuf value {raw} does not fit its column's type"
+        ))
     })
 }
 
@@ -1507,7 +1531,9 @@ where
     T: TryFrom<i64>,
 {
     T::try_from(raw as i64).map_err(|_| {
-        DecodeError::Damaged(format!("the Protobuf value {raw} does not fit its column's type"))
+        DecodeError::Damaged(format!(
+            "the Protobuf value {raw} does not fit its column's type"
+        ))
     })
 }
 
@@ -1534,9 +1560,7 @@ fn encode_protobuf(columns: &[CopyColumn], rows: &[Vec<Value>]) -> Vec<u8> {
                 Value::I16(number) => push_varint_field(&mut message, field, *number as i64 as u64),
                 Value::I32(number) => push_varint_field(&mut message, field, *number as i64 as u64),
                 Value::I64(number) => push_varint_field(&mut message, field, *number as u64),
-                Value::Timestamp(micros) => {
-                    push_varint_field(&mut message, field, *micros as u64)
-                }
+                Value::Timestamp(micros) => push_varint_field(&mut message, field, *micros as u64),
                 Value::Date(days) => push_varint_field(&mut message, field, *days as i64 as u64),
                 Value::F32(number) => {
                     push_varint(&mut message, (field << 3) | 5);
@@ -1555,9 +1579,11 @@ fn encode_protobuf(columns: &[CopyColumn], rows: &[Vec<Value>]) -> Vec<u8> {
                 }
                 Value::Bytes(bytes) => push_bytes_field(&mut message, field, bytes),
                 Value::Uuid(bytes) => push_bytes_field(&mut message, field, bytes),
-                Value::Decimal { mantissa, scale } => {
-                    push_bytes_field(&mut message, field, decimal_text(*mantissa, *scale).as_bytes())
-                }
+                Value::Decimal { mantissa, scale } => push_bytes_field(
+                    &mut message,
+                    field,
+                    decimal_text(*mantissa, *scale).as_bytes(),
+                ),
                 _ => {}
             }
         }
@@ -1629,11 +1655,7 @@ fn decimal_text(mantissa: i128, scale: u8) -> String {
     } else {
         format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
     };
-    if negative {
-        format!("-{body}")
-    } else {
-        body
-    }
+    if negative { format!("-{body}") } else { body }
 }
 
 fn parse_decimal_text(text: &str) -> Result<(i128, u8)> {
@@ -1648,7 +1670,11 @@ fn parse_decimal_text(text: &str) -> Result<(i128, u8)> {
     if whole.is_empty() && fraction.is_empty() {
         return damaged("a decimal field holds no digits");
     }
-    if !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit()) {
+    if !whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|byte| byte.is_ascii_digit())
+    {
         return damaged(format!("`{text}` is not a decimal"));
     }
     let digits = format!("{whole}{fraction}");
@@ -1682,7 +1708,13 @@ mod tests {
             column("ok", DataType::Bool),
             column("at", DataType::Timestamp),
             column("day", DataType::Date),
-            column("amount", DataType::Decimal { precision: 20, scale: 4 }),
+            column(
+                "amount",
+                DataType::Decimal {
+                    precision: 20,
+                    scale: 4,
+                },
+            ),
         ]
     }
 
@@ -1720,7 +1752,11 @@ mod tests {
         assert_eq!(back.len(), rows.len(), "{format:?}: the row count");
         // The large u64 is the whole point: it must come back as the number.
         assert_eq!(back[0][0], Value::U64(LARGE), "{format:?}: the u64");
-        assert_eq!(back[0][1], Value::Text("one".into()), "{format:?}: the text");
+        assert_eq!(
+            back[0][1],
+            Value::Text("one".into()),
+            "{format:?}: the text"
+        );
         assert_eq!(back[1][0], Value::Null, "{format:?}: the null");
         assert_eq!(back[0][3], Value::Bool(true), "{format:?}: the bool");
         assert_eq!(
@@ -1775,7 +1811,14 @@ mod tests {
                 Value::Timestamp(1_767_323_045_000_000),
                 Value::Date(20_454),
             ],
-            vec![Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null],
+            vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ];
         let bytes = encode(&CopyFormat::Avro, &columns, &rows).expect("the rows are written");
         let back = decode(&CopyFormat::Avro, &bytes, &columns).expect("the file is read");
@@ -1814,7 +1857,13 @@ mod tests {
                 Value::Bool(true),
                 Value::Timestamp(1_767_323_045_000_000),
             ],
-            vec![Value::U64(1), Value::Null, Value::Null, Value::Null, Value::Null],
+            vec![
+                Value::U64(1),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ];
         let bytes = encode(&CopyFormat::Protobuf, &columns, &rows).expect("the rows are written");
         let back = decode(&CopyFormat::Protobuf, &bytes, &columns).expect("the file is read");
@@ -1967,8 +2016,8 @@ mod tests {
         let rows = vec![vec![
             Value::Bytes(Arc::from(&[0u8, 159, 146, 150][..])),
             Value::Uuid([
-                0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55,
-                0x44, 0x00, 0x00,
+                0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+                0x00, 0x00,
             ]),
         ]];
         for format in [CopyFormat::Parquet, CopyFormat::Arrow, CopyFormat::Orc] {

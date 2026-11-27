@@ -136,9 +136,14 @@ fn run() -> SpydResult<()> {
     let replication = match &configuration.raft {
         Some(files) => {
             let mut groups = Vec::with_capacity(files.groups.len());
-            for group in files.groups.iter().filter(|group| group.voters.contains(&files.id)) {
+            for group in files
+                .groups
+                .iter()
+                .filter(|group| group.voters.contains(&files.id))
+            {
                 let mut group_engine = engine.clone();
-                group_engine.storage.data_dir = engine.storage.data_dir.join("groups").join(&group.database);
+                group_engine.storage.data_dir =
+                    engine.storage.data_dir.join("groups").join(&group.database);
                 let group_database = Database::open(&group_engine)?;
                 groups.push((group.database.clone(), Arc::new(group_database)));
             }
@@ -217,8 +222,7 @@ fn run() -> SpydResult<()> {
             databases = databases.with(name, group_database);
         }
     }
-    let server =
-        Server::start_with_databases(databases, engine, configuration.server_config())?;
+    let server = Server::start_with_databases(databases, engine, configuration.server_config())?;
     if let Some(cluster) = &replication {
         server.attach_replication(Arc::clone(cluster));
     }
@@ -266,9 +270,16 @@ fn spawn_replicated_bootstrap(
                 if database.engine().replication_read_barrier().is_ok() {
                     match bootstrap(&database, &role) {
                         Ok(()) => return,
-                        Err(error) => eprintln!("the bootstrap role cannot be created yet: {error}"),
+                        Err(error) => {
+                            eprintln!("the bootstrap role cannot be created yet: {error}")
+                        }
                     }
-                } else if database.catalog().security().roles.contains_key(role.as_str()) {
+                } else if database
+                    .catalog()
+                    .security()
+                    .roles
+                    .contains_key(role.as_str())
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(250));

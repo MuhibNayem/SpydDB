@@ -45,9 +45,9 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use spyd_core::types::datum::Value;
 use spyd_wire::{
-    Column, Request, Response, TransactionStatus, WireFormat, decode_response, decode_response_v2,
-    read_frame_versioned, write_frame_in_place, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PORT,
-    HEADER_BYTES,
+    Column, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PORT, HEADER_BYTES, Request, Response,
+    TransactionStatus, WireFormat, decode_response, decode_response_v2, read_frame_versioned,
+    write_frame_in_place,
 };
 
 /// What went wrong.
@@ -79,9 +79,13 @@ impl std::fmt::Display for Error {
         match self {
             Error::Connect(error) => write!(formatter, "cannot connect: {error}"),
             Error::Io(error) => write!(formatter, "the connection failed: {error}"),
-            Error::Authentication(message) => write!(formatter, "authentication refused: {message}"),
+            Error::Authentication(message) => {
+                write!(formatter, "authentication refused: {message}")
+            }
             Error::Query(message) => write!(formatter, "{message}"),
-            Error::Protocol(message) => write!(formatter, "the server said something unexpected: {message}"),
+            Error::Protocol(message) => {
+                write!(formatter, "the server said something unexpected: {message}")
+            }
             Error::Value(message) => write!(formatter, "invalid value: {message}"),
             Error::Schema(message) => write!(formatter, "schema error: {message}"),
             Error::NoResult => write!(formatter, "the query returned no rows"),
@@ -182,9 +186,9 @@ impl Options {
         match authority.rsplit_once(':') {
             Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
                 options.host = host.to_owned();
-                options.port = port.parse().map_err(|_| {
-                    Error::Protocol(format!("`{port}` is not a port"))
-                })?;
+                options.port = port
+                    .parse()
+                    .map_err(|_| Error::Protocol(format!("`{port}` is not a port")))?;
             }
             _ if !authority.is_empty() => options.host = authority.to_owned(),
             _ => {}
@@ -226,7 +230,9 @@ fn parse_query(query: &str, options: &mut Options) -> Result<(), Error> {
             }
             "ca" | "ca_cert" => {
                 if value.is_empty() {
-                    return Err(Error::Protocol("`ca` query option cannot be empty".to_owned()));
+                    return Err(Error::Protocol(
+                        "`ca` query option cannot be empty".to_owned(),
+                    ));
                 }
                 options.ca_cert = Some(PathBuf::from(value));
             }
@@ -266,10 +272,14 @@ fn percent_decode(input: &str) -> Result<String, Error> {
                 )));
             }
             let high = hex_nibble(bytes[index + 1]).ok_or_else(|| {
-                Error::Protocol(format!("invalid percent escape in connection string `{input}`"))
+                Error::Protocol(format!(
+                    "invalid percent escape in connection string `{input}`"
+                ))
             })?;
             let low = hex_nibble(bytes[index + 2]).ok_or_else(|| {
-                Error::Protocol(format!("invalid percent escape in connection string `{input}`"))
+                Error::Protocol(format!(
+                    "invalid percent escape in connection string `{input}`"
+                ))
             })?;
             out.push((high << 4) | low);
             index += 3;
@@ -300,7 +310,11 @@ enum Transport {
 }
 
 impl Transport {
-    fn write_frame_in_place(&mut self, format: WireFormat, frame_buf: &mut [u8]) -> Result<(), Error> {
+    fn write_frame_in_place(
+        &mut self,
+        format: WireFormat,
+        frame_buf: &mut [u8],
+    ) -> Result<(), Error> {
         match self {
             Transport::Plain(reader) => {
                 let stream = reader.get_mut();
@@ -314,7 +328,10 @@ impl Transport {
         Ok(())
     }
 
-    fn read_frame_versioned(&mut self, max_frame_bytes: usize) -> Result<(WireFormat, Vec<u8>), Error> {
+    fn read_frame_versioned(
+        &mut self,
+        max_frame_bytes: usize,
+    ) -> Result<(WireFormat, Vec<u8>), Error> {
         let frame = match self {
             Transport::Plain(reader) => read_frame_versioned(reader, max_frame_bytes),
             Transport::Tls(reader) => read_frame_versioned(&mut **reader, max_frame_bytes),
@@ -371,13 +388,13 @@ fn build_tls_config(ca_cert: Option<&Path>) -> Result<ClientConfig, Error> {
             )));
         }
     }
-    Ok(ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| Error::Protocol(format!("cannot configure TLS protocols: {error}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::Protocol(format!("cannot configure TLS protocols: {error}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 }
 
 pub(crate) fn build_tls_client_config(
@@ -389,9 +406,8 @@ pub(crate) fn build_tls_client_config(
         .as_deref()
         .unwrap_or(&options.host)
         .to_owned();
-    let server_name = ServerName::try_from(name.clone()).map_err(|error| {
-        Error::Protocol(format!("invalid TLS server name `{name}`: {error}"))
-    })?;
+    let server_name = ServerName::try_from(name.clone())
+        .map_err(|error| Error::Protocol(format!("invalid TLS server name `{name}`: {error}")))?;
     Ok((Arc::new(config), server_name))
 }
 
@@ -463,7 +479,9 @@ impl Client {
             })?;
             let mut tls = StreamOwned::new(connection, stream);
             while tls.conn.is_handshaking() {
-                tls.conn.complete_io(&mut tls.sock).map_err(Error::Connect)?;
+                tls.conn
+                    .complete_io(&mut tls.sock)
+                    .map_err(Error::Connect)?;
             }
             Transport::Tls(Box::new(BufReader::with_capacity(64 * 1024, tls)))
         } else {

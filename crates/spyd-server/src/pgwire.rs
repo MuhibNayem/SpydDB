@@ -149,9 +149,7 @@ pub(crate) fn start(
         })?
         .next()
         .ok_or_else(|| {
-            SpydError::InvalidArgument(
-                "the PostgreSQL bind address resolves to nothing".to_owned(),
-            )
+            SpydError::InvalidArgument("the PostgreSQL bind address resolves to nothing".to_owned())
         })?;
     if !address.ip().is_loopback() && tls.is_none() {
         return Err(SpydError::InvalidArgument(
@@ -1207,9 +1205,8 @@ fn parse_startup_parameters(payload: &[u8]) -> Result<HashMap<String, String>, S
         parameters.insert(
             String::from_utf8(key.to_vec())
                 .map_err(|_| SpydError::InvalidArgument("startup key is not UTF-8".to_owned()))?,
-            String::from_utf8(value.to_vec()).map_err(|_| {
-                SpydError::InvalidArgument("startup value is not UTF-8".to_owned())
-            })?,
+            String::from_utf8(value.to_vec())
+                .map_err(|_| SpydError::InvalidArgument("startup value is not UTF-8".to_owned()))?,
         );
     }
     Ok(parameters)
@@ -2088,9 +2085,7 @@ impl Connection {
             Value::F64(number) => serde_json::Number::from_f64(*number)
                 .map(serde_json::Value::Number)
                 .unwrap_or(serde_json::Value::Null),
-            Value::Text(text) | Value::String(text) => {
-                serde_json::Value::String(text.to_string())
-            }
+            Value::Text(text) | Value::String(text) => serde_json::Value::String(text.to_string()),
             Value::Bytes(bytes) => serde_json::Value::String(
                 bytes
                     .iter()
@@ -3669,12 +3664,7 @@ impl<'a> Cursor<'a> {
 fn transaction_error(error: SpydError) -> SqlError {
     if matches!(
         error,
-        SpydError::Replication { .. }
-            | SpydError::Query(
-                spyd_core::error::QueryError::SerializationConflict(_)
-                    | spyd_core::error::QueryError::LockUnavailable(_)
-                    | spyd_core::error::QueryError::DeadlockDetected(_)
-            )
+        SpydError::Replication { .. } | SpydError::Query(_) | SpydError::Security(_)
     ) {
         engine_error(error)
     } else {
@@ -3703,6 +3693,10 @@ fn engine_error(error: SpydError) -> SqlError {
                 "42P01"
             } else if message.contains("permission") || message.contains("not allowed") {
                 "42501"
+            } else if message.contains("nullable side of an outer join")
+                || message.contains("cannot lock")
+            {
+                "0A000"
             } else if message.contains("unique") {
                 "23505"
             } else if message.contains("cancelled") {

@@ -353,7 +353,28 @@ fn plan_label(plan: &Plan) -> String {
         Plan::Aggregate { .. } => "aggregate".to_owned(),
         Plan::Window { .. } => "window".to_owned(),
         Plan::Unnest { .. } => "unnest".to_owned(),
-        Plan::Walk { .. } => "walk".to_owned(),
+        Plan::Walk { graph_index, .. } => {
+            if graph_index.is_some() {
+                "walk (graph index)".to_owned()
+            } else {
+                "walk".to_owned()
+            }
+        }
+        Plan::GraphAlgo {
+            algo, graph_index, ..
+        } => {
+            let indexed = graph_index.is_some()
+                && matches!(
+                    algo,
+                    crate::plan::BoundGraphAlgo::ShortestPath { .. }
+                        | crate::plan::BoundGraphAlgo::Degree { .. }
+                );
+            if indexed {
+                format!("{} (graph index)", algo.label())
+            } else {
+                algo.label().to_owned()
+            }
+        }
         Plan::Join { .. } => "join".to_owned(),
         Plan::SetOperation { .. } => "set operation".to_owned(),
         Plan::WorkingTable { .. } => "working table".to_owned(),
@@ -399,6 +420,8 @@ pub struct Runtime<'a> {
     /// This is the seam a test uses: an archive is read through the same
     /// interface whether the bytes are in a bucket or in memory.
     pub object_store: Option<&'a std::sync::Arc<dyn spyd_connect::ObjectStore>>,
+    /// Hop and visited-node bounds for graph traversals and shortest paths.
+    pub graph_limits: crate::ml::GraphLimits,
 }
 
 /// The sentinel of a budget with no deadline.
@@ -472,6 +495,7 @@ impl<'a> Runtime<'a> {
             transports: self.transports,
             s3: self.s3,
             object_store: self.object_store,
+            graph_limits: self.graph_limits,
         }
     }
 
@@ -503,6 +527,7 @@ impl<'a> Runtime<'a> {
             transports: self.transports,
             s3: self.s3,
             object_store: self.object_store,
+            graph_limits: self.graph_limits,
         }
     }
 }
@@ -694,16 +719,20 @@ fn open_unprofiled<'a>(
         Plan::TableFunction {
             arguments, body, ..
         } => Box::new(TableFunctionOperator::open(arguments, body, runtime)?),
-        Plan::LockRows {
-            input,
-            collection,
-            policy,
-            ..
-        } => Box::new(LockRowsOperator {
+        Plan::LockRows { input, targets } => Box::new(LockRowsOperator {
             input: open(input, runtime)?,
-            codec: RowCodec::new(collection.clone()).with_tenant(runtime.tenant),
+            targets: targets
+                .iter()
+                .map(|target| {
+                    (
+                        RowCodec::new(target.collection.clone()).with_tenant(runtime.tenant),
+                        target.key_fields.clone(),
+                        target.mode,
+                        target.policy,
+                    )
+                })
+                .collect(),
             runtime,
-            policy: *policy,
         }),
         Plan::Filter { input, condition } => Box::new(FilterOperator {
             input: open(input, runtime)?,
@@ -765,17 +794,44 @@ fn open_unprofiled<'a>(
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
-            ..
+            graph_index,
+            columns,
         } => Box::new(WalkOperator {
             input: open(input, runtime)?,
             edges: open(edges, runtime)?,
             from: *from,
             to: *to,
             weight: *weight,
-            hops: Some(hops),
+            direction: *direction,
+            start: start.as_ref(),
+            hops,
+            graph_index: graph_index.clone(),
+            node_type: columns[0].ty.data_type(),
             runtime,
-            walked: None,
+            initialized: false,
+            pending: VecDeque::new(),
+        }),
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            columns,
+        } => Box::new(GraphAlgoOperator {
+            input: open(input, runtime)?,
+            edges: open(edges, runtime)?,
+            from: *from,
+            to: *to,
+            algo,
+            graph_index: graph_index.clone(),
+            node_type: columns[0].ty.data_type(),
+            runtime,
+            initialized: false,
             pending: VecDeque::new(),
         }),
         Plan::Unnest {
@@ -1312,6 +1368,20 @@ impl RowCodec {
             )?;
         }
         Ok(())
+    }
+
+    /// The key under which `row` is stored when primary-key values sit at
+    /// arbitrary column offsets (for example in a joined row).
+    pub fn row_key_at(&self, row: &[Value], key_fields: &[usize]) -> SpydResult<Vec<u8>> {
+        let mut primary = Vec::new();
+        for (&row_pos, &codec_pos) in key_fields.iter().zip(&self.key) {
+            let value = row.get(row_pos).ok_or_else(|| {
+                SpydError::Internal("row lock key field position out of bounds".to_owned())
+            })?;
+            let (_, data_type) = &self.fields[codec_pos];
+            encode_value(&mut primary, value, data_type, Direction::Ascending)?;
+        }
+        self.row_key_from_primary(&primary)
     }
 
     /// The key under which `row` is stored.
@@ -3022,8 +3092,7 @@ pub(crate) fn eval_fulltext_index_node(
     let fold_prefix = fulltext::folded_postings_prefix_for(codec, index, field_ordinal);
     match node {
         fulltext::QueryNode::Term { natural, boost, .. } => {
-            let found =
-                scan_natural_summary_postings(runtime, &nat_prefix, natural, index, read)?;
+            let found = scan_natural_summary_postings(runtime, &nat_prefix, natural, index, read)?;
             let df = found.len() as u64;
             let mut out = HashMap::with_capacity(found.len());
             for (primary, (doc_len, tf)) in found {
@@ -3067,10 +3136,7 @@ pub(crate) fn eval_fulltext_index_node(
                     return Ok(IndexEval::Exact(HashMap::new()));
                 }
                 common = Some(match common {
-                    None => summary
-                        .into_iter()
-                        .map(|(k, (len, _))| (k, len))
-                        .collect(),
+                    None => summary.into_iter().map(|(k, (len, _))| (k, len)).collect(),
                     Some(prev) => prev
                         .into_iter()
                         .filter(|(k, _)| summary.contains_key(k))
@@ -3200,8 +3266,11 @@ pub(crate) fn eval_fulltext_index_node(
                     return Ok(IndexEval::NeedFullScan);
                 }
                 if cand_term.chars().count().abs_diff(target_chars) <= *max_distance
-                    && let Some(dist) =
-                        crate::text_analysis::damerau_levenshtein_bounded(&cand_term, term, *max_distance)
+                    && let Some(dist) = crate::text_analysis::damerau_levenshtein_bounded(
+                        &cand_term,
+                        term,
+                        *max_distance,
+                    )
                 {
                     matched_terms += 1;
                     if matched_terms > fulltext::MAX_FUZZY_EXPANSIONS {
@@ -3261,19 +3330,19 @@ pub(crate) fn eval_fulltext_index_node(
                     let mut current_term: Option<String> = None;
                     let mut current_rows: Vec<(Vec<u8>, u32, u32)> = Vec::new();
                     let mut scanned_terms = 0usize;
-                    let flush =
-                        |rows: &mut Vec<(Vec<u8>, u32, u32)>, out: &mut HashMap<Vec<u8>, f64>| {
-                            if rows.is_empty() {
-                                return;
-                            }
-                            let df = rows.len() as u64;
-                            for (primary, doc_len, tf) in rows.drain(..) {
-                                let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost * 0.7;
-                                out.entry(primary)
-                                    .and_modify(|prev| *prev = prev.max(s))
-                                    .or_insert(s);
-                            }
-                        };
+                    let flush = |rows: &mut Vec<(Vec<u8>, u32, u32)>,
+                                 out: &mut HashMap<Vec<u8>, f64>| {
+                        if rows.is_empty() {
+                            return;
+                        }
+                        let df = rows.len() as u64;
+                        for (primary, doc_len, tf) in rows.drain(..) {
+                            let s = fulltext::bm25_term(corpus, doc_len, tf, df) * *boost * 0.7;
+                            out.entry(primary)
+                                .and_modify(|prev| *prev = prev.max(s))
+                                .or_insert(s);
+                        }
+                    };
                     let mut next = Some(start);
                     while let Some(at) = next {
                         runtime.budget.check_deadline()?;
@@ -3586,9 +3655,7 @@ pub(crate) fn eval_fulltext_index_node(
             }
             let out: HashMap<Vec<u8>, f64> = agg
                 .into_iter()
-                .filter_map(|(k, (hits, total))| {
-                    (hits >= *min_should_match).then_some((k, total))
-                })
+                .filter_map(|(k, (hits, total))| (hits >= *min_should_match).then_some((k, total)))
                 .collect();
             if out.is_empty() || !is_superset {
                 Ok(IndexEval::Exact(out))
@@ -3646,10 +3713,7 @@ fn order_fulltext_candidates(
     rank: Option<bool>,
     runtime: &Runtime<'_>,
 ) -> SpydResult<FullTextRows> {
-    let held = candidates
-        .keys()
-        .map(|key| key.len() + 24)
-        .sum::<usize>();
+    let held = candidates.keys().map(|key| key.len() + 24).sum::<usize>();
     runtime.budget.take(held)?;
     let mut ordered: Vec<(Vec<u8>, f64)> = candidates.into_iter().collect();
     match rank {
@@ -3725,7 +3789,9 @@ pub(crate) fn fulltext_rows(
         &mut read,
     )? {
         IndexEval::NeedFullScan => Ok(None),
-        IndexEval::Exact(candidates) => Ok(Some(order_fulltext_candidates(candidates, rank, runtime)?)),
+        IndexEval::Exact(candidates) => {
+            Ok(Some(order_fulltext_candidates(candidates, rank, runtime)?))
+        }
         IndexEval::CandidateSuperset(candidates) => {
             let verified = verify_fulltext_superset(
                 runtime,
@@ -4449,104 +4515,92 @@ impl<'a> ScanOperator<'a> {
             (None, None)
         } else {
             match &scan.access {
-            Access::Full => {
-                let prefix = codec.row_prefix();
-                let end = prefix_end(&prefix);
-                (None, Some((prefix, end)))
-            }
-            Access::Primary(range) => {
-                let fields: Vec<(u16, DataType)> = codec
-                    .key
-                    .iter()
-                    .map(|&position| (codec.fields[position].0, codec.fields[position].1.clone()))
-                    .collect();
-                if codec.is_partitioned() {
-                    // A row is stored under its partition, so a range of the
-                    // primary key reaches one partition only when it fixes
-                    // the partition field. A partition that it does not name
-                    // is never guessed: the scan reads every partition and
-                    // the condition of the scan rejects what lies outside the
-                    // range.
-                    match partition_bounds(&codec, &fields, range, runtime)? {
-                        Some((prefix, fixed)) => {
-                            let mut range = range.clone();
-                            range.equal.drain(..fixed);
-                            (
-                                None,
-                                key_bounds(
-                                    prefix,
-                                    &fields[fixed..],
-                                    &range,
-                                    runtime,
-                                    false,
-                                    0,
-                                    &[],
-                                )?,
-                            )
-                        }
-                        None => {
-                            let prefix = codec.row_prefix_all();
-                            let end = prefix_end(&prefix);
-                            (None, Some((prefix, end)))
-                        }
-                    }
-                } else {
-                    (
-                        None,
-                        key_bounds(codec.row_prefix(), &fields, range, runtime, false, 0, &[])?,
-                    )
-                }
-            }
-            Access::Geo {
-                index,
-                field,
-                query,
-            } => {
-                if let Some(index) = index.clone() {
-                    fulltext = Some(geo_rows(scan, runtime, &codec, &index, *field, query)?);
-                    (None, None)
-                } else {
+                Access::Full => {
                     let prefix = codec.row_prefix();
                     let end = prefix_end(&prefix);
                     (None, Some((prefix, end)))
                 }
-            }
-            Access::Intersect { accesses } => {
-                let mut candidates: Option<HashSet<Vec<u8>>> = None;
-                for access in accesses {
-                    let keys = match access {
-                        Access::FullText {
-                            index,
-                            field_ordinal,
-                            query,
-                            extra,
-                            kind,
-                            rank,
-                        } => fulltext_rows(
-                            scan,
-                            runtime,
-                            &codec,
-                            index,
-                            *field_ordinal,
-                            query,
-                            extra.as_ref(),
-                            *kind,
-                            *rank,
-                        )?
-                        .ok_or_else(|| {
-                            spyd_core::error::QueryError::TypeError(
-                                "the full-text index cannot take part in this intersection"
-                                    .to_owned(),
-                            )
-                        })?
-                        .keys
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                        Access::MultiFullText {
-                            fields,
-                            query,
-                            rank,
-                        } => multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?
+                Access::Primary(range) => {
+                    let fields: Vec<(u16, DataType)> = codec
+                        .key
+                        .iter()
+                        .map(|&position| {
+                            (codec.fields[position].0, codec.fields[position].1.clone())
+                        })
+                        .collect();
+                    if codec.is_partitioned() {
+                        // A row is stored under its partition, so a range of the
+                        // primary key reaches one partition only when it fixes
+                        // the partition field. A partition that it does not name
+                        // is never guessed: the scan reads every partition and
+                        // the condition of the scan rejects what lies outside the
+                        // range.
+                        match partition_bounds(&codec, &fields, range, runtime)? {
+                            Some((prefix, fixed)) => {
+                                let mut range = range.clone();
+                                range.equal.drain(..fixed);
+                                (
+                                    None,
+                                    key_bounds(
+                                        prefix,
+                                        &fields[fixed..],
+                                        &range,
+                                        runtime,
+                                        false,
+                                        0,
+                                        &[],
+                                    )?,
+                                )
+                            }
+                            None => {
+                                let prefix = codec.row_prefix_all();
+                                let end = prefix_end(&prefix);
+                                (None, Some((prefix, end)))
+                            }
+                        }
+                    } else {
+                        (
+                            None,
+                            key_bounds(codec.row_prefix(), &fields, range, runtime, false, 0, &[])?,
+                        )
+                    }
+                }
+                Access::Geo {
+                    index,
+                    field,
+                    query,
+                } => {
+                    if let Some(index) = index.clone() {
+                        fulltext = Some(geo_rows(scan, runtime, &codec, &index, *field, query)?);
+                        (None, None)
+                    } else {
+                        let prefix = codec.row_prefix();
+                        let end = prefix_end(&prefix);
+                        (None, Some((prefix, end)))
+                    }
+                }
+                Access::Intersect { accesses } => {
+                    let mut candidates: Option<HashSet<Vec<u8>>> = None;
+                    for access in accesses {
+                        let keys = match access {
+                            Access::FullText {
+                                index,
+                                field_ordinal,
+                                query,
+                                extra,
+                                kind,
+                                rank,
+                            } => fulltext_rows(
+                                scan,
+                                runtime,
+                                &codec,
+                                index,
+                                *field_ordinal,
+                                query,
+                                extra.as_ref(),
+                                *kind,
+                                *rank,
+                            )?
                             .ok_or_else(|| {
                                 spyd_core::error::QueryError::TypeError(
                                     "the full-text index cannot take part in this intersection"
@@ -4556,163 +4610,182 @@ impl<'a> ScanOperator<'a> {
                             .keys
                             .into_iter()
                             .collect::<Vec<_>>(),
-                        Access::Vector {
-                            index,
-                            field,
-                            query,
-                            k,
-                            metric,
-                        } => {
-                            let index = index.as_ref().ok_or_else(|| {
-                                spyd_core::error::QueryError::TypeError(
-                                    "the vector index cannot take part in this intersection"
-                                        .to_owned(),
-                                )
-                            })?;
-                            vector_rows(scan, runtime, &codec, index, *field, query, k, *metric)?
+                            Access::MultiFullText {
+                                fields,
+                                query,
+                                rank,
+                            } => multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?
+                                .ok_or_else(|| {
+                                    spyd_core::error::QueryError::TypeError(
+                                        "the full-text index cannot take part in this intersection"
+                                            .to_owned(),
+                                    )
+                                })?
+                                .keys
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                            Access::Vector {
+                                index,
+                                field,
+                                query,
+                                k,
+                                metric,
+                            } => {
+                                let index = index.as_ref().ok_or_else(|| {
+                                    spyd_core::error::QueryError::TypeError(
+                                        "the vector index cannot take part in this intersection"
+                                            .to_owned(),
+                                    )
+                                })?;
+                                vector_rows(
+                                    scan, runtime, &codec, index, *field, query, k, *metric,
+                                )?
                                 .keys
                                 .into_iter()
                                 .collect()
-                        }
-                        Access::Geo {
-                            index,
-                            field,
-                            query,
-                        } => {
-                            let index = index.as_ref().ok_or_else(|| {
-                                spyd_core::error::QueryError::TypeError(
-                                    "the geo index cannot take part in this intersection"
-                                        .to_owned(),
-                                )
-                            })?;
-                            geo_rows(scan, runtime, &codec, index, *field, query)?
-                                .keys
-                                .into_iter()
-                                .collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    let set: HashSet<Vec<u8>> = keys.into_iter().collect();
-                    candidates = Some(match candidates {
-                        None => set,
-                        Some(current) => current.intersection(&set).cloned().collect(),
-                    });
-                }
-                let mut keys: Vec<Vec<u8>> = candidates.unwrap_or_default().into_iter().collect();
-                keys.sort_unstable();
-                let held = keys.iter().map(|key| key.len() + 16).sum::<usize>();
-                runtime.budget.take(held)?;
-                fulltext = Some(FullTextRows {
-                    keys: keys.into(),
-                    held,
-                    keys_are_primary: true,
-                });
-                (None, None)
-            }
-            Access::Vector {
-                index,
-                field,
-                query,
-                k,
-                metric,
-            } => {
-                fulltext = Some(match index {
-                    Some(index) => {
-                        vector_rows(scan, runtime, &codec, index, *field, query, k, *metric)?
+                            }
+                            Access::Geo {
+                                index,
+                                field,
+                                query,
+                            } => {
+                                let index = index.as_ref().ok_or_else(|| {
+                                    spyd_core::error::QueryError::TypeError(
+                                        "the geo index cannot take part in this intersection"
+                                            .to_owned(),
+                                    )
+                                })?;
+                                geo_rows(scan, runtime, &codec, index, *field, query)?
+                                    .keys
+                                    .into_iter()
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        let set: HashSet<Vec<u8>> = keys.into_iter().collect();
+                        candidates = Some(match candidates {
+                            None => set,
+                            Some(current) => current.intersection(&set).cloned().collect(),
+                        });
                     }
-                    // A row policy or a mask makes the scan read every row
-                    // and measure the vector that the session may see. The
-                    // graph is not read, so a hidden row cannot influence the
-                    // answer or the work that the query does.
-                    None => secure_vector_rows(scan, runtime, &codec, *field, query, k, *metric)?,
-                });
-                (None, None)
-            }
-            Access::FullText {
-                index,
-                field_ordinal,
-                query,
-                extra,
-                kind,
-                rank,
-            } => {
-                fulltext = fulltext_rows(
-                    scan,
-                    runtime,
-                    &codec,
+                    let mut keys: Vec<Vec<u8>> =
+                        candidates.unwrap_or_default().into_iter().collect();
+                    keys.sort_unstable();
+                    let held = keys.iter().map(|key| key.len() + 16).sum::<usize>();
+                    runtime.budget.take(held)?;
+                    fulltext = Some(FullTextRows {
+                        keys: keys.into(),
+                        held,
+                        keys_are_primary: true,
+                    });
+                    (None, None)
+                }
+                Access::Vector {
                     index,
-                    *field_ordinal,
+                    field,
                     query,
-                    extra.as_ref(),
-                    *kind,
-                    *rank,
-                )?;
-                if fulltext.is_some() {
+                    k,
+                    metric,
+                } => {
+                    fulltext = Some(match index {
+                        Some(index) => {
+                            vector_rows(scan, runtime, &codec, index, *field, query, k, *metric)?
+                        }
+                        // A row policy or a mask makes the scan read every row
+                        // and measure the vector that the session may see. The
+                        // graph is not read, so a hidden row cannot influence the
+                        // answer or the work that the query does.
+                        None => {
+                            secure_vector_rows(scan, runtime, &codec, *field, query, k, *metric)?
+                        }
+                    });
                     (None, None)
-                } else {
-                    let prefix = codec.row_prefix();
-                    let end = prefix_end(&prefix);
-                    (None, Some((prefix, end)))
+                }
+                Access::FullText {
+                    index,
+                    field_ordinal,
+                    query,
+                    extra,
+                    kind,
+                    rank,
+                } => {
+                    fulltext = fulltext_rows(
+                        scan,
+                        runtime,
+                        &codec,
+                        index,
+                        *field_ordinal,
+                        query,
+                        extra.as_ref(),
+                        *kind,
+                        *rank,
+                    )?;
+                    if fulltext.is_some() {
+                        (None, None)
+                    } else {
+                        let prefix = codec.row_prefix();
+                        let end = prefix_end(&prefix);
+                        (None, Some((prefix, end)))
+                    }
+                }
+                Access::MultiFullText {
+                    fields,
+                    query,
+                    rank,
+                } => {
+                    fulltext = multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?;
+                    if fulltext.is_some() {
+                        (None, None)
+                    } else {
+                        let prefix = codec.row_prefix();
+                        let end = prefix_end(&prefix);
+                        (None, Some((prefix, end)))
+                    }
+                }
+                Access::Ordered { index, range, .. } => {
+                    // The ordered scan reads the index in its own order, so its
+                    // bounds are the same range an ordinary index scan would use;
+                    // what differs is when it stops, which `next` decides.
+                    let fields: Vec<(u16, DataType)> = index
+                        .fields
+                        .iter()
+                        .map(|id| (*id, codec.fields[codec.position(*id)].1.clone()))
+                        .collect();
+                    let prefix = codec.index_prefix_of(index.id);
+                    (
+                        Some(index),
+                        key_bounds(
+                            prefix,
+                            &fields,
+                            range,
+                            runtime,
+                            index.kind == crate::catalog::IndexKind::Blind,
+                            scan.collection.id,
+                            &index.directions,
+                        )?,
+                    )
+                }
+                Access::Index { index, range } => {
+                    let fields: Vec<(u16, DataType)> = index
+                        .fields
+                        .iter()
+                        .map(|id| (*id, codec.fields[codec.position(*id)].1.clone()))
+                        .collect();
+                    let prefix = codec.index_prefix_of(index.id);
+                    (
+                        Some(index),
+                        key_bounds(
+                            prefix,
+                            &fields,
+                            range,
+                            runtime,
+                            index.kind == crate::catalog::IndexKind::Blind,
+                            scan.collection.id,
+                            &index.directions,
+                        )?,
+                    )
                 }
             }
-            Access::MultiFullText {
-                fields,
-                query,
-                rank,
-            } => {
-                fulltext = multi_fulltext_rows(scan, runtime, &codec, fields, query, *rank)?;
-                if fulltext.is_some() {
-                    (None, None)
-                } else {
-                    let prefix = codec.row_prefix();
-                    let end = prefix_end(&prefix);
-                    (None, Some((prefix, end)))
-                }
-            }
-            Access::Ordered { index, range, .. } => {
-                // The ordered scan reads the index in its own order, so its
-                // bounds are the same range an ordinary index scan would use;
-                // what differs is when it stops, which `next` decides.
-                let fields: Vec<(u16, DataType)> = index
-                    .fields
-                    .iter()
-                    .map(|id| (*id, codec.fields[codec.position(*id)].1.clone()))
-                    .collect();
-                let prefix = codec.index_prefix_of(index.id);
-                (
-                    Some(index),
-                    key_bounds(
-                        prefix,
-                        &fields,
-                        range,
-                        runtime,
-                        index.kind == crate::catalog::IndexKind::Blind,
-                        scan.collection.id,
-                        &index.directions,
-                    )?,
-                )
-            }
-            Access::Index { index, range } => {
-                let fields: Vec<(u16, DataType)> = index
-                    .fields
-                    .iter()
-                    .map(|id| (*id, codec.fields[codec.position(*id)].1.clone()))
-                    .collect();
-                let prefix = codec.index_prefix_of(index.id);
-                (
-                    Some(index),
-                    key_bounds(
-                        prefix,
-                        &fields,
-                        range,
-                        runtime,
-                        index.kind == crate::catalog::IndexKind::Blind,
-                        scan.collection.id,
-                        &index.directions,
-                    )?,
-                )
-            }
-        }
         };
         // A segment is the unit a column store decodes, so a scan of one is
         // cheapest when it reads whole segments and filters them. That is what
@@ -5947,6 +6020,7 @@ struct WorkerRuntime<'a> {
     columnar_zone_maps: bool,
     columnar_vectorized: bool,
     policy_audit: bool,
+    graph_limits: crate::ml::GraphLimits,
     context: WorkerContext<'a>,
 }
 
@@ -5962,6 +6036,7 @@ impl<'a> WorkerRuntime<'a> {
             columnar_zone_maps: runtime.columnar_zone_maps,
             columnar_vectorized: runtime.columnar_vectorized,
             policy_audit: runtime.policy_audit,
+            graph_limits: runtime.graph_limits,
             context: WorkerContext::of(&runtime.context),
         }
     }
@@ -5987,6 +6062,7 @@ impl<'a> WorkerRuntime<'a> {
             transports: None,
             s3: None,
             object_store: None,
+            graph_limits: self.graph_limits,
         }
     }
 }
@@ -6860,8 +6936,8 @@ pub fn verify_external(
         // now rather than on the first query: a declaration that names a bucket
         // this binary cannot reach is a mistake the statement that wrote it is
         // the right place to report.
-        let location = spyd_connect::transport::Location::parse(&table.location)
-            .map_err(connect_error)?;
+        let location =
+            spyd_connect::transport::Location::parse(&table.location).map_err(connect_error)?;
         if matches!(location, spyd_connect::transport::Location::Object { .. }) && s3.is_none() {
             return Err(SpydError::InvalidArgument(format!(
                 "the lake table `{}` reads `{}`, and this binary has no S3 store \
@@ -6884,8 +6960,8 @@ pub fn verify_external(
                 table.location
             )));
         };
-        let location = spyd_connect::transport::Location::parse(&table.location)
-            .map_err(connect_error)?;
+        let location =
+            spyd_connect::transport::Location::parse(&table.location).map_err(connect_error)?;
         let spyd_connect::transport::Location::Object { bucket, key } = location else {
             return Err(SpydError::InvalidArgument(format!(
                 "the archive `{}` names `{}`, which is not an s3:// location",
@@ -7049,7 +7125,9 @@ fn read_external(
     // declaration's options are its to read. This is the same seam that
     // refused the declaration when nothing was installed, so a table that was
     // created is a table that can be read.
-    if let Some(connector) = runtime.connectors.and_then(|connectors| connectors.get(&table.using))
+    if let Some(connector) = runtime
+        .connectors
+        .and_then(|connectors| connectors.get(&table.using))
     {
         let declaration = declaration_of(table);
         let rows = connector.rows(&declaration).map_err(connect_error)?;
@@ -7068,9 +7146,10 @@ fn read_external(
         }
         return Ok(out);
     }
-    let transports = runtime.transports.cloned().unwrap_or_else(|| {
-        std::sync::Arc::new(spyd_connect::transport::TransportChain::local(0))
-    });
+    let transports = runtime
+        .transports
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(spyd_connect::transport::TransportChain::local(0)));
     let registry = Registry::compile(
         spec,
         std::sync::Arc::new(spyd_connect::registry::BuiltinReader),
@@ -7121,34 +7200,33 @@ fn read_archive(
 ) -> SpydResult<Vec<Row>> {
     // The store the archive is read through: the installed one when a test
     // provided it, otherwise the S3 client for the archive's own bucket.
-    let store: std::sync::Arc<dyn spyd_connect::ObjectStore> =
-        match runtime.object_store {
-            Some(store) => std::sync::Arc::clone(store),
-            None => {
-                let Some(config) = runtime.s3 else {
-                    return Err(SpydError::InvalidArgument(format!(
-                        "the archive `{}` reads `{}`, and this binary has no object store \
+    let store: std::sync::Arc<dyn spyd_connect::ObjectStore> = match runtime.object_store {
+        Some(store) => std::sync::Arc::clone(store),
+        None => {
+            let Some(config) = runtime.s3 else {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the archive `{}` reads `{}`, and this binary has no object store \
                          configured",
-                        table.display(),
-                        table.location
-                    )));
-                };
-                let location = spyd_connect::transport::Location::parse(&table.location)
-                    .map_err(connect_error)?;
-                let spyd_connect::transport::Location::Object { bucket, .. } = location else {
-                    return Err(SpydError::InvalidArgument(format!(
-                        "the archive `{}` names `{}`, which is not an s3:// location",
-                        table.display(),
-                        table.location
-                    )));
-                };
-                std::sync::Arc::new(spyd_connect::s3::S3ObjectStore::new(
-                    config.for_bucket(&bucket),
-                ))
-            }
-        };
-    let location = spyd_connect::transport::Location::parse(&table.location)
-        .map_err(connect_error)?;
+                    table.display(),
+                    table.location
+                )));
+            };
+            let location =
+                spyd_connect::transport::Location::parse(&table.location).map_err(connect_error)?;
+            let spyd_connect::transport::Location::Object { bucket, .. } = location else {
+                return Err(SpydError::InvalidArgument(format!(
+                    "the archive `{}` names `{}`, which is not an s3:// location",
+                    table.display(),
+                    table.location
+                )));
+            };
+            std::sync::Arc::new(spyd_connect::s3::S3ObjectStore::new(
+                config.for_bucket(&bucket),
+            ))
+        }
+    };
+    let location =
+        spyd_connect::transport::Location::parse(&table.location).map_err(connect_error)?;
     // The bucket is used when the S3 client has to be built; a store installed
     // directly already serves it.
     let prefix = match &location {
@@ -7249,8 +7327,7 @@ fn read_lake(
             } else {
                 format!("{}/", key.trim_end_matches('/'))
             };
-            spyd_connect::lake::read(&store, lake_format, &prefix, &spec)
-                .map_err(connect_error)?
+            spyd_connect::lake::read(&store, lake_format, &prefix, &spec).map_err(connect_error)?
         }
         other => {
             return Err(SpydError::InvalidArgument(format!(
@@ -7431,20 +7508,32 @@ impl Operator for ValuesOperator<'_> {
 
 struct LockRowsOperator<'a> {
     input: Box<dyn Operator + 'a>,
-    codec: RowCodec,
+    targets: Vec<(RowCodec, Vec<usize>, crate::LockMode, crate::LockPolicy)>,
     runtime: &'a Runtime<'a>,
-    policy: crate::LockPolicy,
 }
 
 impl Operator for LockRowsOperator<'_> {
     fn next(&mut self) -> SpydResult<Option<Row>> {
-        while let Some(row) = self.input.next()? {
+        'rows: while let Some(row) = self.input.next()? {
             self.runtime.budget.check_deadline()?;
-            let key = self.codec.row_key(&row)?;
-            let check = || self.runtime.budget.check_deadline();
-            if self.runtime.engine.lock_row(&key, self.policy, &check)? {
-                return Ok(Some(row));
+            let marker = self.runtime.engine.lock_marker();
+            for (codec, key_fields, mode, policy) in &self.targets {
+                let key = codec.row_key_at(&row, key_fields)?;
+                let check = || self.runtime.budget.check_deadline();
+                match self.runtime.engine.lock_row(&key, *mode, *policy, &check) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Release any earlier-table locks taken for this skipped joined row.
+                        self.runtime.engine.release_locks_after(marker);
+                        continue 'rows;
+                    }
+                    Err(error) => {
+                        self.runtime.engine.release_locks_after(marker);
+                        return Err(error);
+                    }
+                }
             }
+            return Ok(Some(row));
         }
         Ok(None)
     }
@@ -7486,83 +7575,187 @@ impl Operator for FilterOperator<'_> {
     }
 }
 
+fn expr_references_columns(expr: &Expr) -> bool {
+    let mut cols = Vec::new();
+    expr.columns(&mut cols);
+    !cols.is_empty()
+}
+
+fn graph_reader<'a>(
+    runtime: &'a Runtime<'a>,
+    collection: Arc<CollectionSchema>,
+    index: &'a IndexSchema,
+) -> (RowCodec, crate::graph_index::PersistentGraphReader<'a>) {
+    let codec = RowCodec::new(collection)
+        .with_keyring(runtime.keyring.clone())
+        .with_tenant(runtime.tenant);
+    // Construct reader directly from store + codec prefix + index.
+    let reader = crate::graph_index::PersistentGraphReader::new(runtime.engine, &codec, index);
+    (codec, reader)
+}
+
+type GraphEdgesWithNodes = (
+    Vec<crate::ml::Edge>,
+    std::collections::BTreeMap<Vec<u8>, Value>,
+);
+
+fn collect_edge_values(
+    edges_op: &mut dyn Operator,
+    from: usize,
+    to: usize,
+    weight: Option<usize>,
+    graph_index: Option<&(Arc<CollectionSchema>, IndexSchema)>,
+    runtime: &Runtime<'_>,
+) -> SpydResult<GraphEdgesWithNodes> {
+    let edges = if let Some((collection, index)) = graph_index {
+        let (_codec, reader) = graph_reader(runtime, Arc::clone(collection), index);
+        reader.scan_all_edges(runtime.budget)?
+    } else {
+        let mut out: Vec<crate::ml::Edge> = Vec::new();
+        while let Some(row) = edges_op.next()? {
+            runtime.budget.check_deadline()?;
+            let (Some(f), Some(t)) = (row.get(from), row.get(to)) else {
+                continue;
+            };
+            if matches!(f, Value::Null) || matches!(t, Value::Null) {
+                continue;
+            }
+            let w = match weight {
+                Some(position) => match row.get(position) {
+                    Some(Value::Null) | None => 1.0,
+                    Some(v) => crate::ml::weight_of(v)?,
+                },
+                None => 1.0,
+            };
+            out.push(crate::ml::Edge {
+                from: f.clone(),
+                to: t.clone(),
+                weight: w,
+            });
+        }
+        out
+    };
+    let mut node_values: std::collections::BTreeMap<Vec<u8>, Value> =
+        std::collections::BTreeMap::new();
+    for edge in &edges {
+        let fk = crate::ml::key_of(&edge.from)?;
+        node_values.entry(fk).or_insert_with(|| edge.from.clone());
+        let tk = crate::ml::key_of(&edge.to)?;
+        node_values.entry(tk).or_insert_with(|| edge.to.clone());
+    }
+    Ok((edges, node_values))
+}
+
+fn collect_start_values(
+    start_expr: Option<&Expr>,
+    input: &mut dyn Operator,
+    default_col: usize,
+    node_type: &DataType,
+    runtime: &Runtime<'_>,
+) -> SpydResult<Vec<Value>> {
+    let mut seen: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    let mut starts = Vec::new();
+    if let Some(expr) = start_expr
+        && !expr_references_columns(expr)
+    {
+        let raw = expr.eval(&[], &runtime.context)?;
+        if !matches!(raw, Value::Null) {
+            let coerced = coerce(&raw, node_type)?;
+            let key = crate::ml::key_of(&coerced)?;
+            if seen.insert(key) {
+                starts.push(coerced);
+            }
+        }
+        return Ok(starts);
+    }
+    while let Some(row) = input.next()? {
+        runtime.budget.check_deadline()?;
+        let raw = match start_expr {
+            Some(expr) => expr.eval(&row, &runtime.context)?,
+            None => row.get(default_col).cloned().unwrap_or(Value::Null),
+        };
+        if matches!(raw, Value::Null) {
+            continue;
+        }
+        let coerced = coerce(&raw, node_type)?;
+        let key = crate::ml::key_of(&coerced)?;
+        if seen.insert(key) {
+            starts.push(coerced);
+        }
+    }
+    Ok(starts)
+}
+
 /// A walk over the graph that a relation of edges describes.
 ///
-/// The first row the walk reads builds an index of the relation's edges — one
-/// entry per node, holding that node's outgoing edges — and every later step
-/// reads the edges of the nodes it visits from it. A walk of `k` nodes
-/// therefore costs the edges those `k` nodes hold rather than the edges of the
-/// whole relation, which is what makes it a traversal rather than a scan.
-///
-/// The input is drained once, when the first row arrives: the walk needs the
-/// whole edge relation to answer for any node, and reading it lazily would make
-/// the answer depend on the order the rows arrived in.
+/// When an unobstructed `IndexKind::Graph` covers `(from, to[, weight])`,
+/// reads incident edges directly via `PersistentGraphReader` in `O(visited edges)`.
+/// Otherwise falls back cleanly to building `GraphIndex` over `edges`.
 struct WalkOperator<'a> {
     input: Box<dyn Operator + 'a>,
-    /// The whole edge relation, which is the graph the walk follows.
     edges: Box<dyn Operator + 'a>,
-    /// The column of the input naming where an edge starts.
     from: usize,
-    /// The column of the input naming where an edge ends.
     to: usize,
-    /// The column of the input holding an edge's weight.
     weight: Option<usize>,
-    hops: Option<&'a Expr>,
+    direction: crate::ml::GraphDirection,
+    start: Option<&'a Expr>,
+    hops: &'a Expr,
+    graph_index: Option<(Arc<CollectionSchema>, IndexSchema)>,
+    node_type: DataType,
     runtime: &'a Runtime<'a>,
-    /// The graph, once the input has been drained, and how many hops to take.
-    walked: Option<(crate::graph_index::GraphIndex, usize)>,
+    initialized: bool,
     pending: VecDeque<Row>,
 }
 
 impl<'a> WalkOperator<'a> {
-    /// Read the whole edge relation, index it, and walk it.
     fn build(&mut self) -> SpydResult<()> {
-        let hops = match self.hops.take() {
-            Some(expression) => crate::exec::count_of(expression, self.runtime, "walk")?,
-            None => return Ok(()),
-        };
-        // The graph is the **whole** edge relation: a traversal from a node may
-        // follow any edge, so the walk cannot be answered from the rows a
-        // filter above it kept. That is why the plan names two inputs.
-        let mut edges: Vec<crate::ml::Edge> = Vec::new();
-        while let Some(row) = self.edges.next()? {
-            self.runtime.budget.check_deadline()?;
-            let (Some(from), Some(to)) = (row.get(self.from), row.get(self.to)) else {
-                continue;
-            };
-            if matches!(from, Value::Null) || matches!(to, Value::Null) {
-                continue;
-            }
-            let weight = match self.weight {
-                Some(position) => row
-                    .get(position)
-                    .map(crate::ml::weight_of)
-                    .transpose()?
-                    .unwrap_or(1.0),
-                None => 1.0,
-            };
-            edges.push(crate::ml::Edge {
-                from: from.clone(),
-                to: to.clone(),
-                weight,
-            });
+        if self.initialized {
+            return Ok(());
         }
-        let index = crate::graph_index::GraphIndex::build(&edges, 0)?;
-        drop(edges);
-        // The starts are the nodes the statement named, which the filter above
-        // the walk selected. Two rows may name one node, and a walk from it is
-        // the same walk, so its nodes are reported once.
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        while let Some(row) = self.input.next()? {
-            self.runtime.budget.check_deadline()?;
-            let Some(start) = row.get(self.from) else {
-                continue;
-            };
-            if matches!(start, Value::Null) || !seen.insert(crate::types::display(start)) {
-                continue;
+        self.initialized = true;
+        let hops = crate::exec::count_of(self.hops, self.runtime, "walk")?;
+        let starts = collect_start_values(
+            self.start,
+            self.input.as_mut(),
+            self.from,
+            &self.node_type,
+            self.runtime,
+        )?;
+        if starts.is_empty() {
+            return Ok(());
+        }
+        if let Some((collection, index)) = &self.graph_index {
+            let (_codec, reader) = graph_reader(self.runtime, Arc::clone(collection), index);
+            for start in starts {
+                for (node, depth) in reader.reachable_values(
+                    &start,
+                    hops,
+                    self.direction,
+                    self.runtime.graph_limits,
+                    self.runtime.budget,
+                )? {
+                    self.pending.push_back(vec![node, Value::U64(depth as u64)]);
+                }
             }
-            for (node, depth) in index.reachable_values(start, hops)? {
-                self.pending.push_back(vec![node, Value::U64(depth as u64)]);
+        } else {
+            let (edges, _) = collect_edge_values(
+                self.edges.as_mut(),
+                self.from,
+                self.to,
+                self.weight,
+                None,
+                self.runtime,
+            )?;
+            let index = crate::graph_index::GraphIndex::build(&edges, 0)?;
+            for start in starts {
+                for (node, depth) in index.reachable_values_with(
+                    &start,
+                    hops,
+                    self.direction,
+                    self.runtime.graph_limits,
+                )? {
+                    self.pending.push_back(vec![node, Value::U64(depth as u64)]);
+                }
             }
         }
         Ok(())
@@ -7571,7 +7764,354 @@ impl<'a> WalkOperator<'a> {
 
 impl Operator for WalkOperator<'_> {
     fn next(&mut self) -> SpydResult<Option<Row>> {
-        if self.walked.is_none() {
+        if !self.initialized {
+            self.build()?;
+        }
+        Ok(self.pending.pop_front())
+    }
+}
+
+/// Unified graph algorithms operator (`shortest_path`, `graph_degree`, `pagerank`,
+/// `components`, `strongly_connected_components`, `graph_communities`,
+/// `graph_betweenness`, `graph_closeness`, `graph_triangles`).
+struct GraphAlgoOperator<'a> {
+    input: Box<dyn Operator + 'a>,
+    edges: Box<dyn Operator + 'a>,
+    from: usize,
+    to: usize,
+    algo: &'a crate::plan::BoundGraphAlgo,
+    graph_index: Option<(Arc<CollectionSchema>, IndexSchema)>,
+    node_type: DataType,
+    runtime: &'a Runtime<'a>,
+    initialized: bool,
+    pending: VecDeque<Row>,
+}
+
+impl<'a> GraphAlgoOperator<'a> {
+    fn build(&mut self) -> SpydResult<()> {
+        use crate::plan::BoundGraphAlgo;
+        if self.initialized {
+            return Ok(());
+        }
+        self.initialized = true;
+        match self.algo {
+            BoundGraphAlgo::ShortestPath {
+                direction,
+                start,
+                target,
+                max_hops,
+                weight,
+            } => {
+                let hops_limit = match max_hops {
+                    Some(expr) => crate::exec::count_of(expr, self.runtime, "shortest_path")?,
+                    None => self.runtime.graph_limits.max_hops,
+                };
+                // Pair starts and targets cleanly (constant or per-input row).
+                let pairs: Vec<(Value, Value)> =
+                    if start.as_ref().is_none_or(|e| !expr_references_columns(e))
+                        && !expr_references_columns(target)
+                        && let Some(start_expr) = start.as_ref()
+                    {
+                        let s_raw = start_expr.eval(&[], &self.runtime.context)?;
+                        let t_raw = target.eval(&[], &self.runtime.context)?;
+                        if matches!(s_raw, Value::Null) || matches!(t_raw, Value::Null) {
+                            Vec::new()
+                        } else {
+                            vec![(
+                                coerce(&s_raw, &self.node_type)?,
+                                coerce(&t_raw, &self.node_type)?,
+                            )]
+                        }
+                    } else {
+                        let mut out = Vec::new();
+                        let mut seen = std::collections::BTreeSet::new();
+                        while let Some(row) = self.input.next()? {
+                            self.runtime.budget.check_deadline()?;
+                            let s_raw = match start {
+                                Some(e) => e.eval(&row, &self.runtime.context)?,
+                                None => row.get(self.from).cloned().unwrap_or(Value::Null),
+                            };
+                            let t_raw = target.eval(&row, &self.runtime.context)?;
+                            if matches!(s_raw, Value::Null) || matches!(t_raw, Value::Null) {
+                                continue;
+                            }
+                            let s_val = coerce(&s_raw, &self.node_type)?;
+                            let t_val = coerce(&t_raw, &self.node_type)?;
+                            let key = (crate::ml::key_of(&s_val)?, crate::ml::key_of(&t_val)?);
+                            if seen.insert(key) {
+                                out.push((s_val, t_val));
+                            }
+                        }
+                        out
+                    };
+                if pairs.is_empty() {
+                    return Ok(());
+                }
+                if let Some((collection, index)) = &self.graph_index {
+                    let (_codec, reader) =
+                        graph_reader(self.runtime, Arc::clone(collection), index);
+                    for (s, t) in pairs {
+                        if let Some((path, cost)) = reader.shortest_path_values(
+                            &s,
+                            &t,
+                            hops_limit,
+                            *direction,
+                            self.runtime.graph_limits,
+                            self.runtime.budget,
+                        )? {
+                            let hop_count = path.len().saturating_sub(1) as u64;
+                            self.pending.push_back(vec![
+                                s,
+                                t,
+                                Value::Array(path.into()),
+                                Value::F64(cost),
+                                Value::U64(hop_count),
+                            ]);
+                        }
+                    }
+                } else {
+                    let (edges, _) = collect_edge_values(
+                        self.edges.as_mut(),
+                        self.from,
+                        self.to,
+                        *weight,
+                        None,
+                        self.runtime,
+                    )?;
+                    let index = crate::graph_index::GraphIndex::build(&edges, 0)?;
+                    for (s, t) in pairs {
+                        if let Some((path, cost)) = index.shortest_path_values_with(
+                            &s,
+                            &t,
+                            hops_limit,
+                            *direction,
+                            self.runtime.graph_limits,
+                        )? {
+                            let hop_count = path.len().saturating_sub(1) as u64;
+                            self.pending.push_back(vec![
+                                s,
+                                t,
+                                Value::Array(path.into()),
+                                Value::F64(cost),
+                                Value::U64(hop_count),
+                            ]);
+                        }
+                    }
+                }
+            }
+            BoundGraphAlgo::Degree { node } => {
+                if let Some(expr) = node {
+                    let targets = collect_start_values(
+                        Some(expr),
+                        self.input.as_mut(),
+                        self.from,
+                        &self.node_type,
+                        self.runtime,
+                    )?;
+                    if targets.is_empty() {
+                        return Ok(());
+                    }
+                    if let Some((collection, index)) = &self.graph_index {
+                        let (_codec, reader) =
+                            graph_reader(self.runtime, Arc::clone(collection), index);
+                        for v in targets {
+                            let (inc, out, total) =
+                                reader.degree_breakdown(&v, self.runtime.budget)?;
+                            self.pending.push_back(vec![
+                                v,
+                                Value::U64(inc as u64),
+                                Value::U64(out as u64),
+                                Value::U64(total as u64),
+                            ]);
+                        }
+                    } else {
+                        let (edges, _) = collect_edge_values(
+                            self.edges.as_mut(),
+                            self.from,
+                            self.to,
+                            None,
+                            None,
+                            self.runtime,
+                        )?;
+                        let index = crate::graph_index::GraphIndex::build(&edges, 0)?;
+                        for v in targets {
+                            let (inc, out, total) = index.degree_breakdown(&v)?;
+                            self.pending.push_back(vec![
+                                v,
+                                Value::U64(inc as u64),
+                                Value::U64(out as u64),
+                                Value::U64(total as u64),
+                            ]);
+                        }
+                    }
+                } else {
+                    let (edges, node_values) = collect_edge_values(
+                        self.edges.as_mut(),
+                        self.from,
+                        self.to,
+                        None,
+                        self.graph_index.as_ref(),
+                        self.runtime,
+                    )?;
+                    let graph = crate::ml::Graph::from_edges(edges)?;
+                    for (key, inc, out, total) in graph.all_degrees() {
+                        let node_val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                        self.pending.push_back(vec![
+                            node_val,
+                            Value::U64(inc as u64),
+                            Value::U64(out as u64),
+                            Value::U64(total as u64),
+                        ]);
+                    }
+                }
+            }
+            BoundGraphAlgo::PageRank {
+                damping,
+                tolerance,
+                iterations,
+            } => {
+                let d = match damping {
+                    Some(e) => crate::ml::weight_of(&e.eval(&[], &self.runtime.context)?)?,
+                    None => 0.85,
+                };
+                let tol = match tolerance {
+                    Some(e) => crate::ml::weight_of(&e.eval(&[], &self.runtime.context)?)?,
+                    None => 1e-6,
+                };
+                let iters = match iterations {
+                    Some(e) => count_of(e, self.runtime, "pagerank")?,
+                    None => 100,
+                };
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                for (key, rank) in graph.pagerank(d, tol, iters)? {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::F64(rank)]);
+                }
+            }
+            BoundGraphAlgo::Components | BoundGraphAlgo::StronglyConnectedComponents => {
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                let groups = if matches!(self.algo, BoundGraphAlgo::Components) {
+                    graph.components()
+                } else {
+                    graph.strongly_connected_components()
+                };
+                let mut rows: Vec<(Vec<u8>, u64)> = Vec::new();
+                for (cid, members) in groups.into_iter().enumerate() {
+                    for key in members {
+                        rows.push((key, cid as u64));
+                    }
+                }
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                for (key, cid) in rows {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::U64(cid)]);
+                }
+            }
+            BoundGraphAlgo::Communities { iterations } => {
+                let iters = match iterations {
+                    Some(e) => count_of(e, self.runtime, "graph_communities")?,
+                    None => 50,
+                };
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                let groups = graph.communities(iters)?;
+                let mut rows: Vec<(Vec<u8>, u64)> = Vec::new();
+                for (cid, members) in groups.into_iter().enumerate() {
+                    for key in members {
+                        rows.push((key, cid as u64));
+                    }
+                }
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                for (key, cid) in rows {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::U64(cid)]);
+                }
+            }
+            BoundGraphAlgo::Betweenness { normalized } => {
+                let is_norm = match normalized {
+                    Some(e) => matches!(e.eval(&[], &self.runtime.context)?, Value::Bool(true)),
+                    None => true,
+                };
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                let scores = if is_norm {
+                    graph.betweenness_normalized()
+                } else {
+                    graph.betweenness()
+                };
+                for (key, score) in scores {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::F64(score)]);
+                }
+            }
+            BoundGraphAlgo::Closeness => {
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                for (key, score) in graph.closeness() {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::F64(score)]);
+                }
+            }
+            BoundGraphAlgo::Triangles => {
+                let (edges, node_values) = collect_edge_values(
+                    self.edges.as_mut(),
+                    self.from,
+                    self.to,
+                    None,
+                    self.graph_index.as_ref(),
+                    self.runtime,
+                )?;
+                let graph = crate::ml::Graph::from_edges(edges)?;
+                for (key, tris) in graph.node_triangles() {
+                    let val = node_values.get(&key).cloned().unwrap_or(Value::Null);
+                    self.pending.push_back(vec![val, Value::U64(tris as u64)]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Operator for GraphAlgoOperator<'_> {
+    fn next(&mut self) -> SpydResult<Option<Row>> {
+        if !self.initialized {
             self.build()?;
         }
         Ok(self.pending.pop_front())
@@ -13342,16 +13882,9 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
         | Plan::Values { .. }
         | Plan::External { .. }
         | Plan::TableFunction { .. } => plan.clone(),
-        Plan::LockRows {
-            input,
-            collection,
-            key_fields,
-            policy,
-        } => Plan::LockRows {
+        Plan::LockRows { input, targets } => Plan::LockRows {
             input: Box::new(bind_work_table(input, working, rows)),
-            collection: collection.clone(),
-            key_fields: key_fields.clone(),
-            policy: *policy,
+            targets: targets.clone(),
         },
         Plan::Filter { input, condition } => Plan::Filter {
             input: Box::new(bind_work_table(input, working, rows)),
@@ -13372,7 +13905,10 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
             from,
             to,
             weight,
+            direction,
+            start,
             hops,
+            graph_index,
             columns,
         } => Plan::Walk {
             input: Box::new(bind_work_table(input, working, rows)),
@@ -13380,7 +13916,27 @@ fn bind_work_table(plan: &Plan, working: u32, rows: &[Row]) -> Plan {
             from: *from,
             to: *to,
             weight: *weight,
+            direction: *direction,
+            start: start.clone(),
             hops: hops.clone(),
+            graph_index: graph_index.clone(),
+            columns: columns.clone(),
+        },
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            algo,
+            graph_index,
+            columns,
+        } => Plan::GraphAlgo {
+            input: Box::new(bind_work_table(input, working, rows)),
+            edges: Box::new(bind_work_table(edges, working, rows)),
+            from: *from,
+            to: *to,
+            algo: algo.clone(),
+            graph_index: graph_index.clone(),
             columns: columns.clone(),
         },
         Plan::Unnest {

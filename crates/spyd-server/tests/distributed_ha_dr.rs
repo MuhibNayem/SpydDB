@@ -85,10 +85,16 @@ fn http_req(
     body: Option<&JsonValue>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
 
-    let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
     let mut hdr = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -122,7 +128,13 @@ fn http_req(
 }
 
 fn sql(addr: SocketAddr, tok: &str, stmt: &str) -> HttpResp {
-    http_req(addr, "POST", "/v1/query", Some(tok), Some(&json!({ "sql": stmt })))
+    http_req(
+        addr,
+        "POST",
+        "/v1/query",
+        Some(tok),
+        Some(&json!({ "sql": stmt })),
+    )
 }
 
 #[test]
@@ -138,7 +150,10 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
         json!({ "node_id": "node-1", "http_url": format!("http://{a1}"), "role": "hybrid", "auth_token": "tok-1", "is_local": true }),
         json!({ "node_id": "node-2", "http_url": format!("http://{a2}"), "role": "data", "auth_token": "tok-2" }),
     ] {
-        assert_eq!(http_req(a1, "POST", "/v1/cluster/nodes", Some("tok-1"), Some(&node)).status, 200);
+        assert_eq!(
+            http_req(a1, "POST", "/v1/cluster/nodes", Some("tok-1"), Some(&node)).status,
+            200
+        );
     }
 
     let ddl = "create collection if not exists items { id: u64 primary, tenant_id: i64 not_null, v: text not_null }";
@@ -187,7 +202,11 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
     let writer = std::thread::spawn(move || {
         let mut ok_ids = Vec::new();
         for seq in 10u64..45 {
-            let tid = if seq % 2 == 0 { 250 + (seq as i64) } else { 20 + (seq as i64) % 50 };
+            let tid = if seq % 2 == 0 {
+                250 + (seq as i64)
+            } else {
+                20 + (seq as i64) % 50
+            };
             let r = http_req(
                 a1,
                 "POST",
@@ -198,7 +217,12 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
                     "rows": [{ "id": seq, "tenant_id": tid, "v": format!("live-{seq}") }]
                 })),
             );
-            assert_eq!(r.status, 200, "concurrent insert failed: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(
+                r.status,
+                200,
+                "concurrent insert failed: {}",
+                String::from_utf8_lossy(&r.body)
+            );
             ok_ids.push(seq);
             if stop_w.load(Ordering::Acquire) && seq >= 25 {
                 break;
@@ -234,7 +258,10 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
         Some(&json!({ "sql": "items | count" })),
     )
     .json();
-    assert_eq!(count_q["rows"][0][0], expected_total, "zero writes lost during split");
+    assert_eq!(
+        count_q["rows"][0][0], expected_total,
+        "zero writes lost during split"
+    );
 
     // Verify all tenant_id >= 100 rows now live strictly on node-2 and zero remain on node-1.
     let left_wrong = sql(a1, "tok-1", "items | where tenant_id >= 100 | count").json();
@@ -252,7 +279,10 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
     );
     assert_eq!(rb.status, 200, "{}", String::from_utf8_lossy(&rb.body));
     assert_eq!(sql(a2, "tok-2", "items | count").json()["rows"][0][0], 0);
-    assert_eq!(sql(a1, "tok-1", "items | count").json()["rows"][0][0], expected_total);
+    assert_eq!(
+        sql(a1, "tok-1", "items | count").json()["rows"][0][0],
+        expected_total
+    );
 
     // Separate replica copies are refused: a shard is replicated by its node's
     // Raft replica set, so copies that could drift apart never exist.
@@ -271,15 +301,25 @@ fn fenced_online_split_and_rebalance_under_concurrent_writers() {
             "ddl": "create collection if not exists rep_items { id: u64 primary, v: text not_null }"
         })),
     );
-    assert_eq!(copies.status, 400, "{}", String::from_utf8_lossy(&copies.body));
-    assert_eq!(copies.json()["error"]["code"], "replica_sets_replicate_shards");
+    assert_eq!(
+        copies.status,
+        400,
+        "{}",
+        String::from_utf8_lossy(&copies.body)
+    );
+    assert_eq!(
+        copies.json()["error"]["code"],
+        "replica_sets_replicate_shards"
+    );
     // A write concern weaker than the Raft majority cannot be honoured.
     let weak = http_req(
         a1,
         "POST",
         "/v1/cluster/insert",
         Some("tok-1"),
-        Some(&json!({ "collection": "items", "write_concern": "one", "rows": [{ "id": 9_999, "v": "x" }] })),
+        Some(
+            &json!({ "collection": "items", "write_concern": "one", "rows": [{ "id": 9_999, "v": "x" }] }),
+        ),
     );
     assert_eq!(weak.status, 400, "{}", String::from_utf8_lossy(&weak.body));
 
@@ -336,7 +376,12 @@ fn ccs_and_ccr_multi_seed_failover() {
         Some("tok-1"),
         Some(&json!({ "sql": "east_ha:metrics_ft | pick id, title" })),
     );
-    assert_eq!(ccs_q.status, 200, "{}", String::from_utf8_lossy(&ccs_q.body));
+    assert_eq!(
+        ccs_q.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ccs_q.body)
+    );
     assert_eq!(ccs_q.json()["rows"].as_array().unwrap().len(), 1);
 
     let ccs_s = http_req(
@@ -346,7 +391,12 @@ fn ccs_and_ccr_multi_seed_failover() {
         Some("tok-1"),
         Some(&json!({ "query": "failover", "clusters": ["east_ha"] })),
     );
-    assert_eq!(ccs_s.status, 200, "{}", String::from_utf8_lossy(&ccs_s.body));
+    assert_eq!(
+        ccs_s.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ccs_s.body)
+    );
     assert_eq!(ccs_s.json()["total"], 1);
 
     let ccr = http_req(
@@ -439,7 +489,12 @@ fn ccr_automatic_ddl_schema_replication() {
 
     // Evolve upstream schema (`alter collection ... { add severity: string }`) + insert new row.
     assert_eq!(
-        sql(a2, "tok-2", "alter collection events { add severity: string }").status,
+        sql(
+            a2,
+            "tok-2",
+            "alter collection events { add severity: string }"
+        )
+        .status,
         200
     );
     assert_eq!(
@@ -460,7 +515,12 @@ fn ccr_automatic_ddl_schema_replication() {
         Some(&json!({ "name": "auto_ddl_sub" })),
     );
     assert_eq!(sync.status, 200, "{}", String::from_utf8_lossy(&sync.body));
-    let rows = sql(a1, "tok-1", "events_mirror | where id == 2 | pick id, severity").json()["rows"]
+    let rows = sql(
+        a1,
+        "tok-1",
+        "events_mirror | where id == 2 | pick id, severity",
+    )
+    .json()["rows"]
         .clone();
     assert_eq!(rows, json!([[2, "high"]]));
 
@@ -547,18 +607,44 @@ fn ccr_active_active_bidirectional_conflict_resolution_and_loop_prevention() {
     );
 
     // Concurrent conflicting writes to primary key id=1 (Site B writes later -> higher timestamp).
-    assert_eq!(sql(aa, "tok-a", "profiles | insert { id: 1, name: \"from-A\" }").status, 200);
+    assert_eq!(
+        sql(aa, "tok-a", "profiles | insert { id: 1, name: \"from-A\" }").status,
+        200
+    );
     std::thread::sleep(Duration::from_millis(8));
-    assert_eq!(sql(ab, "tok-b", "profiles | insert { id: 1, name: \"from-B\" }").status, 200);
+    assert_eq!(
+        sql(ab, "tok-b", "profiles | insert { id: 1, name: \"from-B\" }").status,
+        200
+    );
 
     // Sync both sides: LWW converges both clusters deterministically to "from-B".
-    let sa = http_req(aa, "POST", "/v1/cluster/ccr/sync", Some("tok-a"), Some(&json!({}))).json();
-    let sb = http_req(ab, "POST", "/v1/cluster/ccr/sync", Some("tok-b"), Some(&json!({}))).json();
+    let sa = http_req(
+        aa,
+        "POST",
+        "/v1/cluster/ccr/sync",
+        Some("tok-a"),
+        Some(&json!({})),
+    )
+    .json();
+    let sb = http_req(
+        ab,
+        "POST",
+        "/v1/cluster/ccr/sync",
+        Some("tok-b"),
+        Some(&json!({})),
+    )
+    .json();
     assert!(sa["synced"][0]["conflicts_resolved"].as_u64().unwrap() >= 1);
     assert!(sb["synced"][0]["conflicts_resolved"].as_u64().unwrap() >= 1);
 
-    assert_eq!(sql(aa, "tok-a", "profiles | pick id, name").json()["rows"], json!([[1, "from-B"]]));
-    assert_eq!(sql(ab, "tok-b", "profiles | pick id, name").json()["rows"], json!([[1, "from-B"]]));
+    assert_eq!(
+        sql(aa, "tok-a", "profiles | pick id, name").json()["rows"],
+        json!([[1, "from-B"]])
+    );
+    assert_eq!(
+        sql(ab, "tok-b", "profiles | pick id, name").json()["rows"],
+        json!([[1, "from-B"]])
+    );
 
     // Conflict audit log recorded the resolved conflict.
     let conflicts = http_req(aa, "GET", "/v1/cluster/ccr/conflicts", Some("tok-a"), None).json();
@@ -566,8 +652,22 @@ fn ccr_active_active_bidirectional_conflict_resolution_and_loop_prevention() {
 
     // Subsequent sync cycles must NOT echo writes infinitely (loop prevention).
     for _ in 0..3 {
-        let sa2 = http_req(aa, "POST", "/v1/cluster/ccr/sync", Some("tok-a"), Some(&json!({}))).json();
-        let sb2 = http_req(ab, "POST", "/v1/cluster/ccr/sync", Some("tok-b"), Some(&json!({}))).json();
+        let sa2 = http_req(
+            aa,
+            "POST",
+            "/v1/cluster/ccr/sync",
+            Some("tok-a"),
+            Some(&json!({})),
+        )
+        .json();
+        let sb2 = http_req(
+            ab,
+            "POST",
+            "/v1/cluster/ccr/sync",
+            Some("tok-b"),
+            Some(&json!({})),
+        )
+        .json();
         assert_eq!(sa2["synced"][0]["applied"], 0);
         assert_eq!(sb2["synced"][0]["applied"], 0);
     }
@@ -656,7 +756,12 @@ fn cross_site_dr_drill_failover_and_failback() {
         Some("tok-d"),
         Some(&json!({ "link_name": "primary_site" })),
     );
-    assert_eq!(drill.status, 200, "{}", String::from_utf8_lossy(&drill.body));
+    assert_eq!(
+        drill.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&drill.body)
+    );
     assert_eq!(drill.json()["ok"], true);
     assert_eq!(drill.json()["wal_lag_lsn"], 0);
 
@@ -666,9 +771,16 @@ fn cross_site_dr_drill_failover_and_failback() {
         "POST",
         "/v1/cluster/dr/failover",
         Some("tok-d"),
-        Some(&json!({ "link_name": "primary_site", "node_id": "dr-promoted", "lease_ttl_ms": 15_000 })),
+        Some(
+            &json!({ "link_name": "primary_site", "node_id": "dr-promoted", "lease_ttl_ms": 15_000 }),
+        ),
     );
-    assert_eq!(failover.status, 200, "{}", String::from_utf8_lossy(&failover.body));
+    assert_eq!(
+        failover.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&failover.body)
+    );
     let fo_j = failover.json();
     assert_eq!(fo_j["failed_over"], true);
     assert_eq!(fo_j["fenced_primary"], true);
@@ -679,7 +791,12 @@ fn cross_site_dr_drill_failover_and_failback() {
     assert_eq!(stale_w.json()["error"]["code"], "primary_fenced");
 
     assert_eq!(
-        sql(ad, "tok-d", "orders | insert { id: 2, item: \"during-failover\" }").status,
+        sql(
+            ad,
+            "tok-d",
+            "orders | insert { id: 2, item: \"during-failover\" }"
+        )
+        .status,
         200
     );
 
@@ -691,7 +808,12 @@ fn cross_site_dr_drill_failover_and_failback() {
         Some("tok-d"),
         Some(&json!({ "link_name": "primary_site" })),
     );
-    assert_eq!(failback.status, 200, "{}", String::from_utf8_lossy(&failback.body));
+    assert_eq!(
+        failback.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&failback.body)
+    );
     assert_eq!(failback.json()["failed_back"], true);
 
     primary.shutdown();

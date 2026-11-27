@@ -237,10 +237,7 @@ impl Drop for BackendHandle {
 }
 
 enum ActiveConnection {
-    Embedded {
-        db: Box<Database>,
-        session: Session,
-    },
+    Embedded { db: Box<Database>, session: Session },
     Wire(WireClient),
 }
 
@@ -289,10 +286,18 @@ fn worker_loop(
                         // Immediately populate schema and telemetry on connect.
                         if let Some(ref mut c) = active {
                             if let Ok(schema) = introspect_schema(c) {
-                                emit(&evt_tx, &repaint_ctx, BackendEvent::SchemaUpdated(Box::new(schema)));
+                                emit(
+                                    &evt_tx,
+                                    &repaint_ctx,
+                                    BackendEvent::SchemaUpdated(Box::new(schema)),
+                                );
                             }
                             if let Ok(tel) = collect_telemetry(c) {
-                                emit(&evt_tx, &repaint_ctx, BackendEvent::TelemetryUpdated(Box::new(tel)));
+                                emit(
+                                    &evt_tx,
+                                    &repaint_ctx,
+                                    BackendEvent::TelemetryUpdated(Box::new(tel)),
+                                );
                             }
                         }
                     }
@@ -344,7 +349,8 @@ fn worker_loop(
                 };
 
                 let start = Instant::now();
-                let outcome = execute_on_connection(conn, &effective_sql, &parameters, &cancel_slot);
+                let outcome =
+                    execute_on_connection(conn, &effective_sql, &parameters, &cancel_slot);
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
 
                 match outcome {
@@ -382,7 +388,11 @@ fn worker_loop(
                 if let Some(ref mut conn) = active {
                     match introspect_schema(conn) {
                         Ok(schema) => {
-                            emit(&evt_tx, &repaint_ctx, BackendEvent::SchemaUpdated(Box::new(schema)));
+                            emit(
+                                &evt_tx,
+                                &repaint_ctx,
+                                BackendEvent::SchemaUpdated(Box::new(schema)),
+                            );
                         }
                         Err(err) => {
                             emit(&evt_tx, &repaint_ctx, BackendEvent::OperationError(err));
@@ -394,7 +404,11 @@ fn worker_loop(
                 if let Some(ref mut conn) = active {
                     match collect_telemetry(conn) {
                         Ok(tel) => {
-                            emit(&evt_tx, &repaint_ctx, BackendEvent::TelemetryUpdated(Box::new(tel)));
+                            emit(
+                                &evt_tx,
+                                &repaint_ctx,
+                                BackendEvent::TelemetryUpdated(Box::new(tel)),
+                            );
                         }
                         Err(err) => {
                             emit(&evt_tx, &repaint_ctx, BackendEvent::OperationError(err));
@@ -406,7 +420,9 @@ fn worker_loop(
                 if let Some(ref mut conn) = active {
                     let start = Instant::now();
                     let ok = match conn {
-                        ActiveConnection::Embedded { db, .. } => db.execute("system | stats wal").is_ok(),
+                        ActiveConnection::Embedded { db, .. } => {
+                            db.execute("system | stats wal").is_ok()
+                        }
                         ActiveConnection::Wire(client) => client.ping().is_ok(),
                     };
                     if ok {
@@ -426,10 +442,18 @@ fn worker_loop(
                         Ok(msg) => {
                             emit(&evt_tx, &repaint_ctx, BackendEvent::OperationOk(msg));
                             if let Ok(schema) = introspect_schema(conn) {
-                                emit(&evt_tx, &repaint_ctx, BackendEvent::SchemaUpdated(Box::new(schema)));
+                                emit(
+                                    &evt_tx,
+                                    &repaint_ctx,
+                                    BackendEvent::SchemaUpdated(Box::new(schema)),
+                                );
                             }
                             if let Ok(tel) = collect_telemetry(conn) {
-                                emit(&evt_tx, &repaint_ctx, BackendEvent::TelemetryUpdated(Box::new(tel)));
+                                emit(
+                                    &evt_tx,
+                                    &repaint_ctx,
+                                    BackendEvent::TelemetryUpdated(Box::new(tel)),
+                                );
                             }
                         }
                         Err(err) => {
@@ -510,7 +534,11 @@ fn open_connection(profile: &ConnectionProfile) -> Result<(ActiveConnection, Str
             let info = format!(
                 "Embedded SpydDB v{} ({})",
                 env!("CARGO_PKG_VERSION"),
-                if *read_only { "read-only" } else { "read-write" }
+                if *read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                }
             );
             Ok((
                 ActiveConnection::Embedded {
@@ -675,7 +703,10 @@ fn introspect_schema(conn: &mut ActiveConnection) -> Result<SchemaSnapshot, Stri
                         name: value_as_string(&row[1]),
                         kind: value_as_string(&row[2]),
                         fields: value_as_string(&row[3]),
-                        unique: row.get(4).map(|v| matches!(v, Value::Bool(true))).unwrap_or(false),
+                        unique: row
+                            .get(4)
+                            .map(|v| matches!(v, Value::Bool(true)))
+                            .unwrap_or(false),
                     });
                 }
             }
@@ -955,8 +986,8 @@ impl WireClient {
             let config = ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let sni = ServerName::try_from(name)
-                .map_err(|_| "Invalid TLS server_name".to_owned())?;
+            let sni =
+                ServerName::try_from(name).map_err(|_| "Invalid TLS server_name".to_owned())?;
             let conn = ClientConnection::new(Arc::new(config), sni)
                 .map_err(|e| format!("TLS handshake init failed: {e}"))?;
             WireTransport::Tls(Box::new(StreamOwned::new(conn, stream)))

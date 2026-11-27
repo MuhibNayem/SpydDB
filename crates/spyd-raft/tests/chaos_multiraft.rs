@@ -6,9 +6,7 @@ use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use spyd_core::config::SpydConfig;
 use spyd_raft::multiraft::MultiRaftEngine;
-use spyd_raft::network::{
-    NetworkConfig, NetworkTransport, Peer, TlsIdentity, certificate_pin,
-};
+use spyd_raft::network::{NetworkConfig, NetworkTransport, Peer, TlsIdentity, certificate_pin};
 use spyd_raft::{Envelope, GroupEnvelope, GroupTransport, Mailbox, Node, NodeConfig, Transport};
 use spyd_storage::{BatchOperation, StorageEngine};
 use std::cmp::Ordering as CmpOrdering;
@@ -778,8 +776,7 @@ fn multiraft_over_mtls_network_transport_commits_independently() {
             roots: roots(),
         };
         let net = Arc::new(
-            NetworkTransport::bind(NetworkConfig::new(i as u64 + 1, addrs[i], peers), id)
-                .unwrap(),
+            NetworkTransport::bind(NetworkConfig::new(i as u64 + 1, addrs[i], peers), id).unwrap(),
         );
         let gt: Arc<dyn GroupTransport> = net.clone();
         let mr = MultiRaftEngine::new(i as u64 + 1, [91; 16], dir.path(), gt).with_timings(
@@ -804,7 +801,9 @@ fn multiraft_over_mtls_network_transport_commits_independently() {
             transports[i].attach_group(gid, grp.mailbox()).unwrap();
             stores.insert((i, gid), eng);
         }
-        mr_engines[if gid == 10 { 0 } else { 1 }].campaign(gid).unwrap();
+        mr_engines[if gid == 10 { 0 } else { 1 }]
+            .campaign(gid)
+            .unwrap();
     }
 
     for &gid in &[10u64, 20] {

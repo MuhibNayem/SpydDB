@@ -42,7 +42,11 @@ impl TelemetryHistory {
             snap.memtable_bytes as f64 / 1024.0,
             Self::MAX_POINTS,
         );
-        push_capped(&mut self.wal_lsns, snap.wal_last_lsn as f64, Self::MAX_POINTS);
+        push_capped(
+            &mut self.wal_lsns,
+            snap.wal_last_lsn as f64,
+            Self::MAX_POINTS,
+        );
         push_capped(
             &mut self.active_queries,
             snap.active_queries.rows.len() as f64,

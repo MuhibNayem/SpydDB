@@ -43,10 +43,8 @@ fn concurrent_explicit_transactions_disjoint_keys_commit_cleanly() {
     db.execute("create collection accounts { id: u64 primary, balance: i64 not_null }")
         .unwrap();
     for id in 0..16u64 {
-        db.execute(&format!(
-            "accounts | insert {{ id: {id}, balance: 1000 }}"
-        ))
-        .unwrap();
+        db.execute(&format!("accounts | insert {{ id: {id}, balance: 1000 }}"))
+            .unwrap();
     }
 
     let threads = 8usize;
@@ -64,7 +62,10 @@ fn concurrent_explicit_transactions_disjoint_keys_commit_cleanly() {
             for _ in 0..15 {
                 let mut tx = db.begin();
                 let bal_a = match tx
-                    .execute(&session, &format!("accounts | where id == {a} | pick balance"))
+                    .execute(
+                        &session,
+                        &format!("accounts | where id == {a} | pick balance"),
+                    )
                     .unwrap()
                     .rows[0][0]
                 {
@@ -72,7 +73,10 @@ fn concurrent_explicit_transactions_disjoint_keys_commit_cleanly() {
                     ref other => panic!("unexpected value {other:?}"),
                 };
                 let bal_b = match tx
-                    .execute(&session, &format!("accounts | where id == {b} | pick balance"))
+                    .execute(
+                        &session,
+                        &format!("accounts | where id == {b} | pick balance"),
+                    )
                     .unwrap()
                     .rows[0][0]
                 {
@@ -204,10 +208,8 @@ fn jepsen_serializability_history_checker_under_write_skew_and_contention() {
     db.execute("create collection bank { id: u64 primary, grp: i64 not_null, bal: i64 not_null }")
         .unwrap();
     for id in 1..=4u64 {
-        db.execute(&format!(
-            "bank | insert {{ id: {id}, grp: 1, bal: 100 }}"
-        ))
-        .unwrap();
+        db.execute(&format!("bank | insert {{ id: {id}, grp: 1, bal: 100 }}"))
+            .unwrap();
     }
 
     let history: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -233,7 +235,8 @@ fn jepsen_serializability_history_checker_under_write_skew_and_contention() {
                 if t % 2 == 0 {
                     // Range scan over grp == 1 (phantom + write skew check):
                     // Withdraw 50 from id = (step % 2) + 1 ONLY IF sum(grp == 1) >= 250.
-                    let Ok(res) = tx.execute(&session, "bank | where grp == 1 | pick id, bal") else {
+                    let Ok(res) = tx.execute(&session, "bank | where grp == 1 | pick id, bal")
+                    else {
                         continue;
                     };
                     let mut sum = 0i64;
@@ -241,8 +244,12 @@ fn jepsen_serializability_history_checker_under_write_skew_and_contention() {
                     let target = ((step % 2) + 1) as u64;
                     let mut reads = Vec::new();
                     for row in &res.rows {
-                        let Value::U64(rid) = row[0] else { unreachable!() };
-                        let Value::I64(rbal) = row[1] else { unreachable!() };
+                        let Value::U64(rid) = row[0] else {
+                            unreachable!()
+                        };
+                        let Value::I64(rbal) = row[1] else {
+                            unreachable!()
+                        };
                         reads.push(rid);
                         sum += rbal;
                         if rid == target {
@@ -277,16 +284,22 @@ fn jepsen_serializability_history_checker_under_write_skew_and_contention() {
                     // Atomic transfer between two accounts
                     let from = ((t + step) % 4 + 1) as u64;
                     let to = ((t + step + 1) % 4 + 1) as u64;
-                    let Ok(r1) = tx.execute(&session, &format!("bank | where id == {from} | pick bal"))
+                    let Ok(r1) =
+                        tx.execute(&session, &format!("bank | where id == {from} | pick bal"))
                     else {
                         continue;
                     };
-                    let Ok(r2) = tx.execute(&session, &format!("bank | where id == {to} | pick bal"))
+                    let Ok(r2) =
+                        tx.execute(&session, &format!("bank | where id == {to} | pick bal"))
                     else {
                         continue;
                     };
-                    let Value::I64(b1) = r1.rows[0][0] else { unreachable!() };
-                    let Value::I64(b2) = r2.rows[0][0] else { unreachable!() };
+                    let Value::I64(b1) = r1.rows[0][0] else {
+                        unreachable!()
+                    };
+                    let Value::I64(b2) = r2.rows[0][0] else {
+                        unreachable!()
+                    };
                     if tx
                         .execute(
                             &session,
@@ -436,7 +449,10 @@ fn two_phase_commit_transactional_ddl_commit_abort_and_recovery() {
             .unwrap();
         let second_ddl = tx_ddl.into_prepared("left").unwrap();
         assert!(left.prepare_distributed(203, &second_ddl).is_err());
-        assert!(left.execute("create collection blocked_tbl { id: u64 primary }").is_err());
+        assert!(
+            left.execute("create collection blocked_tbl { id: u64 primary }")
+                .is_err()
+        );
 
         // A row intent with no decision, from a coordinator in this process,
         // is dropped by recovery.

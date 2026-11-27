@@ -103,7 +103,10 @@ fn the_checkpoint_advances_so_a_second_poll_reads_nothing_new() {
          group = \"g\") into events key id every 1s",
     );
     run(&database, "run pipeline counted");
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(1)
+    );
     // The checkpoint is catalog state, so a second run does not re-read.
     run(&database, "run pipeline counted");
     assert_eq!(
@@ -116,7 +119,10 @@ fn the_checkpoint_advances_so_a_second_poll_reads_nothing_new() {
         Value::Text(text) | Value::String(text) => text.to_string(),
         other => other.to_string(),
     };
-    assert!(!checkpoint.is_empty(), "the checkpoint is recorded: {report:?}");
+    assert!(
+        !checkpoint.is_empty(),
+        "the checkpoint is recorded: {report:?}"
+    );
 }
 
 #[test]
@@ -136,9 +142,16 @@ fn a_stop_policy_reports_the_failure_and_leaves_the_cursor() {
     let poll = &outcome[0].1;
     assert!(poll.failure.is_some(), "{poll:?}");
     assert!(!poll.committed, "a stop does not commit: {poll:?}");
-    assert_eq!(poll.checkpoint, Default::default(), "the cursor did not move");
+    assert_eq!(
+        poll.checkpoint,
+        Default::default(),
+        "the cursor did not move"
+    );
     // The good records behind it are not lost, because the batch is re-read.
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(0));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(0)
+    );
 }
 
 #[test]
@@ -158,7 +171,11 @@ fn a_retry_policy_reads_the_same_batch_again() {
     assert!(!first[0].1.committed, "{:?}", first[0].1);
     // A second poll sees the same record, which is what retrying means.
     let second = database.run_pipelines(1_700_000_000_002_000_000).unwrap();
-    assert_eq!(second[0].1.messages, 1, "the same record: {:?}", second[0].1);
+    assert_eq!(
+        second[0].1.messages, 1,
+        "the same record: {:?}",
+        second[0].1
+    );
 }
 
 #[test]
@@ -189,7 +206,10 @@ fn a_dead_letter_policy_writes_the_record_and_advances_past_it() {
         Value::Text(text) | Value::String(text) => text.to_string(),
         other => other.to_string(),
     };
-    assert!(body.contains("cannot read"), "the record's own text: {body}");
+    assert!(
+        body.contains("cannot read"),
+        "the record's own text: {body}"
+    );
     // And the checkpoint moved, so it is not read again.
     let again = database.run_pipelines(1_700_000_000_002_000_000).unwrap();
     assert_eq!(again[0].1.messages, 0, "{:?}", again[0].1);

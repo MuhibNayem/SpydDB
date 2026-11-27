@@ -31,8 +31,8 @@ fn configured(test: &str) -> bool {
 fn produce(topic: &str, bodies: &[&str]) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let container = std::env::var("SPYDDB_KAFKA_CONTAINER")
-        .unwrap_or_else(|_| "stack-kafka-1".to_owned());
+    let container =
+        std::env::var("SPYDDB_KAFKA_CONTAINER").unwrap_or_else(|_| "stack-kafka-1".to_owned());
     let mut child = match Command::new("docker")
         .args([
             "exec",
@@ -65,8 +65,8 @@ fn produce(topic: &str, bodies: &[&str]) -> bool {
 }
 
 fn create_topic(topic: &str, partitions: i32) -> bool {
-    let container = std::env::var("SPYDDB_KAFKA_CONTAINER")
-        .unwrap_or_else(|_| "stack-kafka-1".to_owned());
+    let container =
+        std::env::var("SPYDDB_KAFKA_CONTAINER").unwrap_or_else(|_| "stack-kafka-1".to_owned());
     std::process::Command::new("docker")
         .args([
             "exec",
@@ -243,8 +243,8 @@ fn a_gzip_and_a_zstd_batch_are_both_decompressed() {
     for compression in ["gzip", "zstd"] {
         let topic = unique(&format!("codec-{compression}"));
         assert!(create_topic(&topic, 1));
-        let container = std::env::var("SPYDDB_KAFKA_CONTAINER")
-            .unwrap_or_else(|_| "stack-kafka-1".to_owned());
+        let container =
+            std::env::var("SPYDDB_KAFKA_CONTAINER").unwrap_or_else(|_| "stack-kafka-1".to_owned());
         // A console producer with a compression codec set through the property.
         let script = format!(
             "printf '%s\\n' '{{\"id\": 7, \"label\": \"{compression}\"}}' | \

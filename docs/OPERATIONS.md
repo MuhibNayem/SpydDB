@@ -395,8 +395,10 @@ password is never sent to the server.
 
 Set `grpc_bind` in the server configuration to bind the authenticated gRPC
 listener; leaving it unset binds no gRPC socket. The service is
-`spyddb.v1.Spyddb` with `Execute`, `Query`, `Health`, and `Cancel` RPCs. The
-proto is `crates/spyd-server/proto/spyddb/v1/spyddb.proto`.
+`spyddb.v1.Spyddb` with `Execute`, `Query`, `Health`, `Cancel`, and `Catalog`
+RPCs. `Catalog` returns the same privilege-filtered JSON document as
+`GET /v1/catalog`. The proto is
+`crates/spyd-server/proto/spyddb/v1/spyddb.proto`.
 
 Authentication uses the existing token table in the `authorization` metadata
 as `Bearer <token>`; the credential's roles, tenant, and attributes become the
@@ -419,35 +421,30 @@ single-host qualification, not a claim about a distributed cluster.
 
 ## Command-line client
 
-`spyd-cli` sends one statement, prints the columns and rows, and exits. For a
-local check, the embedded form opens the data directory directly:
+`spyd` (also installed as `spyd-cli`) runs statements over SpydWire, HTTP,
+gRPC, or an embedded data directory; opens an interactive shell with history,
+completion, multi-line input, `\d`-style meta-commands, a pager, and Ctrl-C
+cancellation (HTTP and gRPC targets); and reaches every server API with one
+subcommand per endpoint. `crates/spyd-cli/README.md` is the full guide.
 
 ```sh
-cargo run -p spyd-cli --bin spyd-cli -- \
-  --embedded --data ./spyd-data \
-  --query 'system | stats collection demo'
+spyd --url spydwires://db.internal:5433 --ca /etc/spyd/ca.pem \
+     --user alice --auth scram sql "items | count"
+spyd -P prod shell
+spyd --http https://db.internal:8443 backup create nightly-2026-11-27
 ```
 
-The embedded form uses the trusted system session. Do not expose it to
-untrusted callers; use the authenticated server path for those.
+Authentication is a token or JWT (`SPYD_TOKEN`), SCRAM-SHA-256 or a password
+over SpydWire, or a session token cached by `spyd login`; a client
+certificate (`--cert`, `--key`) adds mutual TLS. TLS always verifies the
+server. Named profiles in `~/.config/spyddb/config.toml` hold connection
+settings but never secrets.
 
-```sh
-SPYD_TOKEN=secret cargo run -p spyd-cli --bin spyd-cli -- \
-  --address 127.0.0.1:5433 \
-  --query 'items | count'
-
-cargo run -p spyd-cli --bin spyd-cli -- \
-  --address 127.0.0.1:5433 \
-  --ca /etc/spyd/ca.pem \
-  --server-name db.internal \
-  --query 'items | count'
-```
-
-Prefer `SPYD_TOKEN` over `--token`: command-line arguments are visible to
-other processes on the host. The CLI refuses TLS unless both the CA and a
-server name are supplied, so it cannot silently skip certificate
-verification. It has no interactive REPL yet; pipe SQL on standard input when
-the statement is too long for one argument.
+The embedded target (`embedded:<dir>`, or the original `--embedded --data
+DIR` flags) uses the trusted system session. Do not expose it to untrusted
+callers; use the authenticated server path for those. The original flag
+interface (`--query`, `--dump`, `--export`, key rotation, `-i`) still works
+unchanged.
 
 ## Audit log
 

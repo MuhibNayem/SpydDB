@@ -127,9 +127,7 @@ impl TransformSchema {
         if self.every_micros <= 0 {
             return false;
         }
-        self.last_run_micros
-            .saturating_add(self.every_micros)
-            <= now
+        self.last_run_micros.saturating_add(self.every_micros) <= now
     }
 
     /// Check the declaration.
@@ -200,11 +198,11 @@ pub fn run_transform(
             transform.target
         )));
     }
-    if !target
-        .primary_key
-        .iter()
-        .any(|id| target.field(&transform.key).is_some_and(|field| field.id == *id))
-    {
+    if !target.primary_key.iter().any(|id| {
+        target
+            .field(&transform.key)
+            .is_some_and(|field| field.id == *id)
+    }) {
         return Err(SpydError::InvalidArgument(format!(
             "the transform `{}` keys on `{}`, which is not part of the primary key of `{}`: a \
              key that does not address a row makes a rerun a duplicate rather than an update",
@@ -226,7 +224,11 @@ pub fn run_transform(
     if produced == 0 && transform.mode == WriteMode::Upsert {
         return Ok(RunOutcome::default());
     }
-    let columns: Vec<String> = result.columns.iter().map(|column| column.name.clone()).collect();
+    let columns: Vec<String> = result
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
     if columns.is_empty() {
         return Err(SpydError::InvalidArgument(format!(
             "the transform `{}` produced no column",
@@ -399,9 +401,7 @@ fn literal(value: &Value) -> String {
         ),
         Value::Timestamp(micros) => {
             let stamp = chrono::DateTime::from_timestamp_micros(*micros)
-                .unwrap_or_else(|| {
-                    chrono::DateTime::from_timestamp_micros(0).expect("the epoch")
-                })
+                .unwrap_or_else(|| chrono::DateTime::from_timestamp_micros(0).expect("the epoch"))
                 .format("%Y-%m-%dT%H:%M:%S%.6fZ")
                 .to_string();
             format!("\"{stamp}\"")
@@ -440,13 +440,9 @@ pub fn run_due(database: &Database, now: i64) -> SpydResult<Vec<(String, RunOutc
         let catalog = database.catalog();
         let recorded = match &outcome {
             Ok(outcome) => catalog.mark_transform_run(&name, now, outcome.rows, None, "transform"),
-            Err(error) => catalog.mark_transform_run(
-                &name,
-                now,
-                0,
-                Some(error.to_string()),
-                "transform",
-            ),
+            Err(error) => {
+                catalog.mark_transform_run(&name, now, 0, Some(error.to_string()), "transform")
+            }
         };
         if let Ok(Some(change)) = recorded {
             database.apply(change)?;
@@ -528,9 +524,6 @@ mod tests {
             &["id".to_owned(), "total".to_owned()],
             &[vec![Value::U64(1), Value::I64(10)]],
         );
-        assert_eq!(
-            statement,
-            "dst | upsert on id [{ id: 1, total: 10 }]"
-        );
+        assert_eq!(statement, "dst | upsert on id [{ id: 1, total: 10 }]");
     }
 }

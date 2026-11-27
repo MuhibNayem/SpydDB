@@ -121,11 +121,18 @@ pub fn list_monitors(database: &Database, session: &Session) -> SpydResult<Vec<S
         .collect())
 }
 
-pub fn list_runs(database: &Database, session: &Session, limit: u64) -> SpydResult<Vec<SyntheticRun>> {
+pub fn list_runs(
+    database: &Database,
+    session: &Session,
+    limit: u64,
+) -> SpydResult<Vec<SyntheticRun>> {
     ensure_observability_schema(database, session)?;
     let res = database.execute_as(
         session,
-        &format!("otel_synthetics_runs | sort ts_us desc | take {}", limit.clamp(1, 500)),
+        &format!(
+            "otel_synthetics_runs | sort ts_us desc | take {}",
+            limit.clamp(1, 500)
+        ),
     )?;
     Ok(res
         .rows
@@ -292,7 +299,11 @@ fn execute_single_probe(monitor: &SyntheticMonitor) -> SyntheticRun {
                     ts_us,
                 };
             }
-            if let Some(needle) = monitor.assert_body_contains.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(needle) = monitor
+                .assert_body_contains
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 let text = String::from_utf8_lossy(&resp.body);
                 if !text.contains(needle) {
                     return SyntheticRun {
@@ -302,7 +313,9 @@ fn execute_single_probe(monitor: &SyntheticMonitor) -> SyntheticRun {
                         status: "fail".to_owned(),
                         http_status: Some(resp.status),
                         latency_ms,
-                        error: Some(format!("response body missing expected substring `{needle}`")),
+                        error: Some(format!(
+                            "response body missing expected substring `{needle}`"
+                        )),
                         ts_us,
                     };
                 }

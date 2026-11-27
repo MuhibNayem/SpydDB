@@ -24,7 +24,11 @@ struct Reply {
 impl Reply {
     fn json(&self) -> JsonValue {
         serde_json::from_slice(&self.body).unwrap_or_else(|error| {
-            panic!("status {} not JSON ({error}): {}", self.status, String::from_utf8_lossy(&self.body))
+            panic!(
+                "status {} not JSON ({error}): {}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
         })
     }
 
@@ -33,10 +37,22 @@ impl Reply {
     }
 }
 
-fn call(address: SocketAddr, method: &str, path: &str, token: &str, database: Option<&str>, body: Option<JsonValue>) -> Reply {
+fn call(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    database: Option<&str>,
+    body: Option<JsonValue>,
+) -> Reply {
     let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let payload = body.as_ref().map(|value| serde_json::to_vec(value).unwrap()).unwrap_or_default();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let payload = body
+        .as_ref()
+        .map(|value| serde_json::to_vec(value).unwrap())
+        .unwrap_or_default();
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
     );
@@ -44,7 +60,10 @@ fn call(address: SocketAddr, method: &str, path: &str, token: &str, database: Op
         head.push_str(&format!("x-spyd-database: {name}\r\n"));
     }
     if body.is_some() {
-        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+        head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).unwrap();
@@ -52,12 +71,27 @@ fn call(address: SocketAddr, method: &str, path: &str, token: &str, database: Op
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let status = String::from_utf8_lossy(&raw[..split]).split_whitespace().nth(1).unwrap().parse().unwrap();
-    Reply { status, body: raw[split + 4..].to_vec() }
+    let status = String::from_utf8_lossy(&raw[..split])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    Reply {
+        status,
+        body: raw[split + 4..].to_vec(),
+    }
 }
 
 fn sql(address: SocketAddr, database: Option<&str>, statement: &str) -> Reply {
-    call(address, "POST", "/v1/query", ADMIN, database, Some(json!({ "sql": statement })))
+    call(
+        address,
+        "POST",
+        "/v1/query",
+        ADMIN,
+        database,
+        Some(json!({ "sql": statement })),
+    )
 }
 
 fn count(address: SocketAddr, database: Option<&str>, statement: &str) -> u64 {
@@ -116,7 +150,10 @@ fn start_with_backup_location(encrypted: bool, inside_store: bool) -> Fixture {
     if encrypted {
         engine.storage.encryption_key_path = Some(key_file(&keys.join("storage-1.key"), 0x41));
         let keyring = keys.join("columns.keyring");
-        spyd_query::Keyring::generate().unwrap().save(&keyring).unwrap();
+        spyd_query::Keyring::generate()
+            .unwrap()
+            .save(&keyring)
+            .unwrap();
         engine.security.column_encryption_enabled = true;
         engine.security.master_key_path = Some(keyring.display().to_string());
     }
@@ -124,7 +161,9 @@ fn start_with_backup_location(encrypted: bool, inside_store: bool) -> Fixture {
     database
         .execute("create role admin { grant all on database(*) grant all on system(*) }")
         .unwrap();
-    database.execute("create role reader { grant select on database(*) }").unwrap();
+    database
+        .execute("create role reader { grant select on database(*) }")
+        .unwrap();
     let identity = |token: &str, role: &str| ClientIdentity {
         token: token.to_owned(),
         user: role.to_owned(),
@@ -141,36 +180,102 @@ fn start_with_backup_location(encrypted: bool, inside_store: bool) -> Fixture {
     };
     let server = Server::start(Arc::new(database), engine, config).unwrap();
     let address = server.http_address().unwrap();
-    Fixture { _root: root, data, backups, keys, server, address }
+    Fixture {
+        _root: root,
+        data,
+        backups,
+        keys,
+        server,
+        address,
+    }
 }
 
 #[test]
 fn an_online_backup_and_wal_archive_restore_into_a_new_served_database() {
     let fixture = start(false);
     let address = fixture.address;
-    assert_eq!(sql(address, None, "create collection items { id: u64 primary, v: i64 }").status, 200);
+    assert_eq!(
+        sql(
+            address,
+            None,
+            "create collection items { id: u64 primary, v: i64 }"
+        )
+        .status,
+        200
+    );
     for id in 0..20 {
-        assert_eq!(sql(address, None, &format!("items | insert {{ id: {id}, v: {id} }}")).status, 200);
+        assert_eq!(
+            sql(
+                address,
+                None,
+                &format!("items | insert {{ id: {id}, v: {id} }}")
+            )
+            .status,
+            200
+        );
     }
 
     // A base backup, taken while the server serves.
-    let backup = call(address, "POST", "/v1/admin/backups", ADMIN, None, Some(json!({ "name": "base-1" })));
+    let backup = call(
+        address,
+        "POST",
+        "/v1/admin/backups",
+        ADMIN,
+        None,
+        Some(json!({ "name": "base-1" })),
+    );
     assert_eq!(backup.status, 200, "{}", backup.text());
     assert!(fixture.backups.join("base-1").join("backup.json").is_file());
-    let again = call(address, "POST", "/v1/admin/backups", ADMIN, None, Some(json!({ "name": "base-1" })));
+    let again = call(
+        address,
+        "POST",
+        "/v1/admin/backups",
+        ADMIN,
+        None,
+        Some(json!({ "name": "base-1" })),
+    );
     assert_eq!(again.status, 409, "a backup is never overwritten");
-    let escape = call(address, "POST", "/v1/admin/backups", ADMIN, None, Some(json!({ "name": "../outside" })));
+    let escape = call(
+        address,
+        "POST",
+        "/v1/admin/backups",
+        ADMIN,
+        None,
+        Some(json!({ "name": "../outside" })),
+    );
     assert_eq!(escape.status, 400, "a name can never leave the backup root");
 
-    let verified = call(address, "POST", "/v1/admin/backups/verify", ADMIN, None, Some(json!({ "name": "base-1" })));
+    let verified = call(
+        address,
+        "POST",
+        "/v1/admin/backups/verify",
+        ADMIN,
+        None,
+        Some(json!({ "name": "base-1" })),
+    );
     assert_eq!(verified.status, 200, "{}", verified.text());
     assert_eq!(verified.json()["rows"], 20);
 
     // More writes after the backup, then a WAL archive that covers them.
     for id in 20..30 {
-        assert_eq!(sql(address, None, &format!("items | insert {{ id: {id}, v: {id} }}")).status, 200);
+        assert_eq!(
+            sql(
+                address,
+                None,
+                &format!("items | insert {{ id: {id}, v: {id} }}")
+            )
+            .status,
+            200
+        );
     }
-    let archive = call(address, "POST", "/v1/admin/wal/archive", ADMIN, None, Some(json!({ "name": "wal-1" })));
+    let archive = call(
+        address,
+        "POST",
+        "/v1/admin/wal/archive",
+        ADMIN,
+        None,
+        Some(json!({ "name": "wal-1" })),
+    );
     assert_eq!(archive.status, 200, "{}", archive.text());
     let last_lsn = archive.json()["last_lsn"].as_u64().unwrap();
 
@@ -186,7 +291,9 @@ fn an_online_backup_and_wal_archive_restore_into_a_new_served_database() {
         "/v1/admin/restore",
         ADMIN,
         None,
-        Some(json!({ "backup": "base-1", "wal_archive": "wal-1", "lsn": last_lsn, "database": "restored" })),
+        Some(
+            json!({ "backup": "base-1", "wal_archive": "wal-1", "lsn": last_lsn, "database": "restored" }),
+        ),
     );
     assert_eq!(restored.status, 200, "{}", restored.text());
     assert_eq!(count(address, Some("restored"), "items | count"), 30);
@@ -233,15 +340,34 @@ fn administration_needs_the_manage_privilege() {
 fn the_audit_chain_verifies_and_a_tampered_record_is_detected() {
     let fixture = start(false);
     let address = fixture.address;
-    assert_eq!(sql(address, None, "create collection notes { id: u64 primary, t: text }").status, 200);
+    assert_eq!(
+        sql(
+            address,
+            None,
+            "create collection notes { id: u64 primary, t: text }"
+        )
+        .status,
+        200
+    );
     for id in 0..5 {
-        assert_eq!(sql(address, None, &format!("notes | insert {{ id: {id}, t: \"n\" }}")).status, 200);
+        assert_eq!(
+            sql(
+                address,
+                None,
+                &format!("notes | insert {{ id: {id}, t: \"n\" }}")
+            )
+            .status,
+            200
+        );
     }
     let verified = call(address, "GET", "/v1/admin/audit/verify", ADMIN, None, None);
     assert_eq!(verified.status, 200, "{}", verified.text());
     let report = verified.json();
     assert_eq!(report["verified"], true);
-    assert!(report["chain"]["records"].as_u64().unwrap() >= 6, "{report}");
+    assert!(
+        report["chain"]["records"].as_u64().unwrap() >= 6,
+        "{report}"
+    );
 
     // Change one byte inside the first recorded line.
     let log = fixture.data.join("audit.log");
@@ -260,19 +386,49 @@ fn column_and_storage_keys_rotate_online() {
     let fixture = start(true);
     let address = fixture.address;
     assert_eq!(
-        sql(address, None, "create collection secrets { id: u64 primary, s: text encrypted }").status,
+        sql(
+            address,
+            None,
+            "create collection secrets { id: u64 primary, s: text encrypted }"
+        )
+        .status,
         200
     );
     for id in 0..10 {
-        assert_eq!(sql(address, None, &format!("secrets | insert {{ id: {id}, s: \"v{id}\" }}")).status, 200);
+        assert_eq!(
+            sql(
+                address,
+                None,
+                &format!("secrets | insert {{ id: {id}, s: \"v{id}\" }}")
+            )
+            .status,
+            200
+        );
     }
 
-    let rotated = call(address, "POST", "/v1/admin/keys/column/rotate", ADMIN, None, None);
+    let rotated = call(
+        address,
+        "POST",
+        "/v1/admin/keys/column/rotate",
+        ADMIN,
+        None,
+        None,
+    );
     assert_eq!(rotated.status, 200, "{}", rotated.text());
-    let retired = call(address, "POST", "/v1/admin/keys/column/retire", ADMIN, None, None);
+    let retired = call(
+        address,
+        "POST",
+        "/v1/admin/keys/column/retire",
+        ADMIN,
+        None,
+        None,
+    );
     assert_eq!(retired.status, 200, "{}", retired.text());
     assert!(retired.json()["retired"].as_u64().unwrap() >= 1);
-    assert_eq!(count(address, None, "secrets | where s == \"v3\" | count"), 1);
+    assert_eq!(
+        count(address, None, "secrets | where s == \"v3\" | count"),
+        1
+    );
 
     key_file(&fixture.keys.join("storage-2.key"), 0x42);
     let storage = call(
@@ -296,7 +452,13 @@ fn column_and_storage_keys_rotate_online() {
     assert_eq!(escape.status, 400);
     // The rows still read after the online page rewrite.
     assert_eq!(count(address, None, "secrets | count"), 10);
-    let Fixture { _root, data, keys, server, .. } = fixture;
+    let Fixture {
+        _root,
+        data,
+        keys,
+        server,
+        ..
+    } = fixture;
     server.shutdown();
     drop(server);
     let fixture_data = data;
@@ -308,7 +470,8 @@ fn column_and_storage_keys_rotate_online() {
     engine.storage.encryption_key_path = Some(fixture_keys.join("storage-2.key"));
     engine.storage.encryption_old_key_paths = vec![fixture_keys.join("storage-1.key")];
     engine.security.column_encryption_enabled = true;
-    engine.security.master_key_path = Some(fixture_keys.join("columns.keyring").display().to_string());
+    engine.security.master_key_path =
+        Some(fixture_keys.join("columns.keyring").display().to_string());
     let reopened = Database::open(&engine).unwrap();
     assert_eq!(
         reopened.execute("secrets | count").unwrap().rows,

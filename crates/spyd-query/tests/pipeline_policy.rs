@@ -56,16 +56,16 @@ fn a_read_that_fails_leaves_the_cursor_where_it_was_under_every_policy() {
     // so no policy has a record to dead-letter and the cursor cannot move.
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
-    for (name, policy) in [
-        ("stopping", "stop"),
-        ("retrying", "retry"),
-    ] {
+    for (name, policy) in [("stopping", "stop"), ("retrying", "retry")] {
         failing_pipeline(&database, name, policy);
     }
     let outcome = database.run_pipelines(1_700_000_000_000_000).unwrap();
     assert_eq!(outcome.len(), 2, "{outcome:?}");
     for (name, poll) in &outcome {
-        assert!(poll.failure.is_some(), "{name} reports the failure: {poll:?}");
+        assert!(
+            poll.failure.is_some(),
+            "{name} reports the failure: {poll:?}"
+        );
         assert!(!poll.committed, "{name} does not commit: {poll:?}");
         assert_eq!(
             poll.checkpoint,
@@ -78,7 +78,10 @@ fn a_read_that_fails_leaves_the_cursor_where_it_was_under_every_policy() {
     let report = rows(&database, "system | stats pipelines");
     assert_eq!(report.len(), 2, "{report:?}");
     for row in &report {
-        assert!(!matches!(row[8], Value::Null), "the failure is recorded: {row:?}");
+        assert!(
+            !matches!(row[8], Value::Null),
+            "the failure is recorded: {row:?}"
+        );
     }
 }
 

@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spyd_query::security::Session;
 use spyd_query::{
-    Database, FencingState, FollowerPolicy, ReplicaRole, StreamingReplicaFollower,
-    WalStreamBatch, WalStreamFrame, WalStreamSource, fence_local_node, load_fencing_state,
-    promote_replica_fenced, renew_primary_lease, save_fencing_state,
+    Database, FencingState, FollowerPolicy, ReplicaRole, StreamingReplicaFollower, WalStreamBatch,
+    WalStreamFrame, WalStreamSource, fence_local_node, load_fencing_state, promote_replica_fenced,
+    renew_primary_lease, save_fencing_state,
 };
 
 use crate::apm_api::parse_query_map;
@@ -67,7 +67,11 @@ impl ReplicationManager {
     }
 
     pub(crate) fn follower_status(&self) -> Option<spyd_query::StreamingFollowerStatus> {
-        self.inner.lock().follower.as_ref().map(StreamingReplicaFollower::status)
+        self.inner
+            .lock()
+            .follower
+            .as_ref()
+            .map(StreamingReplicaFollower::status)
     }
 }
 
@@ -156,9 +160,8 @@ impl WalStreamSource for HttpWalStreamSource {
                 resp.status
             )));
         }
-        let wire: WireWalStreamResponse = serde_json::from_slice(&resp.body).map_err(|e| {
-            spyd_core::SpydError::Internal(format!("invalid WAL stream JSON: {e}"))
-        })?;
+        let wire: WireWalStreamResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| spyd_core::SpydError::Internal(format!("invalid WAL stream JSON: {e}")))?;
         self.observed_lease_until_us
             .store(wire.primary_lease_until_us, Ordering::Release);
         self.observed_epoch
@@ -220,13 +223,27 @@ pub(crate) fn wal_stream(
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                return error_response(500, "wal_stream_failed", &e.to_string(), Some(request_id), None);
+                return error_response(
+                    500,
+                    "wal_stream_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
             }
         }
     };
     let fencing = match load_fencing_state(database.engine()) {
         Ok(f) => f,
-        Err(e) => return error_response(500, "fencing_state_error", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(
+                500,
+                "fencing_state_error",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
+        }
     };
     let frames = batch
         .frames
@@ -263,7 +280,15 @@ pub(crate) fn status(
     }
     let fencing = match load_fencing_state(database.engine()) {
         Ok(f) => f,
-        Err(e) => return error_response(500, "fencing_state_error", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(
+                500,
+                "fencing_state_error",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
+        }
     };
     let follower_status = context
         .replication_mgr
@@ -314,14 +339,28 @@ pub(crate) fn follow(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: FollowInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if !input.primary_url.starts_with("http://") && !input.primary_url.starts_with("https://") {
-        return error_response(400, "invalid_url", "primary_url must be http:// or https://", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_url",
+            "primary_url must be http:// or https://",
+            Some(request_id),
+            None,
+        );
     }
     let tok = input.auth_token.or_else(|| caller_bearer_token(request));
     let interval_ms = input.interval_ms.unwrap_or(50).clamp(10, 10_000);
@@ -337,13 +376,21 @@ pub(crate) fn follow(
         updated_us: chrono::Utc::now().timestamp_micros(),
     };
     if let Err(e) = save_fencing_state(database.engine(), &standby_state) {
-        return error_response(500, "fencing_state_error", &e.to_string(), Some(request_id), None);
+        return error_response(
+            500,
+            "fencing_state_error",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        );
     }
 
     let source = Arc::new(HttpWalStreamSource {
         primary_url: input.primary_url.clone(),
         auth_token: tok.clone(),
-        observed_lease_until_us: Arc::clone(&context.replication_mgr.observed_primary_lease_until_us),
+        observed_lease_until_us: Arc::clone(
+            &context.replication_mgr.observed_primary_lease_until_us,
+        ),
         observed_epoch: Arc::clone(&context.replication_mgr.observed_primary_epoch),
     });
     let follower = match StreamingReplicaFollower::start(
@@ -354,7 +401,15 @@ pub(crate) fn follow(
         FollowerPolicy::default(),
     ) {
         Ok(f) => f,
-        Err(e) => return error_response(500, "follow_start_failed", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(
+                500,
+                "follow_start_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
+        }
     };
     let st = follower.status();
     {
@@ -394,16 +449,22 @@ pub(crate) fn fence(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: FenceInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     context.replication_mgr.stop_follower();
-    let by = input
-        .fenced_by
-        .unwrap_or_else(|| session.user().to_owned());
+    let by = input.fenced_by.unwrap_or_else(|| session.user().to_owned());
     match fence_local_node(database.engine(), input.epoch, &by) {
         Ok(state) => HttpResponse::json_value(200, &json!({ "fenced": true, "state": state })),
         Err(e) => {
@@ -437,7 +498,10 @@ pub(crate) fn remote_fence_url(
     epoch: u64,
     fenced_by: &str,
 ) -> std::result::Result<(), String> {
-    let url = format!("{}/v1/replication/fence", target_base_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/v1/replication/fence",
+        target_base_url.trim_end_matches('/')
+    );
     let payload = serde_json::to_vec(&json!({
         "epoch": epoch,
         "fenced_by": fenced_by,
@@ -449,7 +513,13 @@ pub(crate) fn remote_fence_url(
         auth_hdr = format!("Bearer {tok}");
         headers.push(("Authorization", auth_hdr.as_str()));
     }
-    let resp = send_http(&url, "POST", &headers, Some(&payload), Duration::from_secs(4))?;
+    let resp = send_http(
+        &url,
+        "POST",
+        &headers,
+        Some(&payload),
+        Duration::from_secs(4),
+    )?;
     if resp.status >= 400 {
         return Err(format!(
             "remote fence returned {}: {}",
@@ -475,11 +545,19 @@ pub(crate) fn promote(
         PromoteInput::default()
     } else {
         if !is_json(request.header("content-type")) {
-            return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+            return error_response(
+                415,
+                "unsupported_media_type",
+                "the body must be application/json",
+                Some(request_id),
+                None,
+            );
         }
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
 
@@ -491,7 +569,9 @@ pub(crate) fn promote(
         .auth_token
         .or_else(|| saved_target.as_ref().and_then(|t| t.auth_token.clone()))
         .or_else(|| caller_bearer_token(request));
-    let new_primary_id = input.node_id.unwrap_or_else(|| "promoted-primary".to_owned());
+    let new_primary_id = input
+        .node_id
+        .unwrap_or_else(|| "promoted-primary".to_owned());
     let lease_ttl_ms = input.lease_ttl_ms.unwrap_or(10_000).max(50);
     let observed_lease = context
         .replication_mgr
@@ -552,11 +632,19 @@ pub(crate) fn renew_lease(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: LeaseRenewInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     let node_id = input.node_id.unwrap_or_else(|| "local".to_owned());
     match renew_primary_lease(database.engine(), &node_id, input.lease_ttl_ms.max(10)) {

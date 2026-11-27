@@ -276,15 +276,9 @@ pub enum QueryNode {
         boost: f64,
     },
     /// Prefix wildcard match over folded terms (`term*`).
-    Prefix {
-        prefix: String,
-        boost: f64,
-    },
+    Prefix { prefix: String, boost: f64 },
     /// Arbitrary `*` (0+ chars) and `?` (1 char) glob wildcard over folded terms.
-    Wildcard {
-        pattern: String,
-        boost: f64,
-    },
+    Wildcard { pattern: String, boost: f64 },
     /// Tiered partial match (`exact/stem > prefix >= 2 chars > infix substring >= 3 chars`).
     Partial {
         raw: String,
@@ -532,8 +526,8 @@ fn parse_boost(bytes: &[u8], pos: &mut usize) -> SpydResult<f64> {
     if *pos == start {
         return Err(query_err("expected a positive number after `^` boost"));
     }
-    let slice = std::str::from_utf8(&bytes[start..*pos])
-        .map_err(|_| query_err("invalid boost weight"))?;
+    let slice =
+        std::str::from_utf8(&bytes[start..*pos]).map_err(|_| query_err("invalid boost weight"))?;
     let val: f64 = slice
         .parse()
         .map_err(|_| query_err(format!("invalid boost `{slice}`")))?;
@@ -833,9 +827,9 @@ impl QueryParser {
         let mut branches = vec![first];
         while matches!(self.peek(), Some(QTok::Or)) {
             self.pos += 1;
-            let next = self.parse_and()?.ok_or_else(|| {
-                query_err("expected a search term after `OR`")
-            })?;
+            let next = self
+                .parse_and()?
+                .ok_or_else(|| query_err("expected a search term after `OR`"))?;
             branches.push(next);
         }
         Ok(Some(if branches.len() == 1 {
@@ -856,9 +850,9 @@ impl QueryParser {
                     return Err(query_err("`AND` must follow a search term"));
                 }
                 self.pos += 1;
-                let rhs = self.parse_unary()?.ok_or_else(|| {
-                    query_err("expected a search term after `AND`")
-                })?;
+                let rhs = self
+                    .parse_unary()?
+                    .ok_or_else(|| query_err("expected a search term after `AND`"))?;
                 items.push(rhs);
                 continue;
             }
@@ -1173,9 +1167,7 @@ fn find_phrase_assignment(
     let hi_idx = slice.partition_point(|&p| p <= win_hi);
     // Bound branching inside extremely dense windows.
     for &p in slice[lo_idx..hi_idx].iter().take(64) {
-        if chosen[..depth].contains(&p)
-            || (depth < anchor_idx && p == chosen[anchor_idx])
-        {
+        if chosen[..depth].contains(&p) || (depth < anchor_idx && p == chosen[anchor_idx]) {
             continue;
         }
         chosen[depth] = p;
@@ -1274,7 +1266,9 @@ pub fn eval_rich_analyzed(analyzed: &RichAnalyzed, node: &QueryNode) -> (bool, f
             if let Some(pos) = analyzed.natural_positions.get(natural) {
                 let tf = pos.len() as f64;
                 let sat = tf * (BM25_K1 + 1.0)
-                    / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (analyzed.length.max(1) as f64 / 12.0)));
+                    / (tf
+                        + BM25_K1
+                            * (1.0 - BM25_B + BM25_B * (analyzed.length.max(1) as f64 / 12.0)));
                 (true, sat * boost)
             } else {
                 (false, 0.0)
@@ -1294,7 +1288,9 @@ pub fn eval_rich_analyzed(analyzed: &RichAnalyzed, node: &QueryNode) -> (bool, f
             } else {
                 let tf = f64::from(freq);
                 let sat = tf * (BM25_K1 + 1.0)
-                    / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (analyzed.length.max(1) as f64 / 12.0)));
+                    / (tf
+                        + BM25_K1
+                            * (1.0 - BM25_B + BM25_B * (analyzed.length.max(1) as f64 / 12.0)));
                 (true, sat * boost * 1.5)
             }
         }
@@ -1546,7 +1542,10 @@ pub fn matches_fuzzy(text: &str, query: &str, max_distance: Option<usize>) -> Sp
 
 /// Parse `query` into a [`QueryNode`] whose terms are `Fuzzy` (useful for
 /// `fuzzy_match(field, query [, max_dist])` on both row scans and inverted indexes).
-pub fn build_fuzzy_query_node(query: &str, max_distance: Option<usize>) -> SpydResult<Option<QueryNode>> {
+pub fn build_fuzzy_query_node(
+    query: &str,
+    max_distance: Option<usize>,
+) -> SpydResult<Option<QueryNode>> {
     if let Some(d) = max_distance
         && d > MAX_FUZZY_DISTANCE
     {
@@ -1600,7 +1599,10 @@ pub fn score_text_query(text: &str, query: &QueryNode) -> f64 {
 /// document so `AND` / `NOT` / `OR` / `Should` span across fields.
 ///
 /// Returns `Some((total_weighted_score, best_field_index))` if satisfied.
-pub fn eval_cross_field_rich(fields: &[(&RichAnalyzed, f64)], node: &QueryNode) -> Option<(f64, usize)> {
+pub fn eval_cross_field_rich(
+    fields: &[(&RichAnalyzed, f64)],
+    node: &QueryNode,
+) -> Option<(f64, usize)> {
     match node {
         QueryNode::And(items) => {
             let mut total = 0.0f64;
@@ -1938,7 +1940,10 @@ pub fn natural_prefix_start(prefix: &[u8], term_prefix_str: &str) -> Vec<u8> {
 }
 
 /// Parse `(term, primary_key)` out of a natural (`0x02`) or per-field (`0x04`) posting key.
-pub fn parse_natural_posting_key<'a>(key: &'a [u8], prefix: &[u8]) -> SpydResult<(&'a str, &'a [u8])> {
+pub fn parse_natural_posting_key<'a>(
+    key: &'a [u8],
+    prefix: &[u8],
+) -> SpydResult<(&'a str, &'a [u8])> {
     let rest = key
         .get(prefix.len()..)
         .ok_or_else(|| damaged("a natural posting is shorter than its prefix"))?;
@@ -2084,11 +2089,7 @@ pub fn decode_corpus(value: &[u8]) -> SpydResult<Corpus> {
 }
 
 /// The corpus that `index` holds (`0x00`), as the store has it.
-pub fn read_corpus(
-    store: &dyn Store,
-    codec: &RowCodec,
-    index: &IndexSchema,
-) -> SpydResult<Corpus> {
+pub fn read_corpus(store: &dyn Store, codec: &RowCodec, index: &IndexSchema) -> SpydResult<Corpus> {
     Ok(corpus_of(store, codec, index)?.unwrap_or_default())
 }
 
@@ -2247,9 +2248,8 @@ pub fn postings_and_analyses(
         if exact.terms.is_empty() && natural.terms.is_empty() && rich.folded_counts.is_empty() {
             return Ok((Vec::new(), vec![(None, None)]));
         }
-        let mut entries = Vec::with_capacity(
-            exact.terms.len() + natural.terms.len() + rich.folded_counts.len(),
-        );
+        let mut entries =
+            Vec::with_capacity(exact.terms.len() + natural.terms.len() + rich.folded_counts.len());
         let exact_prefix = postings_prefix(codec, index);
         for (term, positions) in &exact.terms {
             entries.push((
@@ -2286,9 +2286,8 @@ pub fn postings_and_analyses(
     let mut entries = Vec::new();
     let mut analyses = Vec::with_capacity(index.fields.len());
     for (ord_idx, &field_id) in index.fields.iter().enumerate() {
-        let ord = u8::try_from(ord_idx).map_err(|_| {
-            SpydError::Internal("full-text index has too many fields".to_owned())
-        })?;
+        let ord = u8::try_from(ord_idx)
+            .map_err(|_| SpydError::Internal("full-text index has too many fields".to_owned()))?;
         let pos = codec.position(field_id);
         let Some(text) = row.get(pos).and_then(text_of) else {
             analyses.push((Some(ord), None));
@@ -2316,10 +2315,7 @@ pub fn postings_and_analyses(
         }
         let tri_prefix = trigram_postings_prefix_for(codec, index, Some(ord));
         push_trigram_postings(&tri_prefix, &rich.folded_counts, &primary, &mut entries);
-        analyses.push((
-            Some(ord),
-            (!natural.terms.is_empty()).then_some(natural),
-        ));
+        analyses.push((Some(ord), (!natural.terms.is_empty()).then_some(natural)));
     }
     Ok((entries, analyses))
 }
@@ -2432,7 +2428,10 @@ mod tests {
     #[test]
     fn natural_match_covers_stemming_and_diacritics() {
         assert!(matches("A Café serving fresh croissants", "cafe serve"));
-        assert!(matches("Distributed databases running queries", "database runs query"));
+        assert!(matches(
+            "Distributed databases running queries",
+            "database runs query"
+        ));
         assert!(matches("Cars and trucks", "car"));
     }
 

@@ -678,12 +678,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                                 .collection
                                 .field(crate::catalog::DOCUMENT_FIELD)
                                 .ok_or_else(|| {
-                                    refuse(format!(
-                                        "`{}` is schemaless but has no `{}` field",
-                                        codec.collection.name,
-                                        crate::catalog::DOCUMENT_FIELD
-                                    ))
-                                })?;
+                                refuse(format!(
+                                    "`{}` is schemaless but has no `{}` field",
+                                    codec.collection.name,
+                                    crate::catalog::DOCUMENT_FIELD
+                                ))
+                            })?;
                             let position = codec.position(document.id);
                             row[position] = Value::Json(serde_json::Value::Object(extra));
                             provided[position] = true;
@@ -763,10 +763,13 @@ impl<'a, 'b> Writer<'a, 'b> {
                 claims.released.insert(old_key);
             }
             for index in &codec.collection.indexes {
-                // A full-text or geo index holds no key that `index_key` can
-                // build, and neither kind is unique, so nothing is released
-                // for one here.
-                if index.kind.is_fulltext() || index.kind.is_geo() {
+                // Non-keyed indexes hold no single key that `index_key` can
+                // build, and none of these kinds is unique.
+                if index.kind.is_fulltext()
+                    || index.kind.is_vector()
+                    || index.kind.is_geo()
+                    || index.kind.is_graph()
+                {
                     continue;
                 }
                 let (before, after) = (codec.index_key(index, old)?, codec.index_key(index, new)?);
@@ -860,6 +863,15 @@ impl<'a, 'b> Writer<'a, 'b> {
                 if index.kind.is_geo() {
                     for entry in geo::entries_for_row(&codec, index, row)? {
                         row_writes.push(BatchOperation::Delete { key: entry.key });
+                    }
+                    for key in geo::legacy_polygon_keys(self.engine(), &codec, index, row)? {
+                        row_writes.push(BatchOperation::Delete { key });
+                    }
+                    continue;
+                }
+                if index.kind.is_graph() {
+                    for (key, _) in crate::graph_index::entries_for_row(&codec, index, row)? {
+                        row_writes.push(BatchOperation::Delete { key });
                     }
                     continue;
                 }
@@ -1066,10 +1078,13 @@ impl<'a, 'b> Writer<'a, 'b> {
                 claims.released.insert(old_key);
             }
             for index in &codec.collection.indexes {
-                // A full-text or geo index holds no key that `index_key` can
-                // build, and neither kind is unique, so nothing is released
-                // for one here.
-                if index.kind.is_fulltext() || index.kind.is_geo() {
+                // Non-keyed indexes hold no single key that `index_key` can
+                // build, and none of these kinds is unique.
+                if index.kind.is_fulltext()
+                    || index.kind.is_vector()
+                    || index.kind.is_geo()
+                    || index.kind.is_graph()
+                {
                     continue;
                 }
                 let (before, after) = (codec.index_key(index, old)?, codec.index_key(index, new)?);
@@ -1620,7 +1635,11 @@ impl<'a, 'b> Writer<'a, 'b> {
     ) -> SpydResult<Vec<BatchOperation>> {
         let mut writes = Vec::new();
         for index in &codec.collection.indexes {
-            if index.kind.is_fulltext() || index.kind.is_vector() || index.kind.is_geo() {
+            if index.kind.is_fulltext()
+                || index.kind.is_vector()
+                || index.kind.is_geo()
+                || index.kind.is_graph()
+            {
                 continue;
             }
             if index
@@ -1661,11 +1680,7 @@ impl<'a, 'b> Writer<'a, 'b> {
                     writes.push(BatchOperation::Put { key, value });
                 }
                 for (slot, analyzed) in analyses {
-                    self.note_corpus(
-                        index,
-                        slot,
-                        CorpusDelta::between(None, analyzed.as_ref()),
-                    );
+                    self.note_corpus(index, slot, CorpusDelta::between(None, analyzed.as_ref()));
                 }
                 continue;
             }
@@ -1688,6 +1703,13 @@ impl<'a, 'b> Writer<'a, 'b> {
                         key: entry.key,
                         value: entry.value,
                     });
+                }
+                continue;
+            }
+            if index.kind.is_graph() {
+                for (key, value) in crate::graph_index::entries_for_row(codec, index, row)? {
+                    check_entry(&key, &value, &format!("the graph index `{}`", index.name))?;
+                    writes.push(BatchOperation::Put { key, value });
                 }
                 continue;
             }
@@ -1761,6 +1783,9 @@ impl<'a, 'b> Writer<'a, 'b> {
                 for entry in geo::entries_for_row(codec, index, old)? {
                     removed.push(BatchOperation::Delete { key: entry.key });
                 }
+                for key in geo::legacy_polygon_keys(self.engine(), codec, index, old)? {
+                    removed.push(BatchOperation::Delete { key });
+                }
                 for entry in geo::entries_for_row(codec, index, new)? {
                     check_entry(
                         &entry.key,
@@ -1771,6 +1796,16 @@ impl<'a, 'b> Writer<'a, 'b> {
                         key: entry.key,
                         value: entry.value,
                     });
+                }
+                continue;
+            }
+            if index.kind.is_graph() {
+                for (key, _) in crate::graph_index::entries_for_row(codec, index, old)? {
+                    removed.push(BatchOperation::Delete { key });
+                }
+                for (key, value) in crate::graph_index::entries_for_row(codec, index, new)? {
+                    check_entry(&key, &value, &format!("the graph index `{}`", index.name))?;
+                    added.push(BatchOperation::Put { key, value });
                 }
                 continue;
             }
@@ -2129,7 +2164,10 @@ impl<'a, 'b> Writer<'a, 'b> {
         if delta.is_zero() {
             return;
         }
-        self.corpus.entry((index.id, slot)).or_default().merge(delta);
+        self.corpus
+            .entry((index.id, slot))
+            .or_default()
+            .merge(delta);
     }
 
     /// Append the corpus of every full-text index slot that the statement changes
@@ -2289,19 +2327,56 @@ fn write(engine: &dyn Store, head: Vec<BatchOperation>, rows: Vec<RowWrites>) ->
                 .collect()
         })
         .collect();
-    let size = |operations: &[BatchOperation]| {
+    // Externalized `DATA_NAMESPACE` values (> INLINE_VALUE_BYTES) are written out of line into
+    // `VALUE_NAMESPACE` chunks before the atomic commit batch; only a fixed-size ChunkRef head
+    // (+ optional history pointer) enters the single WAL commit record. Account for that head
+    // size in the WAL batch check, while bounding total chunked raw payload separately to
+    // `MAX_CHUNKED_VALUE`.
+    const EXTERNALIZED_HEAD_ESTIMATE: usize = 272;
+    let is_externalized = |operation: &BatchOperation| -> Option<usize> {
+        match operation {
+            BatchOperation::Put { key, value }
+                if key.first() == Some(&crate::catalog::DATA_NAMESPACE)
+                    && value.len() > crate::versioned::INLINE_VALUE_BYTES =>
+            {
+                Some(value.len())
+            }
+            _ => None,
+        }
+    };
+    let wal_size = |operations: &[BatchOperation]| -> usize {
         operations
             .iter()
-            .map(BatchOperation::encoded_len)
-            .sum::<usize>()
+            .map(|operation| match operation {
+                BatchOperation::Put { key, value }
+                    if key.first() == Some(&crate::catalog::DATA_NAMESPACE)
+                        && value.len() > crate::versioned::INLINE_VALUE_BYTES =>
+                {
+                    1 + 4 + key.len() + 4 + EXTERNALIZED_HEAD_ESTIMATE
+                }
+                _ => operation.encoded_len(),
+            })
+            .sum()
     };
 
     let limit = MAX_BATCH_PAYLOAD - 4;
-    let total = size(&head) + rows.iter().map(|row| size(row)).sum::<usize>();
+    let total = wal_size(&head) + rows.iter().map(|row| wal_size(row)).sum::<usize>();
     if total > limit {
         return Err(refuse(format!(
             "the write holds {total} bytes, which exceeds the {limit} bytes that one write may \
              hold; run it as several statements, so that each of them is written whole"
+        )));
+    }
+    let chunked_payload_bytes: usize = head
+        .iter()
+        .chain(rows.iter().flatten())
+        .filter_map(is_externalized)
+        .fold(0usize, |acc, len| acc.saturating_add(len));
+    if chunked_payload_bytes > crate::versioned::MAX_CHUNKED_VALUE {
+        return Err(refuse(format!(
+            "the write holds {chunked_payload_bytes} bytes of externalized payloads, which exceeds \
+             the {} bytes that one statement may store",
+            crate::versioned::MAX_CHUNKED_VALUE
         )));
     }
 

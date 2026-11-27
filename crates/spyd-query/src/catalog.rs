@@ -298,6 +298,8 @@ pub enum IndexKind {
     /// that would let a nearest-neighbor query skip the cells that cannot hold
     /// a nearer row are pending; no approximate result is ever returned.
     Geo,
+    /// Bidirectional property-graph adjacency index (`using graph (from, to[, weight])`).
+    Graph,
 }
 
 impl IndexKind {
@@ -309,6 +311,7 @@ impl IndexKind {
             IndexKind::FullText => "fulltext",
             IndexKind::Hnsw => "hnsw",
             IndexKind::Geo => "rtree",
+            IndexKind::Graph => "graph",
         }
     }
 
@@ -330,11 +333,51 @@ impl IndexKind {
         matches!(self, IndexKind::Geo)
     }
 
+    /// Whether the index stores bidirectional graph adjacency entries.
+    pub fn is_graph(self) -> bool {
+        matches!(self, IndexKind::Graph)
+    }
+
     /// Whether the index holds one key for a row whose bytes answer equality
     /// and ranges.
     pub fn is_keyed(self) -> bool {
         matches!(self, IndexKind::BTree | IndexKind::Hash | IndexKind::Blind)
     }
+}
+
+/// Whether `data_type` is supported as a vertex identifier in `IndexKind::Graph` and graph walks.
+pub(crate) fn is_graph_node_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64
+            | DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::String { .. }
+            | DataType::Text
+            | DataType::Uuid
+    )
+}
+
+/// Whether `data_type` is supported as an edge weight in `IndexKind::Graph`.
+pub(crate) fn is_graph_weight_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::U8
+            | DataType::U16
+            | DataType::U32
+            | DataType::U64
+            | DataType::I8
+            | DataType::I16
+            | DataType::I32
+            | DataType::I64
+            | DataType::F32
+            | DataType::F64
+    )
 }
 
 /// A secondary index of a collection.
@@ -1096,7 +1139,10 @@ impl ChangeStreamSchema {
             return Err("a change stream has no name".to_owned());
         }
         for kind in &self.kinds {
-            if !matches!(kind.to_ascii_lowercase().as_str(), "insert" | "update" | "delete") {
+            if !matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "insert" | "update" | "delete"
+            ) {
                 return Err(format!(
                     "`{kind}` is not a change kind (insert, update or delete)"
                 ));
@@ -2581,6 +2627,7 @@ impl CollectionSchema {
             // physical form that this build implements, which is a cell index
             // until the tree lands.
             Some(kind) if kind == "rtree" || kind == "geo" => IndexKind::Geo,
+            Some(kind) if kind == "graph" => IndexKind::Graph,
             Some(kind) => {
                 let span = definition
                     .using
@@ -2591,7 +2638,7 @@ impl CollectionSchema {
                     span,
                     format!(
                         "there is no index kind `{kind}`; use `btree`, `hash`, `blind`, \
-                         `fulltext`, `hnsw`, or `rtree`"
+                         `fulltext`, `hnsw`, `rtree`, or `graph`"
                     ),
                 ));
             }
@@ -2616,9 +2663,7 @@ impl CollectionSchema {
                 return Err(semantic_error(
                     source,
                     name.span,
-                    format!(
-                        "a full-text index reads between 1 and {MAX_KEY_FIELDS} text fields"
-                    ),
+                    format!("a full-text index reads between 1 and {MAX_KEY_FIELDS} text fields"),
                 ));
             }
         }
@@ -2656,8 +2701,24 @@ impl CollectionSchema {
                 ));
             }
         }
+        if kind.is_graph() {
+            if definition.unique {
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    "a graph index cannot be unique",
+                ));
+            }
+            if definition.fields.len() < 2 || definition.fields.len() > 3 {
+                return Err(semantic_error(
+                    source,
+                    name.span,
+                    "a graph index reads 2 or 3 fields (`from`, `to`, and optional `weight`)",
+                ));
+            }
+        }
         let mut fields = Vec::with_capacity(definition.fields.len());
-        for field_name in &definition.fields {
+        for (slot, field_name) in definition.fields.iter().enumerate() {
             let field = self.field(&field_name.value).ok_or_else(|| {
                 semantic_error(
                     source,
@@ -2774,6 +2835,49 @@ impl CollectionSchema {
                         ));
                     }
                 }
+            } else if kind.is_graph() {
+                if field.encrypted {
+                    return Err(semantic_error(
+                        source,
+                        field_name.span,
+                        format!(
+                            "`{}` is encrypted, and a graph index stores adjacency endpoints in \
+                             the index; a graph index reads plaintext fields",
+                            field.name
+                        ),
+                    ));
+                }
+                if !field.collation.is_key_capable() {
+                    return Err(semantic_error(
+                        source,
+                        field_name.span,
+                        format!(
+                            "`{}` compares text without case, which a graph index cannot key",
+                            field.name
+                        ),
+                    ));
+                }
+                if slot < 2 {
+                    if !is_graph_node_type(&field.data_type) {
+                        return Err(semantic_error(
+                            source,
+                            field_name.span,
+                            format!(
+                                "`{}` is of type {}, which cannot serve as a graph node identifier",
+                                field.name, field.data_type
+                            ),
+                        ));
+                    }
+                } else if !is_graph_weight_type(&field.data_type) {
+                    return Err(semantic_error(
+                        source,
+                        field_name.span,
+                        format!(
+                            "`{}` is of type {}, which cannot serve as a graph edge weight",
+                            field.name, field.data_type
+                        ),
+                    ));
+                }
             } else if !field.collation.is_key_capable() {
                 return Err(semantic_error(
                     source,
@@ -2793,6 +2897,7 @@ impl CollectionSchema {
                 && !kind.is_fulltext()
                 && !kind.is_vector()
                 && !kind.is_geo()
+                && !kind.is_graph()
                 && field.encrypted
             {
                 return Err(semantic_error(
@@ -2807,6 +2912,7 @@ impl CollectionSchema {
             if !kind.is_fulltext()
                 && !kind.is_vector()
                 && !kind.is_geo()
+                && !kind.is_graph()
                 && kind != IndexKind::Blind
                 && (!field.data_type.is_orderable()
                     || matches!(field.data_type, DataType::GeoPoint))
@@ -5557,11 +5663,10 @@ impl Catalog {
                 )
             }));
             held.extend(functions.iter().map(|key| {
-                let sig = self
-                    .security
-                    .functions
-                    .get(key)
-                    .map_or_else(|| display_name(&schema, split_object_key(key).1), FunctionSchema::signature_display);
+                let sig = self.security.functions.get(key).map_or_else(
+                    || display_name(&schema, split_object_key(key).1),
+                    FunctionSchema::signature_display,
+                );
                 format!("the function `{sig}`")
             }));
             held.extend(aggregates.iter().map(|key| {
@@ -5782,10 +5887,7 @@ impl Catalog {
             }
         }
         if ranked.is_empty() {
-            let sigs: Vec<String> = candidates
-                .iter()
-                .map(|f| f.signature_display())
-                .collect();
+            let sigs: Vec<String> = candidates.iter().map(|f| f.signature_display()).collect();
             return Err(semantic_error(
                 source,
                 span,
@@ -7258,7 +7360,11 @@ impl Catalog {
     }
 
     /// A pipeline by name.
-    pub fn pipeline(&self, name: &Name, _path: &[String]) -> Option<&crate::pipeline::PipelineSchema> {
+    pub fn pipeline(
+        &self,
+        name: &Name,
+        _path: &[String],
+    ) -> Option<&crate::pipeline::PipelineSchema> {
         match name.schema_name() {
             Some(schema) => self
                 .security
@@ -7303,9 +7409,8 @@ impl Catalog {
                         .security
                         .pipelines
                         .iter()
-                        .find(|(_, pipeline)| {
-                            pipeline.name.eq_ignore_ascii_case(&name.value)
-                        }) {
+                        .find(|(_, pipeline)| pipeline.name.eq_ignore_ascii_case(&name.value))
+                    {
                         Some((key, _)) => key.clone(),
                         None => return Ok(None),
                     },
@@ -7348,10 +7453,7 @@ impl Catalog {
             return Err(semantic_error(
                 source,
                 definition.name.span,
-                format!(
-                    "the archive `{}` exists already",
-                    definition.name.display()
-                ),
+                format!("the archive `{}` exists already", definition.name.display()),
             ));
         }
         let table = ExternalTableSchema {
@@ -7466,17 +7568,19 @@ impl Catalog {
     }
 
     /// A transform by name.
-    pub fn transform(&self, name: &Name, _path: &[String]) -> Option<&crate::transform::TransformSchema> {
+    pub fn transform(
+        &self,
+        name: &Name,
+        _path: &[String],
+    ) -> Option<&crate::transform::TransformSchema> {
         match name.schema_name() {
             Some(schema) => self.transform_in(schema, &name.value),
-            None => self
-                .transform_in(DEFAULT_SCHEMA, &name.value)
-                .or_else(|| {
-                    self.security
-                        .transforms
-                        .values()
-                        .find(|transform| transform.name.eq_ignore_ascii_case(&name.value))
-                }),
+            None => self.transform_in(DEFAULT_SCHEMA, &name.value).or_else(|| {
+                self.security
+                    .transforms
+                    .values()
+                    .find(|transform| transform.name.eq_ignore_ascii_case(&name.value))
+            }),
         }
     }
 
@@ -7519,9 +7623,8 @@ impl Catalog {
                         .security
                         .transforms
                         .iter()
-                        .find(|(_, transform)| {
-                            transform.name.eq_ignore_ascii_case(&name.value)
-                        }) {
+                        .find(|(_, transform)| transform.name.eq_ignore_ascii_case(&name.value))
+                    {
                         Some((key, _)) => key.clone(),
                         None => return Ok(None),
                     },
@@ -7593,9 +7696,7 @@ impl Catalog {
 
     /// A change stream by schema and name.
     pub fn change_stream_in(&self, schema: &str, name: &str) -> Option<&ChangeStreamSchema> {
-        self.security
-            .change_streams
-            .get(&object_key(schema, name))
+        self.security.change_streams.get(&object_key(schema, name))
     }
 
     /// Every change stream.
@@ -8904,6 +9005,49 @@ fn validate_loaded(schema: &CollectionSchema) -> Result<(), String> {
                     return Err(format!(
                         "the geo index `{}` reads a field of type {other}, which holds no points",
                         index.name
+                    ));
+                }
+            }
+        }
+        if index.kind.is_graph() {
+            if index.fields.len() < 2 || index.fields.len() > 3 {
+                return Err(format!(
+                    "the graph index `{}` must name 2 or 3 fields",
+                    index.name
+                ));
+            }
+            if index.unique {
+                return Err(format!(
+                    "the graph index `{}` is unique, which a graph index cannot be",
+                    index.name
+                ));
+            }
+            if index.fields[0] == index.fields[1] {
+                return Err(format!(
+                    "the graph index `{}` names the same field twice for `from` and `to`",
+                    index.name
+                ));
+            }
+            for (slot, &field_id) in index.fields.iter().enumerate() {
+                let field = schema
+                    .field_by_id(field_id)
+                    .expect("the field was checked above");
+                if field.encrypted {
+                    return Err(format!(
+                        "the graph index `{}` reads an encrypted field",
+                        index.name
+                    ));
+                }
+                if slot < 2 && !is_graph_node_type(&field.data_type) {
+                    return Err(format!(
+                        "the graph index `{}` reads a field of type {} that cannot identify nodes",
+                        index.name, field.data_type
+                    ));
+                }
+                if slot == 2 && !is_graph_weight_type(&field.data_type) {
+                    return Err(format!(
+                        "the graph index `{}` reads a field of type {} that cannot weigh edges",
+                        index.name, field.data_type
                     ));
                 }
             }

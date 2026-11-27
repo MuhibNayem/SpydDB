@@ -547,9 +547,7 @@ pub fn run_job(
         let columns = &first.fields;
         let declarations = columns
             .iter()
-            .map(|(name, value)| {
-                format!("{name}: {}", type_name(value))
-            })
+            .map(|(name, value)| format!("{name}: {}", type_name(value)))
             .collect::<Vec<_>>()
             .join(", ");
         database.execute_as(
@@ -581,14 +579,14 @@ pub fn run_job(
                 row_id += 1;
             }
             // The window's aggregate, computed by the engine.
-            let source = format!("{scratch} | {agg_statement}", agg_statement = job.aggregates);
+            let source = format!(
+                "{scratch} | {agg_statement}",
+                agg_statement = job.aggregates
+            );
             let aggregate = database.execute_as(session, &source)?;
             if let Some(row) = aggregate.rows.first() {
                 let mut object = serde_json::Map::new();
-                object.insert(
-                    job.key.clone(),
-                    serde_json::Value::Number((*start).into()),
-                );
+                object.insert(job.key.clone(), serde_json::Value::Number((*start).into()));
                 for (slot, column) in aggregate.columns.iter().enumerate() {
                     if column.name == job.key {
                         continue;
@@ -598,8 +596,7 @@ pub fn run_job(
                         crate::pipeline::json_value(row.get(slot)),
                     );
                 }
-                let statement =
-                    format!("{} | upsert on {} [$1]", job.sink, job.key);
+                let statement = format!("{} | upsert on {} [$1]", job.sink, job.key);
                 database.execute_with_as(
                     session,
                     &statement,
@@ -620,8 +617,10 @@ pub fn run_job(
     // A reading leaves the buffer when every window it joined has closed. A
     // session holds positions rather than times, so the answer is the set of
     // positions the closed windows held.
-    let closed_positions: std::collections::BTreeSet<usize> =
-        closed.iter().flat_map(|(_, members)| members.iter().copied()).collect();
+    let closed_positions: std::collections::BTreeSet<usize> = closed
+        .iter()
+        .flat_map(|(_, members)| members.iter().copied())
+        .collect();
     let mut kept = Vec::with_capacity(pending.len());
     for (index, reading) in pending.into_iter().enumerate() {
         if !closed_positions.contains(&index) {
@@ -673,9 +672,7 @@ fn literal(value: &Value) -> String {
         }
         Value::Timestamp(micros) => {
             let stamp = chrono::DateTime::from_timestamp_micros(*micros)
-                .unwrap_or_else(|| {
-                    chrono::DateTime::from_timestamp_micros(0).expect("the epoch")
-                })
+                .unwrap_or_else(|| chrono::DateTime::from_timestamp_micros(0).expect("the epoch"))
                 .format("%Y-%m-%dT%H:%M:%S%.6fZ")
                 .to_string();
             format!("\"{stamp}\"")
@@ -791,11 +788,7 @@ mod tests {
         hopping.slide_micros = MINUTE;
         // 10:01:30 is inside the windows starting at 09:59, 10:00 and 10:01.
         let starts = hopping.windows_of(90 * 1_000_000);
-        assert_eq!(
-            starts,
-            vec![-MINUTE, 0, MINUTE],
-            "every overlapping window"
-        );
+        assert_eq!(starts, vec![-MINUTE, 0, MINUTE], "every overlapping window");
     }
 
     #[test]

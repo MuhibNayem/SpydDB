@@ -59,9 +59,7 @@ impl Endpoint {
         self.authority
             .to_socket_addrs()
             .map_err(|error| {
-                SpydError::InvalidArgument(format!(
-                    "the OTLP endpoint address is invalid: {error}"
-                ))
+                SpydError::InvalidArgument(format!("the OTLP endpoint address is invalid: {error}"))
             })?
             .next()
             .ok_or_else(|| {

@@ -94,21 +94,35 @@ fn the_archive_stage_moves_rows_to_the_bucket_and_leaves_them_queryable() {
     let outcome = database.run_lifecycle(now).unwrap();
     let (_, tick) = &outcome[0];
     assert_eq!(tick.archived_rows, 2, "the two old rows: {tick:?}");
-    assert!(!tick.archived_to.is_empty(), "the archive's location: {tick:?}");
+    assert!(
+        !tick.archived_to.is_empty(),
+        "the archive's location: {tick:?}"
+    );
     // The rows are gone from the collection, so the tier is remote.
     let remaining = rows(&database, "events | sort id | pick id");
-    assert_eq!(remaining.len(), 1, "only the young row is local: {remaining:?}");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "only the young row is local: {remaining:?}"
+    );
     assert_eq!(remaining[0][0], Value::U64(3));
 
     // And they are still queryable, from the bucket.
     let table = archive_table(&database);
     let archived = rows(&database, &format!("{table} | sort id | pick id, payload"));
-    assert_eq!(archived.len(), 2, "the archived rows are readable: {archived:?}");
+    assert_eq!(
+        archived.len(),
+        2,
+        "the archived rows are readable: {archived:?}"
+    );
     assert_eq!(archived[0][0], Value::U64(1));
     assert_eq!(archived[0][1], Value::Text("p1".into()));
     // A filter and an aggregate work because the archive is a table.
     assert_eq!(
-        rows(&database, &format!("{table} | where id == 2 | agg count() as n"))[0][0],
+        rows(
+            &database,
+            &format!("{table} | where id == 2 | agg count() as n")
+        )[0][0],
         Value::U64(1)
     );
 }
@@ -142,11 +156,16 @@ fn the_archive_stage_refuses_when_no_object_store_is_configured() {
     let (_, tick) = &outcome[0];
     assert_eq!(tick.archived_rows, 0, "nothing was archived: {tick:?}");
     assert!(
-        tick.failures.iter().any(|failure| failure.contains("object store")),
+        tick.failures
+            .iter()
+            .any(|failure| failure.contains("object store")),
         "the reason is reported: {tick:?}"
     );
     // The row is still there: a failed archive does not delete.
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(1)
+    );
 }
 
 #[test]
@@ -180,7 +199,11 @@ fn the_archive_stage_does_not_re_archive_a_row_the_warm_stage_took() {
     // Only the 200-day row is past the archive stage; the 100-day row is cold.
     assert_eq!(tick.archived_rows, 1, "only the oldest: {tick:?}");
     let remaining = rows(&database, "events | sort id | pick id");
-    assert_eq!(remaining.len(), 2, "the cold and young rows stay: {remaining:?}");
+    assert_eq!(
+        remaining.len(),
+        2,
+        "the cold and young rows stay: {remaining:?}"
+    );
 }
 
 #[test]
@@ -216,7 +239,11 @@ fn an_archive_stage_and_a_delete_stage_each_take_what_they_should() {
     // then deleted locally, and it is still in the archive.
     assert_eq!(tick.archived_rows, 2, "both old rows archived: {tick:?}");
     let remaining = rows(&database, "events | sort id | pick id");
-    assert_eq!(remaining.len(), 1, "only the young row is local: {remaining:?}");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "only the young row is local: {remaining:?}"
+    );
     assert_eq!(remaining[0][0], Value::U64(3));
     // The archived rows are queryable, including the one the delete removed.
     let table = archive_table(&database);

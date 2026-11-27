@@ -77,9 +77,7 @@ fn an_archived_collection_is_queryable_in_place() {
     let prefix = unique("plain");
     run(
         &database,
-        &format!(
-            "create archive old_orders from orders to \"s3://{bucket}/{prefix}\""
-        ),
+        &format!("create archive old_orders from orders to \"s3://{bucket}/{prefix}\""),
     );
     // The archive is a table, so a filter, an aggregate and a sort are the
     // engine's own — not a special path.
@@ -89,7 +87,10 @@ fn an_archived_collection_is_queryable_in_place() {
     assert_eq!(read[0][1], Value::Text("eu".into()));
     assert_eq!(read[2][2], Value::I64(30));
     assert_eq!(
-        rows(&database, "old_orders | where region == \"eu\" | agg count() as n")[0][0],
+        rows(
+            &database,
+            "old_orders | where region == \"eu\" | agg count() as n"
+        )[0][0],
         Value::U64(2)
     );
     assert_eq!(
@@ -133,9 +134,7 @@ fn an_archive_survives_a_reopen_and_reads_from_the_bucket() {
         setup(&database);
         run(
             &database,
-            &format!(
-                "create archive durable from orders to \"s3://{bucket}/{prefix}\""
-            ),
+            &format!("create archive durable from orders to \"s3://{bucket}/{prefix}\""),
         );
     }
     // A new process reads the archive from the bucket: the declaration is
@@ -196,10 +195,7 @@ fn an_archive_without_an_object_store_is_refused() {
     }
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
-    run(
-        &database,
-        "create collection plain { id: u64 primary }",
-    );
+    run(&database, "create collection plain { id: u64 primary }");
     // No `install_s3`: there is nowhere to put the rows, and that is the
     // declaration's error rather than a run that writes nothing.
     let error = database
@@ -254,7 +250,11 @@ fn the_archive_keeps_the_types_the_collection_declared() {
         Value::U64(18_446_744_073_709_551_000),
         "a large u64 survives"
     );
-    assert!(matches!(read[0][1], Value::Timestamp(_)), "{:?}", read[0][1]);
+    assert!(
+        matches!(read[0][1], Value::Timestamp(_)),
+        "{:?}",
+        read[0][1]
+    );
     assert_eq!(read[0][2], Value::F64(1.5));
     assert_eq!(read[0][3], Value::Bool(true));
 }
@@ -296,7 +296,10 @@ fn an_archive_of_an_empty_collection_answers_no_rows() {
         &database,
         &format!("create archive nothing from empty_orders to \"s3://{bucket}/{prefix}\""),
     );
-    assert_eq!(rows(&database, "nothing | agg count() as n")[0][0], Value::U64(0));
+    assert_eq!(
+        rows(&database, "nothing | agg count() as n")[0][0],
+        Value::U64(0)
+    );
 }
 
 #[test]
@@ -308,8 +311,8 @@ fn the_archive_records_the_key_range_it_covers() {
         return;
     }
     use spyd_connect::s3::S3ObjectStore;
-    use spyd_connect::store::ObjectStore;
     use spyd_connect::sigv4::Credentials;
+    use spyd_connect::store::ObjectStore;
 
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -326,7 +329,10 @@ fn the_archive_records_the_key_range_it_covers() {
         S3Config::new(
             config.endpoint.clone(),
             bucket,
-            Credentials::new(&config.credentials.access_key, &config.credentials.secret_key),
+            Credentials::new(
+                &config.credentials.access_key,
+                &config.credentials.secret_key,
+            ),
         )
         .with_region(config.region.clone()),
     );

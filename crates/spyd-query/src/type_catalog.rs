@@ -257,7 +257,12 @@ pub fn find(name: &str) -> &'static TypeEntry {
     TYPES
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))
-        .unwrap_or_else(|| TYPES.iter().find(|entry| entry.name == "text").expect("text"))
+        .unwrap_or_else(|| {
+            TYPES
+                .iter()
+                .find(|entry| entry.name == "text")
+                .expect("text")
+        })
 }
 
 /// The array entry of an element type, or `text`'s when there is none.

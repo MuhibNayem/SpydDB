@@ -166,13 +166,21 @@ pub fn sign(
         "{method}\n{}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
         canonical_uri(uri)
     );
-    let scope_text = format!("{date_stamp}/{}/{}/aws4_request", scope.region, scope.service);
+    let scope_text = format!(
+        "{date_stamp}/{}/{}/aws4_request",
+        scope.region, scope.service
+    );
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope_text}\n{}",
         hex(&Sha256::digest(canonical_request.as_bytes()))
     );
 
-    let signature = hex(&signing_key(credentials, scope, &date_stamp, &string_to_sign));
+    let signature = hex(&signing_key(
+        credentials,
+        scope,
+        &date_stamp,
+        &string_to_sign,
+    ));
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope_text}, SignedHeaders={signed_headers}, \
          Signature={signature}",
@@ -232,10 +240,7 @@ pub fn canonical_uri(uri: &str) -> String {
     // Splitting on `/` and joining with `/` keeps every slash exactly where it
     // was, including a doubled one and a trailing one, which is what a key can
     // hold.
-    uri.split('/')
-        .map(encode)
-        .collect::<Vec<_>>()
-        .join("/")
+    uri.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
 /// Percent-encode with `-_.~` as the only characters left alone.
@@ -311,9 +316,8 @@ mod tests {
         );
         // The signature AWS documents for that request.
         assert!(
-            authorization.ends_with(
-                "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-            ),
+            authorization
+                .ends_with("f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
             "{authorization}"
         );
     }
@@ -332,7 +336,10 @@ mod tests {
         assert_eq!(canonical_uri("/a/b c/d"), "/a/b%20c/d");
         assert_eq!(canonical_uri("/"), "/");
         assert_eq!(canonical_uri(""), "/");
-        assert_eq!(canonical_uri("/lake/data/file.parquet"), "/lake/data/file.parquet");
+        assert_eq!(
+            canonical_uri("/lake/data/file.parquet"),
+            "/lake/data/file.parquet"
+        );
     }
 
     #[test]

@@ -94,7 +94,9 @@ impl Drop for CleanupGuard<'_> {
             MIGRATIONS_COLLECTION,
         ] {
             if let Ok(q) = quote_identifier(col) {
-                let _ = self.0.execute(&format!("drop collection if exists {q}"), &[]);
+                let _ = self
+                    .0
+                    .execute(&format!("drop collection if exists {q}"), &[]);
             }
         }
     }
@@ -115,7 +117,9 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
         MIGRATIONS_COLLECTION,
     ] {
         let q = quote_identifier(col).unwrap();
-        admin.execute(&format!("drop collection if exists {q}"), &[]).unwrap();
+        admin
+            .execute(&format!("drop collection if exists {q}"), &[])
+            .unwrap();
     }
     let _guard = CleanupGuard(&mut admin);
 
@@ -184,12 +188,8 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
     assert_eq!(saved.balance, "30.00".parse::<Decimal>().unwrap());
 
     // 3. PreparedQuery + DDL invalidation auto-reprepare via additive sync
-    let mut prep = PreparedQuery::<RustOrmUser>::prepare_filtered(
-        &mut db,
-        "`email` == $1",
-        None,
-    )
-    .expect("prepare");
+    let mut prep = PreparedQuery::<RustOrmUser>::prepare_filtered(&mut db, "`email` == $1", None)
+        .expect("prepare");
     // Additive sync adds `tier` column, triggering statement_expired on existing prepared handles
     let changes = db
         .sync(&[RustOrmUserV2::schema()], SyncOptions::default())
@@ -242,7 +242,11 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
     assert!(tx_err.is_err());
     assert!(
         db.query::<RustOrmUserV2>()
-            .filter(RustOrmUserV2::email().eq("rolledback@example.test").unwrap())
+            .filter(
+                RustOrmUserV2::email()
+                    .eq("rolledback@example.test")
+                    .unwrap()
+            )
             .first()
             .unwrap()
             .is_none()
@@ -282,10 +286,7 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
             })
         })
         .expect("commit tx");
-    assert_eq!(
-        db.query::<RustOrmUserV2>().count().expect("count"),
-        3
-    );
+    assert_eq!(db.query::<RustOrmUserV2>().count().expect("count"), 3);
 
     // Delete committed record
     assert_eq!(db.delete(&committed).expect("delete"), 1);
@@ -296,10 +297,7 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
         ["create collection rust_orm_mig_notes { id: u64 primary, body: text }"],
         ["drop collection if exists rust_orm_mig_notes"],
     )];
-    let ran = db
-        .migrator()
-        .up(&migrations, None)
-        .expect("migrations up");
+    let ran = db.migrator().up(&migrations, None).expect("migrations up");
     assert_eq!(ran, vec!["0001_notes"]);
 
     let tampered = [Migration::new(
@@ -309,9 +307,6 @@ fn orm_crud_queries_prepared_transactions_sync_and_migrations_over_tls() {
     )];
     assert!(db.migrator().up(&tampered, None).is_err());
 
-    let reverted = db
-        .migrator()
-        .down(&migrations, 1)
-        .expect("migrations down");
+    let reverted = db.migrator().down(&migrations, 1).expect("migrations down");
     assert_eq!(reverted, vec!["0001_notes"]);
 }

@@ -77,7 +77,9 @@ fn a_connection_answers_a_ping() {
 fn a_row_keeps_the_types_the_engine_reported() {
     let Some(mut client) = open() else { return };
     let _cleanup = DropCollection { name: "rust_probe" };
-    client.execute("drop collection if exists rust_probe", &[]).unwrap();
+    client
+        .execute("drop collection if exists rust_probe", &[])
+        .unwrap();
     client
         .execute(
             "create collection rust_probe { id: u64 primary, name: text, score: f64, ok: bool, at: timestamp }",
@@ -111,7 +113,10 @@ fn a_row_keeps_the_types_the_engine_reported() {
     match row[4] {
         Value::Timestamp(micros) => {
             let at = chrono::DateTime::from_timestamp_micros(micros).expect("a time");
-            assert_eq!(at.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-01-02T03:04:05");
+            assert_eq!(
+                at.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                "2026-01-02T03:04:05"
+            );
         }
         ref other => panic!("at = {other:?}, want a timestamp"),
     }
@@ -120,8 +125,12 @@ fn a_row_keeps_the_types_the_engine_reported() {
 #[test]
 fn a_bound_parameter_selects_a_row() {
     let Some(mut client) = open() else { return };
-    let _cleanup = DropCollection { name: "rust_params" };
-    client.execute("drop collection if exists rust_params", &[]).unwrap();
+    let _cleanup = DropCollection {
+        name: "rust_params",
+    };
+    client
+        .execute("drop collection if exists rust_params", &[])
+        .unwrap();
     client
         .execute(
             "create collection rust_params { id: u64 primary, label: text }",
@@ -150,7 +159,9 @@ fn a_bound_parameter_selects_a_row() {
 fn a_null_is_null_and_not_the_empty_string() {
     let Some(mut client) = open() else { return };
     let _cleanup = DropCollection { name: "rust_nulls" };
-    client.execute("drop collection if exists rust_nulls", &[]).unwrap();
+    client
+        .execute("drop collection if exists rust_nulls", &[])
+        .unwrap();
     client
         .execute(
             "create collection rust_nulls { id: u64 primary, note: text }",
@@ -189,7 +200,12 @@ fn a_pool_reuses_one_connection_for_a_serial_workload() {
     }
     // Ten calls, one handshake: a pool that opened a connection per call would
     // report ten.
-    assert_eq!(pool.open(), 1, "the pool opened {} connections", pool.open());
+    assert_eq!(
+        pool.open(),
+        1,
+        "the pool opened {} connections",
+        pool.open()
+    );
     assert_eq!(pool.idle(), 1, "the connection went back to the pool");
 }
 
@@ -255,15 +271,22 @@ fn missing_ca_certificate_fails_closed() {
         ca_cert: Some(missing),
         ..Default::default()
     };
-    let error = Client::open(options).err().expect("missing CA must fail closed");
-    assert!(matches!(error, Error::Protocol(_)), "unexpected error: {error}");
+    let error = Client::open(options)
+        .err()
+        .expect("missing CA must fail closed");
+    assert!(
+        matches!(error, Error::Protocol(_)),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
 fn prepared_statements_reuse_and_invalidate_after_ddl() {
     let Some(mut client) = open() else { return };
     let _cleanup = DropCollection { name: "rust_prep" };
-    client.execute("drop collection if exists rust_prep", &[]).unwrap();
+    client
+        .execute("drop collection if exists rust_prep", &[])
+        .unwrap();
     client
         .execute(
             "create collection rust_prep { id: u64 primary, label: text }",
@@ -293,12 +316,17 @@ fn prepared_statements_reuse_and_invalidate_after_ddl() {
         .execute("alter collection rust_prep { add note: text }", &[])
         .unwrap();
     let invalidated = client.query_prepared(prep.id, &[Value::U64(2)]);
-    assert!(invalidated.is_err(), "stale prepared handle must fail after DDL");
+    assert!(
+        invalidated.is_err(),
+        "stale prepared handle must fail after DDL"
+    );
 
     let refreshed = client
         .prepare("rust_prep | where id == $1 | pick id, label")
         .unwrap();
-    let refreshed_rows = client.query_prepared(refreshed.id, &[Value::U64(1)]).unwrap();
+    let refreshed_rows = client
+        .query_prepared(refreshed.id, &[Value::U64(1)])
+        .unwrap();
     assert_eq!(refreshed_rows[0][1], Value::Text("alpha".into()));
     assert!(client.close_prepared(refreshed.id).unwrap());
 }
@@ -307,9 +335,14 @@ fn prepared_statements_reuse_and_invalidate_after_ddl() {
 fn transactions_commit_and_rollback() {
     let Some(mut client) = open() else { return };
     let _cleanup = DropCollection { name: "rust_tx" };
-    client.execute("drop collection if exists rust_tx", &[]).unwrap();
     client
-        .execute("create collection rust_tx { id: u64 primary, val: i64 }", &[])
+        .execute("drop collection if exists rust_tx", &[])
+        .unwrap();
+    client
+        .execute(
+            "create collection rust_tx { id: u64 primary, val: i64 }",
+            &[],
+        )
         .unwrap();
 
     client.begin().unwrap();

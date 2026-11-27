@@ -2577,7 +2577,28 @@ Preallocation makes each sync about 1.6 times cheaper on this disk. A single
 durable writer is now bounded by the device's cache flush, not by the
 filesystem journal: the engine's per-put time is at the raw sync floor. More
 throughput comes from group commit, which shares one sync among concurrent
-writers. The timings are `durable_single_writer_throughput` and
+writers.
+
+A second run, with less load on the same disk (debug build, 2,000 puts):
+
+| measurement | result |
+|---|---|
+| raw `fdatasync` after a 64-byte write | 6.4 to 7.8 ms (129 to 156/s) |
+| engine, one writer, `WalDurability::Sync` | 3.9 to 4.6 ms per put (217 to 256/s) |
+| engine, 16 writers, group commit | 2,239 to 2,708 puts/s |
+| `fdatasync` calls for 2,000 single-writer puts (`strace -c`) | 2,001 |
+
+The engine makes one log sync per durable commit and nothing more; the extra
+call is the log's creation. So one synchronous writer runs at the speed of
+the device's cache flush, which varies with the disk's other load: 137/s and
+745/s were measured on this host at busier and quieter times. No change to
+the engine can make one writer faster while it waits for each commit to be
+durable. Throughput above that rate comes from concurrent writers sharing a
+sync (group commit). `WalDurability::Batch` still waits for each commit's
+sync; it only holds the sync open for an interval to gather more writers, so
+it helps concurrent writers and slows a lone one. Only `WalDurability::Async`
+acknowledges a commit before its sync, and a crash can lose the commits
+since the last sync. The timings are `durable_single_writer_throughput` and
 `durable_concurrent_writer_throughput` in `crates/spyd-storage/tests/delete_path.rs`.
 
 ### Bounded scans
@@ -2595,3 +2616,9 @@ Preparing a distributed transaction checks every key range it scanned for a
 newer commit while holding the commit clock, so the check is ordered with
 every commit. A transaction that scanned a very large range delays other
 commits for the length of that check.
+
+### Multi-MB value chunking, NVMe durable log floor, and persisted bidirectional graph engine
+
+- **Large values (`versioned.rs`, `write.rs`)**: Chunked storage uses `CHUNK_BYTES = 8_064` (`W` marker, retaining backwards-compatible reads of legacy `4 KiB` `V`-marked chunks), resolving multi-MB payloads through a single bounded `scan_batch(..., 256)` prefix range scan and streaming single-pass `Sha256` verification while keeping `MAX_CHUNKED_VALUE = 64 MiB`. Externalized `Put` heads are accounted at `EXTERNALIZED_HEAD_ESTIMATE = 272` bytes against the WAL batch limit so multi-MB writes succeed reliably, and server default HTTP/gRPC payload ceilings are `8 MiB`.
+- **NVMe durable WAL throughput (`crates/spyd-storage/tests/delete_path.rs`)**: on a quiet moment of this host's NVMe device with `WalDurability::Sync`, `durable_single_writer_throughput` reached 745 puts/s and `durable_concurrent_writer_throughput` (16 writers) 4,920 puts/s. These are the same tests as in [Log segment preallocation](#log-segment-preallocation), where the busier runs and the sync count per commit are recorded. The spread is the device's flush latency under other load, not the engine.
+- **Persisted bidirectional graph engine (`graph_index.rs`, `ml.rs`, `graph_match.rs`)**: `IndexKind::Graph` persists outgoing (`DIR_OUT`) and incoming (`DIR_IN`) adjacency entries in `DATA_NAMESPACE` so reverse walks, incoming expansions (`graph_index_in`), and weighted shortest paths read only incident adjacency ranges via `PersistentGraphReader` (unless an RLS policy triggers `edge_scan` fallback). Weighted `shortest_path` uses an $O((V+E)\log V)$ binary min-heap rejecting negative/non-finite weights under configurable `Limits::{max_graph_hops, max_graph_visited}`. End-to-end functional correctness (2,000+ hub-and-leaf `EXPLAIN`, 2,000-node weighted Dijkstra, SpydQL/SQL/Cypher `MATCH`, RBAC, RLS, tenancy) is covered in `crates/spyd-query/tests/graph_db.rs`; separate release microbenchmarks for `MATCH` have not been run.

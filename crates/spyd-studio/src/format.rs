@@ -156,7 +156,11 @@ pub fn format_cell_pretty(value: &Value) -> String {
         Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
         Value::Bytes(bytes) => format_hex_dump(bytes),
         Value::Vector(vec) => {
-            let norm: f64 = vec.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+            let norm: f64 = vec
+                .iter()
+                .map(|v| (*v as f64) * (*v as f64))
+                .sum::<f64>()
+                .sqrt();
             let elems: Vec<String> = vec.iter().map(|v| format!("{v:.6}")).collect();
             format!(
                 "Dimensions: {}\nL2 Norm:    {norm:.6}\n\n[{}]",
@@ -165,7 +169,9 @@ pub fn format_cell_pretty(value: &Value) -> String {
             )
         }
         Value::GeoPoint { lat, lng } => {
-            format!("Latitude:  {lat:.6}°\nLongitude: {lng:.6}°\nWGS-84:    POINT({lng:.6} {lat:.6})")
+            format!(
+                "Latitude:  {lat:.6}°\nLongitude: {lng:.6}°\nWGS-84:    POINT({lng:.6} {lat:.6})"
+            )
         }
         Value::String(s) | Value::Text(s) => s.to_string(),
         Value::Null => "NULL".to_owned(),
@@ -342,7 +348,9 @@ impl QueryParam {
             ParamType::Bool => match trimmed.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => Ok(Value::Bool(true)),
                 "false" | "0" | "no" => Ok(Value::Bool(false)),
-                _ => Err(format!("`{trimmed}` is not a valid boolean (use true/false)")),
+                _ => Err(format!(
+                    "`{trimmed}` is not a valid boolean (use true/false)"
+                )),
             },
             ParamType::I64 => trimmed
                 .parse::<i64>()
@@ -407,7 +415,9 @@ pub fn value_to_plain_json(value: &Value) -> serde_json::Value {
         Value::I64(v) => serde_json::json!(v),
         Value::F32(v) => serde_json::json!(v),
         Value::F64(v) => serde_json::json!(v),
-        Value::Decimal { mantissa, scale } => serde_json::Value::String(format_decimal(*mantissa, *scale)),
+        Value::Decimal { mantissa, scale } => {
+            serde_json::Value::String(format_decimal(*mantissa, *scale))
+        }
         Value::String(s) | Value::Text(s) => serde_json::Value::String(s.to_string()),
         Value::Timestamp(micros) => serde_json::Value::String(format_timestamp(*micros)),
         Value::Date(days) => serde_json::Value::String(format_date(*days)),
@@ -461,7 +471,10 @@ pub fn export_results<W: Write>(
             for row in rows {
                 let mut map = serde_json::Map::with_capacity(columns.len());
                 for (idx, col) in columns.iter().enumerate() {
-                    let val = row.get(idx).map(value_to_plain_json).unwrap_or(serde_json::Value::Null);
+                    let val = row
+                        .get(idx)
+                        .map(value_to_plain_json)
+                        .unwrap_or(serde_json::Value::Null);
                     map.insert(col.name.clone(), val);
                 }
                 objects.push(serde_json::Value::Object(map));
@@ -473,7 +486,10 @@ pub fn export_results<W: Write>(
             for row in rows {
                 let mut map = serde_json::Map::with_capacity(columns.len());
                 for (idx, col) in columns.iter().enumerate() {
-                    let val = row.get(idx).map(value_to_plain_json).unwrap_or(serde_json::Value::Null);
+                    let val = row
+                        .get(idx)
+                        .map(value_to_plain_json)
+                        .unwrap_or(serde_json::Value::Null);
                     map.insert(col.name.clone(), val);
                 }
                 serde_json::to_writer(&mut *writer, &serde_json::Value::Object(map))

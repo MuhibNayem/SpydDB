@@ -179,15 +179,11 @@ impl<'a> UdfFrame<'a> {
         } else {
             let mut out = Vec::with_capacity(params.named.len());
             for name in &params.named {
-                let val = self
-                    .vars
-                    .get(name)
-                    .map(|(_, v)| v.clone())
-                    .ok_or_else(|| {
-                        SpydError::Internal(format!(
-                            "function body references undeclared variable `${name}`"
-                        ))
-                    })?;
+                let val = self.vars.get(name).map(|(_, v)| v.clone()).ok_or_else(|| {
+                    SpydError::Internal(format!(
+                        "function body references undeclared variable `${name}`"
+                    ))
+                })?;
                 out.push(val);
             }
             Ok(out)
@@ -207,7 +203,11 @@ impl<'a> UdfFrame<'a> {
         Ok(())
     }
 
-    fn run_read_plan(&self, plan: &Plan, parameters: &Parameters) -> SpydResult<(Vec<StoredColumn>, Vec<Row>)> {
+    fn run_read_plan(
+        &self,
+        plan: &Plan,
+        parameters: &Parameters,
+    ) -> SpydResult<(Vec<StoredColumn>, Vec<Row>)> {
         let runtime = self.runtime.ok_or_else(|| {
             QueryError::Execution("queries are not allowed inside scalar expression UDFs; use a table-valued function".to_owned())
         })?;

@@ -49,7 +49,13 @@ fn body<T: for<'de> Deserialize<'de>>(
         ));
     }
     serde_json::from_slice(&request.body).map_err(|error| {
-        error_response(400, "invalid_json", &error.to_string(), Some(request_id), None)
+        error_response(
+            400,
+            "invalid_json",
+            &error.to_string(),
+            Some(request_id),
+            None,
+        )
     })
 }
 
@@ -240,7 +246,13 @@ pub(crate) fn backups_list(
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) => {
-            return error_response(500, "backup_root_unreadable", &error.to_string(), Some(request_id), None);
+            return error_response(
+                500,
+                "backup_root_unreadable",
+                &error.to_string(),
+                Some(request_id),
+                None,
+            );
         }
     };
     for entry in entries.flatten() {
@@ -259,7 +271,10 @@ pub(crate) fn backups_list(
     }
     backups.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     archives.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    HttpResponse::json_value(200, &json!({ "backups": backups, "wal_archives": archives }))
+    HttpResponse::json_value(
+        200,
+        &json!({ "backups": backups, "wal_archives": archives }),
+    )
 }
 
 /// `POST /v1/admin/backups`: take an online base backup into `backup_root`.
@@ -320,7 +335,12 @@ pub(crate) fn backup_verify(
         Ok(input) => input,
         Err(response) => return response,
     };
-    let source = match confined(backup_root(context).as_deref(), "backup_root", &input.name, request_id) {
+    let source = match confined(
+        backup_root(context).as_deref(),
+        "backup_root",
+        &input.name,
+        request_id,
+    ) {
         Ok(path) => path,
         Err(response) => return response,
     };
@@ -440,16 +460,26 @@ pub(crate) fn restore(
     };
     let point = match point {
         Ok(point) => point,
-        Err(message) => return error_response(400, "invalid_restore_point", message, Some(request_id), None),
-    };
-    let restored = context.databases.restore_database(&input.database, |directory, config| {
-        match (&archive, point) {
-            (Some(archive), RestorePoint::Sequence(lsn)) => {
-                Database::restore_to_lsn(&source, archive, directory, lsn, config)
-            }
-            _ => Database::restore_to(&source, directory, point, config),
+        Err(message) => {
+            return error_response(
+                400,
+                "invalid_restore_point",
+                message,
+                Some(request_id),
+                None,
+            );
         }
-    });
+    };
+    let restored = context
+        .databases
+        .restore_database(&input.database, |directory, config| {
+            match (&archive, point) {
+                (Some(archive), RestorePoint::Sequence(lsn)) => {
+                    Database::restore_to_lsn(&source, archive, directory, lsn, config)
+                }
+                _ => Database::restore_to(&source, directory, point, config),
+            }
+        });
     match restored {
         Ok(_) => HttpResponse::json_value(
             200,
@@ -499,7 +529,9 @@ pub(crate) fn column_key_rotate(
         return response;
     }
     match database.rotate_keyring() {
-        Ok(active) => HttpResponse::json_value(200, &json!({ "rotated": true, "active_key": active })),
+        Ok(active) => {
+            HttpResponse::json_value(200, &json!({ "rotated": true, "active_key": active }))
+        }
         Err(error) => fail(&error, request_id),
     }
 }
@@ -548,7 +580,12 @@ pub(crate) fn storage_key_rotate(
         Ok(input) => input,
         Err(response) => return response,
     };
-    let key_file = match confined(key_root(context).as_deref(), "key_root", &input.key_file, request_id) {
+    let key_file = match confined(
+        key_root(context).as_deref(),
+        "key_root",
+        &input.key_file,
+        request_id,
+    ) {
         Ok(path) => path,
         Err(response) => return response,
     };
@@ -593,5 +630,84 @@ pub(crate) fn storage_key_retire(
             }),
         ),
         Err(error) => fail(&error, request_id),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseInput {
+    name: String,
+}
+
+/// `GET /v1/admin/databases`: the databases this server serves.
+pub(crate) fn databases_list(
+    session: &Session,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = authorize(database, session, request_id) {
+        return response;
+    }
+    let default = context.databases.default_name().to_owned();
+    let mut names = context.databases.names();
+    names.sort();
+    let databases: Vec<JsonValue> = names
+        .into_iter()
+        .map(|name| json!({ "name": name, "default": name == default }))
+        .collect();
+    HttpResponse::json_value(200, &json!({ "databases": databases }))
+}
+
+/// `POST /v1/admin/databases`: create a database; its roles are copied from
+/// the database the request runs against.
+pub(crate) fn database_create(
+    request: &HttpRequest,
+    session: &Session,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = authorize(database, session, request_id) {
+        return response;
+    }
+    let input: DatabaseInput = match body(request, request_id) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match context.databases.create_database(&input.name, database) {
+        Ok(_) => HttpResponse::json_value(200, &json!({ "name": input.name, "created": true })),
+        Err(message) => error_response(
+            409,
+            "database_create_failed",
+            &message,
+            Some(request_id),
+            None,
+        ),
+    }
+}
+
+/// `DELETE /v1/admin/databases/{name}`: drop a database and its files. The
+/// default database and a database in use are refused.
+pub(crate) fn database_drop(
+    path: &str,
+    session: &Session,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = authorize(database, session, request_id) {
+        return response;
+    }
+    let name = path.trim_start_matches("/v1/admin/databases/");
+    match context.databases.drop_database(name) {
+        Ok(()) => HttpResponse::json_value(200, &json!({ "name": name, "dropped": true })),
+        Err(message) => error_response(
+            409,
+            "database_drop_failed",
+            &message,
+            Some(request_id),
+            None,
+        ),
     }
 }

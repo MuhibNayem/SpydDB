@@ -137,9 +137,12 @@ impl Kms {
             "KeyId": self.config.key_id,
             "KeySpec": "AES_256",
         });
-        let response = self.call("GenerateDataKey", &serde_json::to_vec(&body).map_err(|error| {
-            ConnectError::permanent(format!("a KMS request cannot be written: {error}"))
-        })?)?;
+        let response = self.call(
+            "GenerateDataKey",
+            &serde_json::to_vec(&body).map_err(|error| {
+                ConnectError::permanent(format!("a KMS request cannot be written: {error}"))
+            })?,
+        )?;
         Ok(DataKey {
             plaintext: decode_field(&response, "Plaintext")?,
             ciphertext: decode_field(&response, "CiphertextBlob")?,
@@ -152,9 +155,12 @@ impl Kms {
             "CiphertextBlob": BASE64.encode(ciphertext),
             "KeyId": self.config.key_id,
         });
-        let response = self.call("Decrypt", &serde_json::to_vec(&body).map_err(|error| {
-            ConnectError::permanent(format!("a KMS request cannot be written: {error}"))
-        })?)?;
+        let response = self.call(
+            "Decrypt",
+            &serde_json::to_vec(&body).map_err(|error| {
+                ConnectError::permanent(format!("a KMS request cannot be written: {error}"))
+            })?,
+        )?;
         decode_field(&response, "Plaintext")
     }
 
@@ -201,9 +207,8 @@ impl Kms {
         if !response.is_success() {
             return Err(status_error(operation, &response));
         }
-        serde_json::from_slice(&response.body).map_err(|error| {
-            ConnectError::permanent(format!("a KMS answer is not JSON: {error}"))
-        })
+        serde_json::from_slice(&response.body)
+            .map_err(|error| ConnectError::permanent(format!("a KMS answer is not JSON: {error}")))
     }
 }
 
@@ -217,9 +222,7 @@ fn host_of(url: &str) -> ConnectResult<String> {
         })?;
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() {
-        return Err(ConnectError::permanent(format!(
-            "`{url}` names no host"
-        )));
+        return Err(ConnectError::permanent(format!("`{url}` names no host")));
     }
     Ok(authority.to_owned())
 }
@@ -229,9 +232,7 @@ fn decode_field(response: &serde_json::Value, name: &str) -> ConnectResult<Vec<u
     let encoded = response
         .get(name)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            ConnectError::permanent(format!("a KMS answer has no `{name}` field"))
-        })?;
+        .ok_or_else(|| ConnectError::permanent(format!("a KMS answer has no `{name}` field")))?;
     BASE64.decode(encoded).map_err(|error| {
         ConnectError::permanent(format!("the KMS `{name}` is not base64: {error}"))
     })
@@ -407,7 +408,11 @@ mod tests {
 
     #[test]
     fn a_data_key_is_asked_for_and_its_two_forms_are_answered() {
-        let fake = serve(b"0123456789abcdef0123456789abcdef".to_vec(), b"wrapped".to_vec(), 200);
+        let fake = serve(
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+            b"wrapped".to_vec(),
+            200,
+        );
         let key = kms(&fake).generate_data_key().expect("a data key");
         assert_eq!(key.plaintext, b"0123456789abcdef0123456789abcdef");
         assert_eq!(key.ciphertext, b"wrapped");
@@ -429,14 +434,20 @@ mod tests {
             !error.is_retryable(),
             "a refused permission does not start working: {error}"
         );
-        assert!(error.to_string().contains("AccessDeniedException"), "{error}");
+        assert!(
+            error.to_string().contains("AccessDeniedException"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_server_failure_is_retryable() {
         let fake = serve(Vec::new(), Vec::new(), 503);
         let error = kms(&fake).decrypt(b"anything").unwrap_err();
-        assert!(error.is_retryable(), "a 503 is worth another attempt: {error}");
+        assert!(
+            error.is_retryable(),
+            "a 503 is worth another attempt: {error}"
+        );
     }
 
     #[test]
@@ -445,7 +456,10 @@ mod tests {
             "kms://arn:aws:kms:us-east-1:123456789012:key/1234-abcd@us-east-1#/var/lib/spyd/keyring.wrapped",
         )
         .expect("a reference");
-        assert_eq!(key, "arn:aws:kms:us-east-1:123456789012:key/1234-abcd@us-east-1");
+        assert_eq!(
+            key,
+            "arn:aws:kms:us-east-1:123456789012:key/1234-abcd@us-east-1"
+        );
         assert_eq!(file, "/var/lib/spyd/keyring.wrapped");
         // A relative file works too.
         let (key, file) = parse_reference("kms://alias/spyddb#keyring.wrapped").unwrap();

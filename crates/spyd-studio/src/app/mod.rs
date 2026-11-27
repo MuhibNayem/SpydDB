@@ -153,10 +153,8 @@ impl StudioApp {
         };
 
         if auto_demo {
-            let sandbox = ConnectionProfile::new_embedded(
-                "Local Sandbox (Embedded)",
-                default_sandbox_dir(),
-            );
+            let sandbox =
+                ConnectionProfile::new_embedded("Local Sandbox (Embedded)", default_sandbox_dir());
             app.backend.send(BackendCommand::Connect(sandbox));
         }
 
@@ -359,10 +357,9 @@ impl StudioApp {
             ExportKind::Json => "json",
             ExportKind::Ndjson => "ndjson",
         };
-        if let Some(path) = crate::file_dialog::save_file(
-            "Export SpydDB Results",
-            &format!("spyddb_export.{ext}"),
-        ) {
+        if let Some(path) =
+            crate::file_dialog::save_file("Export SpydDB Results", &format!("spyddb_export.{ext}"))
+        {
             match File::create(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|mut f| export_results(&mut f, &tab.columns, &tab.rows, kind))
@@ -404,7 +401,11 @@ impl eframe::App for StudioApp {
             }
             let ready = !self.schema.collections.is_empty()
                 && (self.view_mode == ViewMode::Telemetry
-                    || self.tabs.first().map(|t| !t.rows.is_empty()).unwrap_or(false));
+                    || self
+                        .tabs
+                        .first()
+                        .map(|t| !t.rows.is_empty())
+                        .unwrap_or(false));
             if ready {
                 self.frames_after_ready += 1;
                 if self.frames_after_ready >= 8 && !self.screenshot_requested {
@@ -470,10 +471,8 @@ impl eframe::App for StudioApp {
                     }
                     if !connected && ui.button("Sandbox").clicked() {
                         self.pending_demo_seed = true;
-                        let sandbox = ConnectionProfile::new_embedded(
-                            "Local Sandbox",
-                            default_sandbox_dir(),
-                        );
+                        let sandbox =
+                            ConnectionProfile::new_embedded("Local Sandbox", default_sandbox_dir());
                         self.backend.send(BackendCommand::Connect(sandbox));
                     }
                     if connected && ui.button("Disconnect").clicked() {
@@ -535,15 +534,11 @@ impl eframe::App for StudioApp {
                 ui.horizontal_centered(|ui| {
                     if let Some((msg, is_err, ts)) = &self.toast {
                         if ts.elapsed() < Duration::from_secs(6) {
-                            ui.label(
-                                RichText::new(msg)
-                                    .size(11.5)
-                                    .color(if *is_err {
-                                        palette.danger
-                                    } else {
-                                        palette.success
-                                    }),
-                            );
+                            ui.label(RichText::new(msg).size(11.5).color(if *is_err {
+                                palette.danger
+                            } else {
+                                palette.success
+                            }));
                         } else {
                             self.toast = None;
                         }
@@ -710,7 +705,9 @@ impl eframe::App for StudioApp {
                             self.backend.send(BackendCommand::Checkpoint);
                         }
                         DashboardAction::BackupPrompt => {
-                            if let Some(dest) = crate::file_dialog::pick_folder("Select Backup Destination") {
+                            if let Some(dest) =
+                                crate::file_dialog::pick_folder("Select Backup Destination")
+                            {
                                 self.backend.send(BackendCommand::BackupTo(dest));
                             }
                         }

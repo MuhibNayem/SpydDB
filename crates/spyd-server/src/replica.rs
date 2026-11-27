@@ -68,7 +68,9 @@ impl fmt::Display for Role {
         match self {
             Role::Standalone => formatter.write_str("standalone"),
             Role::Primary => formatter.write_str("primary"),
-            Role::Replica { primary: Some(address) } => {
+            Role::Replica {
+                primary: Some(address),
+            } => {
                 write!(formatter, "replica (primary {address})")
             }
             Role::Replica { primary: None } => formatter.write_str("replica"),
@@ -193,8 +195,8 @@ mod tests {
 
     #[test]
     fn a_replica_refuses_a_read_that_needs_the_primary_and_says_where() {
-        let Route::Refuse { message } = route(&replica(Some("10.0.0.1:5433")), Need::CurrentRead)
-            .unwrap()
+        let Route::Refuse { message } =
+            route(&replica(Some("10.0.0.1:5433")), Need::CurrentRead).unwrap()
         else {
             panic!("a replica answered a read that needs the primary");
         };

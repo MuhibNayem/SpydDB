@@ -5,8 +5,11 @@
 //! It deliberately keeps no hidden global state: one [`Client`] owns one TCP
 //! connection, so a caller that needs a pool creates several clients.
 
+pub mod app;
 pub mod export;
+pub(crate) mod legacy;
 pub mod sql_dump;
+pub mod tls;
 
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -16,8 +19,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConnection, StreamOwned};
 use spyd_core::types::datum::Value;
 use spyd_core::{SpydError, SpydResult};
 use spyd_server::protocol::{
@@ -231,6 +233,14 @@ impl Drop for PooledClient<'_> {
     }
 }
 
+/// An explicit transaction request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionAction {
+    Begin,
+    Commit,
+    Rollback,
+}
+
 /// A successful statement response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
@@ -238,6 +248,43 @@ pub struct Outcome {
     pub rows: Vec<Vec<Value>>,
     pub affected: u64,
     pub message: Option<String>,
+}
+
+/// How a [`Client`] proves who it is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WireAuth {
+    /// A configured token, a minted session token, or a federated JWT.
+    Token(String),
+    /// SCRAM-SHA-256: the password never crosses the wire, and the server
+    /// proves it knows the verifier too.
+    Scram { user: String, password: String },
+    /// A user and password checked by the server (a local token, a directory
+    /// password, or a bearer credential). Use it over TLS only.
+    Password { user: String, password: String },
+}
+
+impl std::fmt::Debug for WireAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WireAuth::Token(_) => formatter.write_str("Token(<redacted>)"),
+            WireAuth::Scram { user, .. } => write!(formatter, "Scram({user})"),
+            WireAuth::Password { user, .. } => write!(formatter, "Password({user})"),
+        }
+    }
+}
+
+/// Everything needed to open a [`Client`].
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    /// `host:port` of the SpydWire listener.
+    pub address: String,
+    pub auth: WireAuth,
+    /// TLS settings; `None` is a plaintext connection.
+    pub tls: Option<crate::tls::TlsSettings>,
+    /// The database to select after authenticating.
+    pub database: Option<String>,
+    /// Read and write timeout of one exchange.
+    pub timeout: Duration,
 }
 
 impl Client {
@@ -251,7 +298,31 @@ impl Client {
         ca: Option<&Path>,
         server_name: Option<&str>,
     ) -> SpydResult<Client> {
-        let address: SocketAddr = address
+        let tls = match ca {
+            Some(ca) => Some(crate::tls::TlsSettings {
+                ca: Some(ca.to_path_buf()),
+                server_name: Some(server_name.map(str::to_owned).ok_or_else(|| {
+                    SpydError::InvalidArgument(
+                        "TLS needs a server name for certificate verification".to_owned(),
+                    )
+                })?),
+                ..crate::tls::TlsSettings::default()
+            }),
+            None => None,
+        };
+        Client::open(&ConnectOptions {
+            address: address.to_owned(),
+            auth: WireAuth::Token(token.to_owned()),
+            tls,
+            database: None,
+            timeout: Duration::from_secs(30),
+        })
+    }
+
+    /// Open, secure, authenticate, and optionally select a database.
+    pub fn open(options: &ConnectOptions) -> SpydResult<Client> {
+        let socket: SocketAddr = options
+            .address
             .to_socket_addrs()
             .map_err(|error| {
                 SpydError::InvalidArgument(format!("the server address is invalid: {error}"))
@@ -260,51 +331,23 @@ impl Client {
             .ok_or_else(|| {
                 SpydError::InvalidArgument("the server address resolves to nothing".to_owned())
             })?;
-        let stream = TcpStream::connect(address).map_err(SpydError::Io)?;
+        let stream = TcpStream::connect_timeout(&socket, options.timeout).map_err(SpydError::Io)?;
         stream.set_nodelay(true).ok();
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let stream = match ca {
-            Some(ca) => {
-                let name = server_name.ok_or_else(|| {
-                    SpydError::InvalidArgument(
-                        "TLS needs a server name for certificate verification".to_owned(),
-                    )
+        stream.set_read_timeout(Some(options.timeout))?;
+        stream.set_write_timeout(Some(options.timeout))?;
+        let stream = match &options.tls {
+            Some(tls) => {
+                let host = options
+                    .address
+                    .rsplit_once(':')
+                    .map_or(options.address.as_str(), |(host, _)| host)
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let configuration = tls.client_config()?;
+                let name = tls.verified_name(host)?;
+                let connection = ClientConnection::new(configuration, name).map_err(|error| {
+                    SpydError::InvalidArgument(format!("the TLS client cannot be built: {error}"))
                 })?;
-                let mut roots = RootCertStore::empty();
-                for certificate in
-                    rustls::pki_types::CertificateDer::pem_file_iter(ca).map_err(|error| {
-                        SpydError::InvalidArgument(format!(
-                            "the CA certificate cannot be read: {error}"
-                        ))
-                    })?
-                {
-                    roots
-                        .add(certificate.map_err(|error| {
-                            SpydError::InvalidArgument(format!(
-                                "the CA certificate is invalid: {error}"
-                            ))
-                        })?)
-                        .map_err(|error| {
-                            SpydError::InvalidArgument(format!(
-                                "the CA certificate cannot be trusted: {error}"
-                            ))
-                        })?;
-                }
-                let configuration = rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                let server_name = rustls::pki_types::ServerName::try_from(name.to_owned())
-                    .map_err(|error| {
-                        SpydError::InvalidArgument(format!("the server name is invalid: {error}"))
-                    })?;
-                let connection =
-                    ClientConnection::new(std::sync::Arc::new(configuration), server_name)
-                        .map_err(|error| {
-                            SpydError::InvalidArgument(format!(
-                                "the TLS client cannot be built: {error}"
-                            ))
-                        })?;
                 Transport::Tls(Box::new(BufReader::with_capacity(
                     64 * 1024,
                     StreamOwned::new(connection, stream),
@@ -315,18 +358,163 @@ impl Client {
         let mut client = Client {
             stream,
             next_id: AtomicU64::new(1),
-            maximum_frame_bytes: 8 * 1024 * 1024,
+            maximum_frame_bytes: 64 * 1024 * 1024,
         };
-        client.send(&Request::Authenticate {
-            token: token.to_owned(),
-        })?;
-        match client.receive()? {
-            Response::Authenticated { .. } => Ok(client),
-            Response::Error { message, .. } => Err(SpydError::Security(
-                spyd_core::error::SecurityError::AuthenticationFailed(message),
-            )),
+        client.authenticate(&options.auth)?;
+        if let Some(database) = &options.database {
+            client.use_database(database)?;
+        }
+        Ok(client)
+    }
+
+    fn authenticate(&mut self, auth: &WireAuth) -> SpydResult<()> {
+        let denied = |message: String| {
+            SpydError::Security(spyd_core::error::SecurityError::AuthenticationFailed(
+                message,
+            ))
+        };
+        match auth {
+            WireAuth::Token(token) => {
+                self.send(&Request::Authenticate {
+                    token: token.clone(),
+                })?;
+            }
+            WireAuth::Password { user, password } => {
+                self.send(&Request::AuthenticatePassword {
+                    user: user.clone(),
+                    password: password.clone(),
+                })?;
+            }
+            WireAuth::Scram { user, password } => return self.scram(user, password),
+        }
+        match self.receive()? {
+            Response::Authenticated { .. } => Ok(()),
+            Response::Error { message, .. } => Err(denied(message)),
             other => Err(SpydError::Internal(format!(
                 "the server returned an unexpected authentication response: {other:?}"
+            ))),
+        }
+    }
+
+    /// SCRAM-SHA-256 (RFC 5802/7677, no channel binding): the password stays
+    /// here, and the server's final signature is checked, so a server that
+    /// does not hold the verifier is detected.
+    fn scram(&mut self, user: &str, password: &str) -> SpydResult<()> {
+        use base64::Engine as _;
+        let denied = |message: String| {
+            SpydError::Security(spyd_core::error::SecurityError::AuthenticationFailed(
+                message,
+            ))
+        };
+        let mut nonce_bytes = [0u8; 18];
+        getrandom::getrandom(&mut nonce_bytes)
+            .map_err(|error| SpydError::Internal(format!("no SCRAM nonce: {error}")))?;
+        let nonce = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
+        let escaped = user.replace('=', "=3D").replace(',', "=2C");
+        let client_first = format!("n={escaped},r={nonce}");
+        self.send(&Request::StartScram {
+            user: user.to_owned(),
+            client_first: client_first.clone(),
+        })?;
+        let server_first = match self.receive()? {
+            Response::ScramChallenge { server_first } => server_first,
+            Response::Error { message, .. } => return Err(denied(message)),
+            other => {
+                return Err(SpydError::Internal(format!(
+                    "the server answered `{other:?}` to a SCRAM start"
+                )));
+            }
+        };
+        let attribute = |name: &str| {
+            server_first
+                .split(',')
+                .find_map(|part| part.strip_prefix(&format!("{name}=")))
+                .map(str::to_owned)
+        };
+        let combined =
+            attribute("r").ok_or_else(|| denied("the SCRAM challenge has no nonce".to_owned()))?;
+        if !combined.starts_with(&nonce) || combined.len() <= nonce.len() {
+            return Err(denied(
+                "the SCRAM challenge does not extend our nonce".to_owned(),
+            ));
+        }
+        let salt = attribute("s")
+            .and_then(|salt| base64::engine::general_purpose::STANDARD.decode(salt).ok())
+            .ok_or_else(|| denied("the SCRAM challenge has no valid salt".to_owned()))?;
+        let iterations: u32 = attribute("i")
+            .and_then(|count| count.parse().ok())
+            .ok_or_else(|| denied("the SCRAM challenge has no iteration count".to_owned()))?;
+        let verifier = spyd_server::ScramVerifier::from_password(password, &salt, iterations)?;
+        let client_final = format!("c=biws,r={combined}");
+        let proof = verifier.client_proof(password, &client_first, &server_first, &client_final)?;
+        let expected = verifier
+            .verify(&client_first, &server_first, &client_final, &proof)?
+            .ok_or_else(|| denied("the SCRAM proof could not be computed".to_owned()))?;
+        self.send(&Request::ScramProof {
+            proof,
+            client_final,
+        })?;
+        match self.receive()? {
+            Response::ScramAuthenticated { server_final, .. } => {
+                if server_final.strip_prefix("v=") == Some(expected.as_str()) {
+                    Ok(())
+                } else {
+                    Err(denied(
+                        "the server's SCRAM signature is wrong; it does not hold this user's \
+                         verifier"
+                            .to_owned(),
+                    ))
+                }
+            }
+            Response::Error { message, .. } => Err(denied(message)),
+            other => Err(SpydError::Internal(format!(
+                "the server answered `{other:?}` to a SCRAM proof"
+            ))),
+        }
+    }
+
+    /// Select the database later statements run against.
+    pub fn use_database(&mut self, database: &str) -> SpydResult<String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send(&Request::UseDatabase {
+            id,
+            database: database.to_owned(),
+        })?;
+        match self.receive()? {
+            Response::DatabaseSelected { database, .. } => Ok(database),
+            Response::Error { message, .. } => Err(SpydError::InvalidArgument(message)),
+            other => Err(SpydError::Internal(format!(
+                "the server answered `{other:?}` to a database switch"
+            ))),
+        }
+    }
+
+    /// A round trip that needs no statement.
+    pub fn ping(&mut self) -> SpydResult<()> {
+        self.send(&Request::Ping)?;
+        match self.receive()? {
+            Response::Pong => Ok(()),
+            other => Err(SpydError::Internal(format!(
+                "the server answered `{other:?}` to a ping"
+            ))),
+        }
+    }
+
+    /// Begin, commit, or roll back an explicit transaction on this connection.
+    pub fn transaction(&mut self, action: TransactionAction) -> SpydResult<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send(&match action {
+            TransactionAction::Begin => Request::BeginTransaction { id },
+            TransactionAction::Commit => Request::CommitTransaction { id },
+            TransactionAction::Rollback => Request::RollbackTransaction { id },
+        })?;
+        match self.receive()? {
+            Response::TransactionState { .. } => Ok(()),
+            Response::Error { message, .. } => Err(SpydError::Query(
+                spyd_core::error::QueryError::Execution(message),
+            )),
+            other => Err(SpydError::Internal(format!(
+                "the server answered `{other:?}` to a transaction request"
             ))),
         }
     }
@@ -339,6 +527,13 @@ impl Client {
     /// Run one statement with numbered parameters.
     pub fn execute_with(&mut self, sql: &str, parameters: &[Value]) -> SpydResult<Outcome> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.execute_as(id, sql, parameters)
+    }
+
+    /// Run one statement under the request id `id`, which [`Client::cancel`]
+    /// on another connection of the same user can name to stop it. Choose a
+    /// random id so that it names this statement alone.
+    pub fn execute_as(&mut self, id: u64, sql: &str, parameters: &[Value]) -> SpydResult<Outcome> {
         self.send(&Request::Query {
             id,
             sql: sql.to_owned(),
@@ -362,6 +557,43 @@ impl Client {
             )),
             other => Err(SpydError::Internal(format!(
                 "the server returned an unexpected query response: {other:?}"
+            ))),
+        }
+    }
+
+    /// The catalog this session may see: the document of `GET /v1/catalog`.
+    pub fn catalog(&mut self) -> SpydResult<serde_json::Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send(&Request::Catalog { id })?;
+        match self.receive()? {
+            Response::Catalog { document, .. } => {
+                serde_json::from_str(&document).map_err(|error| {
+                    SpydError::Internal(format!(
+                        "the server sent a catalog that is not JSON: {error}"
+                    ))
+                })
+            }
+            Response::Error { message, .. } => Err(SpydError::Query(
+                spyd_core::error::QueryError::Execution(message),
+            )),
+            other => Err(SpydError::Internal(format!(
+                "the server returned an unexpected catalog response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Ask the server to stop the statement `id`: one of this connection's,
+    /// or the one running under that id on another connection of the same
+    /// user and tenant. Returns whether a running statement was found.
+    pub fn cancel(&mut self, id: u64) -> SpydResult<bool> {
+        self.send(&Request::Cancel { id })?;
+        match self.receive()? {
+            Response::Cancelled { found, .. } => Ok(found),
+            Response::Error { message, .. } => Err(SpydError::Query(
+                spyd_core::error::QueryError::Execution(message),
+            )),
+            other => Err(SpydError::Internal(format!(
+                "the server returned an unexpected cancel response: {other:?}"
             ))),
         }
     }

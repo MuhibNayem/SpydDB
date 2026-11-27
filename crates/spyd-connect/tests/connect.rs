@@ -659,11 +659,10 @@ fn a_transport_chain_picks_the_one_that_handles_a_location() {
 
 #[test]
 fn a_source_reports_that_it_does_not_know_rather_than_an_empty_answer() {
-    let schema =
-        spyd_connect::source::SourceSchema::new(vec![spyd_connect::source::Column::new(
-            "id",
-            spyd_core::types::datum::DataType::I64,
-        )]);
+    let schema = spyd_connect::source::SourceSchema::new(vec![spyd_connect::source::Column::new(
+        "id",
+        spyd_core::types::datum::DataType::I64,
+    )]);
     let mut source = spyd_connect::source::EmptySource::new(schema, "the remote is unreachable");
     let error = source.next_batch().unwrap_err();
     assert!(matches!(error, ConnectError::Permanent { .. }), "{error}");

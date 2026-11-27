@@ -399,9 +399,7 @@ impl Record {
                 let schema_id = read_u64(payload, 0)?;
                 let definition_len = read_u32(payload, 8)? as usize;
                 let expected_len = 12usize.checked_add(definition_len).ok_or_else(|| {
-                    SpydError::Corruption(
-                        "schema definition length overflows address space".into(),
-                    )
+                    SpydError::Corruption("schema definition length overflows address space".into())
                 })?;
                 if payload.len() != expected_len {
                     return Err(SpydError::Corruption(format!(

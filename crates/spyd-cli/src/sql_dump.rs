@@ -2044,8 +2044,7 @@ fn parse_pg_type(reader: &mut Reader<'_>) -> Result<DataType, String> {
         }
         "time" => {
             return Err(
-                "the PostgreSQL type `time` has no faithful SpydDB type; use --dump-sql"
-                    .to_owned(),
+                "the PostgreSQL type `time` has no faithful SpydDB type; use --dump-sql".to_owned(),
             );
         }
         _ => {}

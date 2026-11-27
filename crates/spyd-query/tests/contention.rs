@@ -228,3 +228,254 @@ fn balance_deltas_guard_every_prefix_and_commit_one_net_update() {
         vec![vec![Value::I64(13)]]
     );
 }
+
+#[test]
+fn shared_locks_coexist_block_writers_and_savepoint_downgrades() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    db.execute("create collection items { id: u64 primary, v: i64 }")
+        .unwrap();
+    db.execute("items | insert [{ id: 1, v: 10 }, { id: 2, v: 20 }]")
+        .unwrap();
+
+    let mut r1 = db.begin();
+    let mut r2 = db.begin();
+    let mut w = db.begin();
+
+    assert_eq!(
+        r1.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows share nowait | pick id",
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::U64(1)]]
+    );
+    assert_eq!(
+        r2.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows share nowait | pick id",
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::U64(1)]]
+    );
+    assert!(
+        w.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows update nowait | pick id",
+        )
+        .is_err(),
+        "exclusive lock must be blocked by concurrent shared holders"
+    );
+    drop(w);
+
+    // Release r1 so r2 is sole shared holder, then upgrade after a savepoint.
+    r1.rollback();
+    r2.savepoint("before_upgrade").unwrap();
+    assert_eq!(
+        r2.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows update nowait | pick id",
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::U64(1)]]
+    );
+
+    let mut r3 = db.begin();
+    assert!(
+        r3.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows share nowait | pick id",
+        )
+        .is_err(),
+        "shared lock must be blocked while r2 holds upgraded exclusive lock"
+    );
+    drop(r3);
+
+    // Rolling back to savepoint downgrades r2 back to shared (does not drop it).
+    r2.rollback_to("before_upgrade").unwrap();
+    let mut r3 = db.begin();
+    assert_eq!(
+        r3.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows share nowait | pick id",
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::U64(1)]]
+    );
+    let mut w2 = db.begin();
+    assert!(
+        w2.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows update nowait | pick id",
+        )
+        .is_err(),
+        "downgraded shared lock must still block exclusive writers"
+    );
+    drop(w2);
+    drop(r3);
+    drop(r2);
+
+    let mut w3 = db.begin();
+    assert_eq!(
+        w3.execute(
+            &Session::system(),
+            "items | where id == 1 | lock_rows update nowait | pick id",
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::U64(1)]]
+    );
+}
+
+#[test]
+fn join_locking_multi_clause_skip_locked_atomicity_and_outer_join_rules() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    db.execute("create collection customers { id: u64 primary, name: string }")
+        .unwrap();
+    db.execute("create collection orders { id: u64 primary, customer_id: u64 }")
+        .unwrap();
+    db.execute("customers | insert [{ id: 1, name: \"alice\" }, { id: 2, name: \"bob\" }]")
+        .unwrap();
+    db.execute("orders | insert [{ id: 10, customer_id: 1 }, { id: 20, customer_id: 2 }, { id: 30, customer_id: 99 }]")
+        .unwrap();
+
+    // Multi-clause join locking: exclusive on orders, shared on customers.
+    let mut tx1 = db.begin();
+    let rows = tx1
+        .execute(
+            &Session::system(),
+            "orders | join customers as c on orders.customer_id == c.id | where orders.id == 10 | lock_rows update of orders, share of c | pick orders.id as oid, c.id as cid",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::U64(10), Value::U64(1)]]);
+
+    let mut probe_order = db.begin();
+    assert!(
+        probe_order
+            .execute(
+                &Session::system(),
+                "orders | where id == 10 | lock_rows share nowait | pick id",
+            )
+            .is_err(),
+        "orders(10) must be exclusively locked"
+    );
+    drop(probe_order);
+
+    let mut probe_cust_share = db.begin();
+    assert_eq!(
+        probe_cust_share
+            .execute(
+                &Session::system(),
+                "customers | where id == 1 | lock_rows share nowait | pick id",
+            )
+            .unwrap()
+            .rows,
+        vec![vec![Value::U64(1)]],
+        "customers(1) should allow concurrent shared lock"
+    );
+    drop(probe_cust_share);
+
+    let mut probe_cust_excl = db.begin();
+    assert!(
+        probe_cust_excl
+            .execute(
+                &Session::system(),
+                "customers | where id == 1 | lock_rows update nowait | pick id",
+            )
+            .is_err(),
+        "customers(1) shared lock must block exclusive lock"
+    );
+    drop(probe_cust_excl);
+    tx1.rollback();
+
+    // Atomic SKIP LOCKED across join: skipping (orders=10, customers=1) when
+    // customers(1) is locked must release orders(10) immediately.
+    let mut blocker = db.begin();
+    blocker
+        .execute(
+            &Session::system(),
+            "customers | where id == 1 | lock_rows update nowait | pick id",
+        )
+        .unwrap();
+
+    let mut worker = db.begin();
+    let claimed = worker
+        .execute(
+            &Session::system(),
+            "orders | join customers as c on orders.customer_id == c.id | sort orders.id | lock_rows update skip_locked | take 1 | pick orders.id as oid, c.id as cid",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(claimed, vec![vec![Value::U64(20), Value::U64(2)]]);
+
+    // orders(10) was rolled back when (10, 1) was skipped; no leaked lock!
+    let mut check_unleaked = db.begin();
+    assert_eq!(
+        check_unleaked
+            .execute(
+                &Session::system(),
+                "orders | where id == 10 | lock_rows update nowait | pick id",
+            )
+            .unwrap()
+            .rows,
+        vec![vec![Value::U64(10)]],
+        "skipped joined row must not leak earlier table's lock"
+    );
+    drop(check_unleaked);
+    drop(worker);
+    drop(blocker);
+
+    // Outer join nullability rules.
+    let mut oj = db.begin();
+    assert!(
+        oj.execute(
+            &Session::system(),
+            "orders | left_join customers as c on orders.customer_id == c.id | lock_rows update | pick orders.id",
+        )
+        .is_err()
+    );
+    drop(oj);
+
+    let mut oj2 = db.begin();
+    assert!(
+        oj2.execute(
+            &Session::system(),
+            "orders | left_join customers as c on orders.customer_id == c.id | lock_rows update of c | pick orders.id",
+        )
+        .is_err()
+    );
+    drop(oj2);
+
+    let mut oj3 = db.begin();
+    assert!(
+        oj3.execute(
+            &Session::system(),
+            "orders | full_join customers as c on orders.customer_id == c.id | lock_rows update of orders | pick orders.id",
+        )
+        .is_err()
+    );
+    drop(oj3);
+
+    // Locking ONLY the non-nullable side of a LEFT JOIN succeeds.
+    let mut oj_ok = db.begin();
+    assert_eq!(
+        oj_ok
+            .execute(
+                &Session::system(),
+                "orders | left_join customers as c on orders.customer_id == c.id | lock_rows update of orders | sort orders.id | pick orders.id",
+            )
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::U64(10)],
+            vec![Value::U64(20)],
+            vec![Value::U64(30)],
+        ]
+    );
+}

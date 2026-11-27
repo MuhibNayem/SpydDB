@@ -122,8 +122,7 @@ impl QueryTab {
 
         // Detect explain output either by explicit explain_mode or single `plan` column.
         let is_plan = explain_mode != ExplainMode::None
-            || (columns.len() == 1
-                && columns[0].name.eq_ignore_ascii_case("plan"));
+            || (columns.len() == 1 && columns[0].name.eq_ignore_ascii_case("plan"));
         if is_plan {
             let lines: Vec<String> = rows
                 .iter()
@@ -258,11 +257,11 @@ pub fn render_workspace(
         if ui
             .add_enabled(
                 can_run,
-                egui::Button::new(
-                    RichText::new("▶ Run")
-                        .strong()
-                        .color(if can_run { palette.success } else { palette.text_muted }),
-                ),
+                egui::Button::new(RichText::new("▶ Run").strong().color(if can_run {
+                    palette.success
+                } else {
+                    palette.text_muted
+                })),
             )
             .on_hover_text("Execute SpydQL statement (Ctrl+Enter)")
             .clicked()
@@ -286,7 +285,9 @@ pub fn render_workspace(
 
         if ui
             .add_enabled(can_run, egui::Button::new("⚡ Explain Analyze"))
-            .on_hover_text("Execute and measure physical operator rows & timings (Ctrl+Shift+Enter)")
+            .on_hover_text(
+                "Execute and measure physical operator rows & timings (Ctrl+Shift+Enter)",
+            )
             .clicked()
         {
             action = Some(WorkspaceAction::RunTab {
@@ -426,11 +427,7 @@ pub fn render_workspace(
             if let Some(ms) = tab.elapsed_ms {
                 pill_badge(ui, &format!("{ms:.2} ms"), palette.accent);
                 if tab.error.is_none() {
-                    pill_badge(
-                        ui,
-                        &format!("{} rows", tab.rows.len()),
-                        palette.success,
-                    );
+                    pill_badge(ui, &format!("{} rows", tab.rows.len()), palette.success);
                 }
             }
         });
@@ -778,8 +775,10 @@ fn render_plan_view(ui: &mut Ui, palette: &Palette, tab: &QueryTab) {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Click 'Explain' or 'Explain Analyze' to inspect the physical execution plan.")
-                    .color(palette.text_muted),
+                RichText::new(
+                    "Click 'Explain' or 'Explain Analyze' to inspect the physical execution plan.",
+                )
+                .color(palette.text_muted),
             );
         });
         return;

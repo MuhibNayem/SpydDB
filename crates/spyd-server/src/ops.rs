@@ -45,9 +45,7 @@ impl Capacity {
         let lifecycles = self.databases.lifecycles();
         let suspended = lifecycles
             .iter()
-            .filter(|lifecycle| {
-                lifecycle.state() == crate::lifecycle::LifecycleState::Suspended
-            })
+            .filter(|lifecycle| lifecycle.state() == crate::lifecycle::LifecycleState::Suspended)
             .count();
         let pool = self.pool.snapshot();
         let workers = pool.workers.max(1);

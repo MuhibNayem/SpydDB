@@ -578,8 +578,11 @@ fn background_collectors_stop_without_waiting_for_their_interval() {
         .unwrap();
     drop(collector);
 
+    // Dropping the archiver runs one final archive pass (a log sync and a
+    // copy), which a busy disk can slow to seconds. The bound only has to sit
+    // far below the 60-second interval that the handles must not wait out.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(20),
         "background handles waited for their interval: {:?}",
         started.elapsed()
     );

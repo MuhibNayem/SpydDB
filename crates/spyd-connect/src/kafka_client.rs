@@ -38,9 +38,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::error::{ConnectError, ConnectResult};
-use crate::stream::{
-    Broker, Checkpoint, ConsumerConfig, Message, Subscription,
-};
+use crate::stream::{Broker, Checkpoint, ConsumerConfig, Message, Subscription};
 
 // ------------------------------------------------------------------ protocol
 
@@ -310,14 +308,13 @@ impl<'a> Reader<'a> {
             }
         }
     }
-
 }
 
 fn read_i32(stream: &mut impl Read) -> ConnectResult<i32> {
     let mut bytes = [0u8; 4];
-    stream.read_exact(&mut bytes).map_err(|error| {
-        ConnectError::retryable(format!("reading from the broker: {error}"))
-    })?;
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|error| ConnectError::retryable(format!("reading from the broker: {error}")))?;
     Ok(i32::from_be_bytes(bytes))
 }
 
@@ -422,7 +419,6 @@ impl std::ops::Deref for KafkaBroker {
 }
 
 impl Cluster {
-
     /// Ask every bootstrap server what it supports, and require the versions
     /// this client speaks.
     fn api_versions(&self) -> ConnectResult<()> {
@@ -445,9 +441,8 @@ impl Cluster {
                 Err(error) => return Err(error),
             }
         }
-        Err(last.unwrap_or_else(|| {
-            ConnectError::retryable("no bootstrap server answered ApiVersions")
-        }))
+        Err(last
+            .unwrap_or_else(|| ConnectError::retryable("no bootstrap server answered ApiVersions")))
     }
 
     fn check_api_versions(&self, body: &[u8]) -> ConnectResult<()> {
@@ -583,10 +578,10 @@ impl Cluster {
             }
         }
         partitions.sort_by_key(|(partition, _)| *partition);
-        self.metadata
-            .lock()
-            .expect("the metadata lock")
-            .insert(topic.to_owned(), partitions.iter().map(|(id, _)| *id).collect());
+        self.metadata.lock().expect("the metadata lock").insert(
+            topic.to_owned(),
+            partitions.iter().map(|(id, _)| *id).collect(),
+        );
         Ok(partitions)
     }
 
@@ -745,14 +740,15 @@ impl Cluster {
             let host = reader.string()?;
             let port = reader.i32()?;
             if error != 0 {
-                return Err(broker_error(error, &format!("the coordinator of `{group}`")));
+                return Err(broker_error(
+                    error,
+                    &format!("the coordinator of `{group}`"),
+                ));
             }
             let _ = node;
             return Ok(format!("{host}:{port}"));
         }
-        Err(last.unwrap_or_else(|| {
-            ConnectError::retryable("no broker answered FindCoordinator")
-        }))
+        Err(last.unwrap_or_else(|| ConnectError::retryable("no broker answered FindCoordinator")))
     }
 
     /// The offsets a group has committed.
@@ -806,7 +802,12 @@ impl Cluster {
     /// records it under generation -1 and the group's coordinator does not
     /// treat it as the group's committed position for a member that joins
     /// later. Joining makes the offset the group's rather than a stray write.
-    fn join_group(&self, coordinator: &str, group: &str, topics: &[String]) -> ConnectResult<Membership> {
+    fn join_group(
+        &self,
+        coordinator: &str,
+        group: &str,
+        topics: &[String],
+    ) -> ConnectResult<Membership> {
         let mut body = Vec::new();
         write_string(&mut body, group);
         body.extend_from_slice(&6000i32.to_be_bytes()); // session timeout
@@ -891,7 +892,10 @@ impl Cluster {
         let _throttle = reader.i32()?;
         let error = reader.i16()?;
         if error != 0 {
-            return Err(broker_error(error, &format!("syncing `{}`", membership.group)));
+            return Err(broker_error(
+                error,
+                &format!("syncing `{}`", membership.group),
+            ));
         }
         Ok(())
     }
@@ -905,7 +909,10 @@ impl Cluster {
     ) -> ConnectResult<()> {
         let mut by_topic: BTreeMap<&str, Vec<(i32, u64)>> = BTreeMap::new();
         for ((topic, partition), offset) in offsets {
-            by_topic.entry(topic.as_str()).or_default().push((*partition, *offset));
+            by_topic
+                .entry(topic.as_str())
+                .or_default()
+                .push((*partition, *offset));
         }
         let mut body = Vec::new();
         write_string(&mut body, &membership.group);
@@ -1003,7 +1010,8 @@ impl Broker for KafkaBroker {
         let mut offsets = BTreeMap::new();
         for (partition, leader) in &owned {
             let start = from.offsets.get(partition).copied().unwrap_or_else(|| {
-                self.beginning(leader, &config.topic, *partition).unwrap_or(0)
+                self.beginning(leader, &config.topic, *partition)
+                    .unwrap_or(0)
             });
             offsets.insert(*partition, start);
         }
@@ -1178,8 +1186,6 @@ impl Subscription for KafkaSubscription {
     }
 }
 
-
-
 // --------------------------------------------------------------- the records
 
 /// Parse a record set into messages.
@@ -1262,9 +1268,8 @@ fn parse_batch(batch: &[u8], base_offset: i64, partition: i32) -> ConnectResult<
         1 => decompress_gzip(records)?,
         2 => decompress_snappy(records)?,
         3 => lz4_decompress(records)?,
-        4 => zstd::decode_all(records).map_err(|error| {
-            ConnectError::corrupt(format!("a zstd Kafka batch: {error}"))
-        })?,
+        4 => zstd::decode_all(records)
+            .map_err(|error| ConnectError::corrupt(format!("a zstd Kafka batch: {error}")))?,
         other => {
             return Err(ConnectError::unsupported(format!(
                 "the Kafka compression codec {other} (0 none, 1 gzip, 2 snappy, 3 lz4, 4 zstd)"
@@ -1281,7 +1286,9 @@ fn parse_batch(batch: &[u8], base_offset: i64, partition: i32) -> ConnectResult<
             Err(_) => break,
         };
         if length < 0 || length as usize > remaining {
-            return Err(ConnectError::corrupt("a Kafka record's length runs past its batch"));
+            return Err(ConnectError::corrupt(
+                "a Kafka record's length runs past its batch",
+            ));
         }
         let record_start = reader.at;
         let _attributes = reader.i8()?;
@@ -1332,9 +1339,9 @@ impl<'a> Reader<'a> {
 fn decompress_gzip(data: &[u8]) -> ConnectResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut decoder = flate2::read::GzDecoder::new(data);
-    decoder.read_to_end(&mut out).map_err(|error| {
-        ConnectError::corrupt(format!("a gzip Kafka batch: {error}"))
-    })?;
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| ConnectError::corrupt(format!("a gzip Kafka batch: {error}")))?;
     Ok(out)
 }
 
@@ -1410,7 +1417,10 @@ mod tests {
     fn a_broker_error_that_will_pass_is_retryable_and_one_that_will_not_is_not() {
         assert!(broker_error(6, "a fetch").is_retryable(), "a leader moved");
         assert!(broker_error(27, "a commit").is_retryable(), "a rebalance");
-        assert!(!broker_error(29, "a fetch").is_retryable(), "no authorization");
+        assert!(
+            !broker_error(29, "a fetch").is_retryable(),
+            "no authorization"
+        );
         assert!(!broker_error(3, "a fetch").is_retryable(), "no such topic");
     }
 

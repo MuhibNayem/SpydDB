@@ -229,11 +229,7 @@ impl DurableLog {
         }
         let term = self.memory.term(target).map_err(fail)?;
         let last = self.memory.last_index().unwrap_or(target);
-        let conf = self
-            .memory
-            .initial_state()
-            .map_err(fail)?
-            .conf_state;
+        let conf = self.memory.initial_state().map_err(fail)?.conf_state;
         let tail = if last > target {
             self.memory
                 .entries(target + 1, last + 1, None, GetEntriesContext::empty(false))
@@ -257,7 +253,8 @@ impl DurableLog {
         self.delete_entries_range(first, target)?;
         let mut remaining_bytes = 0usize;
         for entry in &tail {
-            remaining_bytes = remaining_bytes.saturating_add(entry.write_to_bytes().map_err(fail)?.len());
+            remaining_bytes =
+                remaining_bytes.saturating_add(entry.write_to_bytes().map_err(fail)?.len());
         }
         self.bytes = remaining_bytes;
         let mut core = self.memory.wl();
@@ -405,9 +402,10 @@ impl Storage for DurableLog {
     /// [`decode_image`] reads: a snapshot must not depend on a schema that may
     /// have moved between the two nodes' builds.
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
-        let applied = self.apply.applied_index().map_err(|error| {
-            raft::Error::Store(StorageError::Other(error.to_string().into()))
-        })?;
+        let applied = self
+            .apply
+            .applied_index()
+            .map_err(|error| raft::Error::Store(StorageError::Other(error.to_string().into())))?;
         // A follower asks for a snapshot only when the log it needs has been
         // compacted away; one that is ahead of what this node has applied is
         // asking for a state that does not exist yet.
@@ -416,9 +414,10 @@ impl Storage for DurableLog {
                 StorageError::SnapshotTemporarilyUnavailable,
             ));
         }
-        let image = self.apply.application_image().map_err(|error| {
-            raft::Error::Store(StorageError::Other(error.to_string().into()))
-        })?;
+        let image = self
+            .apply
+            .application_image()
+            .map_err(|error| raft::Error::Store(StorageError::Other(error.to_string().into())))?;
         let mut data = Vec::new();
         data.extend_from_slice(&(image.len() as u32).to_be_bytes());
         for (key, value) in image {
@@ -430,11 +429,18 @@ impl Storage for DurableLog {
         let mut snapshot = Snapshot::default();
         let meta = snapshot.mut_metadata();
         meta.index = applied;
-        meta.term = self
-            .memory
-            .term(applied)
-            .unwrap_or_else(|_| self.memory.initial_state().map(|s| s.hard_state.term).unwrap_or(0));
-        meta.set_conf_state(self.memory.initial_state().map(|s| s.conf_state).unwrap_or_default());
+        meta.term = self.memory.term(applied).unwrap_or_else(|_| {
+            self.memory
+                .initial_state()
+                .map(|s| s.hard_state.term)
+                .unwrap_or(0)
+        });
+        meta.set_conf_state(
+            self.memory
+                .initial_state()
+                .map(|s| s.conf_state)
+                .unwrap_or_default(),
+        );
         snapshot.data = data.into();
         Ok(snapshot)
     }
@@ -557,7 +563,10 @@ mod tests {
         }
         let mut trailing = data.clone();
         trailing.push(0);
-        assert!(decode_image(&trailing).is_err(), "trailing bytes are refused");
+        assert!(
+            decode_image(&trailing).is_err(),
+            "trailing bytes are refused"
+        );
     }
 
     #[test]
@@ -605,7 +614,11 @@ mod tests {
             .unwrap();
         assert_eq!(log.memory.first_index().unwrap(), 6, "the log compacted");
         assert_eq!(log.memory.last_index().unwrap(), 5);
-        assert_eq!(log.voters(), vec![1, 2, 3], "the configuration is the snapshot's");
+        assert_eq!(
+            log.voters(),
+            vec![1, 2, 3],
+            "the configuration is the snapshot's"
+        );
     }
 
     #[test]

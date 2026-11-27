@@ -374,9 +374,7 @@ fn build_highlight_matchers_from_node(
                 });
             }
             fulltext::QueryNode::Fuzzy {
-                term,
-                max_distance,
-                ..
+                term, max_distance, ..
             } => {
                 matchers.push(HighlightMatcher::Fuzzy {
                     term: term.clone(),
@@ -464,8 +462,8 @@ fn segment_match_spans(
                 let f = folded_info.get_or_insert_with(|| {
                     crate::text_analysis::fold_diacritics_with_offsets(word)
                 });
-                let n = natural
-                    .get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
+                let n =
+                    natural.get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
                 if n == target {
                     spans.push((0, word.len()));
                 }
@@ -494,8 +492,8 @@ fn segment_match_spans(
                 let f = folded_info.get_or_insert_with(|| {
                     crate::text_analysis::fold_diacritics_with_offsets(word)
                 });
-                let n = natural
-                    .get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
+                let n =
+                    natural.get_or_insert_with(|| crate::text_analysis::stem_english(&f.folded));
                 if f.folded == *raw || n == nat {
                     spans.push((0, word.len()));
                     continue;
@@ -518,7 +516,8 @@ fn segment_match_spans(
                             .map_or(1, char::len_utf8);
                         from = hit_start + step;
                     }
-                } else if raw_chars == 2 && f.folded.starts_with(raw.as_str())
+                } else if raw_chars == 2
+                    && f.folded.starts_with(raw.as_str())
                     && let Some(span) = f.orig_span_for_bytes(0, raw.len())
                 {
                     spans.push(span);
@@ -528,12 +527,8 @@ fn segment_match_spans(
                 let f = folded_info.get_or_insert_with(|| {
                     crate::text_analysis::fold_diacritics_with_offsets(word)
                 });
-                if crate::text_analysis::damerau_levenshtein_bounded(
-                    &f.folded,
-                    term,
-                    *max_distance,
-                )
-                .is_some()
+                if crate::text_analysis::damerau_levenshtein_bounded(&f.folded, term, *max_distance)
+                    .is_some()
                 {
                     spans.push((0, word.len()));
                 }
@@ -682,7 +677,12 @@ fn snippet_from_node(
         if first > 0 || wb_start > 0 {
             answer.push('…');
         }
-        render_segment_spans(&first_tok[wb_start..wb_end], &local_spans, &options, &mut answer);
+        render_segment_spans(
+            &first_tok[wb_start..wb_end],
+            &local_spans,
+            &options,
+            &mut answer,
+        );
         if wb_end < first_tok.len() || first + 1 < segments.len() {
             answer.push('…');
         }
@@ -728,7 +728,11 @@ fn snippet_from_node(
 /// Natural-language variant of [`highlight`], marking words whose stemmed,
 /// diacritic-folded, fuzzy, prefix, wildcard, or phrase forms satisfy positive clauses
 /// of `query`.
-pub fn highlight_natural(text: &str, query: &str, options: &HighlightOptions) -> SpydResult<String> {
+pub fn highlight_natural(
+    text: &str,
+    query: &str,
+    options: &HighlightOptions,
+) -> SpydResult<String> {
     let parsed = fulltext::parse_query(query)?;
     highlight_from_node(text, parsed.as_ref(), options)
 }
@@ -742,7 +746,11 @@ pub fn snippet_natural(text: &str, query: &str, characters: usize) -> SpydResult
 
 /// Partial-matching variant of [`highlight_natural`], marking stemmed, prefix,
 /// infix-substring, and wildcard hits.
-pub fn highlight_partial(text: &str, query: &str, options: &HighlightOptions) -> SpydResult<String> {
+pub fn highlight_partial(
+    text: &str,
+    query: &str,
+    options: &HighlightOptions,
+) -> SpydResult<String> {
     let parsed = fulltext::parse_partial_query(query)?;
     highlight_from_node(text, parsed.as_ref(), options)
 }
@@ -1143,11 +1151,7 @@ impl RuntimeFields {
 
 /// The value of a runtime field, evaluated against a row whose stored columns
 /// are `row`.
-pub fn runtime_value(
-    expression: &Expr,
-    row: &[Value],
-    context: &Context<'_>,
-) -> SpydResult<Value> {
+pub fn runtime_value(expression: &Expr, row: &[Value], context: &Context<'_>) -> SpydResult<Value> {
     expression.eval(row, context)
 }
 
@@ -1383,15 +1387,30 @@ mod tests {
     #[test]
     fn natural_highlight_and_snippet_mark_stems_diacritics_fuzzy_prefix_and_phrases() {
         assert_eq!(
-            highlight_natural("Cars, Café crème, running fast", "car cafe runs", &HighlightOptions::default()).unwrap(),
+            highlight_natural(
+                "Cars, Café crème, running fast",
+                "car cafe runs",
+                &HighlightOptions::default()
+            )
+            .unwrap(),
             "<em>Cars</em>, <em>Café</em> crème, <em>running</em> fast"
         );
         assert_eq!(
-            highlight_natural("Fast database analytics engine", "databse~ analyt*", &HighlightOptions::default()).unwrap(),
+            highlight_natural(
+                "Fast database analytics engine",
+                "databse~ analyt*",
+                &HighlightOptions::default()
+            )
+            .unwrap(),
             "Fast <em>database</em> <em>analyt</em>ics engine"
         );
         assert_eq!(
-            highlight_natural("fox and quick brown fox jumps", "\"fox jumps\"", &HighlightOptions::default()).unwrap(),
+            highlight_natural(
+                "fox and quick brown fox jumps",
+                "\"fox jumps\"",
+                &HighlightOptions::default()
+            )
+            .unwrap(),
             "fox and quick brown <em>fox</em> <em>jumps</em>"
         );
         let snip = snippet_natural(
@@ -1400,7 +1419,10 @@ mod tests {
             36,
         )
         .unwrap();
-        assert!(snip.contains("<em>databases</em>"), "unexpected snippet: {snip}");
+        assert!(
+            snip.contains("<em>databases</em>"),
+            "unexpected snippet: {snip}"
+        );
     }
 
     #[test]
@@ -1478,8 +1500,12 @@ mod tests {
             "<em>ababa</em>"
         );
         assert_eq!(
-            highlight_partial("Databases", "base", &HighlightOptions::tags("<mark>", "</mark>"))
-                .unwrap(),
+            highlight_partial(
+                "Databases",
+                "base",
+                &HighlightOptions::tags("<mark>", "</mark>")
+            )
+            .unwrap(),
             "Data<mark>base</mark>s"
         );
         assert_eq!(

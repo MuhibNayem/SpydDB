@@ -180,11 +180,7 @@ fn validate_minted(identity: &IdentityConfig, check_files: bool) -> SpydResult<(
     Ok(())
 }
 
-fn validate_oidc(
-    identity: &IdentityConfig,
-    production: bool,
-    check_files: bool,
-) -> SpydResult<()> {
+fn validate_oidc(identity: &IdentityConfig, production: bool, check_files: bool) -> SpydResult<()> {
     if identity.oidc.is_empty() {
         return Ok(());
     }
@@ -289,11 +285,7 @@ fn validate_oidc(
     Ok(())
 }
 
-fn validate_saml(
-    identity: &IdentityConfig,
-    production: bool,
-    check_files: bool,
-) -> SpydResult<()> {
+fn validate_saml(identity: &IdentityConfig, production: bool, check_files: bool) -> SpydResult<()> {
     if identity.saml.is_empty() {
         return Ok(());
     }
@@ -371,11 +363,7 @@ fn validate_saml(
     Ok(())
 }
 
-fn validate_ldap(
-    identity: &IdentityConfig,
-    production: bool,
-    check_files: bool,
-) -> SpydResult<()> {
+fn validate_ldap(identity: &IdentityConfig, production: bool, check_files: bool) -> SpydResult<()> {
     if identity.ldap.is_empty() {
         return Ok(());
     }

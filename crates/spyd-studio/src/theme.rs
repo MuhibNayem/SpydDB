@@ -206,14 +206,8 @@ pub fn draw_sparkline(
         return;
     }
 
-    let min = values
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let max = values
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span = (max - min).abs().max(1e-9);
 
     let inner = rect.shrink2(Vec2::new(6.0, 6.0));
@@ -236,7 +230,8 @@ pub fn draw_sparkline(
     }
 
     // Subtle baseline
-    let baseline = Color32::from_rgba_unmultiplied(line_color.r(), line_color.g(), line_color.b(), 35);
+    let baseline =
+        Color32::from_rgba_unmultiplied(line_color.r(), line_color.g(), line_color.b(), 35);
     painter.line_segment(
         [
             Pos2::new(inner.left(), inner.bottom()),
@@ -245,7 +240,10 @@ pub fn draw_sparkline(
         Stroke::new(1.0_f32, baseline),
     );
 
-    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.8_f32, line_color)));
+    painter.add(egui::Shape::line(
+        points.clone(),
+        Stroke::new(1.8_f32, line_color),
+    ));
     if let Some(&last) = points.last() {
         painter.circle_filled(last, 2.8, line_color);
     }
@@ -275,12 +273,7 @@ pub fn kpi_card(
                     .color(palette.text_secondary),
             );
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(value)
-                    .size(21.0)
-                    .strong()
-                    .color(accent),
-            );
+            ui.label(egui::RichText::new(value).size(21.0).strong().color(accent));
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new(subtitle)
@@ -318,15 +311,35 @@ pub fn draw_geo_minimap(ui: &mut Ui, palette: &Palette, lat: f64, lng: f64, size
     let mid_x = rect.center().x;
     let mid_y = rect.center().y;
     let grid = Stroke::new(1.0_f32, palette.border_subtle);
-    painter.line_segment([Pos2::new(rect.left(), mid_y), Pos2::new(rect.right(), mid_y)], grid);
-    painter.line_segment([Pos2::new(mid_x, rect.top()), Pos2::new(mid_x, rect.bottom())], grid);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), mid_y),
+            Pos2::new(rect.right(), mid_y),
+        ],
+        grid,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(mid_x, rect.top()),
+            Pos2::new(mid_x, rect.bottom()),
+        ],
+        grid,
+    );
 
     // Plot point
     let nx = ((lng.clamp(-180.0, 180.0) + 180.0) / 360.0) as f32;
     let ny = (1.0 - (lat.clamp(-90.0, 90.0) + 90.0) / 180.0) as f32;
-    let pt = Pos2::new(rect.left() + nx * rect.width(), rect.top() + ny * rect.height());
+    let pt = Pos2::new(
+        rect.left() + nx * rect.width(),
+        rect.top() + ny * rect.height(),
+    );
 
-    let halo = Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 60);
+    let halo = Color32::from_rgba_unmultiplied(
+        palette.accent.r(),
+        palette.accent.g(),
+        palette.accent.b(),
+        60,
+    );
     painter.circle_filled(pt, 9.0, halo);
     painter.circle_filled(pt, 4.0, palette.accent);
 

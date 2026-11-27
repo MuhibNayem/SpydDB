@@ -27,6 +27,13 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      # spyd-server embeds the Web Studio; its build script builds it with pnpm.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: crates/spyd-server/studio/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -46,6 +53,28 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  studio:
+    # The Web Studio's own gates: types, lint, and formatting, warnings as errors.
+    name: Web Studio
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/spyd-server/studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: crates/spyd-server/studio/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: crates/spyd-server/studio/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check
+      - run: pnpm run lint
+      - run: pnpm run build
+
   msrv:
     # The manifest declares 1.89, but the pinned dependency tree requires 1.97:
     # `wasmtime-internal-core` and `wasmtime-internal-jit-icache-coherence` both
@@ -56,6 +85,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # spyd-server embeds the Web Studio; its build script builds it with pnpm.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: crates/spyd-server/studio/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@1.97
       - uses: Swatinem/rust-cache@v2
       - name: Build on the minimum supported version
@@ -92,6 +128,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # spyd-server embeds the Web Studio; its build script builds it with pnpm.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: crates/spyd-server/studio/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the acceptance harness

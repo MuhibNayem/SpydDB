@@ -150,3 +150,35 @@ fn pitr_restores_a_large_value_from_history() {
         .unwrap();
     assert_eq!(text(&read.rows[0][0]), first);
 }
+
+#[test]
+fn multi_mb_value_round_trips_in_overlay_and_reopened_store() {
+    let directory = TempDir::new().unwrap();
+    let payload: String = "M".repeat(4 * 1024 * 1024);
+    {
+        let database = open(directory.path());
+        database
+            .execute("create collection blobs { id: u64 primary, body: text }")
+            .unwrap();
+        let mut tx = database.begin();
+        let session = spyd_query::security::Session::system();
+        tx.execute_with(
+            &session,
+            "blobs | insert { id: 1, body: $1 }",
+            &[text_parameter(&payload)],
+        )
+        .unwrap();
+        // Read back through the active transaction overlay before committing.
+        let in_tx = tx
+            .execute(&session, "blobs | get id=1 | pick body")
+            .unwrap();
+        assert_eq!(text(&in_tx.rows[0][0]), payload);
+        tx.commit().unwrap();
+
+        let committed = database.execute("blobs | get id=1 | pick body").unwrap();
+        assert_eq!(text(&committed.rows[0][0]), payload);
+    }
+    let reopened = open(directory.path());
+    let read = reopened.execute("blobs | get id=1 | pick body").unwrap();
+    assert_eq!(text(&read.rows[0][0]), payload);
+}

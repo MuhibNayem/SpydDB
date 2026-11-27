@@ -149,9 +149,7 @@ impl PageType {
             0 => Ok(PageType::Meta),
             1 => Ok(PageType::Internal),
             2 => Ok(PageType::Leaf),
-            other => Err(SpydError::Corruption(format!(
-                "unknown page type: {other}"
-            ))),
+            other => Err(SpydError::Corruption(format!("unknown page type: {other}"))),
         }
     }
 }

@@ -90,10 +90,16 @@ fn http_req(
     body: Option<&JsonValue>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
 
-    let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
     let mut hdr = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -150,14 +156,23 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
         json!({ "node_id": "node-1", "http_url": format!("http://{a1}"), "role": "hybrid", "auth_token": "tok-1", "is_local": true }),
         json!({ "node_id": "node-2", "http_url": format!("http://{a2}"), "role": "data", "auth_token": "tok-2" }),
     ] {
-        let r = http_req(a1, "POST", "/v1/cluster/nodes", Some("tok-1"), Some(&node_req));
+        let r = http_req(
+            a1,
+            "POST",
+            "/v1/cluster/nodes",
+            Some("tok-1"),
+            Some(&node_req),
+        );
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     }
 
     let topo = http_req(a1, "GET", "/v1/cluster/topology", Some("tok-1"), None);
     assert_eq!(topo.status, 200);
     let topo_text = String::from_utf8_lossy(&topo.body);
-    assert!(!topo_text.contains("tok-1") && !topo_text.contains("tok-2"), "tokens must be redacted");
+    assert!(
+        !topo_text.contains("tok-1") && !topo_text.contains("tok-2"),
+        "tokens must be redacted"
+    );
 
     // 2. Range-sharded collection across node-1 & node-2
     let orders_ddl = "create collection if not exists orders { id: u64 primary, tenant_id: i64 not_null, region: string(32) not_null, amount: f64 not_null }";
@@ -176,7 +191,12 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             "ddl": orders_ddl
         })),
     );
-    assert_eq!(shard_res.status, 200, "{}", String::from_utf8_lossy(&shard_res.body));
+    assert_eq!(
+        shard_res.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&shard_res.body)
+    );
 
     // Unequal counts & distinct values per shard: shard0 (<100) has 4 rows, shard1 (>=100) has 2 rows
     let ins_res = http_req(
@@ -196,15 +216,34 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             ]
         })),
     );
-    assert_eq!(ins_res.status, 200, "{}", String::from_utf8_lossy(&ins_res.body));
+    assert_eq!(
+        ins_res.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ins_res.body)
+    );
     let ins_j = ins_res.json();
     assert_eq!(ins_j["inserted"], 6);
     assert_eq!(ins_j["routed_shards"]["0"], 4);
     assert_eq!(ins_j["routed_shards"]["1"], 2);
 
     // Verify physical isolation per node
-    let c1 = http_req(a1, "POST", "/v1/query", Some("tok-1"), Some(&json!({ "sql": "orders | count" }))).json();
-    let c2 = http_req(a2, "POST", "/v1/query", Some("tok-2"), Some(&json!({ "sql": "orders | count" }))).json();
+    let c1 = http_req(
+        a1,
+        "POST",
+        "/v1/query",
+        Some("tok-1"),
+        Some(&json!({ "sql": "orders | count" })),
+    )
+    .json();
+    let c2 = http_req(
+        a2,
+        "POST",
+        "/v1/query",
+        Some("tok-2"),
+        Some(&json!({ "sql": "orders | count" })),
+    )
+    .json();
     assert_eq!(c1["rows"][0][0], 4);
     assert_eq!(c2["rows"][0][0], 2);
 
@@ -229,9 +268,16 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
         "POST",
         "/v1/cluster/query",
         Some("tok-1"),
-        Some(&json!({ "sql": "orders | pick id, amount | sort amount desc, id asc | skip 1 | take 3" })),
+        Some(
+            &json!({ "sql": "orders | pick id, amount | sort amount desc, id asc | skip 1 | take 3" }),
+        ),
     );
-    assert_eq!(top_q.status, 200, "{}", String::from_utf8_lossy(&top_q.body));
+    assert_eq!(
+        top_q.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&top_q.body)
+    );
     let tq_j = top_q.json();
     assert_eq!(tq_j["shards_queried"], 2);
     // Ordered all: (4, 100), (5, 90), (3, 30), (2, 20), (6, 20), (1, 10) -> skip 1 take 3 = 5, 3, 2
@@ -247,7 +293,12 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             "sql": "orders | group by region | agg count() as cnt, sum(amount) as total, min(amount) as min_a, max(amount) as max_a, avg(amount) as avg_a | sort region asc"
         })),
     );
-    assert_eq!(agg_q.status, 200, "{}", String::from_utf8_lossy(&agg_q.body));
+    assert_eq!(
+        agg_q.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&agg_q.body)
+    );
     let aq_j = agg_q.json();
     let agg_rows = aq_j["rows"].as_array().unwrap();
     assert_eq!(agg_rows.len(), 2);
@@ -276,10 +327,29 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             "target_node": "node-2"
         })),
     );
-    assert_eq!(split_r.status, 200, "{}", String::from_utf8_lossy(&split_r.body));
+    assert_eq!(
+        split_r.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&split_r.body)
+    );
     assert_eq!(split_r.json()["rows_migrated"], 1);
-    let c1_after_split = http_req(a1, "POST", "/v1/query", Some("tok-1"), Some(&json!({ "sql": "orders | count" }))).json();
-    let c2_after_split = http_req(a2, "POST", "/v1/query", Some("tok-2"), Some(&json!({ "sql": "orders | count" }))).json();
+    let c1_after_split = http_req(
+        a1,
+        "POST",
+        "/v1/query",
+        Some("tok-1"),
+        Some(&json!({ "sql": "orders | count" })),
+    )
+    .json();
+    let c2_after_split = http_req(
+        a2,
+        "POST",
+        "/v1/query",
+        Some("tok-2"),
+        Some(&json!({ "sql": "orders | count" })),
+    )
+    .json();
     assert_eq!(c1_after_split["rows"][0][0], 3);
     assert_eq!(c2_after_split["rows"][0][0], 3);
     let q_moved = http_req(
@@ -363,9 +433,17 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             "take": 20
         })),
     );
-    assert_eq!(dsearch.status, 200, "{}", String::from_utf8_lossy(&dsearch.body));
+    assert_eq!(
+        dsearch.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&dsearch.body)
+    );
     let ds_j = dsearch.json();
-    assert_eq!(ds_j["total"], 8, "all 8 hits across both nodes must merge cleanly");
+    assert_eq!(
+        ds_j["total"], 8,
+        "all 8 hits across both nodes must merge cleanly"
+    );
 
     // 9. Cross-Cluster Search (CCS) + Cross-Cluster Replication (CCR) against node-3 (`edge_east`)
     assert_eq!(
@@ -418,7 +496,12 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
         Some("tok-1"),
         Some(&json!({ "sql": "edge_east:events | pick id, kind, msg | sort id asc" })),
     );
-    assert_eq!(ccs_q.status, 200, "{}", String::from_utf8_lossy(&ccs_q.body));
+    assert_eq!(
+        ccs_q.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ccs_q.body)
+    );
     let ccs_j = ccs_q.json();
     assert_eq!(ccs_j["clusters_queried"], json!(["edge_east"]));
     assert_eq!(ccs_j["rows"], json!([[1, "boot", "initial-remote"]]));
@@ -450,7 +533,12 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
             "bootstrap_existing": true
         })),
     );
-    assert_eq!(ccr_create.status, 200, "{}", String::from_utf8_lossy(&ccr_create.body));
+    assert_eq!(
+        ccr_create.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ccr_create.body)
+    );
     assert_eq!(ccr_create.json()["subscription"]["docs_replicated"], 1);
 
     // Mutate remote events on node-3: insert 2 & 3, update 1, delete 3
@@ -461,7 +549,14 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
         "events | where id == 3 | delete",
     ] {
         assert_eq!(
-            http_req(a3, "POST", "/v1/query", Some("tok-3"), Some(&json!({ "sql": sql }))).status,
+            http_req(
+                a3,
+                "POST",
+                "/v1/query",
+                Some("tok-3"),
+                Some(&json!({ "sql": sql }))
+            )
+            .status,
             200
         );
     }
@@ -473,7 +568,12 @@ fn multi_node_sharding_scatter_gather_split_rebalance_search_ccs_and_ccr() {
         Some("tok-1"),
         Some(&json!({ "name": "events_sub" })),
     );
-    assert_eq!(sync_r.status, 200, "{}", String::from_utf8_lossy(&sync_r.body));
+    assert_eq!(
+        sync_r.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&sync_r.body)
+    );
     let sync_j = sync_r.json();
     assert!(sync_j["synced"][0]["cursor"].as_u64().unwrap() > 0);
     assert_eq!(sync_j["synced"][0]["applied"], 4);

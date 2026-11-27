@@ -80,7 +80,10 @@ fn a_tumbling_window_aggregates_the_rows_that_fall_in_it() {
     run(&database, "run stream job counts");
     // The watermark is the newest event time (~90s), so the first window has
     // closed; the second has not, because nothing is late enough yet.
-    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    let read = rows(
+        &database,
+        "metrics | sort window_start | pick window_start, total",
+    );
     assert_eq!(read.len(), 1, "the closed window: {read:?}");
     assert_eq!(read[0][0], Value::I64(0));
     assert_eq!(read[0][1], Value::U64(2), "two rows fall in [0, 60s)");
@@ -112,7 +115,10 @@ fn a_window_stays_open_until_its_allowed_lateness_passes() {
     // closes.
     event(&database, 3, 200 * 1_000_000, "a", 30);
     run(&database, "run stream job lateness");
-    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    let read = rows(
+        &database,
+        "metrics | sort window_start | pick window_start, total",
+    );
     assert_eq!(read.len(), 1, "the first window closed: {read:?}");
     assert_eq!(read[0][1], Value::U64(1));
 }
@@ -133,7 +139,10 @@ fn a_hopping_window_puts_a_row_in_every_window_that_contains_it() {
     );
     run(&database, "run stream job sliding");
     // The watermark is 400s, so every window the first event is in has closed.
-    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    let read = rows(
+        &database,
+        "metrics | sort window_start | pick window_start, total",
+    );
     assert!(read.len() >= 3, "three overlapping windows: {read:?}");
     let starts: Vec<i64> = read
         .iter()
@@ -162,7 +171,10 @@ fn a_recomputation_updates_the_window_rather_than_appending() {
          agg count() as total into metrics key window_start every 1s",
     );
     run(&database, "run stream job stable");
-    assert_eq!(rows(&database, "metrics | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "metrics | agg count() as n")[0][0],
+        Value::U64(1)
+    );
     // A second run with no new changes writes nothing new.
     run(&database, "run stream job stable");
     assert_eq!(
@@ -217,10 +229,19 @@ fn a_job_survives_a_reopen_with_its_cursor_and_watermark() {
     let database = open(directory.path());
     let report = rows(&database, "system | stats stream_jobs");
     assert_eq!(report.len(), 1, "the job survived: {report:?}");
-    assert!(matches!(report[0][6], Value::Timestamp(_)), "a watermark: {report:?}");
-    assert!(matches!(report[0][5], Value::U64(cursor) if cursor > 0), "a cursor");
+    assert!(
+        matches!(report[0][6], Value::Timestamp(_)),
+        "a watermark: {report:?}"
+    );
+    assert!(
+        matches!(report[0][5], Value::U64(cursor) if cursor > 0),
+        "a cursor"
+    );
     // And the window it wrote is still there.
-    assert_eq!(rows(&database, "metrics | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "metrics | agg count() as n")[0][0],
+        Value::U64(1)
+    );
 }
 
 #[test]
@@ -311,7 +332,12 @@ fn a_job_schedule_is_honoured() {
     );
     let now = 1_700_000_000_000_000i64;
     assert_eq!(database.run_stream_jobs(now).unwrap().len(), 1);
-    assert!(database.run_stream_jobs(now + 1_000_000).unwrap().is_empty());
+    assert!(
+        database
+            .run_stream_jobs(now + 1_000_000)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -384,7 +410,10 @@ fn a_session_window_groups_rows_that_arrive_within_the_gap() {
          agg count() as total into metrics key window_start every 1s",
     );
     run(&database, "run stream job sessions");
-    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    let read = rows(
+        &database,
+        "metrics | sort window_start | pick window_start, total",
+    );
     // Two sessions of two rows; the fifth row is its own session, still open.
     assert_eq!(read.len(), 2, "two closed sessions: {read:?}");
     let starts: Vec<i64> = read
@@ -425,7 +454,10 @@ fn a_session_stays_open_while_rows_keep_arriving() {
          agg count() as total into metrics key window_start every 1s",
     );
     run(&database, "run stream job long_session");
-    let read = rows(&database, "metrics | sort window_start | pick window_start, total");
+    let read = rows(
+        &database,
+        "metrics | sort window_start | pick window_start, total",
+    );
     assert!(!read.is_empty(), "the long session closed: {read:?}");
     assert_eq!(
         read[0][1],

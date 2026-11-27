@@ -5,11 +5,16 @@ use std::process::Command;
 
 /// Pick a directory using the native Linux desktop dialog (`zenity` or `kdialog`).
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
-    if let Some(path) = run_picker("zenity", &["--file-selection", "--directory", "--title", title])
-    {
+    if let Some(path) = run_picker(
+        "zenity",
+        &["--file-selection", "--directory", "--title", title],
+    ) {
         return Some(path);
     }
-    run_picker("kdialog", &["--getexistingdirectory", ".", "--title", title])
+    run_picker(
+        "kdialog",
+        &["--getexistingdirectory", ".", "--title", title],
+    )
 }
 
 /// Pick a single file using the native Linux desktop dialog.
@@ -36,7 +41,10 @@ pub fn save_file(title: &str, default_name: &str) -> Option<PathBuf> {
     ) {
         return Some(path);
     }
-    run_picker("kdialog", &["--getsavefilename", default_name, "--title", title])
+    run_picker(
+        "kdialog",
+        &["--getsavefilename", default_name, "--title", title],
+    )
 }
 
 fn run_picker(bin: &str, args: &[&str]) -> Option<PathBuf> {

@@ -557,13 +557,9 @@ fn emit_node(
         }
         Node::Not(operand) => {
             let value = registers[*operand];
-            let is_false = builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, value, FALSE);
+            let is_false = builder.ins().icmp_imm_s(IntCC::Equal, value, FALSE);
             let inverted = builder.ins().uextend(I64, is_false);
-            let is_null = builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, value, NULL);
+            let is_null = builder.ins().icmp_imm_s(IntCC::Equal, value, NULL);
             let null = null_value(builder);
             builder.ins().select(is_null, null, inverted)
         }
@@ -673,19 +669,11 @@ fn three_valued(
 ) -> Register {
     let decisive = if conjunction { FALSE } else { TRUE };
     let neutral = if conjunction { TRUE } else { FALSE };
-    let left_decisive = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, left, decisive);
-    let right_decisive = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, right, decisive);
+    let left_decisive = builder.ins().icmp_imm_s(IntCC::Equal, left, decisive);
+    let right_decisive = builder.ins().icmp_imm_s(IntCC::Equal, right, decisive);
     let any_decisive = builder.ins().bor(left_decisive, right_decisive);
-    let left_neutral = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, left, neutral);
-    let right_neutral = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, right, neutral);
+    let left_neutral = builder.ins().icmp_imm_s(IntCC::Equal, left, neutral);
+    let right_neutral = builder.ins().icmp_imm_s(IntCC::Equal, right, neutral);
     let both_neutral = builder.ins().band(left_neutral, right_neutral);
     let decisive_value = builder.ins().iconst(I64, decisive);
     let neutral_value = builder.ins().iconst(I64, neutral);

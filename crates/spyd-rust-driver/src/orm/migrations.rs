@@ -36,7 +36,11 @@ impl Migration {
 
     /// Canonical SHA-256 checksum matching Python and TypeScript SpydDB ORMs.
     pub fn checksum(&self) -> String {
-        let body = format!("{}\n-- down --\n{}", self.up.join("\n;\n"), self.down.join("\n;\n"));
+        let body = format!(
+            "{}\n-- down --\n{}",
+            self.up.join("\n;\n"),
+            self.down.join("\n;\n")
+        );
         let digest = Sha256::digest(body.as_bytes());
         let mut hex = String::with_capacity(64);
         for b in digest {
@@ -91,7 +95,11 @@ impl<'a, E: Executor + ?Sized> Migrator<'a, E> {
     }
 
     /// Apply pending migrations up to optional `target` id, refusing tampered historical migrations.
-    pub fn up(&mut self, migrations: &[Migration], target: Option<&str>) -> Result<Vec<String>, Error> {
+    pub fn up(
+        &mut self,
+        migrations: &[Migration],
+        target: Option<&str>,
+    ) -> Result<Vec<String>, Error> {
         check_duplicates(migrations)?;
         let applied = self.applied()?;
         let record_sql = insert_migration_sql()?;

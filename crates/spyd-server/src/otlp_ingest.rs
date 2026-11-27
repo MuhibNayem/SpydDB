@@ -75,7 +75,9 @@ pub mod opentelemetry {
 
 pub use opentelemetry::proto;
 
-use proto::collector::logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse};
+use proto::collector::logs::v1::{
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
 use proto::collector::metrics::v1::{
     ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
@@ -194,7 +196,9 @@ impl TailSampler {
         let policy = guard.policy.clone();
         let mut trace_criteria: HashMap<String, (bool, bool)> = HashMap::new();
         for s in &spans {
-            let entry = trace_criteria.entry(s.trace_id.clone()).or_insert((false, false));
+            let entry = trace_criteria
+                .entry(s.trace_id.clone())
+                .or_insert((false, false));
             if s.status == "ERROR" {
                 entry.0 = true;
             }
@@ -479,7 +483,10 @@ pub struct NormalizedLog {
 }
 
 /// Decompresses `Content-Encoding: gzip` payloads strictly bounded by `max_bytes`.
-pub fn decompress_gzip_bounded(raw: &[u8], max_bytes: usize) -> std::result::Result<Vec<u8>, (u16, String)> {
+pub fn decompress_gzip_bounded(
+    raw: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, (u16, String)> {
     let decoder = GzDecoder::new(raw);
     let mut bounded = decoder.take((max_bytes.saturating_add(1)) as u64);
     let mut out = Vec::new();
@@ -551,7 +558,10 @@ fn json_id_to_hex(val: Option<&JsonValue>, expected_len: usize) -> String {
 
 fn json_u64(val: Option<&JsonValue>) -> u64 {
     match val {
-        Some(JsonValue::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f.max(0.0) as u64)).unwrap_or(0),
+        Some(JsonValue::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| f.max(0.0) as u64))
+            .unwrap_or(0),
         Some(JsonValue::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
         _ => 0,
     }
@@ -572,9 +582,12 @@ fn proto_any_to_json(val: Option<&AnyValue>) -> JsonValue {
         Some(ProtoAnyVal::DoubleValue(d)) => serde_json::Number::from_f64(*d)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
-        Some(ProtoAnyVal::ArrayValue(arr)) => {
-            JsonValue::Array(arr.values.iter().map(|v| proto_any_to_json(Some(v))).collect())
-        }
+        Some(ProtoAnyVal::ArrayValue(arr)) => JsonValue::Array(
+            arr.values
+                .iter()
+                .map(|v| proto_any_to_json(Some(v)))
+                .collect(),
+        ),
         Some(ProtoAnyVal::KvlistValue(kv)) => JsonValue::Object(
             kv.values
                 .iter()
@@ -799,7 +812,10 @@ fn normalize_proto_span(
 ) -> NormalizedSpan {
     let start_us = nanos_to_micros(span.start_time_unix_nano);
     let end_us = nanos_to_micros(span.end_time_unix_nano);
-    let duration_ms = ((span.end_time_unix_nano.saturating_sub(span.start_time_unix_nano)) as f64) / 1_000_000.0;
+    let duration_ms = ((span
+        .end_time_unix_nano
+        .saturating_sub(span.start_time_unix_nano)) as f64)
+        / 1_000_000.0;
     let status_code = span.status.as_ref().map(|s| s.code).unwrap_or(0);
     let status_message = span
         .status
@@ -856,7 +872,8 @@ fn normalize_proto_span(
 
 /// Parses an OTLP JSON trace request into normalized spans.
 pub fn parse_json_traces(bytes: &[u8]) -> std::result::Result<Vec<NormalizedSpan>, String> {
-    let root: JsonValue = serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON traces: {e}"))?;
+    let root: JsonValue =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON traces: {e}"))?;
     let rs_list = root
         .get("resourceSpans")
         .or_else(|| root.get("resource_spans"))
@@ -893,8 +910,14 @@ pub fn parse_json_traces(bytes: &[u8]) -> std::result::Result<Vec<NormalizedSpan
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for sp in spans {
-                let start_ns = json_u64(sp.get("startTimeUnixNano").or_else(|| sp.get("start_time_unix_nano")));
-                let end_ns = json_u64(sp.get("endTimeUnixNano").or_else(|| sp.get("end_time_unix_nano")));
+                let start_ns = json_u64(
+                    sp.get("startTimeUnixNano")
+                        .or_else(|| sp.get("start_time_unix_nano")),
+                );
+                let end_ns = json_u64(
+                    sp.get("endTimeUnixNano")
+                        .or_else(|| sp.get("end_time_unix_nano")),
+                );
                 let start_us = nanos_to_micros(start_ns);
                 let end_us = nanos_to_micros(end_ns).max(start_us);
                 let duration_ms = (end_ns.saturating_sub(start_ns) as f64) / 1_000_000.0;
@@ -912,7 +935,8 @@ pub fn parse_json_traces(bytes: &[u8]) -> std::result::Result<Vec<NormalizedSpan
                                     let t = nanos_to_micros(json_u64(
                                         ev.get("timeUnixNano").or_else(|| ev.get("time_unix_nano")),
                                     ));
-                                    let name = ev.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                                    let name =
+                                        ev.get("name").and_then(|x| x.as_str()).unwrap_or("");
                                     let ev_attrs = ev
                                         .get("attributes")
                                         .and_then(|a| a.as_array())
@@ -950,7 +974,8 @@ pub fn parse_json_traces(bytes: &[u8]) -> std::result::Result<Vec<NormalizedSpan
                         .unwrap_or_default(),
                 );
                 let status_obj = sp.get("status");
-                let status = json_status_code_label(status_obj.and_then(|s| s.get("code"))).to_owned();
+                let status =
+                    json_status_code_label(status_obj.and_then(|s| s.get("code"))).to_owned();
                 let status_message = status_obj
                     .and_then(|s| s.get("message"))
                     .and_then(|m| m.as_str())
@@ -1129,7 +1154,8 @@ pub fn normalize_proto_metrics(req: &ExportMetricsServiceRequest) -> Vec<Normali
 
 /// Parses an OTLP JSON metrics request into normalized metric rows.
 pub fn parse_json_metrics(bytes: &[u8]) -> std::result::Result<Vec<NormalizedMetric>, String> {
-    let root: JsonValue = serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON metrics: {e}"))?;
+    let root: JsonValue =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON metrics: {e}"))?;
     let rm_list = root
         .get("resourceMetrics")
         .or_else(|| root.get("resource_metrics"))
@@ -1159,12 +1185,24 @@ pub fn parse_json_metrics(bytes: &[u8]) -> std::result::Result<Vec<NormalizedMet
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for m in metrics {
-                let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                let name = m
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
                 if name.is_empty() {
                     continue;
                 }
-                let unit = m.get("unit").and_then(|x| x.as_str()).unwrap_or("").to_owned();
-                let desc = m.get("description").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                let unit = m
+                    .get("unit")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let desc = m
+                    .get("description")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
                 for (key, mtype) in [("gauge", "gauge"), ("sum", "sum")] {
                     if let Some(dps) = m
                         .get(key)
@@ -1362,7 +1400,8 @@ fn normalize_proto_log(rec: &LogRecord, service: &str, resource: &JsonValue) -> 
 
 /// Parses an OTLP JSON logs request into normalized log rows.
 pub fn parse_json_logs(bytes: &[u8]) -> std::result::Result<Vec<NormalizedLog>, String> {
-    let root: JsonValue = serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON logs: {e}"))?;
+    let root: JsonValue =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid OTLP JSON logs: {e}"))?;
     let rl_list = root
         .get("resourceLogs")
         .or_else(|| root.get("resource_logs"))
@@ -1393,7 +1432,10 @@ pub fn parse_json_logs(bytes: &[u8]) -> std::result::Result<Vec<NormalizedLog>, 
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for rec in records {
-                let raw_ts = json_u64(rec.get("timeUnixNano").or_else(|| rec.get("time_unix_nano")));
+                let raw_ts = json_u64(
+                    rec.get("timeUnixNano")
+                        .or_else(|| rec.get("time_unix_nano")),
+                );
                 let raw_obs = json_u64(
                     rec.get("observedTimeUnixNano")
                         .or_else(|| rec.get("observed_time_unix_nano")),
@@ -1406,7 +1448,8 @@ pub fn parse_json_logs(bytes: &[u8]) -> std::result::Result<Vec<NormalizedLog>, 
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let sev_num = parse_severity_num(
-                    rec.get("severityNumber").or_else(|| rec.get("severity_number")),
+                    rec.get("severityNumber")
+                        .or_else(|| rec.get("severity_number")),
                     sev_text,
                 );
                 let severity = if !sev_text.is_empty() {
@@ -1431,7 +1474,10 @@ pub fn parse_json_logs(bytes: &[u8]) -> std::result::Result<Vec<NormalizedLog>, 
                     severity,
                     severity_num: sev_num,
                     service: service.clone(),
-                    trace_id: json_id_to_hex(rec.get("traceId").or_else(|| rec.get("trace_id")), 16),
+                    trace_id: json_id_to_hex(
+                        rec.get("traceId").or_else(|| rec.get("trace_id")),
+                        16,
+                    ),
                     span_id: json_id_to_hex(rec.get("spanId").or_else(|| rec.get("span_id")), 8),
                     event_name: rec
                         .get("eventName")
@@ -1565,7 +1611,8 @@ pub fn ingest_spans(
         database.execute_with_as(session, INSERT_SPAN_SQL, &params)?;
     }
 
-    let edges_updated = extract_and_upsert_service_edges(database, session, &kept, &mut span_to_service)?;
+    let edges_updated =
+        extract_and_upsert_service_edges(database, session, &kept, &mut span_to_service)?;
     let errors_grouped = extract_and_group_span_errors(database, session, &kept)?;
 
     Ok(IngestOutcome {
@@ -1707,10 +1754,18 @@ fn extract_and_upsert_service_edges(
 
 fn infer_peer_target(attrs: &JsonValue) -> Option<(String, &'static str)> {
     let obj = attrs.as_object()?;
-    if let Some(db) = obj.get("db.system").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(db) = obj
+        .get("db.system")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         return Some((db.to_owned(), "db"));
     }
-    if let Some(peer) = obj.get("peer.service").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(peer) = obj
+        .get("peer.service")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         return Some((peer.to_owned(), "service"));
     }
     if let Some(msg) = obj
@@ -1770,7 +1825,12 @@ pub fn normalize_error_signature(input: &str) -> String {
     out
 }
 
-pub fn compute_error_fingerprint(service: &str, error_type: &str, message: &str, stacktrace: &str) -> String {
+pub fn compute_error_fingerprint(
+    service: &str,
+    error_type: &str,
+    message: &str,
+    stacktrace: &str,
+) -> String {
     let top_frame = stacktrace
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -1804,8 +1864,12 @@ pub fn upsert_error_group(
     session: &Session,
     event: ErrorGroupEvent<'_>,
 ) -> SpydResult<()> {
-    let fingerprint =
-        compute_error_fingerprint(event.service, event.error_type, event.message, event.stacktrace);
+    let fingerprint = compute_error_fingerprint(
+        event.service,
+        event.error_type,
+        event.message,
+        event.stacktrace,
+    );
     let existing = database.execute_with_as(
         session,
         "otel_error_groups | where fingerprint == $1 | pick occurrences, first_seen_us, last_seen_us | take 1",
@@ -1883,7 +1947,11 @@ fn extract_and_group_span_errors(
                         ErrorGroupEvent {
                             service: &s.service,
                             error_type: err_type,
-                            message: if message.is_empty() { &s.operation } else { message },
+                            message: if message.is_empty() {
+                                &s.operation
+                            } else {
+                                message
+                            },
                             stacktrace: stack,
                             ts_us: s.start_time_us,
                             trace_id: &s.trace_id,
@@ -2058,7 +2126,9 @@ pub fn ingest_profile(
         ));
     }
     ensure_observability_schema(database, session)?;
-    let ts_us = input.ts_us.unwrap_or_else(|| chrono::Utc::now().timestamp_micros());
+    let ts_us = input
+        .ts_us
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_micros());
     let total_value: u64 = input.samples.iter().map(|s| s.value).sum();
     let samples_json = JsonValue::Array(
         input
@@ -2122,7 +2192,9 @@ pub fn ingest_rum(database: &Database, session: &Session, input: RumBeaconInput)
         ));
     }
     ensure_observability_schema(database, session)?;
-    let ts_us = input.ts_us.unwrap_or_else(|| chrono::Utc::now().timestamp_micros());
+    let ts_us = input
+        .ts_us
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_micros());
     database.execute_with_as(
         session,
         "otel_rum | insert { service: $1, session_id: $2, page_url: $3, trace_id: $4, ts_us: $5, lcp_ms: $6, inp_ms: $7, cls: $8, fcp_ms: $9, ttfb_ms: $10, user_agent: $11, country: $12, error_message: $13, error_stack: $14 }",
@@ -2143,7 +2215,11 @@ pub fn ingest_rum(database: &Database, session: &Session, input: RumBeaconInput)
             opt_txt(input.error_stack.as_deref().unwrap_or("")),
         ],
     )?;
-    if let Some(msg) = input.error_message.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(msg) = input
+        .error_message
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         upsert_error_group(
             database,
             session,

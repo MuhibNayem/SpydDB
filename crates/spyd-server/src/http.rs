@@ -12,8 +12,8 @@
 //! request-line ambiguity. A request that breaks a framing rule is rejected
 //! before any of it reaches the engine.
 
-use std::collections::{BTreeMap, HashMap};
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -153,9 +153,7 @@ pub(crate) fn start(
     let thread = thread::Builder::new()
         .name("spydhttp-accept".to_owned())
         .spawn(move || accept_loop(listener, context, maximum_connections, tls))
-        .map_err(|error| {
-            SpydError::Internal(format!("the HTTP acceptor cannot start: {error}"))
-        })?;
+        .map_err(|error| SpydError::Internal(format!("the HTTP acceptor cannot start: {error}")))?;
     Ok((address, thread))
 }
 
@@ -594,7 +592,16 @@ impl<S: Read + Write> Connection<S> {
         head.push_str(reason(response.status));
         head.push_str("\r\nServer: spyddb\r\nContent-Type: ");
         head.push_str(response.content_type);
-        head.push_str("\r\nCache-Control: no-store\r\n");
+        head.push_str("\r\n");
+        // API answers are never cached; a response that states its own policy
+        // (the Studio's fingerprinted assets) keeps it.
+        if !response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        {
+            head.push_str("Cache-Control: no-store\r\n");
+        }
         head.push_str("X-Content-Type-Options: nosniff\r\n");
         head.push_str("Referrer-Policy: no-referrer\r\n");
         head.push_str("Content-Security-Policy: ");
@@ -929,7 +936,9 @@ fn route(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/v1/query") => query(request, &session, tenant, context, &database, request_id),
         ("POST", "/v1/search") => search(request, &session, tenant, context, &database, request_id),
-        ("POST", "/v1/suggest") => suggest(request, &session, tenant, context, &database, request_id),
+        ("POST", "/v1/suggest") => {
+            suggest(request, &session, tenant, context, &database, request_id)
+        }
         ("POST", "/v1/prepare") => prepare(request, &session, context, &database, request_id),
         ("POST", "/v1/execute") => {
             execute_prepared(request, &session, tenant, context, &database, request_id)
@@ -943,30 +952,49 @@ fn route(
         ("POST", "/v1/traces") => {
             crate::apm_api::otlp_traces(request, &session, &database, context, request_id)
         }
-        ("POST", "/v1/metrics") => crate::apm_api::otlp_metrics(request, &session, &database, request_id),
+        ("POST", "/v1/metrics") => {
+            crate::apm_api::otlp_metrics(request, &session, &database, request_id)
+        }
         ("POST", "/v1/logs") => crate::apm_api::otlp_logs(request, &session, &database, request_id),
         ("POST", "/v1/profiles") => {
             crate::apm_api::apm_ingest_profile(request, &session, &database, request_id)
         }
-        ("POST", "/v1/apm/rum") => crate::apm_api::apm_ingest_rum(request, &session, &database, request_id),
-        ("POST", "/v1/apm/bootstrap") => crate::apm_api::apm_bootstrap(&session, &database, request_id),
-        ("GET", "/v1/apm/services") => crate::apm_api::apm_services(&session, &database, request_id),
-        ("GET", "/v1/apm/traces") => crate::apm_api::apm_traces(request, &session, &database, request_id),
+        ("POST", "/v1/apm/rum") => {
+            crate::apm_api::apm_ingest_rum(request, &session, &database, request_id)
+        }
+        ("POST", "/v1/apm/bootstrap") => {
+            crate::apm_api::apm_bootstrap(&session, &database, request_id)
+        }
+        ("GET", "/v1/apm/services") => {
+            crate::apm_api::apm_services(&session, &database, request_id)
+        }
+        ("GET", "/v1/apm/timeseries") => {
+            crate::apm_api::apm_timeseries(request, &session, &database, request_id)
+        }
+        ("GET", "/v1/apm/traces") => {
+            crate::apm_api::apm_traces(request, &session, &database, request_id)
+        }
         ("GET", path) if path.starts_with("/v1/apm/traces/") => crate::apm_api::apm_trace_detail(
             &path["/v1/apm/traces/".len()..],
             &session,
             &database,
             request_id,
         ),
-        ("GET", "/v1/apm/service-map") => crate::apm_api::apm_service_map(&session, &database, request_id),
+        ("GET", "/v1/apm/service-map") => {
+            crate::apm_api::apm_service_map(&session, &database, request_id)
+        }
         ("GET", "/v1/apm/errors") => crate::apm_api::apm_errors(&session, &database, request_id),
         ("POST", path) if path.starts_with("/v1/apm/errors/") && path.ends_with("/status") => {
             let mid = &path["/v1/apm/errors/".len()..path.len() - "/status".len()];
             crate::apm_api::apm_update_error_status(mid, request, &session, &database, request_id)
         }
-        ("GET", "/v1/apm/profiles") => crate::apm_api::apm_profiles(request, &session, &database, request_id),
+        ("GET", "/v1/apm/profiles") => {
+            crate::apm_api::apm_profiles(request, &session, &database, request_id)
+        }
         ("GET", "/v1/apm/rum") => crate::apm_api::apm_rum(request, &session, &database, request_id),
-        ("GET", "/v1/apm/synthetics") => crate::apm_api::apm_synthetics_list(&session, &database, request_id),
+        ("GET", "/v1/apm/synthetics") => {
+            crate::apm_api::apm_synthetics_list(&session, &database, request_id)
+        }
         ("POST", "/v1/apm/synthetics") => {
             crate::apm_api::apm_synthetics_create(request, &session, &database, request_id)
         }
@@ -991,9 +1019,9 @@ fn route(
         ("GET", "/v1/cluster/catalog/sync") => {
             crate::cluster::cluster_catalog_sync(&session, context, &database, request_id)
         }
-        ("POST", "/v1/cluster/catalog/replicate") => {
-            crate::cluster::cluster_catalog_replicate(request, &session, context, &database, request_id)
-        }
+        ("POST", "/v1/cluster/catalog/replicate") => crate::cluster::cluster_catalog_replicate(
+            request, &session, context, &database, request_id,
+        ),
         ("POST", "/v1/cluster/nodes") => {
             crate::cluster::cluster_upsert_node(request, &session, context, &database, request_id)
         }
@@ -1012,9 +1040,9 @@ fn route(
         ("POST", "/v1/cluster/shards/split") => {
             crate::cluster::cluster_split_shard(request, &session, context, &database, request_id)
         }
-        ("POST", "/v1/cluster/shards/rebalance") => {
-            crate::cluster::cluster_rebalance_shard(request, &session, context, &database, request_id)
-        }
+        ("POST", "/v1/cluster/shards/rebalance") => crate::cluster::cluster_rebalance_shard(
+            request, &session, context, &database, request_id,
+        ),
         ("POST", "/v1/cluster/insert") => {
             crate::cluster::cluster_insert(request, &session, context, &database, request_id)
         }
@@ -1024,12 +1052,12 @@ fn route(
         ("GET", "/v1/cluster/raft/groups") => {
             crate::cluster::cluster_raft_groups_list(&session, context, &database, request_id)
         }
-        ("POST", "/v1/cluster/raft/groups") => {
-            crate::cluster::cluster_raft_groups_create(request, &session, context, &database, request_id)
-        }
-        ("POST", "/v1/cluster/tx") => {
-            crate::tx_coordinator::cluster_tx_execute(request, &session, context, &database, request_id)
-        }
+        ("POST", "/v1/cluster/raft/groups") => crate::cluster::cluster_raft_groups_create(
+            request, &session, context, &database, request_id,
+        ),
+        ("POST", "/v1/cluster/tx") => crate::tx_coordinator::cluster_tx_execute(
+            request, &session, context, &database, request_id,
+        ),
         ("POST", "/v1/cluster/tx/prepare") => {
             crate::tx_coordinator::cluster_tx_prepare(request, &session, &database, request_id)
         }
@@ -1042,9 +1070,9 @@ fn route(
         ("POST", "/v1/cluster/tx/forget") => {
             crate::tx_coordinator::cluster_tx_forget(request, &session, &database, request_id)
         }
-        ("POST", "/v1/cluster/tx/recover") => {
-            crate::tx_coordinator::cluster_tx_recover(request, &session, context, &database, request_id)
-        }
+        ("POST", "/v1/cluster/tx/recover") => crate::tx_coordinator::cluster_tx_recover(
+            request, &session, context, &database, request_id,
+        ),
         ("GET", path) if path.starts_with("/v1/cluster/schema/") => {
             crate::cluster::cluster_schema_get(
                 &path["/v1/cluster/schema/".len()..],
@@ -1165,7 +1193,18 @@ fn route(
         ("POST", "/v1/replication/lease/renew") => {
             crate::replication_api::renew_lease(request, &session, &database, request_id)
         }
-        ("GET", "/v1/admin/backups") => crate::admin_api::backups_list(&session, context, &database, request_id),
+        ("GET", "/v1/admin/databases") => {
+            crate::admin_api::databases_list(&session, context, &database, request_id)
+        }
+        ("POST", "/v1/admin/databases") => {
+            crate::admin_api::database_create(request, &session, context, &database, request_id)
+        }
+        ("DELETE", path) if path.starts_with("/v1/admin/databases/") => {
+            crate::admin_api::database_drop(path, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/admin/backups") => {
+            crate::admin_api::backups_list(&session, context, &database, request_id)
+        }
         ("POST", "/v1/admin/backups") => {
             crate::admin_api::backup_create(request, &session, context, &database, request_id)
         }
@@ -1175,8 +1214,12 @@ fn route(
         ("POST", "/v1/admin/wal/archive") => {
             crate::admin_api::wal_archive(request, &session, context, &database, request_id)
         }
-        ("POST", "/v1/admin/restore") => crate::admin_api::restore(request, &session, context, &database, request_id),
-        ("GET", "/v1/admin/audit/verify") => crate::admin_api::audit_verify(&session, &database, request_id),
+        ("POST", "/v1/admin/restore") => {
+            crate::admin_api::restore(request, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/admin/audit/verify") => {
+            crate::admin_api::audit_verify(&session, &database, request_id)
+        }
         ("POST", "/v1/admin/keys/column/rotate") => {
             crate::admin_api::column_key_rotate(&session, &database, request_id)
         }
@@ -1193,20 +1236,25 @@ fn route(
         ("POST", path) if path.starts_with("/v1/cancel/") => {
             cancel(path, tenant, session.user(), context, request_id)
         }
-        (_, "/v1/traces" | "/v1/metrics" | "/v1/logs" | "/v1/profiles" | "/v1/apm/rum" | "/v1/apm/bootstrap") => {
-            method_not_allowed("POST", request_id)
-        }
+        (
+            _,
+            "/v1/traces" | "/v1/metrics" | "/v1/logs" | "/v1/profiles" | "/v1/apm/rum"
+            | "/v1/apm/bootstrap",
+        ) => method_not_allowed("POST", request_id),
         (_, "/v1/apm/sampling") => method_not_allowed("GET, PUT", request_id),
         (_, "/v1/replication/wal/stream" | "/v1/replication/status") => {
             method_not_allowed("GET", request_id)
         }
-        (_, "/v1/replication/follow" | "/v1/replication/fence" | "/v1/replication/promote" | "/v1/replication/lease/renew") => {
-            method_not_allowed("POST", request_id)
-        }
         (
             _,
-            "/v1/cluster/topology" | "/v1/cluster/catalog/sync" | "/v1/cluster/ccr/conflicts",
-        ) => method_not_allowed("GET", request_id),
+            "/v1/replication/follow"
+            | "/v1/replication/fence"
+            | "/v1/replication/promote"
+            | "/v1/replication/lease/renew",
+        ) => method_not_allowed("POST", request_id),
+        (_, "/v1/cluster/topology" | "/v1/cluster/catalog/sync" | "/v1/cluster/ccr/conflicts") => {
+            method_not_allowed("GET", request_id)
+        }
         (_, "/v1/cluster/raft/groups" | "/v1/cluster/ccr") => {
             method_not_allowed("GET, POST", request_id)
         }
@@ -1246,7 +1294,12 @@ fn route(
         (_, "/v1/catalog") => method_not_allowed("GET", request_id),
         (_, "/v1/session") => method_not_allowed("GET", request_id),
         (_, "/v1/stats") => method_not_allowed("GET", request_id),
-        (_, "/v1/admin/backups") => method_not_allowed("GET, POST", request_id),
+        (_, "/v1/admin/backups" | "/v1/admin/databases") => {
+            method_not_allowed("GET, POST", request_id)
+        }
+        (_, path) if path.starts_with("/v1/admin/databases/") => {
+            method_not_allowed("DELETE", request_id)
+        }
         (_, "/v1/admin/audit/verify") => method_not_allowed("GET", request_id),
         (
             _,
@@ -1268,23 +1321,19 @@ const JSON_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const STUDIO_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 fn studio_asset(request: &HttpRequest, request_id: &str) -> Option<HttpResponse> {
-    let (content_type, body) = match request.path.as_str() {
-        "/" | "/studio" => ("text/html; charset=utf-8", crate::studio::INDEX_HTML),
-        "/studio/app.css" => ("text/css; charset=utf-8", crate::studio::APP_CSS),
-        "/studio/app.js" => ("application/javascript; charset=utf-8", crate::studio::APP_JS),
-        "/studio/icon.svg" => ("image/svg+xml", crate::studio::ICON_SVG),
-        "/studio/bg.svg" => ("image/svg+xml", crate::studio::BG_SVG),
-        _ => return None,
-    };
+    let file = crate::studio::lookup(request.path.as_str())?;
     if request.method != "GET" && request.method != "HEAD" {
         return Some(method_not_allowed("GET, HEAD", request_id));
     }
-    Some(HttpResponse::static_asset(
-        200,
-        content_type,
-        STUDIO_CSP,
-        body.as_bytes().to_vec(),
-    ))
+    let cache = if file.immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    Some(
+        HttpResponse::static_asset(200, file.content_type, STUDIO_CSP, file.body.to_vec())
+            .with_header("Cache-Control", cache),
+    )
 }
 
 #[derive(Serialize)]
@@ -1506,7 +1555,8 @@ fn stats(
     context: &HttpContext,
     request_id: &str,
 ) -> HttpResponse {
-    if let Err(error) = spyd_query::security::authorize_manage(database.catalog().as_ref(), session) {
+    if let Err(error) = spyd_query::security::authorize_manage(database.catalog().as_ref(), session)
+    {
         return query_error(&error, request_id, None);
     }
     let snapshot = context.metrics.snapshot();
@@ -1931,15 +1981,14 @@ impl PreparedCache {
         database: &str,
         fingerprint: &str,
         generation: u64,
-    ) -> std::result::Result<(Arc<PreparedStatement>, Arc<[crate::protocol::Column]>), PreparedLookupError>
-    {
+    ) -> std::result::Result<
+        (Arc<PreparedStatement>, Arc<[crate::protocol::Column]>),
+        PreparedLookupError,
+    > {
         let Some(entry) = self.entries.get(&statement_id) else {
             return Err(PreparedLookupError::NotFound);
         };
-        if entry.owner.as_str() != owner
-            || entry.tenant != tenant
-            || entry.database != database
-        {
+        if entry.owner.as_str() != owner || entry.tenant != tenant || entry.database != database {
             return Err(PreparedLookupError::NotFound);
         }
         let expired = entry.created.elapsed() > PREPARED_TTL
@@ -1967,10 +2016,7 @@ impl PreparedCache {
         let Some(entry) = self.entries.get(&statement_id) else {
             return false;
         };
-        if entry.owner.as_str() != owner
-            || entry.tenant != tenant
-            || entry.database != database
-        {
+        if entry.owner.as_str() != owner || entry.tenant != tenant || entry.database != database {
             return false;
         }
         if let Some(removed) = self.entries.remove(&statement_id) {
@@ -2768,11 +2814,18 @@ fn execute_and_respond(
     query_id: Option<u64>,
     run: impl FnOnce(&CancellationToken) -> spyd_core::SpydResult<spyd_query::QueryResult>,
 ) -> HttpResponse {
-    let (query_id, result, elapsed) =
-        match run_with_quotas(context, session, tenant, request_id, query_id, "http.query", run) {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
+    let (query_id, result, elapsed) = match run_with_quotas(
+        context,
+        session,
+        tenant,
+        request_id,
+        query_id,
+        "http.query",
+        run,
+    ) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
     let response = QueryResponse {
         query_id,
         columns: result
@@ -2854,10 +2907,7 @@ fn run_with_quotas(
             return Err(error_response(
                 503,
                 "statements_busy",
-                &refused.message(
-                    context.pool.waiting(),
-                    context.pool.config().queue_timeout,
-                ),
+                &refused.message(context.pool.waiting(), context.pool.config().queue_timeout),
                 Some(request_id),
                 None,
             ));
@@ -3055,7 +3105,11 @@ impl Write for LimitedBody {
     }
 }
 
-pub(crate) fn query_error(error: &SpydError, request_id: &str, query_id: Option<u64>) -> HttpResponse {
+pub(crate) fn query_error(
+    error: &SpydError,
+    request_id: &str,
+    query_id: Option<u64>,
+) -> HttpResponse {
     let (status, code) = classify(error);
     if status >= 500 {
         tracing::error!(
@@ -3293,9 +3347,24 @@ struct RulePolicyResponse {
 /// streaming metadata are populated only when the session holds the
 /// management privilege.
 fn catalog(database: &Arc<Database>, session: &Session, request_id: &str) -> HttpResponse {
-    if let Err(error) = database.synchronize_replication() {
-        return query_error(&error, request_id, None);
+    match catalog_response(database, session) {
+        Ok(response) => HttpResponse::json_value(200, &response),
+        Err(error) => query_error(&error, request_id, None),
     }
+}
+
+/// The catalog `session` may see, as the JSON document of `GET /v1/catalog`.
+/// SpydWire's `Catalog` request and an embedded shell answer with the same
+/// document, so every surface shows one privilege-filtered catalog.
+pub fn catalog_document(database: &Database, session: &Session) -> Result<serde_json::Value> {
+    let response = catalog_response(database, session)?;
+    serde_json::to_value(&response).map_err(|error| {
+        spyd_core::SpydError::Internal(format!("the catalog cannot be encoded: {error}"))
+    })
+}
+
+fn catalog_response(database: &Database, session: &Session) -> Result<CatalogResponse> {
+    database.synchronize_replication()?;
     let catalog = database.catalog();
     let visible = catalog.as_ref();
     let can_manage = spyd_query::security::authorize_manage(visible, session).is_ok();
@@ -3388,101 +3457,106 @@ fn catalog(database: &Arc<Database>, session: &Session, request_id: &str) -> Htt
             source: view.source.clone(),
         })
         .collect();
-    let (roles, policies, rule_policies, change_streams, data_streams, pipelines, transforms, stream_jobs) =
-        if can_manage {
-            let sec = visible.security();
-            let roles = sec
-                .roles
-                .values()
-                .map(|role| RoleResponse {
-                    name: role.name.clone(),
-                    rules: role
-                        .rules
-                        .iter()
-                        .map(|rule| PrivilegeRuleResponse {
-                            grant: rule.grant,
-                            privileges: rule.privileges.clone(),
-                            fields: rule.fields.clone(),
-                            object_kind: rule.object_kind.clone(),
-                            objects: rule.objects.clone(),
-                        })
-                        .collect(),
-                })
-                .collect();
-            let policies = sec
-                .policies
-                .values()
-                .map(|policy| PolicyResponse {
-                    name: policy.name.clone(),
-                    schema: policy.collection_schema.clone(),
-                    collection: policy.collection.clone(),
-                    filter: policy.filter.clone(),
-                    deny: policy.deny.clone(),
-                    masks: policy
-                        .masks
-                        .iter()
-                        .map(|mask| MaskResponse {
-                            field: mask.field.clone(),
-                            expression: mask.expression.clone(),
-                            roles: mask.roles.clone(),
-                        })
-                        .collect(),
-                })
-                .collect();
-            let rule_policies = sec
-                .rule_policies
-                .values()
-                .map(|rp| RulePolicyResponse {
-                    name: rp.name.clone(),
-                    rules: rp
-                        .rules
-                        .iter()
-                        .map(|r| RulePolicyRuleResponse {
-                            condition: r.condition.clone(),
-                            action: r.action.clone(),
-                        })
-                        .collect(),
-                    log: rp.log.clone(),
-                })
-                .collect();
-            (
-                roles,
-                policies,
-                rule_policies,
-                visible.change_streams().map(|s| s.display()).collect(),
-                visible.data_streams().map(|s| s.display()).collect(),
-                visible.pipelines().map(|p| p.display()).collect(),
-                visible.transforms().map(|t| t.display()).collect(),
-                visible.stream_jobs().map(|j| j.display()).collect(),
-            )
-        } else {
-            (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
-    HttpResponse::json_value(
-        200,
-        &CatalogResponse {
-            schemas,
-            collections,
-            views,
+    let (
+        roles,
+        policies,
+        rule_policies,
+        change_streams,
+        data_streams,
+        pipelines,
+        transforms,
+        stream_jobs,
+    ) = if can_manage {
+        let sec = visible.security();
+        let roles = sec
+            .roles
+            .values()
+            .map(|role| RoleResponse {
+                name: role.name.clone(),
+                rules: role
+                    .rules
+                    .iter()
+                    .map(|rule| PrivilegeRuleResponse {
+                        grant: rule.grant,
+                        privileges: rule.privileges.clone(),
+                        fields: rule.fields.clone(),
+                        object_kind: rule.object_kind.clone(),
+                        objects: rule.objects.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let policies = sec
+            .policies
+            .values()
+            .map(|policy| PolicyResponse {
+                name: policy.name.clone(),
+                schema: policy.collection_schema.clone(),
+                collection: policy.collection.clone(),
+                filter: policy.filter.clone(),
+                deny: policy.deny.clone(),
+                masks: policy
+                    .masks
+                    .iter()
+                    .map(|mask| MaskResponse {
+                        field: mask.field.clone(),
+                        expression: mask.expression.clone(),
+                        roles: mask.roles.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let rule_policies = sec
+            .rule_policies
+            .values()
+            .map(|rp| RulePolicyResponse {
+                name: rp.name.clone(),
+                rules: rp
+                    .rules
+                    .iter()
+                    .map(|r| RulePolicyRuleResponse {
+                        condition: r.condition.clone(),
+                        action: r.action.clone(),
+                    })
+                    .collect(),
+                log: rp.log.clone(),
+            })
+            .collect();
+        (
             roles,
             policies,
             rule_policies,
-            change_streams,
-            data_streams,
-            pipelines,
-            transforms,
-            stream_jobs,
-        },
-    )
+            visible.change_streams().map(|s| s.display()).collect(),
+            visible.data_streams().map(|s| s.display()).collect(),
+            visible.pipelines().map(|p| p.display()).collect(),
+            visible.transforms().map(|t| t.display()).collect(),
+            visible.stream_jobs().map(|j| j.display()).collect(),
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    Ok(CatalogResponse {
+        schemas,
+        collections,
+        views,
+        roles,
+        policies,
+        rule_policies,
+        change_streams,
+        data_streams,
+        pipelines,
+        transforms,
+        stream_jobs,
+    })
 }
 
 #[derive(Serialize)]
@@ -3549,7 +3623,10 @@ fn preflight(request: &HttpRequest, context: &HttpContext, request_id: &str) -> 
     );
     response
         .with_header("Vary", "Origin")
-        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_header(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, DELETE, OPTIONS",
+        )
         .with_header(
             "Access-Control-Allow-Headers",
             "authorization, content-type, x-request-id, x-spyd-database",
@@ -3901,9 +3978,7 @@ mod tests {
             next_connection: AtomicU64::new(1),
             // Four workers, so a test that opens more statements than that
             // observes the pool rather than a pool wide enough to hide it.
-            pool: spyd_query::pool::StatementPool::new(
-                spyd_query::pool::PoolConfig::new(4, 64),
-            ),
+            pool: spyd_query::pool::StatementPool::new(spyd_query::pool::PoolConfig::new(4, 64)),
             replication_mgr: Arc::new(crate::replication_api::ReplicationManager::default()),
             cluster_runtime: Arc::new(crate::cluster::ClusterRuntimeState::default()),
         }

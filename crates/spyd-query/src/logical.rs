@@ -384,11 +384,7 @@ impl ChangeLog {
     /// allows it, never dropping a segment that a slot still needs.
     ///
     /// The open segment is never dropped: it is the one a writer appends to.
-    fn prune(
-        &self,
-        state: &mut LogManifest,
-        active: &mut Option<ActiveSegment>,
-    ) -> SpydResult<()> {
+    fn prune(&self, state: &mut LogManifest, active: &mut Option<ActiveSegment>) -> SpydResult<()> {
         if state.segments.is_empty() {
             return Ok(());
         }
@@ -650,9 +646,8 @@ fn validate_slot_name(name: &str) -> SpydResult<()> {
 fn write_manifest(directory: &Path, manifest: &LogManifest) -> SpydResult<()> {
     let path = directory.join(MANIFEST_NAME);
     let temporary = directory.join(format!(".{MANIFEST_NAME}.tmp"));
-    let bytes = serde_json::to_vec(manifest).map_err(|error| {
-        SpydError::Internal(format!("the manifest cannot be written: {error}"))
-    })?;
+    let bytes = serde_json::to_vec(manifest)
+        .map_err(|error| SpydError::Internal(format!("the manifest cannot be written: {error}")))?;
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&temporary).map_err(|error| {
@@ -891,9 +886,8 @@ pub(crate) fn export_snapshot(
     };
     let rows_path = destination.join(SNAPSHOT_ROWS);
     let temporary = destination.join(format!(".{SNAPSHOT_ROWS}.tmp"));
-    let file = std::fs::File::create(&temporary).map_err(|error| {
-        SpydError::Internal(format!("the snapshot cannot be created: {error}"))
-    })?;
+    let file = std::fs::File::create(&temporary)
+        .map_err(|error| SpydError::Internal(format!("the snapshot cannot be created: {error}")))?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
     for collection in collections {
         let mut plan = crate::analyzer::scan_of(Arc::clone(collection));
@@ -948,9 +942,7 @@ pub(crate) fn export_snapshot(
         .flush()
         .and_then(|()| writer.into_inner().map_err(|error| error.into_error()))
         .and_then(|file| file.sync_all())
-        .map_err(|error| {
-            SpydError::Internal(format!("the snapshot cannot be written: {error}"))
-        })?;
+        .map_err(|error| SpydError::Internal(format!("the snapshot cannot be written: {error}")))?;
     std::fs::rename(&temporary, &rows_path).map_err(|error| {
         SpydError::Internal(format!("the snapshot cannot be replaced: {error}"))
     })?;

@@ -75,7 +75,10 @@ fn an_archived_collection_is_queryable_in_place_without_a_bucket() {
     assert_eq!(read.len(), 3, "{read:?}");
     assert_eq!(read[0][0], Value::U64(1));
     assert_eq!(
-        rows(&database, "old_orders | where region == \"eu\" | agg count() as n")[0][0],
+        rows(
+            &database,
+            "old_orders | where region == \"eu\" | agg count() as n"
+        )[0][0],
         Value::U64(2)
     );
     // And the bytes really are in the store, not in the collection.
@@ -146,7 +149,10 @@ fn a_truncated_archive_in_the_store_is_refused_when_it_is_opened() {
         &database,
         "create archive opened from orders to \"s3://lake/cut\"",
     );
-    assert_eq!(rows(&database, "opened | agg count() as n")[0][0], Value::U64(3));
+    assert_eq!(
+        rows(&database, "opened | agg count() as n")[0][0],
+        Value::U64(3)
+    );
     store.insert("cut/archive.ndjson", b"{\"id\":1}\n");
     let error = database.execute("opened | agg count() as n").unwrap_err();
     assert!(
@@ -166,7 +172,10 @@ fn an_archive_survives_a_reopen_and_outlives_its_source() {
             &database,
             "create collection orders { id: u64 primary, region: text, amount: i64 }",
         );
-        run(&database, "orders | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+        run(
+            &database,
+            "orders | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+        );
         run(
             &database,
             "create archive kept from orders to \"s3://lake/kept\"",
@@ -186,10 +195,7 @@ fn an_archive_survives_a_reopen_and_outlives_its_source() {
 fn an_archive_without_a_store_is_refused() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
-    run(
-        &database,
-        "create collection plain { id: u64 primary }",
-    );
+    run(&database, "create collection plain { id: u64 primary }");
     // No store installed and no S3 configured: nowhere to put the rows.
     let error = database
         .execute("create archive nowhere from plain to \"s3://lake/x\"")
@@ -227,7 +233,11 @@ fn the_ilm_archive_stage_moves_rows_to_the_store_and_leaves_them_queryable() {
     assert_eq!(tick.archived_rows, 2, "the two old rows: {tick:?}");
     // The rows are out of the collection, so the tier is remote.
     let remaining = rows(&database, "events | sort id | pick id");
-    assert_eq!(remaining.len(), 1, "only the young row is local: {remaining:?}");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "only the young row is local: {remaining:?}"
+    );
     // And they are readable from the archive table, which is what makes the
     // tier a tier rather than a graveyard.
     let table = database

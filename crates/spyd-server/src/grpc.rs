@@ -753,10 +753,9 @@ impl Service {
         // wait on the async runtime's thread would stall every other call.
         let task = tokio::task::spawn_blocking(move || {
             let _slot = pool.acquire(false, &worker_token).map_err(|refused| {
-                SpydError::InvalidArgument(refused.message(
-                    pool.waiting(),
-                    pool.config().queue_timeout,
-                ))
+                SpydError::InvalidArgument(
+                    refused.message(pool.waiting(), pool.config().queue_timeout),
+                )
             })?;
             worker.execute_with_as_cancellable(&session, &statement, &parameters, &worker_token)
         });
@@ -900,6 +899,15 @@ impl pb::spyddb_server::Spyddb for Service {
         self.context.metrics.grpc_request(result.is_err());
         result
     }
+
+    async fn catalog(
+        &self,
+        request: Request<pb::CatalogRequest>,
+    ) -> std::result::Result<Response<pb::CatalogResponse>, Status> {
+        let result = self.catalog_inner(request).await;
+        self.context.metrics.grpc_request(result.is_err());
+        result
+    }
 }
 
 impl Service {
@@ -910,7 +918,11 @@ impl Service {
         op: F,
     ) -> std::result::Result<T, Status>
     where
-        F: FnOnce(Arc<spyd_query::Database>, spyd_query::security::Session, Arc<crate::otlp_ingest::TailSampler>) -> Result<T>
+        F: FnOnce(
+                Arc<spyd_query::Database>,
+                spyd_query::security::Session,
+                Arc<crate::otlp_ingest::TailSampler>,
+            ) -> Result<T>
             + Send
             + 'static,
         T: Send + 'static,
@@ -1008,14 +1020,10 @@ impl crate::otlp_ingest::proto::collector::metrics::v1::metrics_service_server::
 }
 
 #[tonic::async_trait]
-impl crate::otlp_ingest::proto::collector::logs::v1::logs_service_server::LogsService
-    for Service
-{
+impl crate::otlp_ingest::proto::collector::logs::v1::logs_service_server::LogsService for Service {
     async fn export(
         &self,
-        request: Request<
-            crate::otlp_ingest::proto::collector::logs::v1::ExportLogsServiceRequest,
-        >,
+        request: Request<crate::otlp_ingest::proto::collector::logs::v1::ExportLogsServiceRequest>,
     ) -> std::result::Result<
         Response<crate::otlp_ingest::proto::collector::logs::v1::ExportLogsServiceResponse>,
         Status,
@@ -1113,6 +1121,52 @@ impl Service {
             truncated,
             elapsed_micros: micros(elapsed),
         };
+        self.check_response_size(prost::Message::encoded_len(&response))?;
+        Ok(Response::new(response))
+    }
+
+    async fn catalog_inner(
+        &self,
+        request: Request<pb::CatalogRequest>,
+    ) -> std::result::Result<Response<pb::CatalogResponse>, Status> {
+        let identity = self.authenticate(&request)?;
+        self.ensure_serving()?;
+        let requested = request.into_inner().database;
+        let database_name = if requested.is_empty() {
+            self.context.databases.default_name().to_owned()
+        } else {
+            requested
+        };
+        let Some(database) = self.context.databases.database_for(&database_name) else {
+            return Err(error_status(
+                tonic::Code::NotFound,
+                "database_not_found",
+                format!("database `{database_name}` does not exist"),
+                None,
+            ));
+        };
+        let session = identity.session().with_database_name(&database_name);
+        // Reading the catalog may wait for a replication barrier, so it runs
+        // off the async workers.
+        let document = tokio::task::spawn_blocking(move || {
+            crate::http::catalog_document(&database, &session).and_then(|document| {
+                serde_json::to_string(&document).map_err(|error| {
+                    SpydError::Internal(format!("the catalog cannot be encoded: {error}"))
+                })
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "a gRPC catalog worker failed");
+            error_status(
+                tonic::Code::Internal,
+                "internal_error",
+                "the catalog could not be read",
+                None,
+            )
+        })?
+        .map_err(|error| statement_status(&error, 0))?;
+        let response = pb::CatalogResponse { document };
         self.check_response_size(prost::Message::encoded_len(&response))?;
         Ok(Response::new(response))
     }

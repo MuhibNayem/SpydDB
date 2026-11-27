@@ -37,6 +37,11 @@ mod config;
 mod config_identity;
 mod hardening;
 mod http;
+pub use http::catalog_document;
+mod admin_api;
+mod alerting;
+mod apm_api;
+mod cluster;
 pub mod identity;
 pub mod lifecycle;
 mod metrics;
@@ -45,14 +50,10 @@ mod otlp;
 pub mod otlp_ingest;
 pub(crate) mod outbound;
 mod pgwire;
-pub mod synthetics;
-mod admin_api;
-mod alerting;
-mod apm_api;
-mod cluster;
 mod replication_api;
-mod tx_coordinator;
 pub(crate) mod studio;
+pub mod synthetics;
+mod tx_coordinator;
 
 pub use config::{
     GroupReport, RaftFiles, RaftGroupFiles, RaftPeerFiles, ReplicatedGroup, ReplicationCluster,
@@ -98,7 +99,12 @@ pub use protocol::{
     encode_request, encode_response,
 };
 
-type Cancellations = Arc<Mutex<HashMap<(u64, u64), CancellationToken>>>;
+/// SpydWire statements that can be stopped, by connection and request id.
+///
+/// A connection reads its next request only after a statement finishes, so a
+/// client stops one from a second connection: the request id is then looked up
+/// across connections, among the statements of the same user and tenant.
+type Cancellations = Arc<Mutex<HashMap<(u64, u64), RunningQuery>>>;
 
 /// One statement that an authenticated client can ask the server to stop.
 ///
@@ -113,6 +119,56 @@ pub(crate) struct RunningQuery {
 
 /// The cancellation registry shared by the HTTP and gRPC listeners.
 pub(crate) type QueryCancellations = Arc<Mutex<HashMap<u64, RunningQuery>>>;
+
+/// Record a running SpydWire statement. Returns whether the id was in use.
+fn register_wire_query(
+    cancellations: &Cancellations,
+    key: (u64, u64),
+    session: &Session,
+    token: &CancellationToken,
+) -> bool {
+    let mut registry = cancellations.lock();
+    if registry.contains_key(&key) {
+        return true;
+    }
+    registry.insert(
+        key,
+        RunningQuery {
+            tenant: session.tenant(),
+            user: session.user().to_owned(),
+            token: token.clone(),
+        },
+    );
+    false
+}
+
+/// Stop the SpydWire statement `id`: this connection's own, or else the one
+/// statement with that id that the same user and tenant runs on another
+/// connection. An id that names statements on several such connections is
+/// ambiguous and stops none of them, so clients that cancel from a second
+/// connection choose random ids.
+fn cancel_wire_query(
+    cancellations: &Cancellations,
+    connection_id: u64,
+    id: u64,
+    session: &Session,
+) -> bool {
+    let registry = cancellations.lock();
+    if let Some(running) = registry.get(&(connection_id, id)) {
+        running.token.cancel();
+        return true;
+    }
+    let mut owned = registry.iter().filter(|((_, query), running)| {
+        *query == id && running.user == session.user() && running.tenant == session.tenant()
+    });
+    match (owned.next(), owned.next()) {
+        (Some((_, running)), None) => {
+            running.token.cancel();
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Admission limits for one tenant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1092,8 +1148,7 @@ impl FollowRegistry {
         let Some(follower) = self.follower.as_ref() else {
             return false;
         };
-        self.databases
-            .replace(&self.name, follower.database())
+        self.databases.replace(&self.name, follower.database())
     }
 
     /// The database the registry currently hands out.
@@ -1130,7 +1185,7 @@ fn default_follow_max_consecutive_failures() -> u32 {
 }
 
 fn default_http_max_body() -> usize {
-    1024 * 1024
+    8 * 1024 * 1024
 }
 
 fn default_http_max_response() -> usize {
@@ -1142,7 +1197,7 @@ fn default_http_request_timeout() -> Duration {
 }
 
 fn default_grpc_max_request() -> usize {
-    1024 * 1024
+    8 * 1024 * 1024
 }
 
 fn default_grpc_max_response() -> usize {
@@ -1322,9 +1377,7 @@ impl NetworkAllowlist {
                 ),
                 None => {
                     let address = value.parse::<IpAddr>().map_err(|_| {
-                        SpydError::InvalidArgument(format!(
-                            "`{value}` is not a valid CIDR network"
-                        ))
+                        SpydError::InvalidArgument(format!("`{value}` is not a valid CIDR network"))
                     })?;
                     let prefix = if address.is_ipv4() { 32 } else { 128 };
                     (value.as_str(), prefix)
@@ -1871,10 +1924,7 @@ impl ServerS3Config {
         spyd_connect::s3::S3Config::new(
             self.endpoint.clone(),
             self.bucket.clone(),
-            spyd_connect::sigv4::Credentials::new(
-                self.access_key.clone(),
-                self.secret_key.clone(),
-            ),
+            spyd_connect::sigv4::Credentials::new(self.access_key.clone(), self.secret_key.clone()),
         )
         .with_region(self.region.clone())
     }
@@ -2071,7 +2121,9 @@ impl Server {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Err((code, msg)) = cluster::run_ccr_sync_all(&db, &lock, Some(&rt), None) {
+                        if let Err((code, msg)) =
+                            cluster::run_ccr_sync_all(&db, &lock, Some(&rt), None)
+                        {
                             tracing::warn!(code, %msg, "background CCR sync failed");
                         }
                     }
@@ -2149,7 +2201,7 @@ impl Server {
                         // catalog republishes it, so a node that missed a
                         // publication (it was down, or the network dropped
                         // it) catches up without operator action.
-                        if pass % 5 == 0
+                        if pass.is_multiple_of(5)
                             && !catalog.nodes.is_empty()
                             && db.engine().replication_read_barrier().is_ok()
                         {
@@ -2468,7 +2520,9 @@ impl ServerHandle {
     /// `None` is a server that does not follow. A number is what an operator
     /// watches to see whether a replica is keeping up.
     pub fn followed_lsn(&self) -> Option<u64> {
-        self.follower.as_ref().map(|follower| follower.applied_lsn())
+        self.follower
+            .as_ref()
+            .map(|follower| follower.applied_lsn())
     }
 
     /// Health and progress snapshot of the replica follower, including failure
@@ -2566,9 +2620,9 @@ impl ServerHandle {
     pub fn cancel(&self, id: u64) -> bool {
         let registry = self.cancellations.lock();
         let mut found = false;
-        for ((_, query), token) in registry.iter() {
+        for ((_, query), running) in registry.iter() {
             if *query == id {
-                token.cancel();
+                running.token.cancel();
                 found = true;
             }
         }
@@ -2616,8 +2670,8 @@ impl ServerHandle {
         }
         {
             let registry = self.cancellations.lock();
-            for token in registry.values() {
-                token.cancel();
+            for running in registry.values() {
+                running.token.cancel();
             }
         }
         http::cancel_all(&self.http_cancellations);
@@ -2939,7 +2993,11 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
     } = context;
     // Read once per connection: the role is configuration and does not change
     // while this process runs.
-    let replica_role = configuration.read().replica.as_ref().map(|replica| replica.role());
+    let replica_role = configuration
+        .read()
+        .replica
+        .as_ref()
+        .map(|replica| replica.role());
     let maximum = configuration.read().max_frame_bytes;
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
     let mut out_buf = Vec::with_capacity(8192);
@@ -3232,8 +3290,11 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     }
                     let workload_guard = if let Some(workload) = workload_of(&selected) {
                         let workload_quotas = configuration.read().workload_quotas.clone();
-                        match acquire_workload_connection(&workload_usage, workload, &workload_quotas)
-                        {
+                        match acquire_workload_connection(
+                            &workload_usage,
+                            workload,
+                            &workload_quotas,
+                        ) {
                             Ok(guard) => guard,
                             Err(()) => {
                                 send_wire_error(
@@ -3306,16 +3367,8 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                 &metrics,
             )?,
             Request::Cancel { id } => {
-                let found = {
-                    let registry = cancellations.lock();
-                    match registry.get(&(connection_id, id)) {
-                        Some(token) => {
-                            token.cancel();
-                            true
-                        }
-                        None => false,
-                    }
-                };
+                let found =
+                    cancel_wire_query(&cancellations, connection_id, id, active_session.as_ref());
                 send_wire_response(
                     reader.get_mut(),
                     format,
@@ -3324,7 +3377,39 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     &metrics,
                 )?;
             }
-            Request::UseDatabase { id, database: db_name } => {
+            Request::Catalog { id } => {
+                match http::catalog_document(&database, active_session.as_ref()).and_then(
+                    |document| {
+                        serde_json::to_string(&document).map_err(|error| {
+                            SpydError::Internal(format!("the catalog cannot be encoded: {error}"))
+                        })
+                    },
+                ) {
+                    Ok(document) => send_wire_response(
+                        reader.get_mut(),
+                        format,
+                        &mut out_buf,
+                        &Response::Catalog { id, document },
+                        &metrics,
+                    )?,
+                    Err(error) => {
+                        let (_, code) = http::classify(&error);
+                        send_wire_error(
+                            reader.get_mut(),
+                            format,
+                            &mut out_buf,
+                            &metrics,
+                            Some(id),
+                            code,
+                            &error.to_string(),
+                        )?;
+                    }
+                }
+            }
+            Request::UseDatabase {
+                id,
+                database: db_name,
+            } => {
                 if tx_handle.is_some() {
                     send_wire_error(
                         reader.get_mut(),
@@ -3660,11 +3745,12 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     None => None,
                 };
                 let token = CancellationToken::new();
-                if cancellations
-                    .lock()
-                    .insert((connection_id, id), token.clone())
-                    .is_some()
-                {
+                if register_wire_query(
+                    &cancellations,
+                    (connection_id, id),
+                    active_session.as_ref(),
+                    &token,
+                ) {
                     send_wire_error(
                         reader.get_mut(),
                         format,
@@ -3783,7 +3869,8 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                 }
                 match result {
                     Ok(result) => {
-                        let cached_opt = (!cached_columns.is_empty()).then_some(cached_columns.as_ref());
+                        let cached_opt =
+                            (!cached_columns.is_empty()).then_some(cached_columns.as_ref());
                         send_query_result(
                             reader.get_mut(),
                             format,
@@ -3797,7 +3884,9 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     Err(error) => {
                         if matches!(
                             error,
-                            SpydError::Query(spyd_core::error::QueryError::PreparedStatementExpired)
+                            SpydError::Query(
+                                spyd_core::error::QueryError::PreparedStatementExpired
+                            )
                         ) {
                             prepared.lock().remove_owned(
                                 statement_id,
@@ -3857,10 +3946,7 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                             decoded.origin = spyd_query::distributed::IntentOrigin::Remote;
                             database.prepare_distributed(transaction, &decoded)
                         })
-                        .and_then(|outcome| match outcome {
-                            spyd_query::database::PrepareOutcome::Prepared => Ok(()),
-                            spyd_query::database::PrepareOutcome::AlreadyCommitted => Ok(()),
-                        }),
+                        .map(|_| ()),
                     Err(error) => Err(SpydError::InvalidArgument(format!(
                         "the prepared intent is not base64: {error}"
                     ))),
@@ -3982,20 +4068,21 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                 // Apply the intent this server holds, only under a commit
                 // decision it already recorded. The rows, the decision, and
                 // the removal of the intent are one batch; a repeat is a no-op.
-                let answer: spyd_core::SpydResult<()> = (|| {
-                    match database.decision_record(transaction)?.map(|record| record.decision) {
-                        Some(spyd_query::distributed::Decision::Commit) => {
-                            database.commit_distributed(transaction, &[]).map(|_| ())
-                        }
-                        Some(spyd_query::distributed::Decision::Abort { .. }) => {
-                            Err(SpydError::InvalidArgument(format!(
-                                "the transaction {transaction} was aborted and cannot be applied"
-                            )))
-                        }
-                        None => Err(SpydError::InvalidArgument(format!(
-                            "the transaction {transaction} has no commit decision here"
-                        ))),
+                let answer: spyd_core::SpydResult<()> = (|| match database
+                    .decision_record(transaction)?
+                    .map(|record| record.decision)
+                {
+                    Some(spyd_query::distributed::Decision::Commit) => {
+                        database.commit_distributed(transaction, &[]).map(|_| ())
                     }
+                    Some(spyd_query::distributed::Decision::Abort { .. }) => {
+                        Err(SpydError::InvalidArgument(format!(
+                            "the transaction {transaction} was aborted and cannot be applied"
+                        )))
+                    }
+                    None => Err(SpydError::InvalidArgument(format!(
+                        "the transaction {transaction} has no commit decision here"
+                    ))),
                 })();
                 match answer {
                     Ok(()) => send_wire_response(
@@ -4103,11 +4190,12 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     None => None,
                 };
                 let token = CancellationToken::new();
-                if cancellations
-                    .lock()
-                    .insert((connection_id, id), token.clone())
-                    .is_some()
-                {
+                if register_wire_query(
+                    &cancellations,
+                    (connection_id, id),
+                    active_session.as_ref(),
+                    &token,
+                ) {
                     send_wire_error(
                         reader.get_mut(),
                         format,
@@ -4152,26 +4240,22 @@ fn serve_stream<S: Read + Write>(stream: S, context: ConnectionContext) -> io::R
                     }
                 };
                 let result = if let Some(tx) = tx_handle.as_ref() {
-                    tx.execute(
-                        Arc::clone(&active_session),
-                        &sql,
-                        &parameters,
-                        Some(&token),
-                    )
+                    tx.execute(Arc::clone(&active_session), &sql, &parameters, Some(&token))
                 } else {
                     // A replica answers a read that opted into eventual consistency
                     // and refuses everything else, naming the primary. This runs
                     // before execution so a write cannot reach the engine on a copy
                     // that would then diverge from the primary.
-                    let routed = match replica_role
-                        .as_ref()
-                        .map_or(Ok(crate::replica::Route::Local), |role| {
+                    let routed = match replica_role.as_ref().map_or(
+                        Ok(crate::replica::Route::Local),
+                        |role| {
                             let need = match spyd_query::parse_statement(&sql) {
                                 Ok(statement) => spyd_query::statement_need(&statement),
                                 Err(_) => spyd_query::StatementNeed::Write,
                             };
                             crate::replica::route(role, need.into())
-                        }) {
+                        },
+                    ) {
                         Ok(route) => route,
                         Err(error) => {
                             drop(slot);
@@ -4597,11 +4681,7 @@ pub(crate) fn authenticate_password(
     username: &str,
     password: &str,
 ) -> Option<(ClientIdentity, &'static str)> {
-    if username.is_empty()
-        || username.len() > 256
-        || password.is_empty()
-        || password.len() > 1024
-    {
+    if username.is_empty() || username.len() > 256 || password.is_empty() || password.len() > 1024 {
         return None;
     }
     {
@@ -4637,7 +4717,8 @@ pub(crate) fn authenticate_password(
         .tokens
         .iter()
         .find(|entry| {
-            entry.user == username && constant_time_equal(entry.token.as_bytes(), password.as_bytes())
+            entry.user == username
+                && constant_time_equal(entry.token.as_bytes(), password.as_bytes())
         })
         .cloned()
         .map(|client| (client, "token"))
@@ -4780,9 +4861,7 @@ pub(crate) fn read_certificates(
         })
 }
 
-pub(crate) fn read_private_key(
-    path: &Path,
-) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+pub(crate) fn read_private_key(path: &Path) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
     rustls::pki_types::PrivateKeyDer::from_pem_file(path).map_err(|error| {
         SpydError::Config(spyd_core::error::ConfigError::Invalid(format!(
             "the TLS private key is not valid PEM: {error}"

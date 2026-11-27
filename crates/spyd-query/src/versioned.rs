@@ -38,15 +38,24 @@ const HISTORY_MARKER: u8 = b'H';
 /// Namespace of out-of-line value chunks.
 const VALUE_NAMESPACE: u8 = 0x7C;
 const VALUE_MARKER: u8 = b'V';
-/// Keep the current version in the mutable head; append superseded versions
-/// once to history. Existing multi-version heads migrate on their next write.
-const HEAD_VERSIONS: usize = 1;
-/// The inline head is also bounded by bytes, leaving room for the key.
-const HEAD_BYTES: usize = 4_096;
+const VALUE_MARKER_8K: u8 = b'W';
+/// The mutable head keeps the current version and, while both are small, the
+/// version it superseded; older versions are appended once to history. A key
+/// that is written once and then deleted, as most index entries are, so
+/// costs one record per write, and a hot key still rewrites a small head.
+/// Existing larger heads migrate on their next write.
+const HEAD_VERSIONS: usize = 2;
+/// A head holds a superseded version only while it stays this small.
+const HEAD_BYTES: usize = 512;
 /// Values up to this size stay inline in a version.
-const INLINE_VALUE_BYTES: usize = 4_096;
-/// Target size of one out-of-line chunk.
-const CHUNK_BYTES: usize = 4_096;
+pub(crate) const INLINE_VALUE_BYTES: usize = 4_096;
+/// Historical 4 KiB chunk size for backward-compatible reads of existing stores.
+#[cfg_attr(not(test), allow(dead_code))]
+const LEGACY_CHUNK_BYTES: usize = 4_096;
+/// Target size of one out-of-line chunk (two chunks pack cleanly per 16 KiB leaf page).
+const CHUNK_BYTES: usize = 8_064;
+const _: () = assert!(CHUNK_BYTES + 2 + 32 + 4 <= spyd_storage::MAX_ENTRY_PAYLOAD);
+const _: () = assert!(LEGACY_CHUNK_BYTES != CHUNK_BYTES);
 /// Largest value that a single version may store out of line.
 pub(crate) const MAX_CHUNKED_VALUE: usize = 64 * 1024 * 1024;
 
@@ -410,24 +419,46 @@ fn is_head(raw: &[u8]) -> bool {
     raw.starts_with(HEAD_MAGIC) || raw.starts_with(HEAD_V2_MAGIC)
 }
 
-fn chunk_key(hash: &[u8; 32], index: u32) -> Vec<u8> {
+fn chunk_marker(chunk_size: u32) -> u8 {
+    if chunk_size == CHUNK_BYTES as u32 {
+        VALUE_MARKER_8K
+    } else {
+        VALUE_MARKER
+    }
+}
+
+fn chunk_key(marker: u8, hash: &[u8; 32], index: u32) -> Vec<u8> {
     let mut key = Vec::with_capacity(2 + 32 + 4);
     key.push(VALUE_NAMESPACE);
-    key.push(VALUE_MARKER);
+    key.push(marker);
     key.extend_from_slice(hash);
     key.extend_from_slice(&index.to_be_bytes());
     key
 }
 
+fn chunk_range(marker: u8, hash: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let mut prefix = Vec::with_capacity(2 + 32);
+    prefix.push(VALUE_NAMESPACE);
+    prefix.push(marker);
+    prefix.extend_from_slice(hash);
+    let end = crate::catalog::prefix_end(&prefix)
+        .expect("value namespace prefix always has an exclusive upper bound");
+    prefix.extend_from_slice(&0u32.to_be_bytes());
+    (prefix, end)
+}
+
 fn value_range() -> (Vec<u8>, Vec<u8>) {
     let start = vec![VALUE_NAMESPACE, VALUE_MARKER];
     let mut end = start.clone();
-    end[1] = VALUE_MARKER.saturating_add(1);
+    end[1] = VALUE_MARKER_8K.saturating_add(1);
     (start, end)
 }
 
 fn value_hash(key: &[u8]) -> Option<[u8; 32]> {
-    if key.len() != 2 + 32 + 4 || key[0] != VALUE_NAMESPACE || key[1] != VALUE_MARKER {
+    if key.len() != 2 + 32 + 4
+        || key[0] != VALUE_NAMESPACE
+        || !matches!(key[1], VALUE_MARKER | VALUE_MARKER_8K)
+    {
         return None;
     }
     key[2..34].try_into().ok()
@@ -507,24 +538,73 @@ fn resolve_value(base: &dyn Store, value: &StoredValue) -> SpydResult<Vec<u8>> {
             StoredValue::Chunked(_) => unreachable!(),
         };
     };
+    let last_min =
+        u64::from(chunk.chunks.saturating_sub(1)).checked_mul(u64::from(chunk.chunk_size));
+    let max_end = u64::from(chunk.chunks).checked_mul(u64::from(chunk.chunk_size));
     if chunk.length == 0
+        || chunk.length > MAX_CHUNKED_VALUE as u64
         || chunk.chunk_size == 0
         || chunk.chunks == 0
-        || u64::from(chunk.chunks) * u64::from(chunk.chunk_size) < chunk.length
+        || max_end.is_none_or(|cap| cap < chunk.length)
+        || last_min.is_none_or(|low| low >= chunk.length)
     {
         return Err(corrupt("a chunk reference is inconsistent"));
     }
+
+    let marker = chunk_marker(chunk.chunk_size);
+    let (start, end) = chunk_range(marker, &chunk.hash);
     let mut bytes = Vec::with_capacity(chunk.length as usize);
-    for index in 0..chunk.chunks {
-        let raw = base
-            .get(&chunk_key(&chunk.hash, index))?
-            .ok_or_else(|| corrupt("a value chunk is missing"))?;
-        bytes.extend_from_slice(&raw);
+    let mut hasher = Sha256::new();
+    let mut expected_index = 0u32;
+    let mut resume: Option<Vec<u8>> = None;
+
+    loop {
+        let batch = base.scan_batch(resume.as_deref().unwrap_or(&start), Some(&end), 256)?;
+        for (key, raw) in batch.entries {
+            if key.len() != 2 + 32 + 4
+                || key[0] != VALUE_NAMESPACE
+                || key[1] != marker
+                || key[2..34] != chunk.hash
+            {
+                return Err(corrupt("a value chunk set has unexpected chunks"));
+            }
+            let idx = u32::from_be_bytes(
+                key[34..38]
+                    .try_into()
+                    .map_err(|_| corrupt("a value chunk key is damaged"))?,
+            );
+            if idx != expected_index {
+                return Err(corrupt(if idx > expected_index {
+                    "a value chunk is missing"
+                } else {
+                    "a value chunk set has unexpected chunks"
+                }));
+            }
+            let next_len = bytes
+                .len()
+                .checked_add(raw.len())
+                .filter(|&len| (len as u64) <= chunk.length)
+                .ok_or_else(|| corrupt("a value chunk set has the wrong length"))?;
+            let _ = next_len;
+            hasher.update(&raw);
+            bytes.extend_from_slice(&raw);
+            expected_index = expected_index
+                .checked_add(1)
+                .ok_or_else(|| corrupt("a value chunk set has unexpected chunks"))?;
+        }
+        match batch.resume {
+            Some(next) => resume = Some(next),
+            None => break,
+        }
+    }
+
+    if expected_index != chunk.chunks {
+        return Err(corrupt("a value chunk is missing"));
     }
     if bytes.len() as u64 != chunk.length {
         return Err(corrupt("a value chunk set has the wrong length"));
     }
-    if Sha256::digest(&bytes).as_slice() != chunk.hash {
+    if hasher.finalize().as_slice() != chunk.hash {
         return Err(corrupt("a value chunk set does not match its hash"));
     }
     Ok(bytes)
@@ -551,12 +631,11 @@ fn externalize(base: &dyn Store, value: &[u8]) -> SpydResult<StoredValue> {
     let mut batch_bytes = 4usize; // The encoded operation-count prefix.
     for (index, chunk) in value.chunks(CHUNK_BYTES).enumerate() {
         let operation = BatchOperation::Put {
-            key: chunk_key(&hash, index as u32),
+            key: chunk_key(VALUE_MARKER_8K, &hash, index as u32),
             value: chunk.to_vec(),
         };
         let bytes = operation.encoded_len();
-        // 256 * 4 KiB already fills the WAL payload before key/framing
-        // overhead. Bound by actual encoded bytes rather than chunk count.
+        // Bound by actual encoded bytes so batches stay under MAX_BATCH_PAYLOAD.
         if batch_bytes + bytes > spyd_storage::MAX_BATCH_PAYLOAD && !operations.is_empty() {
             base.write_batch(&operations)?;
             operations.clear();
@@ -1022,7 +1101,11 @@ impl<'a> VersionedStore<'a> {
 
     /// Write `operations` (the abort record and the removal of the intent)
     /// and release the footprint of `transaction` in one critical section.
-    pub(crate) fn release(&self, transaction: u64, operations: &[BatchOperation]) -> SpydResult<()> {
+    pub(crate) fn release(
+        &self,
+        transaction: u64,
+        operations: &[BatchOperation],
+    ) -> SpydResult<()> {
         let _next = self.clock.next.lock();
         self.base.write_batch(operations)?;
         self.clock.prepared.lock().holders.remove(&transaction);
@@ -1250,11 +1333,7 @@ impl<'a> VersionReader<'a> {
         }
     }
 
-    fn history_chain(
-        &self,
-        key: &[u8],
-        mut sequence: u64,
-    ) -> SpydResult<Vec<(u64, HistoryEntry)>> {
+    fn history_chain(&self, key: &[u8], mut sequence: u64) -> SpydResult<Vec<(u64, HistoryEntry)>> {
         let digest = key_hash(key);
         let mut highest = u64::MAX;
         let mut chain = Vec::new();
@@ -1893,13 +1972,21 @@ mod tests {
             end: Option<&[u8]>,
             limit: usize,
         ) -> SpydResult<ScanBatch> {
+            let limit = limit.max(1);
             let map = self.map.lock();
-            let entries = map
+            let mut entries = Vec::with_capacity(limit.min(64));
+            for (key, value) in map
                 .range(start.to_vec()..)
                 .take_while(|(key, _)| end.is_none_or(|end| key.as_slice() < end))
-                .take(limit)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+            {
+                if entries.len() == limit {
+                    return Ok(ScanBatch {
+                        entries,
+                        resume: Some(key.clone()),
+                    });
+                }
+                entries.push((key.clone(), value.clone()));
+            }
             Ok(ScanBatch {
                 entries,
                 resume: None,
@@ -1992,6 +2079,7 @@ mod tests {
         let clock = CommitClock::load(&store).unwrap();
         let first = vec![1u8; 20_000];
         let second = vec![2u8; 20_000];
+        let expected_chunks = first.len().div_ceil(CHUNK_BYTES);
         write_value(
             &VersionedStore::new(&store, &clock, clock.current()),
             &first,
@@ -2006,7 +2094,7 @@ mod tests {
         let head = decode_head(&raw).unwrap();
         assert!(matches!(
             head.versions.last().expect("a version").value,
-            StoredValue::Chunked(_)
+            StoredValue::Chunked(ref chunk) if chunk.chunk_size == CHUNK_BYTES as u32
         ));
         assert_eq!(
             VersionedStore::new(&store, &clock, 1)
@@ -2022,7 +2110,7 @@ mod tests {
                 .unwrap(),
             second
         );
-        assert!(value_entries(&store) >= 10);
+        assert!(value_entries(&store) >= expected_chunks * 2);
 
         let collected = collect(&raw, clock.current()).unwrap().unwrap_or(raw);
         store
@@ -2033,8 +2121,8 @@ mod tests {
             .unwrap();
         collect_history(&store, clock.current()).unwrap();
         let removed = collect_values(&store).unwrap();
-        assert_eq!(removed, 5);
-        assert_eq!(value_entries(&store), 5);
+        assert_eq!(removed, expected_chunks as u64);
+        assert_eq!(value_entries(&store), expected_chunks);
         assert_eq!(
             VersionedStore::new(&store, &clock, clock.current())
                 .get(&key)
@@ -2042,6 +2130,122 @@ mod tests {
                 .unwrap(),
             second
         );
+    }
+
+    #[test]
+    fn multi_mb_value_range_scan_uses_8k_chunks_and_verifies_hash() {
+        let store = Memory::default();
+        let clock = CommitClock::load(&store).unwrap();
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 17))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        write_value(
+            &VersionedStore::new(&store, &clock, clock.current()),
+            &payload,
+        );
+        let key = data_key();
+        let raw = store.get(&key).unwrap().unwrap();
+        let head = decode_head(&raw).unwrap();
+        let expected_chunks = payload.len().div_ceil(CHUNK_BYTES);
+        match &head.versions[0].value {
+            StoredValue::Chunked(chunk) => {
+                assert_eq!(chunk.chunk_size, CHUNK_BYTES as u32);
+                assert_eq!(chunk.chunks as usize, expected_chunks);
+                assert!(expected_chunks > 256, "spans multiple scan_batch pages");
+            }
+            other => panic!("expected chunked value, got {other:?}"),
+        }
+        assert_eq!(value_entries(&store), expected_chunks);
+        assert_eq!(
+            VersionedStore::new(&store, &clock, clock.current())
+                .get(&key)
+                .unwrap()
+                .unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn legacy_4k_chunks_resolve_via_range_scan_without_collision() {
+        let store = Memory::default();
+        let payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let hash: [u8; 32] = Sha256::digest(&payload).into();
+        let legacy_chunks: Vec<BatchOperation> = payload
+            .chunks(LEGACY_CHUNK_BYTES)
+            .enumerate()
+            .map(|(idx, part)| BatchOperation::Put {
+                key: chunk_key(VALUE_MARKER, &hash, idx as u32),
+                value: part.to_vec(),
+            })
+            .collect();
+        store.write_batch(&legacy_chunks).unwrap();
+
+        let legacy_ref = StoredValue::Chunked(ChunkRef {
+            hash,
+            length: payload.len() as u64,
+            chunk_size: LEGACY_CHUNK_BYTES as u32,
+            chunks: 5,
+        });
+        // Writing the identical payload under the 8 KiB chunk format must not overwrite legacy 4 KiB chunks.
+        let modern_ref = externalize(&store, &payload).unwrap();
+        assert_eq!(resolve_value(&store, &legacy_ref).unwrap(), payload);
+        assert_eq!(resolve_value(&store, &modern_ref).unwrap(), payload);
+    }
+
+    #[test]
+    fn corrupt_chunk_sets_and_bounds_fail_closed() {
+        let store = Memory::default();
+        let clock = CommitClock::load(&store).unwrap();
+        let payload = vec![9u8; 25_000];
+        write_value(
+            &VersionedStore::new(&store, &clock, clock.current()),
+            &payload,
+        );
+        let key = data_key();
+        let hash: [u8; 32] = Sha256::digest(&payload).into();
+
+        // Tamper byte in middle chunk -> hash mismatch.
+        let mut tampered = chunk_key(VALUE_MARKER_8K, &hash, 1);
+        let mut middle = store.get(&tampered).unwrap().unwrap();
+        middle[0] ^= 0xFF;
+        store
+            .write_batch(&[BatchOperation::Put {
+                key: tampered.clone(),
+                value: middle.clone(),
+            }])
+            .unwrap();
+        let err = VersionedStore::new(&store, &clock, clock.current())
+            .get(&key)
+            .unwrap_err();
+        assert!(err.to_string().contains("hash"), "{err}");
+
+        // Restore byte, then inject unexpected trailing chunk -> rejected.
+        middle[0] ^= 0xFF;
+        store
+            .write_batch(&[
+                BatchOperation::Put {
+                    key: std::mem::take(&mut tampered),
+                    value: middle,
+                },
+                BatchOperation::Put {
+                    key: chunk_key(VALUE_MARKER_8K, &hash, 99),
+                    value: vec![1, 2, 3],
+                },
+            ])
+            .unwrap();
+        let err = VersionedStore::new(&store, &clock, clock.current())
+            .get(&key)
+            .unwrap_err();
+        assert!(err.to_string().contains("chunk"), "{err}");
+
+        // Invalid oversized ChunkRef bounds fail closed before scanning.
+        let invalid = StoredValue::Chunked(ChunkRef {
+            hash,
+            length: (MAX_CHUNKED_VALUE as u64) + 1,
+            chunk_size: CHUNK_BYTES as u32,
+            chunks: 9000,
+        });
+        assert!(resolve_value(&store, &invalid).is_err());
     }
 
     #[test]

@@ -54,14 +54,24 @@ pub trait Store: Send + Sync {
     fn lock_row(
         &self,
         _key: &[u8],
+        _mode: crate::LockMode,
         _policy: crate::LockPolicy,
         _check: &dyn Fn() -> SpydResult<()>,
     ) -> SpydResult<bool> {
         Err(spyd_core::error::QueryError::Execution(
-            "FOR UPDATE requires a transaction overlay".into(),
+            "row locking requires a transaction overlay".into(),
         )
         .into())
     }
+
+    /// Current transaction lock grant stack marker, used to roll back partial
+    /// multi-table locks when a joined candidate row is skipped or fails.
+    fn lock_marker(&self) -> usize {
+        0
+    }
+
+    /// Release row locks acquired since `marker`.
+    fn release_locks_after(&self, _marker: usize) {}
 
     /// Push a named savepoint onto the uncommitted write overlay, if this store
     /// supports nested overlay savepoints. Non-overlay stores return `Ok(false)`.

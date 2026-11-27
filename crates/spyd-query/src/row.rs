@@ -385,9 +385,9 @@ pub(crate) fn decode_field(input: &mut &[u8], data_type: &DataType) -> SpydResul
                 Value::Inet(spyd_core::types::network::Inet::from_network(network))
             }
         }
-        DataType::Macaddr => Value::Macaddr(spyd_core::types::network::Macaddr::from_bytes(take(
-            input,
-        )?)),
+        DataType::Macaddr => {
+            Value::Macaddr(spyd_core::types::network::Macaddr::from_bytes(take(input)?))
+        }
         DataType::Bit { length } => {
             let bits = read_bit_string(input)?;
             if bits.len() != *length {

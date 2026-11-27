@@ -830,30 +830,26 @@ pub fn coerce(value: &Value, target: &DataType) -> SpydResult<Value> {
         },
         DataType::Inet => match value {
             Value::Inet(address) => Ok(Value::Inet(*address)),
-            Value::String(text) | Value::Text(text) => {
-                spyd_core::types::network::Inet::parse(text)
-                    .map(Value::Inet)
-                    .ok_or_else(|| {
-                        type_error(format!(
-                            "\"{text}\" is not an inet address; write one as 192.168.0.1 or \
+            Value::String(text) | Value::Text(text) => spyd_core::types::network::Inet::parse(text)
+                .map(Value::Inet)
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "\"{text}\" is not an inet address; write one as 192.168.0.1 or \
                              2001:db8::1, with an optional prefix such as /24"
-                        ))
-                    })
-            }
+                    ))
+                }),
             _ => Err(refuse()),
         },
         DataType::Cidr => match value {
             Value::Cidr(network) => Ok(Value::Cidr(*network)),
-            Value::String(text) | Value::Text(text) => {
-                spyd_core::types::network::Cidr::parse(text)
-                    .map(Value::Cidr)
-                    .ok_or_else(|| {
-                        type_error(format!(
-                            "\"{text}\" is not a cidr network; a network has no bit set beyond \
+            Value::String(text) | Value::Text(text) => spyd_core::types::network::Cidr::parse(text)
+                .map(Value::Cidr)
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "\"{text}\" is not a cidr network; a network has no bit set beyond \
                              its prefix, as in 192.168.1.0/24"
-                        ))
-                    })
-            }
+                    ))
+                }),
             _ => Err(refuse()),
         },
         DataType::Macaddr => match value {

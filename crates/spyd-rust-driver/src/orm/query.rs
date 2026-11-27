@@ -124,7 +124,9 @@ impl<M: Model> Query<M> {
         let schema = M::schema();
         if let Some(proj) = &self.projection {
             if proj.is_empty() {
-                return Err(Error::Schema("select requires at least one column".to_owned()));
+                return Err(Error::Schema(
+                    "select requires at least one column".to_owned(),
+                ));
             }
             for col in proj {
                 if schema.field(col).is_none() {
@@ -226,7 +228,8 @@ impl<M: Model> Query<M> {
 
         if self.all_distinct {
             if let Some(cols) = &selected {
-                let q: Result<Vec<String>, Error> = cols.iter().map(|c| quote_identifier(c)).collect();
+                let q: Result<Vec<String>, Error> =
+                    cols.iter().map(|c| quote_identifier(c)).collect();
                 sql.push_str(" | distinct ");
                 sql.push_str(&q?.join(", "));
             } else {
@@ -306,14 +309,19 @@ impl<M: Model> Query<M> {
         Ok((stmt, params))
     }
 
-    pub(crate) fn update_sql(&self, assignments: &[Assignment]) -> Result<(String, Vec<Value>), Error> {
+    pub(crate) fn update_sql(
+        &self,
+        assignments: &[Assignment],
+    ) -> Result<(String, Vec<Value>), Error> {
         if self.returns_rows_not_models() {
             return Err(Error::Schema(
                 "update cannot be combined with select, group_by, or aggregate".to_owned(),
             ));
         }
         if assignments.is_empty() {
-            return Err(Error::Value("update requires at least one assignment".to_owned()));
+            return Err(Error::Value(
+                "update requires at least one assignment".to_owned(),
+            ));
         }
         let schema = M::schema();
         let mut binder = Binder::new();
@@ -406,7 +414,10 @@ impl<M: Model> Query<M> {
     /// Compile a read query with positional parameters directly on `exec` as a reusable [`PreparedQuery`].
     ///
     /// Use this when executing parameterized queries with `?` placeholders via [`Self::to_spydql`].
-    pub fn prepare_on<E: Executor + ?Sized>(&self, exec: &mut E) -> Result<PreparedQuery<M>, Error> {
+    pub fn prepare_on<E: Executor + ?Sized>(
+        &self,
+        exec: &mut E,
+    ) -> Result<PreparedQuery<M>, Error> {
         let (sql, _) = self.to_spydql()?;
         PreparedQuery::prepare(exec, sql)
     }
@@ -566,7 +577,10 @@ pub struct PreparedQuery<M: Model> {
 
 impl<M: Model> PreparedQuery<M> {
     /// Prepare an explicit SpydQL query template targeting `M` (for example selecting all `M` fields).
-    pub fn prepare<E: Executor + ?Sized>(exec: &mut E, sql: impl Into<String>) -> Result<Self, Error> {
+    pub fn prepare<E: Executor + ?Sized>(
+        exec: &mut E,
+        sql: impl Into<String>,
+    ) -> Result<Self, Error> {
         let sql = sql.into();
         let stmt = exec.prepare(&sql)?;
         Ok(Self {
@@ -601,7 +615,11 @@ impl<M: Model> PreparedQuery<M> {
     }
 
     /// Execute this prepared query over `SPD2`, re-preparing once if DDL invalidated the server handle.
-    pub fn query<E: Executor + ?Sized>(&mut self, exec: &mut E, params: &[Value]) -> Result<Vec<M>, Error> {
+    pub fn query<E: Executor + ?Sized>(
+        &mut self,
+        exec: &mut E,
+        params: &[Value],
+    ) -> Result<Vec<M>, Error> {
         let resp = match exec.execute_prepared(self.statement_id, params) {
             Ok(resp) => resp,
             Err(Error::Query(msg)) if is_prepared_expired(&msg) => {
@@ -647,7 +665,12 @@ mod tests {
     #[test]
     fn query_renders_spydql_with_sort_skip_take() {
         let (sql, params) = Query::<Item>::new()
-            .filter(Item::name().like("bolt%").unwrap().and(Item::qty().gt(0i64).unwrap()))
+            .filter(
+                Item::name()
+                    .like("bolt%")
+                    .unwrap()
+                    .and(Item::qty().gt(0i64).unwrap()),
+            )
             .order_by(Item::id().desc().unwrap())
             .offset(10)
             .limit(5)
@@ -657,6 +680,9 @@ mod tests {
             sql,
             "`items` | where (`name` like $1) and (`qty` > $2) | pick `id`, `name`, `qty` | sort `id` desc | skip 10 | take 5"
         );
-        assert_eq!(params, vec![super::super::value::spyd_str("bolt%"), Value::I64(0)]);
+        assert_eq!(
+            params,
+            vec![super::super::value::spyd_str("bolt%"), Value::I64(0)]
+        );
     }
 }

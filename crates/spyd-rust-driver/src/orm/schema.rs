@@ -84,7 +84,9 @@ impl FieldType {
             Self::GeoPoint => "geo_point".to_owned(),
             Self::Enum(variants) => {
                 if variants.is_empty() {
-                    return Err(Error::Schema("enum requires at least one variant".to_owned()));
+                    return Err(Error::Schema(
+                        "enum requires at least one variant".to_owned(),
+                    ));
                 }
                 let rendered: Result<Vec<String>, Error> =
                     variants.iter().map(|v| quote_string(v)).collect();
@@ -118,7 +120,9 @@ impl DefaultValue {
             Self::U64(n) => Ok(n.to_string()),
             Self::F64(n) => {
                 if !n.is_finite() {
-                    return Err(Error::Value("default float cannot be NaN or infinity".to_owned()));
+                    return Err(Error::Value(
+                        "default float cannot be NaN or infinity".to_owned(),
+                    ));
                 }
                 Ok(n.to_string())
             }
@@ -410,8 +414,11 @@ impl ModelSchema {
             items.push(field.ddl(false)?);
         }
         if self.is_columnar() {
-            let cols: Result<Vec<String>, Error> =
-                self.fields.iter().map(|f| quote_identifier(f.name)).collect();
+            let cols: Result<Vec<String>, Error> = self
+                .fields
+                .iter()
+                .map(|f| quote_identifier(f.name))
+                .collect();
             items.push(format!("store column for ({})", cols?.join(", ")));
         }
         let create = format!(
@@ -854,9 +861,13 @@ impl<'a, E: Executor + ?Sized> SchemaManager<'a, E> {
         let mut dropped = Vec::new();
         let del = drop_schema_record_sql()?;
         for schema in schemas {
-            let stmt = format!("drop collection if exists {}", quote_identifier(schema.collection)?);
+            let stmt = format!(
+                "drop collection if exists {}",
+                quote_identifier(schema.collection)?
+            );
             self.executor.execute(&stmt, &[])?;
-            self.executor.execute(&del, &[spyd_str(schema.collection)])?;
+            self.executor
+                .execute(&del, &[spyd_str(schema.collection)])?;
             dropped.push(SchemaChange {
                 model: schema.collection.to_owned(),
                 action: "drop collection",
@@ -906,7 +917,9 @@ mod tests {
         let (safe, destructive) = diff_schema(&updated, &existing).unwrap();
         assert!(destructive.is_empty());
         assert_eq!(safe.len(), 1);
-        assert!(safe[0].statement.contains("alter collection `users` { add `tier`: string(32) not_null default \"free\" }"));
+        assert!(safe[0].statement.contains(
+            "alter collection `users` { add `tier`: string(32) not_null default \"free\" }"
+        ));
     }
 
     #[test]

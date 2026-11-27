@@ -22,7 +22,8 @@
 //!   ordinary scan. That keeps the graph transactional, tenant-scoped, and
 //!   covered by row policies for free.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use spyd_core::types::datum::Value;
@@ -344,9 +345,8 @@ impl Model {
                 "a model must be smaller than one megabyte".to_owned(),
             ));
         }
-        serde_json::from_str(source).map_err(|error| {
-            SpydError::InvalidArgument(format!("the model is not valid: {error}"))
-        })
+        serde_json::from_str(source)
+            .map_err(|error| SpydError::InvalidArgument(format!("the model is not valid: {error}")))
     }
 
     /// The number of features that the model reads, when it is fixed.
@@ -921,6 +921,82 @@ pub struct Graph {
 /// A graph node's identity: the value, compared by its byte-order key.
 pub(crate) type Key = Vec<u8>;
 
+/// Traversal direction for graph walks and shortest-path searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphDirection {
+    /// Follow directed edges from source to target (`from -> to`).
+    #[default]
+    Outgoing,
+    /// Follow directed edges in reverse (`to -> from`).
+    Incoming,
+    /// Follow edges in both directions (undirected traversal).
+    Both,
+}
+
+/// Traversal safety and resource bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphLimits {
+    pub max_hops: usize,
+    pub max_visited: usize,
+}
+
+impl Default for GraphLimits {
+    fn default() -> Self {
+        Self {
+            max_hops: MAX_HOPS,
+            max_visited: MAX_VISITED,
+        }
+    }
+}
+
+impl GraphLimits {
+    /// Production query defaults (`64` hops, `1_000_000` visited nodes).
+    pub fn production() -> Self {
+        Self {
+            max_hops: 64,
+            max_visited: 1_000_000,
+        }
+    }
+}
+
+/// Min-heap frontier entry ordered deterministically by `(cost, key, depth)`.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct HeapState {
+    pub(crate) bits: u64,
+    pub(crate) key: Key,
+    pub(crate) depth: usize,
+}
+
+impl HeapState {
+    pub(crate) fn new(cost: f64, key: Key, depth: usize) -> Self {
+        let canonical = if cost == 0.0 { 0.0f64 } else { cost };
+        Self {
+            bits: canonical.to_bits(),
+            key,
+            depth,
+        }
+    }
+
+    pub(crate) fn cost(&self) -> f64 {
+        f64::from_bits(self.bits)
+    }
+}
+
+impl Ord for HeapState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cost()
+            .total_cmp(&other.cost())
+            .then_with(|| self.key.cmp(&other.key))
+            .then_with(|| self.depth.cmp(&other.depth))
+    }
+}
+
+impl PartialOrd for HeapState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The weight of an edge, from the value a statement wrote for it.
 pub(crate) fn weight_of(value: &Value) -> SpydResult<f64> {
     number_of(value)
@@ -933,23 +1009,52 @@ pub(crate) fn key_of(value: &Value) -> SpydResult<Key> {
 
 fn graph_key(value: &Value) -> SpydResult<Key> {
     let mut key = Vec::new();
-    let data_type = match value {
-        Value::U64(_) => spyd_core::types::datum::DataType::U64,
-        Value::I64(_) => spyd_core::types::datum::DataType::I64,
-        Value::String(_) => spyd_core::types::datum::DataType::String {
-            max_len: Some(crate::lexer::MAX_IDENTIFIER_BYTES as u32),
-        },
-        Value::Text(_) => spyd_core::types::datum::DataType::Text,
+    let normalized;
+    let (target_value, data_type) = match value {
+        Value::U8(v) => {
+            normalized = Value::U64(u64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::U64)
+        }
+        Value::U16(v) => {
+            normalized = Value::U64(u64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::U64)
+        }
+        Value::U32(v) => {
+            normalized = Value::U64(u64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::U64)
+        }
+        Value::U64(_) => (value, spyd_core::types::datum::DataType::U64),
+        Value::I8(v) => {
+            normalized = Value::I64(i64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::I64)
+        }
+        Value::I16(v) => {
+            normalized = Value::I64(i64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::I64)
+        }
+        Value::I32(v) => {
+            normalized = Value::I64(i64::from(*v));
+            (&normalized, spyd_core::types::datum::DataType::I64)
+        }
+        Value::I64(_) => (value, spyd_core::types::datum::DataType::I64),
+        Value::String(_) => (
+            value,
+            spyd_core::types::datum::DataType::String {
+                max_len: Some(crate::lexer::MAX_IDENTIFIER_BYTES as u32),
+            },
+        ),
+        Value::Text(_) => (value, spyd_core::types::datum::DataType::Text),
+        Value::Uuid(_) => (value, spyd_core::types::datum::DataType::Uuid),
         other => {
             return Err(SpydError::InvalidArgument(format!(
-                "a graph node is an integer or a text, and this is {}",
+                "a graph node is an integer, uuid, or text, and this is {}",
                 crate::types::display(other)
             )));
         }
     };
     crate::keys::encode_value(
         &mut key,
-        value,
+        target_value,
         &data_type,
         crate::keys::Direction::Ascending,
     )?;
@@ -1001,11 +1106,29 @@ impl Graph {
     /// The traversal is bounded by [`MAX_HOPS`] and [`MAX_VISITED`], and the
     /// answer is ordered by hop count and then by key, so it is deterministic.
     pub fn reachable(&self, start: &Value, hops: usize) -> SpydResult<Vec<(Key, usize)>> {
-        if hops > MAX_HOPS {
+        self.reachable_with(
+            start,
+            hops,
+            GraphDirection::Outgoing,
+            GraphLimits::default(),
+        )
+    }
+
+    /// Breadth-first reachability with explicit traversal direction and limits.
+    pub fn reachable_with(
+        &self,
+        start: &Value,
+        hops: usize,
+        direction: GraphDirection,
+        limits: GraphLimits,
+    ) -> SpydResult<Vec<(Key, usize)>> {
+        if hops > limits.max_hops {
             return Err(SpydError::InvalidArgument(format!(
-                "a graph traversal takes at most {MAX_HOPS} hops, and this takes {hops}"
+                "a graph traversal takes at most {} hops, and this takes {hops}",
+                limits.max_hops
             )));
         }
+        let reverse = (direction != GraphDirection::Outgoing).then(|| self.reverse_adjacency());
         let start = graph_key(start)?;
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         seen.insert(start.clone());
@@ -1019,14 +1142,26 @@ impl Graph {
             if depth == hops {
                 continue;
             }
-            let Some(children) = self.adjacency.get(&node) else {
-                continue;
+            let forward = if direction != GraphDirection::Incoming {
+                self.adjacency.get(&node).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                &[]
             };
-            for (child, _) in children {
+            let backward = if direction != GraphDirection::Outgoing {
+                reverse
+                    .as_ref()
+                    .and_then(|map| map.get(&node))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            for (child, _) in forward.iter().chain(backward.iter()) {
                 if seen.insert(child.clone()) {
-                    if seen.len() > MAX_VISITED {
+                    if seen.len() > limits.max_visited {
                         return Err(SpydError::InvalidArgument(format!(
-                            "the traversal visits more than {MAX_VISITED} nodes"
+                            "the traversal visits more than {} nodes",
+                            limits.max_visited
                         )));
                     }
                     queue.push_back((child.clone(), depth + 1));
@@ -1036,55 +1171,107 @@ impl Graph {
         Ok(answer)
     }
 
+    fn reverse_adjacency(&self) -> BTreeMap<Key, Vec<(Key, f64)>> {
+        let mut reverse: BTreeMap<Key, Vec<(Key, f64)>> = BTreeMap::new();
+        for (parent, children) in &self.adjacency {
+            for (child, weight) in children {
+                reverse
+                    .entry(child.clone())
+                    .or_default()
+                    .push((parent.clone(), *weight));
+            }
+        }
+        reverse
+    }
+
     /// The shortest path from `start` to `target`, as the nodes in order and
     /// the total weight, or `None` when no path exists.
     ///
-    /// The search is Dijkstra's over the weighted edges, with a key tiebreak
-    /// so two equal-weight paths answer the same one on every run.
+    /// Uses an O((V + E) log V) binary min-heap Dijkstra search with a key
+    /// tiebreak so equal-weight paths answer deterministically.
     pub fn shortest_path(
         &self,
         start: &Value,
         target: &Value,
         maximum_hops: usize,
     ) -> SpydResult<Option<(Vec<Key>, f64)>> {
-        if maximum_hops > MAX_HOPS {
+        self.shortest_path_with(
+            start,
+            target,
+            maximum_hops,
+            GraphDirection::Outgoing,
+            GraphLimits::default(),
+        )
+    }
+
+    /// Shortest weighted path with explicit traversal direction and limits.
+    pub fn shortest_path_with(
+        &self,
+        start: &Value,
+        target: &Value,
+        maximum_hops: usize,
+        direction: GraphDirection,
+        limits: GraphLimits,
+    ) -> SpydResult<Option<(Vec<Key>, f64)>> {
+        if maximum_hops > limits.max_hops {
             return Err(SpydError::InvalidArgument(format!(
-                "a shortest path takes at most {MAX_HOPS} hops, and this takes {maximum_hops}"
+                "a shortest path takes at most {} hops, and this takes {maximum_hops}",
+                limits.max_hops
             )));
         }
+        let reverse = (direction != GraphDirection::Outgoing).then(|| self.reverse_adjacency());
         let start = graph_key(start)?;
         let target = graph_key(target)?;
         let mut best: BTreeMap<Key, (f64, usize, Option<Key>)> = BTreeMap::new();
         best.insert(start.clone(), (0.0, 0, None));
-        // A bounded frontier; the graph is small enough that this is simpler
-        // and more predictable than a binary heap with a key tiebreak.
-        let mut frontier: Vec<(Key, f64, usize)> = vec![(start.clone(), 0.0, 0)];
-        while let Some(position) = frontier
-            .iter()
-            .enumerate()
-            .min_by(|(_, left), (_, right)| {
-                left.1
-                    .total_cmp(&right.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            })
-            .map(|(index, _)| index)
-        {
-            let (node, cost, depth) = frontier.swap_remove(position);
+        let mut frontier: BinaryHeap<Reverse<HeapState>> = BinaryHeap::new();
+        frontier.push(Reverse(HeapState::new(0.0, start.clone(), 0)));
+        while let Some(Reverse(state)) = frontier.pop() {
+            let cost = state.cost();
+            let node = state.key;
+            let depth = state.depth;
+            if let Some(&(known, _, _)) = best.get(&node)
+                && cost > known
+            {
+                continue;
+            }
             if node == target {
                 break;
             }
             if depth == maximum_hops {
                 continue;
             }
-            let Some(children) = self.adjacency.get(&node) else {
-                continue;
+            let forward = if direction != GraphDirection::Incoming {
+                self.adjacency.get(&node).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                &[]
             };
-            for (child, weight) in children {
+            let backward = if direction != GraphDirection::Outgoing {
+                reverse
+                    .as_ref()
+                    .and_then(|map| map.get(&node))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            for (child, weight) in forward.iter().chain(backward.iter()) {
+                if !weight.is_finite() || *weight < 0.0 {
+                    return Err(SpydError::InvalidArgument(
+                        "shortest_path requires non-negative finite edge weights".to_owned(),
+                    ));
+                }
                 let next = cost + weight;
                 let entry = best.get(child);
                 if entry.is_none_or(|(known, _, _)| next < *known) {
+                    if entry.is_none() && best.len() >= limits.max_visited {
+                        return Err(SpydError::InvalidArgument(format!(
+                            "the shortest path search visits more than {} nodes",
+                            limits.max_visited
+                        )));
+                    }
                     best.insert(child.clone(), (next, depth + 1, Some(node.clone())));
-                    frontier.push((child.clone(), next, depth + 1));
+                    frontier.push(Reverse(HeapState::new(next, child.clone(), depth + 1)));
                 }
             }
         }
@@ -1104,8 +1291,8 @@ impl Graph {
         Ok(Some((path, *cost)))
     }
 
-    /// The number of edges that touch `value`, in and out.
-    pub fn degree(&self, value: &Value) -> SpydResult<usize> {
+    /// In-degree, out-degree, and total degree of `value`.
+    pub fn degree_breakdown(&self, value: &Value) -> SpydResult<(usize, usize, usize)> {
         let key = graph_key(value)?;
         let outgoing = self.adjacency.get(&key).map_or(0, Vec::len);
         let incoming = self
@@ -1113,7 +1300,35 @@ impl Graph {
             .values()
             .map(|children| children.iter().filter(|(child, _)| *child == key).count())
             .sum::<usize>();
-        Ok(outgoing + incoming)
+        Ok((incoming, outgoing, incoming + outgoing))
+    }
+
+    /// `(node_key, in_degree, out_degree, total_degree)` for every node in key order.
+    pub fn all_degrees(&self) -> Vec<(Key, usize, usize, usize)> {
+        let mut in_deg: BTreeMap<&Key, usize> = BTreeMap::new();
+        let mut out_deg: BTreeMap<&Key, usize> = BTreeMap::new();
+        for (parent, children) in &self.adjacency {
+            out_deg.entry(parent).or_default();
+            in_deg.entry(parent).or_default();
+            *out_deg.get_mut(parent).unwrap() += children.len();
+            for (child, _) in children {
+                out_deg.entry(child).or_default();
+                *in_deg.entry(child).or_default() += 1;
+            }
+        }
+        out_deg
+            .keys()
+            .map(|key| {
+                let inc = in_deg.get(key).copied().unwrap_or(0);
+                let out = out_deg.get(key).copied().unwrap_or(0);
+                ((*key).clone(), inc, out, inc + out)
+            })
+            .collect()
+    }
+
+    /// The number of edges that touch `value`, in and out.
+    pub fn degree(&self, value: &Value) -> SpydResult<usize> {
+        Ok(self.degree_breakdown(value)?.2)
     }
 
     /// Every node of the graph, in key order.
@@ -1491,6 +1706,19 @@ impl Graph {
             .collect()
     }
 
+    /// Normalized undirected betweenness centrality (`[0.0, 1.0]` for graphs of 3+ nodes).
+    pub fn betweenness_normalized(&self) -> Vec<(Key, f64)> {
+        let mut raw = self.betweenness();
+        let count = raw.len();
+        if count >= 3 {
+            let scale = 2.0 / ((count - 1) * (count - 2)) as f64;
+            for (_, score) in &mut raw {
+                *score *= scale;
+            }
+        }
+        raw
+    }
+
     /// Partition the nodes into communities by label propagation.
     ///
     /// Every node starts in its own community, and each pass lets a node take
@@ -1751,13 +1979,8 @@ impl Graph {
             .sum())
     }
 
-    /// The number of triangles in the graph, read as an undirected one.
-    ///
-    /// A triangle is three nodes each joined to the other two. Each is counted
-    /// once: the three nodes are ordered by their key, and only the edges
-    /// `a→b`, `b→c` and `a→c` are looked up in that order, so the answer does
-    /// not depend on the direction the edges were written in.
-    pub fn triangles(&self) -> usize {
+    /// The number of undirected triangles each node participates in, in key order.
+    pub fn node_triangles(&self) -> Vec<(Key, usize)> {
         let nodes: Vec<&Key> = self
             .adjacency
             .keys()
@@ -1792,17 +2015,37 @@ impl Graph {
                 }
             }
         }
-        let mut count = 0usize;
+        let mut per_node = vec![0usize; nodes.len()];
         for (a, adjacent) in neighbours.iter().enumerate() {
             for &b in adjacent.range(a + 1..) {
                 for &c in neighbours[b].range(b + 1..) {
                     if adjacent.contains(&c) {
-                        count += 1;
+                        per_node[a] += 1;
+                        per_node[b] += 1;
+                        per_node[c] += 1;
                     }
                 }
             }
         }
-        count
+        nodes
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key.clone(), per_node[index]))
+            .collect()
+    }
+
+    /// The number of triangles in the graph, read as an undirected one.
+    ///
+    /// A triangle is three nodes each joined to the other two. Each is counted
+    /// once: the three nodes are ordered by their key, and only the edges
+    /// `a→b`, `b→c` and `a→c` are looked up in that order, so the answer does
+    /// not depend on the direction the edges were written in.
+    pub fn triangles(&self) -> usize {
+        self.node_triangles()
+            .into_iter()
+            .map(|(_, count)| count)
+            .sum::<usize>()
+            / 3
     }
 }
 

@@ -317,15 +317,11 @@ impl ProcFrame<'_> {
         } else {
             let mut out = Vec::with_capacity(params.named.len());
             for name in &params.named {
-                let val = self
-                    .vars
-                    .get(name)
-                    .map(|(_, v)| v.clone())
-                    .ok_or_else(|| {
-                        SpydError::Internal(format!(
-                            "the procedure body references undeclared variable `${name}`"
-                        ))
-                    })?;
+                let val = self.vars.get(name).map(|(_, v)| v.clone()).ok_or_else(|| {
+                    SpydError::Internal(format!(
+                        "the procedure body references undeclared variable `${name}`"
+                    ))
+                })?;
                 out.push(val);
             }
             Ok(out)
@@ -785,9 +781,11 @@ impl ProcFrame<'_> {
         cursor: &str,
         body: &[AnalyzedProcStmt],
     ) -> SpydResult<ControlFlow> {
-        let state = self.cursors.get(cursor).cloned().ok_or_else(|| {
-            QueryError::Execution(format!("cursor `{cursor}` is not open"))
-        })?;
+        let state = self
+            .cursors
+            .get(cursor)
+            .cloned()
+            .ok_or_else(|| QueryError::Execution(format!("cursor `{cursor}` is not open")))?;
         if !self.vars.contains_key(variable) {
             self.scope_order.push(variable.to_owned());
         }
@@ -802,8 +800,7 @@ impl ProcFrame<'_> {
                 c.position = idx + 1;
             }
             let row_val = cursor_row_to_value(&state.columns, &state.rows[idx]);
-            self.vars
-                .insert(variable.to_owned(), (dt.clone(), row_val));
+            self.vars.insert(variable.to_owned(), (dt.clone(), row_val));
             match self.execute_stmts(body)? {
                 ControlFlow::Normal | ControlFlow::Continue => {}
                 ControlFlow::Break => break,
@@ -821,9 +818,10 @@ impl ProcFrame<'_> {
         data_type: &DataType,
     ) -> SpydResult<ControlFlow> {
         let next_val = {
-            let state = self.cursors.get_mut(cursor).ok_or_else(|| {
-                QueryError::Execution(format!("cursor `{cursor}` is not open"))
-            })?;
+            let state = self
+                .cursors
+                .get_mut(cursor)
+                .ok_or_else(|| QueryError::Execution(format!("cursor `{cursor}` is not open")))?;
             if state.position < state.rows.len() {
                 let row = &state.rows[state.position];
                 let val = cursor_row_to_value(&state.columns, row);

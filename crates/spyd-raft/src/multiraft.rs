@@ -3,7 +3,9 @@
 //! election timer, and snapshot/compaction lifecycle so shard failures never
 //! stall unrelated shards.
 
-use crate::{Envelope, GroupEnvelope, GroupTransport, Mailbox, Node, NodeConfig, NodeStatus, Transport};
+use crate::{
+    Envelope, GroupEnvelope, GroupTransport, Mailbox, Node, NodeConfig, NodeStatus, Transport,
+};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use spyd_core::{SpydError, SpydResult};
@@ -76,36 +78,36 @@ impl ShardRaftGroup {
     /// Trigger a Raft election campaign for this group.
     pub fn campaign(&self) -> SpydResult<()> {
         let guard = self.node.lock();
-        let node = guard
-            .as_ref()
-            .ok_or_else(|| SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id)))?;
+        let node = guard.as_ref().ok_or_else(|| {
+            SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id))
+        })?;
         node.campaign()
     }
 
     /// Transfer leadership for this group to `target`.
     pub fn transfer_leadership(&self, target: u64) -> SpydResult<()> {
         let guard = self.node.lock();
-        let node = guard
-            .as_ref()
-            .ok_or_else(|| SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id)))?;
+        let node = guard.as_ref().ok_or_else(|| {
+            SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id))
+        })?;
         node.transfer_leadership(target)
     }
 
     /// Add or remove a voter in this shard Raft group.
     pub fn change_voter(&self, target: u64, add: bool) -> SpydResult<()> {
         let guard = self.node.lock();
-        let node = guard
-            .as_ref()
-            .ok_or_else(|| SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id)))?;
+        let node = guard.as_ref().ok_or_else(|| {
+            SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id))
+        })?;
         node.change_voter(target, add)
     }
 
     /// Compact committed/applied log entries up through `through_index`.
     pub fn compact_log(&self, through_index: Option<u64>) -> SpydResult<u64> {
         let guard = self.node.lock();
-        let node = guard
-            .as_ref()
-            .ok_or_else(|| SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id)))?;
+        let node = guard.as_ref().ok_or_else(|| {
+            SpydError::InvalidArgument(format!("raft group {} stopped", self.group_id))
+        })?;
         node.compact_log(through_index)
     }
 
@@ -115,7 +117,11 @@ impl ShardRaftGroup {
     }
 
     /// Commit storage operations through this shard group's Raft log.
-    pub fn commit(&self, operations: &[BatchOperation], expected_term: Option<u64>) -> SpydResult<()> {
+    pub fn commit(
+        &self,
+        operations: &[BatchOperation],
+        expected_term: Option<u64>,
+    ) -> SpydResult<()> {
         if let Some(term) = expected_term {
             let _scope = self.engine.replication_term_scope(term);
             return self.engine.write_batch(operations);
@@ -270,9 +276,9 @@ impl MultiRaftEngine {
 
     /// Route an inbound [`GroupEnvelope`] directly to its target shard group mailbox.
     pub fn route_envelope(&self, envelope: GroupEnvelope) -> SpydResult<()> {
-        let mailbox = self
-            .mailbox(envelope.group_id)
-            .ok_or_else(|| SpydError::InvalidArgument(format!("unknown raft group {}", envelope.group_id)))?;
+        let mailbox = self.mailbox(envelope.group_id).ok_or_else(|| {
+            SpydError::InvalidArgument(format!("unknown raft group {}", envelope.group_id))
+        })?;
         mailbox.step(Envelope {
             configuration: envelope.configuration,
             message: envelope.message,

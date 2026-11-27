@@ -87,15 +87,26 @@ fn a_second_poll_reads_only_the_lines_that_were_appended() {
         ),
     );
     run(&database, "run pipeline appending");
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(1)
+    );
     // Append two more lines.
     let mut body = std::fs::read_to_string(&feed).unwrap();
     body.push_str("{\"id\": 2, \"label\": \"two\"}\n{\"id\": 3, \"label\": \"three\"}\n");
     std::fs::write(&feed, body).unwrap();
     run(&database, "run pipeline appending");
     let read = rows(&database, "events | sort id | pick id");
-    assert_eq!(read.len(), 3, "the appended lines were read once each: {read:?}");
-    assert_eq!(read[0][0], Value::U64(1), "the first line was not read twice");
+    assert_eq!(
+        read.len(),
+        3,
+        "the appended lines were read once each: {read:?}"
+    );
+    assert_eq!(
+        read[0][0],
+        Value::U64(1),
+        "the first line was not read twice"
+    );
 }
 
 #[test]
@@ -149,7 +160,10 @@ fn a_file_that_was_rewritten_is_read_from_the_start() {
         ),
     );
     run(&database, "run pipeline rotated");
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(2));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(2)
+    );
     // Rewrite it with a shorter file, as a rotation does.
     std::fs::write(&feed, "{\"id\": 9, \"label\": \"nine\"}\n").unwrap();
     run(&database, "run pipeline rotated");
@@ -191,7 +205,10 @@ fn a_source_kind_this_build_does_not_have_is_refused_at_declaration() {
     let error = database
         .execute("create pipeline bad from s3 \"bucket\" into events key id every 1s")
         .unwrap_err();
-    assert!(error.to_string().contains("not a source this build has"), "{error}");
+    assert!(
+        error.to_string().contains("not a source this build has"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -214,7 +231,10 @@ fn a_file_that_does_not_exist_reports_its_failure_rather_than_hanging() {
         "the missing file is reported: {outcome:?}"
     );
     let report = rows(&database, "system | stats pipelines");
-    assert!(!matches!(report[0][8], Value::Null), "the failure is recorded");
+    assert!(
+        !matches!(report[0][8], Value::Null),
+        "the failure is recorded"
+    );
 }
 
 #[test]
@@ -249,7 +269,10 @@ fn a_file_source_survives_a_reopen_with_its_position() {
 /// The test needs a real socket rather than a stub: a range request is the
 /// whole mechanism the HTTP source resumes by, and a stub that ignored it would
 /// pass while the real thing re-read the whole feed on every poll.
-fn serve(body: String, seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> (u16, std::thread::JoinHandle<()>) {
+fn serve(
+    body: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> (u16, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -313,7 +336,11 @@ fn an_http_source_reads_a_feed_and_resumes_from_its_position() {
     // The first request asked for the whole body; the second asks for the range
     // after it, which is what makes the source resumable.
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.first().map(String::as_str), Some("whole"), "{requests:?}");
+    assert_eq!(
+        requests.first().map(String::as_str),
+        Some("whole"),
+        "{requests:?}"
+    );
     run(&database, "run pipeline from_http");
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "a second poll: {requests:?}");
@@ -322,7 +349,10 @@ fn an_http_source_reads_a_feed_and_resumes_from_its_position() {
         "the second request resumes rather than re-reading: {requests:?}"
     );
     // And nothing was read twice.
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(2));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(2)
+    );
 }
 
 #[test]

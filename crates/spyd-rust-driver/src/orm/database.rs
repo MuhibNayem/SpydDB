@@ -24,11 +24,7 @@ pub trait Executor {
 
     fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, Error>;
 
-    fn execute_prepared(
-        &mut self,
-        statement_id: u64,
-        params: &[Value],
-    ) -> Result<Response, Error>;
+    fn execute_prepared(&mut self, statement_id: u64, params: &[Value]) -> Result<Response, Error>;
 
     fn close_prepared(&mut self, statement_id: u64) -> Result<bool, Error>;
 }
@@ -50,11 +46,7 @@ impl Executor for Client {
         Client::prepare(self, sql)
     }
 
-    fn execute_prepared(
-        &mut self,
-        statement_id: u64,
-        params: &[Value],
-    ) -> Result<Response, Error> {
+    fn execute_prepared(&mut self, statement_id: u64, params: &[Value]) -> Result<Response, Error> {
         Client::execute_prepared(self, statement_id, params)
     }
 
@@ -213,11 +205,7 @@ impl Executor for Database {
         self.pool.with_client(|c| Client::prepare(c, sql))
     }
 
-    fn execute_prepared(
-        &mut self,
-        statement_id: u64,
-        params: &[Value],
-    ) -> Result<Response, Error> {
+    fn execute_prepared(&mut self, statement_id: u64, params: &[Value]) -> Result<Response, Error> {
         self.pool
             .with_client(|c| Client::execute_prepared(c, statement_id, params))
     }
@@ -274,7 +262,9 @@ impl<'a> Transaction<'a> {
 
     pub fn commit(&mut self) -> Result<(), Error> {
         let Some(client) = self.client.as_mut() else {
-            return Err(Error::Protocol("transaction is already finished".to_owned()));
+            return Err(Error::Protocol(
+                "transaction is already finished".to_owned(),
+            ));
         };
         self.active = false;
         let res = client.commit();
@@ -354,11 +344,7 @@ impl Executor for Transaction<'_> {
         client.prepare(sql)
     }
 
-    fn execute_prepared(
-        &mut self,
-        statement_id: u64,
-        params: &[Value],
-    ) -> Result<Response, Error> {
+    fn execute_prepared(&mut self, statement_id: u64, params: &[Value]) -> Result<Response, Error> {
         let client = self
             .client
             .as_mut()
@@ -492,7 +478,9 @@ pub(crate) fn build_upsert_sql<M: Model>(
         on.to_vec()
     };
     if conflict_cols.is_empty() {
-        return Err(Error::Schema("upsert requires conflict key fields".to_owned()));
+        return Err(Error::Schema(
+            "upsert requires conflict key fields".to_owned(),
+        ));
     }
     let mut binder = Binder::new();
     let pairs = model.to_insert_pairs()?;

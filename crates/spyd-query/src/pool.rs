@@ -486,8 +486,7 @@ mod tests {
         // The one waiter fills the queue.
         let pool_for_waiter = Arc::clone(&pool);
         let waiter_token = token.clone();
-        let waiting =
-            std::thread::spawn(move || pool_for_waiter.acquire(false, &waiter_token));
+        let waiting = std::thread::spawn(move || pool_for_waiter.acquire(false, &waiter_token));
         for _ in 0..100 {
             if pool.waiting() == 1 {
                 break;
@@ -568,9 +567,8 @@ mod tests {
         // The interactive one arrives second and is admitted first.
         let interactive_token = token.clone();
         let pool_for_interactive = Arc::clone(&pool);
-        let interactive = std::thread::spawn(move || {
-            pool_for_interactive.acquire(false, &interactive_token)
-        });
+        let interactive =
+            std::thread::spawn(move || pool_for_interactive.acquire(false, &interactive_token));
         for _ in 0..100 {
             if pool.waiting() == 2 {
                 break;
@@ -595,8 +593,7 @@ mod tests {
         let held = pool.acquire(false, &token).expect("admitted");
         let pool_for_waiter = Arc::clone(&pool);
         let waiter_token = token.clone();
-        let waiting =
-            std::thread::spawn(move || pool_for_waiter.acquire(false, &waiter_token));
+        let waiting = std::thread::spawn(move || pool_for_waiter.acquire(false, &waiter_token));
         for _ in 0..100 {
             if pool.waiting() == 1 {
                 break;

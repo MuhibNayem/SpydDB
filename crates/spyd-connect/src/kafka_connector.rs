@@ -138,25 +138,23 @@ impl Connector for KafkaConnector {
 /// A JSON message carries its values already typed, so this is usually the
 /// value as it arrived; a `text` message carries one string, which the
 /// declared type is what turns into a number or a boolean.
-fn coerce(
-    value: &Value,
-    target: &spyd_core::types::datum::DataType,
-) -> ConnectResult<Value> {
+fn coerce(value: &Value, target: &spyd_core::types::datum::DataType) -> ConnectResult<Value> {
     use spyd_core::types::datum::DataType;
     let converted = match (target, value) {
-        (DataType::Text | DataType::String { .. }, Value::Text(text)) => {
-            Value::Text(text.clone())
-        }
+        (DataType::Text | DataType::String { .. }, Value::Text(text)) => Value::Text(text.clone()),
         (DataType::Text | DataType::String { .. }, other) => Value::Text(other.to_string().into()),
-        (DataType::I64, Value::Text(text)) => Value::I64(text.parse().map_err(|_| {
-            ConnectError::corrupt(format!("`{text}` is not a number"))
-        })?),
-        (DataType::U64, Value::Text(text)) => Value::U64(text.parse().map_err(|_| {
-            ConnectError::corrupt(format!("`{text}` is not a number"))
-        })?),
-        (DataType::F64, Value::Text(text)) => Value::F64(text.parse().map_err(|_| {
-            ConnectError::corrupt(format!("`{text}` is not a number"))
-        })?),
+        (DataType::I64, Value::Text(text)) => Value::I64(
+            text.parse()
+                .map_err(|_| ConnectError::corrupt(format!("`{text}` is not a number")))?,
+        ),
+        (DataType::U64, Value::Text(text)) => Value::U64(
+            text.parse()
+                .map_err(|_| ConnectError::corrupt(format!("`{text}` is not a number")))?,
+        ),
+        (DataType::F64, Value::Text(text)) => Value::F64(
+            text.parse()
+                .map_err(|_| ConnectError::corrupt(format!("`{text}` is not a number")))?,
+        ),
         (DataType::Bool, Value::Text(text)) => {
             Value::Bool(text.eq_ignore_ascii_case("true") || text.as_ref() == "1")
         }

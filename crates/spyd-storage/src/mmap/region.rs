@@ -154,23 +154,23 @@ impl MmapRegion {
         visit: impl FnOnce(&[u8]) -> R,
     ) -> SpydResult<R> {
         let inner = self.inner.read();
-        let map = inner.map.as_ref().ok_or({
-            SpydError::Storage(spyd_core::error::StorageError::PageNotFound(page_id))
-        })?;
+        let map = inner.map.as_ref().ok_or(SpydError::Storage(
+            spyd_core::error::StorageError::PageNotFound(page_id),
+        ))?;
 
         let page_index = usize::try_from(page_id).map_err(|_| {
             SpydError::Storage(spyd_core::error::StorageError::PageNotFound(page_id))
         })?;
-        let offset = page_index.checked_mul(PAGE_SIZE).ok_or({
-            SpydError::Storage(spyd_core::error::StorageError::PageNotFound(page_id))
-        })?;
+        let offset = page_index.checked_mul(PAGE_SIZE).ok_or(SpydError::Storage(
+            spyd_core::error::StorageError::PageNotFound(page_id),
+        ))?;
         // The page identifier comes from the file, so the end of the page is
         // added with a check: the addition itself can overflow for an
         // identifier near the largest one, and a store that holds such a
         // number must be refused rather than panic.
-        let end = offset.checked_add(PAGE_SIZE).ok_or({
-            SpydError::Storage(spyd_core::error::StorageError::PageNotFound(page_id))
-        })?;
+        let end = offset.checked_add(PAGE_SIZE).ok_or(SpydError::Storage(
+            spyd_core::error::StorageError::PageNotFound(page_id),
+        ))?;
 
         if end > inner.len {
             return Err(SpydError::Storage(

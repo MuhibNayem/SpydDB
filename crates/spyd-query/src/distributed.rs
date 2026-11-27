@@ -237,7 +237,9 @@ impl PreparedIntent {
         let snapshot = read_number(&mut bytes, 8)?;
         let count = read_number(&mut bytes, 4)? as usize;
         if count > bytes.len() {
-            return Err(corrupt("a prepared intent operation count is out of bounds"));
+            return Err(corrupt(
+                "a prepared intent operation count is out of bounds",
+            ));
         }
         let mut operations = Vec::with_capacity(count);
         for _ in 0..count {
@@ -445,7 +447,10 @@ pub fn commit(
     intents: Vec<PreparedIntent>,
 ) -> SpydResult<()> {
     for intent in &intents {
-        if !participants.iter().any(|one| one.name == intent.participant) {
+        if !participants
+            .iter()
+            .any(|one| one.name == intent.participant)
+        {
             return Err(SpydError::InvalidArgument(format!(
                 "the intent of `{}` has no participant; the participants are {}",
                 intent.participant,
@@ -474,7 +479,12 @@ pub fn commit(
             .database
             .prepare_distributed(transaction, &local)
         {
-            abort(participants, transaction, &names_in_decision, &error.to_string());
+            abort(
+                participants,
+                transaction,
+                &names_in_decision,
+                &error.to_string(),
+            );
             return Err(error);
         }
         prepared.push(participant);
@@ -490,10 +500,18 @@ pub fn commit(
     let mut decided = false;
     let mut pending: Option<String> = None;
     for participant in &prepared {
-        match participant.database.decide_distributed(transaction, &record) {
+        match participant
+            .database
+            .decide_distributed(transaction, &record)
+        {
             Ok(()) => decided = true,
             Err(error) if !decided => {
-                abort(participants, transaction, &names_in_decision, &error.to_string());
+                abort(
+                    participants,
+                    transaction,
+                    &names_in_decision,
+                    &error.to_string(),
+                );
                 return Err(error);
             }
             Err(error) => {
@@ -911,11 +929,7 @@ mod tests {
     }
 
     /// Prepare a transaction that inserts one row, and answer its intent.
-    fn prepared(
-        database: &Database,
-        name: &str,
-        source: &str,
-    ) -> PreparedIntent {
+    fn prepared(database: &Database, name: &str, source: &str) -> PreparedIntent {
         let mut transaction = database.begin();
         transaction
             .execute_with(&crate::security::Session::system(), source, &[])
@@ -927,16 +941,8 @@ mod tests {
     fn a_transaction_across_two_databases_commits_in_both() {
         let (_left, _right, left, right) = pair();
         let intents = vec![
-            prepared(
-                &left.database,
-                "left",
-                "a | insert { id: 1, v: 10 }",
-            ),
-            prepared(
-                &right.database,
-                "right",
-                "b | insert { id: 2, v: 20 }",
-            ),
+            prepared(&left.database, "left", "a | insert { id: 1, v: 10 }"),
+            prepared(&right.database, "right", "b | insert { id: 2, v: 20 }"),
         ];
         // Nothing is visible while only the intents exist.
         assert_eq!(count(&left.database, "a | count"), 0);
@@ -959,11 +965,7 @@ mod tests {
     #[test]
     fn an_intent_with_no_decision_is_dropped_by_recovery() {
         let (_left, _right, left, _right_participant) = pair();
-        let intent = prepared(
-            &left.database,
-            "left",
-            "a | insert { id: 5, v: 50 }",
-        );
+        let intent = prepared(&left.database, "left", "a | insert { id: 5, v: 50 }");
         left.database.prepare_distributed(9, &intent).unwrap();
         assert_eq!(count(&left.database, "a | count"), 0);
         let recovered = recover(&left.database).unwrap();
@@ -980,11 +982,7 @@ mod tests {
     #[test]
     fn recovery_applies_an_intent_whose_decision_is_commit() {
         let (_left, _right, left, _right_participant) = pair();
-        let intent = prepared(
-            &left.database,
-            "left",
-            "a | insert { id: 6, v: 60 }",
-        );
+        let intent = prepared(&left.database, "left", "a | insert { id: 6, v: 60 }");
         left.database.prepare_distributed(10, &intent).unwrap();
         let record = DecisionRecord {
             transaction: 10,
@@ -1004,11 +1002,7 @@ mod tests {
     #[test]
     fn an_intent_whose_participant_is_not_named_is_refused() {
         let (_left, _right, left, _right_participant) = pair();
-        let intent = prepared(
-            &left.database,
-            "elsewhere",
-            "a | insert { id: 7, v: 70 }",
-        );
+        let intent = prepared(&left.database, "elsewhere", "a | insert { id: 7, v: 70 }");
         let error = commit(std::slice::from_ref(&left), 11, vec![intent]).unwrap_err();
         assert!(error.to_string().contains("elsewhere"), "{error}");
         assert_eq!(count(&left.database, "a | count"), 0);
@@ -1085,10 +1079,19 @@ mod tests {
             .database
             .execute("a | insert { id: 1, v: 99 }")
             .unwrap_err();
-        assert!(error.to_string().contains("prepared distributed transaction 20"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("prepared distributed transaction 20"),
+            "{error}"
+        );
         // An unrelated key is free.
-        left.database.execute("a | insert { id: 2, v: 20 }").unwrap();
-        left.database.decide_distributed(20, &commit_record(20)).unwrap();
+        left.database
+            .execute("a | insert { id: 2, v: 20 }")
+            .unwrap();
+        left.database
+            .decide_distributed(20, &commit_record(20))
+            .unwrap();
         assert_eq!(
             left.database.commit_distributed(20, &[]).unwrap(),
             crate::database::CommitOutcome::Committed
@@ -1109,7 +1112,9 @@ mod tests {
     #[test]
     fn prepare_validates_the_snapshot_so_commit_cannot_conflict_later() {
         let (_left, _right, left, _right_participant) = pair();
-        left.database.execute("a | insert { id: 3, v: 30 }").unwrap();
+        left.database
+            .execute("a | insert { id: 3, v: 30 }")
+            .unwrap();
         let mut transaction = left.database.begin();
         transaction
             .execute_with(
@@ -1152,9 +1157,13 @@ mod tests {
         let (_left, _right, left, _right_participant) = pair();
         let intent = prepared(&left.database, "left", "a | insert { id: 5, v: 50 }");
         left.database.prepare_distributed(24, &intent).unwrap();
-        left.database.decide_distributed(24, &commit_record(24)).unwrap();
+        left.database
+            .decide_distributed(24, &commit_record(24))
+            .unwrap();
         // The same decision again is accepted; the opposite one never is.
-        left.database.decide_distributed(24, &commit_record(24)).unwrap();
+        left.database
+            .decide_distributed(24, &commit_record(24))
+            .unwrap();
         assert!(left.database.abort_distributed(24, &[], "late").is_err());
         left.database.commit_distributed(24, &[]).unwrap();
         assert!(left.database.abort_distributed(24, &[], "late").is_err());
@@ -1162,7 +1171,9 @@ mod tests {
         // An abort is final too, and a prepare that arrives after it is
         // refused rather than resurrecting the transaction.
         let other = prepared(&left.database, "left", "a | insert { id: 6, v: 60 }");
-        left.database.abort_distributed(25, &[], "coordinator gave up").unwrap();
+        left.database
+            .abort_distributed(25, &[], "coordinator gave up")
+            .unwrap();
         assert!(left.database.prepare_distributed(25, &other).is_err());
         assert!(left.database.commit_distributed(25, &[]).is_err());
         assert_eq!(count(&left.database, "a | where id == 6 | count"), 0);
@@ -1186,7 +1197,12 @@ mod tests {
         assert!(database.prepared_intent(26).unwrap().is_some());
         assert_eq!(database.prepared_transaction_count(), 1);
         let error = database.execute("a | insert { id: 7, v: 71 }").unwrap_err();
-        assert!(error.to_string().contains("prepared distributed transaction 26"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("prepared distributed transaction 26"),
+            "{error}"
+        );
         // The coordinator's commit arrives and is applied exactly once.
         database.decide_distributed(26, &commit_record(26)).unwrap();
         database.commit_distributed(26, &[]).unwrap();
@@ -1211,7 +1227,10 @@ mod tests {
         assert!(database.prepared_intent(27).unwrap().is_none());
         assert_eq!(database.prepared_transaction_count(), 0);
         assert!(matches!(
-            database.decision_record(27).unwrap().map(|record| record.decision),
+            database
+                .decision_record(27)
+                .unwrap()
+                .map(|record| record.decision),
             Some(Decision::Abort { .. })
         ));
         database.execute("a | insert { id: 8, v: 81 }").unwrap();
@@ -1269,10 +1288,16 @@ mod tests {
             // Whichever ran first, the abort is the final word and no intent or
             // lock outlives it.
             assert!(matches!(
-                database.decision_record(transaction).unwrap().map(|r| r.decision),
+                database
+                    .decision_record(transaction)
+                    .unwrap()
+                    .map(|r| r.decision),
                 Some(Decision::Abort { .. })
             ));
-            assert!(database.prepared_intent(transaction).unwrap().is_none(), "round {round}");
+            assert!(
+                database.prepared_intent(transaction).unwrap().is_none(),
+                "round {round}"
+            );
         }
         assert_eq!(database.prepared_transaction_count(), 0);
     }

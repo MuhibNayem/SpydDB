@@ -114,9 +114,8 @@ impl Database {
 
     fn lock_write(&self) -> SpydResult<ReplicaLock<'_>> {
         let key = db_key(self);
-        let (reads, writes) = LOCK_DEPTH.with(|map| {
-            map.borrow().get(&key).copied().unwrap_or((0, 0))
-        });
+        let (reads, writes) =
+            LOCK_DEPTH.with(|map| map.borrow().get(&key).copied().unwrap_or((0, 0)));
         if writes > 0 {
             LOCK_DEPTH.with(|map| {
                 let mut map = map.borrow_mut();
@@ -134,17 +133,13 @@ impl Database {
         LOCK_DEPTH.with(|map| {
             map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
         });
-        Ok(ReplicaLock::Exclusive {
-            key,
-            _guard: guard,
-        })
+        Ok(ReplicaLock::Exclusive { key, _guard: guard })
     }
 
     fn try_lock_write(&self) -> Option<ReplicaLock<'_>> {
         let key = db_key(self);
-        let (reads, writes) = LOCK_DEPTH.with(|map| {
-            map.borrow().get(&key).copied().unwrap_or((0, 0))
-        });
+        let (reads, writes) =
+            LOCK_DEPTH.with(|map| map.borrow().get(&key).copied().unwrap_or((0, 0)));
         if writes > 0 {
             LOCK_DEPTH.with(|map| {
                 map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
@@ -158,17 +153,13 @@ impl Database {
         LOCK_DEPTH.with(|map| {
             map.borrow_mut().entry(key).or_insert((0, 0)).1 += 1;
         });
-        Some(ReplicaLock::Exclusive {
-            key,
-            _guard: guard,
-        })
+        Some(ReplicaLock::Exclusive { key, _guard: guard })
     }
 
     fn lock_read(&self) -> ReplicaLock<'_> {
         let key = db_key(self);
-        let (reads, writes) = LOCK_DEPTH.with(|map| {
-            map.borrow().get(&key).copied().unwrap_or((0, 0))
-        });
+        let (reads, writes) =
+            LOCK_DEPTH.with(|map| map.borrow().get(&key).copied().unwrap_or((0, 0)));
         if writes > 0 || reads > 0 {
             LOCK_DEPTH.with(|map| {
                 map.borrow_mut().entry(key).or_insert((0, 0)).0 += 1;
@@ -179,10 +170,7 @@ impl Database {
         LOCK_DEPTH.with(|map| {
             map.borrow_mut().entry(key).or_insert((0, 0)).0 += 1;
         });
-        ReplicaLock::Shared {
-            key,
-            _guard: guard,
-        }
+        ReplicaLock::Shared { key, _guard: guard }
     }
 
     /// Exclusive replication scope used by writes, DDL, transactions, and recovery.

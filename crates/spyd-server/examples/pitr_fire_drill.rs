@@ -46,7 +46,9 @@ fn run_backup(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--data-dir" => data_dir = Some(PathBuf::from(next_val(&mut args, "--data-dir")?)),
-            "--backup-dir" => backup_dir = Some(PathBuf::from(next_val(&mut args, "--backup-dir")?)),
+            "--backup-dir" => {
+                backup_dir = Some(PathBuf::from(next_val(&mut args, "--backup-dir")?))
+            }
             "--wal-archive-dir" => {
                 wal_archive_dir = Some(PathBuf::from(next_val(&mut args, "--wal-archive-dir")?))
             }
@@ -64,7 +66,9 @@ fn run_backup(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let database = Arc::new(Database::open(&config).map_err(|e| format!("open failed: {e}"))?);
 
     database
-        .execute("create collection ledger { id: u64 primary, account: text, amount: i64, wave: u64 }")
+        .execute(
+            "create collection ledger { id: u64 primary, account: text, amount: i64, wave: u64 }",
+        )
         .map_err(|e| format!("create collection failed: {e}"))?;
 
     // Wave 1: pre-backup baseline rows (ids 1..=200).
@@ -217,7 +221,9 @@ fn run_restore(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut verify_tamper = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--backup-dir" => backup_dir = Some(PathBuf::from(next_val(&mut args, "--backup-dir")?)),
+            "--backup-dir" => {
+                backup_dir = Some(PathBuf::from(next_val(&mut args, "--backup-dir")?))
+            }
             "--wal-archive-dir" => {
                 wal_archive_dir = Some(PathBuf::from(next_val(&mut args, "--wal-archive-dir")?))
             }

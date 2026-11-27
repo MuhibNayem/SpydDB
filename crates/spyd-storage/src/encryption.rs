@@ -145,12 +145,7 @@ impl StorageCipher {
         seal_with(&keys.active, nonce, aad, plaintext)
     }
 
-    fn open(
-        &self,
-        nonce: &[u8; NONCE_SIZE],
-        aad: &[u8],
-        ciphertext: &[u8],
-    ) -> SpydResult<Vec<u8>> {
+    fn open(&self, nonce: &[u8; NONCE_SIZE], aad: &[u8], ciphertext: &[u8]) -> SpydResult<Vec<u8>> {
         let keys = self.keys.read();
         if let Ok(plaintext) = open_with(&keys.active, nonce, aad, ciphertext) {
             return Ok(plaintext);
@@ -178,12 +173,7 @@ impl StorageCipher {
     }
 
     /// Decrypt a write-ahead log payload.
-    pub fn decrypt_wal(
-        &self,
-        lsn: u64,
-        record_type: u8,
-        ciphertext: &[u8],
-    ) -> SpydResult<Vec<u8>> {
+    pub fn decrypt_wal(&self, lsn: u64, record_type: u8, ciphertext: &[u8]) -> SpydResult<Vec<u8>> {
         let nonce = wal_nonce(lsn, record_type);
         self.open(&nonce, &wal_aad(lsn, record_type), ciphertext)
     }
@@ -207,9 +197,8 @@ impl StorageCipher {
             )));
         }
         let mut nonce = [0u8; NONCE_SIZE];
-        getrandom::getrandom(&mut nonce).map_err(|error| {
-            SpydError::Internal(format!("cannot obtain a page nonce: {error}"))
-        })?;
+        getrandom::getrandom(&mut nonce)
+            .map_err(|error| SpydError::Internal(format!("cannot obtain a page nonce: {error}")))?;
         let raw = page.as_bytes();
         let sealed = self.seal(
             &nonce,

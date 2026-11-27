@@ -162,16 +162,9 @@ pub(crate) fn resolve(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
 
 fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
     Ok(match plan {
-        Plan::LockRows {
-            input,
-            collection,
-            key_fields,
-            policy,
-        } => Plan::LockRows {
+        Plan::LockRows { input, targets } => Plan::LockRows {
             input: Box::new(resolve_plan(*input, runtime)?),
-            collection,
-            key_fields,
-            policy,
+            targets,
         },
         // An external table holds no expression, so no subquery can be in it.
         Plan::External { columns, table } => Plan::External { columns, table },
@@ -393,9 +386,15 @@ fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
             from,
             to,
             weight,
+            direction,
+            mut start,
             mut hops,
+            graph_index,
             columns,
         } => {
+            if let Some(expr) = &mut start {
+                resolve_expr(expr, runtime)?;
+            }
             resolve_expr(&mut hops, runtime)?;
             Plan::Walk {
                 input: Box::new(resolve(*input, runtime)?),
@@ -403,7 +402,40 @@ fn resolve_plan(plan: Plan, runtime: &Runtime<'_>) -> SpydResult<Plan> {
                 from,
                 to,
                 weight,
+                direction,
+                start,
                 hops,
+                graph_index,
+                columns,
+            }
+        }
+        Plan::GraphAlgo {
+            input,
+            edges,
+            from,
+            to,
+            mut algo,
+            graph_index,
+            columns,
+        } => {
+            let mut err: Option<spyd_core::SpydError> = None;
+            algo.visit_exprs_mut(&mut |expr| {
+                if err.is_none()
+                    && let Err(e) = resolve_expr(expr, runtime)
+                {
+                    err = Some(e);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Plan::GraphAlgo {
+                input: Box::new(resolve(*input, runtime)?),
+                edges: Box::new(resolve(*edges, runtime)?),
+                from,
+                to,
+                algo,
+                graph_index,
                 columns,
             }
         }

@@ -29,6 +29,16 @@ pub const MAX_NESTING: usize = 64;
 
 /// Parse every statement of `source`.
 pub fn parse(source: &str) -> SpydResult<Script> {
+    if crate::graph_match::looks_like_match(source) {
+        let gm = crate::graph_match::parse_match(source)?;
+        let span = gm.span;
+        return Ok(Script {
+            statements: vec![Statement {
+                kind: StatementKind::GraphMatch(Box::new(gm)),
+                span,
+            }],
+        });
+    }
     let tokens = tokenize(source)?;
     let mut parser = Parser {
         source,
@@ -271,9 +281,7 @@ impl Parser<'_> {
     }
 
     /// A collation name, written as an identifier or a quoted locale tag.
-    fn collation_value(
-        &mut self,
-    ) -> SpydResult<(crate::collation::Collation, crate::token::Span)> {
+    fn collation_value(&mut self) -> SpydResult<(crate::collation::Collation, crate::token::Span)> {
         let (written, span) = match self.kind().clone() {
             TokenKind::Identifier { name, .. } => (name, self.peek().span),
             TokenKind::String(text) => (text, self.peek().span),
@@ -584,29 +592,39 @@ impl Parser<'_> {
         loop {
             if self.eat_keyword(Keyword::In) || self.eat_word("in") {
                 if saw_targets {
-                    return Err(self.error_at(self.peek().span, "duplicate `in` clause in `search`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `in` clause in `search`")
+                    );
                 }
                 saw_targets = true;
                 targets = self.search_targets()?;
             } else if self.eat_word("boost") {
                 if saw_boosts {
-                    return Err(self.error_at(self.peek().span, "duplicate `boost` clause in `search`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `boost` clause in `search`")
+                    );
                 }
                 saw_boosts = true;
                 boosts = self.search_boosts()?;
             } else if self.eat_word("min_match") {
                 if min_match.is_some() {
-                    return Err(self.error_at(self.peek().span, "duplicate `min_match` clause in `search`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `min_match` clause in `search`")
+                    );
                 }
                 min_match = Some(self.search_clause_expr()?);
             } else if self.eat_keyword(Keyword::Take) || self.eat_word("limit") {
                 if take.is_some() {
-                    return Err(self.error_at(self.peek().span, "duplicate `take` clause in `search`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `take` clause in `search`")
+                    );
                 }
                 take = Some(self.search_clause_expr()?);
             } else if self.eat_keyword(Keyword::Skip) || self.eat_word("offset") {
                 if skip.is_some() {
-                    return Err(self.error_at(self.peek().span, "duplicate `skip` clause in `search`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `skip` clause in `search`")
+                    );
                 }
                 skip = Some(self.search_clause_expr()?);
             } else {
@@ -634,13 +652,17 @@ impl Parser<'_> {
         loop {
             if self.eat_keyword(Keyword::In) || self.eat_word("in") {
                 if saw_targets {
-                    return Err(self.error_at(self.peek().span, "duplicate `in` clause in `suggest`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `in` clause in `suggest`")
+                    );
                 }
                 saw_targets = true;
                 targets = self.search_targets()?;
             } else if self.eat_keyword(Keyword::Take) || self.eat_word("limit") {
                 if take.is_some() {
-                    return Err(self.error_at(self.peek().span, "duplicate `take` clause in `suggest`"));
+                    return Err(
+                        self.error_at(self.peek().span, "duplicate `take` clause in `suggest`")
+                    );
                 }
                 take = Some(self.search_clause_expr()?);
             } else {
@@ -699,7 +721,11 @@ impl Parser<'_> {
         let mut last_end = self.tokens[self.position - 1].span.end;
         loop {
             let tok = self.peek();
-            if tok.kind == TokenKind::Dot && schema.is_none() && !pattern.contains('*') && tok.span.start == last_end {
+            if tok.kind == TokenKind::Dot
+                && schema.is_none()
+                && !pattern.contains('*')
+                && tok.span.start == last_end
+            {
                 schema = Some(std::mem::take(&mut pattern));
                 self.advance();
                 let Some(next) = self.search_target_fragment() else {
@@ -920,7 +946,8 @@ impl Parser<'_> {
         loop {
             if self.eat_word("language") {
                 let lang_span = self.peek().span;
-                let word = self.word("function language (`spydql`, `sql`, `plpgsql`, or `wasm`)")?;
+                let word =
+                    self.word("function language (`spydql`, `sql`, `plpgsql`, or `wasm`)")?;
                 language = match word.to_ascii_lowercase().as_str() {
                     "spydql" => crate::catalog::FunctionLanguage::Spydql,
                     "sql" => crate::catalog::FunctionLanguage::Sql,
@@ -1048,10 +1075,12 @@ impl Parser<'_> {
             }
             let _ = self.eat(&TokenKind::Comma);
         }
-        let init_source = init_source
-            .ok_or_else(|| self.error_at(name.span, "aggregate definition requires `init <expr>`"))?;
-        let step_source = step_source
-            .ok_or_else(|| self.error_at(name.span, "aggregate definition requires `step <expr>`"))?;
+        let init_source = init_source.ok_or_else(|| {
+            self.error_at(name.span, "aggregate definition requires `init <expr>`")
+        })?;
+        let step_source = step_source.ok_or_else(|| {
+            self.error_at(name.span, "aggregate definition requires `step <expr>`")
+        })?;
         Ok(StatementKind::CreateAggregate {
             name,
             input_type,
@@ -1137,8 +1166,7 @@ impl Parser<'_> {
             || (self.at_word("cursor")
                 && matches!(self.peek_at(1).kind, TokenKind::Identifier { .. })
                 && self.peek_at(2).kind == TokenKind::Assign)
-            || (self.at_word("fetch")
-                && (self.word_at(1, "cursor") || self.word_at(1, "from")))
+            || (self.at_word("fetch") && (self.word_at(1, "cursor") || self.word_at(1, "from")))
             || (self.at_word("close") && self.word_at(1, "cursor"))
             || (self.at_word("return") && self.peek_at(1).kind != TokenKind::Pipe)
             || (self.at_word("raise") && self.peek_at(1).kind != TokenKind::Pipe)
@@ -1513,7 +1541,10 @@ impl Parser<'_> {
                 stmts
             };
             if statements.is_empty() {
-                return Err(self.error_at(block_start, "a procedure block needs at least one statement"));
+                return Err(self.error_at(
+                    block_start,
+                    "a procedure block needs at least one statement",
+                ));
             }
             ProcedureBodyKind::Block {
                 statements,
@@ -1807,7 +1838,9 @@ impl Parser<'_> {
             _ if self.at_word("stream") && self.word_at(1, "job") => {
                 self.advance();
                 self.advance();
-                Ok(StatementKind::CreateStreamJob(self.stream_job_definition()?))
+                Ok(StatementKind::CreateStreamJob(
+                    self.stream_job_definition()?,
+                ))
             }
             _ if self.at_word("continuous") => {
                 self.advance();
@@ -2816,7 +2849,10 @@ impl Parser<'_> {
                 self.source
                     .get(transform_start..end)
                     .ok_or_else(|| {
-                        self.error_at(Span::new(transform_start, end), "the transform is out of range")
+                        self.error_at(
+                            Span::new(transform_start, end),
+                            "the transform is out of range",
+                        )
                     })?
                     .to_owned(),
             )
@@ -2884,9 +2920,7 @@ impl Parser<'_> {
             Some(
                 self.source
                     .get(expression.span.start..expression.span.end)
-                    .ok_or_else(|| {
-                        self.error_at(expression.span, "the predicate is out of range")
-                    })?
+                    .ok_or_else(|| self.error_at(expression.span, "the predicate is out of range"))?
                     .to_owned(),
             )
         } else {
@@ -3006,10 +3040,7 @@ impl Parser<'_> {
     fn interval_micros(&mut self, expression: &Expression) -> SpydResult<u64> {
         match &expression.kind {
             ExpressionKind::Literal(Literal::Duration(nanoseconds)) => Ok(nanoseconds / 1_000),
-            _ => Err(self.error_at(
-                expression.span,
-                "expected a duration such as `7d` or `12h`",
-            )),
+            _ => Err(self.error_at(expression.span, "expected a duration such as `7d` or `12h`")),
         }
     }
 
@@ -3023,9 +3054,9 @@ impl Parser<'_> {
             }
             TokenKind::Number(text) => {
                 self.advance();
-                text.replace('_', "").parse::<u64>().map_err(|_| {
-                    self.error_at(span, format!("expected {what}, found `{text}`"))
-                })
+                text.replace('_', "")
+                    .parse::<u64>()
+                    .map_err(|_| self.error_at(span, format!("expected {what}, found `{text}`")))
             }
             _ => self.unexpected(what),
         }
@@ -3060,9 +3091,7 @@ impl Parser<'_> {
             let text = self
                 .source
                 .get(expression.span.start..expression.span.end)
-                .ok_or_else(|| {
-                    self.error_at(expression.span, "the predicate is out of range")
-                })?
+                .ok_or_else(|| self.error_at(expression.span, "the predicate is out of range"))?
                 .to_owned();
             Some(text)
         } else {
@@ -3850,14 +3879,49 @@ impl Parser<'_> {
         let kind = match word {
             "lock_rows" => {
                 self.advance();
-                let policy = if self.eat_word("nowait") {
-                    crate::LockPolicy::NoWait
-                } else if self.eat_word("skip_locked") {
-                    crate::LockPolicy::SkipLocked
-                } else {
-                    crate::LockPolicy::default()
-                };
-                OperationKind::ForUpdate(policy)
+                let mut clauses = Vec::new();
+                loop {
+                    let mode = if self.eat_word("share") {
+                        crate::LockMode::Shared
+                    } else {
+                        let _ = self.eat_word("update");
+                        crate::LockMode::Exclusive
+                    };
+                    let mut targets = Vec::new();
+                    if self.eat_word("of") {
+                        loop {
+                            targets.push(self.object_name("a relation name after `of`")?);
+                            if !self.at(&TokenKind::Comma) {
+                                break;
+                            }
+                            let starts_next_clause = self.word_at(1, "update")
+                                || self.word_at(1, "share")
+                                || self.word_at(1, "of")
+                                || self.word_at(1, "nowait")
+                                || self.word_at(1, "skip_locked");
+                            if starts_next_clause {
+                                break;
+                            }
+                            self.advance();
+                        }
+                    }
+                    let policy = if self.eat_word("nowait") {
+                        crate::LockPolicy::NoWait
+                    } else if self.eat_word("skip_locked") {
+                        crate::LockPolicy::SkipLocked
+                    } else {
+                        crate::LockPolicy::default()
+                    };
+                    clauses.push(crate::ast::RowLockClause {
+                        mode,
+                        policy,
+                        targets,
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                OperationKind::LockRows(clauses)
             }
             "extend" => {
                 self.advance();
@@ -3883,6 +3947,13 @@ impl Parser<'_> {
             }
             "walk" => {
                 self.advance();
+                let direction = self.graph_direction_before_over();
+                let start = if self.at_word("from") && !self.word_at(1, "over") {
+                    self.advance();
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
                 let hops = self.expression()?;
                 self.expect_word("over")?;
                 let from = self.name("the field an edge starts at")?;
@@ -3894,10 +3965,153 @@ impl Parser<'_> {
                     None
                 };
                 OperationKind::Walk {
+                    direction,
+                    start,
                     hops,
                     from,
                     to,
                     weight,
+                }
+            }
+            "shortest_path" => {
+                self.advance();
+                let direction = self.graph_direction_before_over();
+                let start = if self.eat_word("from") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                self.expect_word("to")?;
+                let target = self.expression()?;
+                let max_hops = if self.eat_word("max_hops") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                self.expect_word("over")?;
+                let from = self.name("the field an edge starts at")?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let to = self.name("the field an edge ends at")?;
+                let weight = if self.eat_word("weight") {
+                    Some(self.name("the field holding an edge's weight")?)
+                } else {
+                    None
+                };
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::ShortestPath {
+                        direction,
+                        start,
+                        target,
+                        max_hops,
+                        weight,
+                    },
+                    from,
+                    to,
+                }
+            }
+            "graph_degree" => {
+                self.advance();
+                let node = if self.eat_word("for") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Degree { node },
+                    from,
+                    to,
+                }
+            }
+            "pagerank" => {
+                self.advance();
+                let mut damping = None;
+                let mut tolerance = None;
+                let mut iterations = None;
+                while !self.at_word("over") {
+                    if self.eat_word("damping") {
+                        damping = Some(self.expression()?);
+                    } else if self.eat_word("tolerance") {
+                        tolerance = Some(self.expression()?);
+                    } else if self.eat_word("iterations") {
+                        iterations = Some(self.expression()?);
+                    } else {
+                        return self.unexpected("`damping`, `tolerance`, `iterations`, or `over`");
+                    }
+                }
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::PageRank {
+                        damping,
+                        tolerance,
+                        iterations,
+                    },
+                    from,
+                    to,
+                }
+            }
+            "components" => {
+                self.advance();
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Components,
+                    from,
+                    to,
+                }
+            }
+            "strongly_connected_components" => {
+                self.advance();
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::StronglyConnectedComponents,
+                    from,
+                    to,
+                }
+            }
+            "graph_communities" => {
+                self.advance();
+                let iterations = if self.eat_word("iterations") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Communities { iterations },
+                    from,
+                    to,
+                }
+            }
+            "graph_betweenness" => {
+                self.advance();
+                let normalized = if self.eat_word("normalized") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Betweenness { normalized },
+                    from,
+                    to,
+                }
+            }
+            "graph_closeness" => {
+                self.advance();
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Closeness,
+                    from,
+                    to,
+                }
+            }
+            "graph_triangles" => {
+                self.advance();
+                let (from, to) = self.over_edge_pair()?;
+                OperationKind::GraphAlgo {
+                    kind: crate::ast::GraphAlgoKind::Triangles,
+                    from,
+                    to,
                 }
             }
             "right_join" => self.join(JoinKind::Right)?,
@@ -3923,6 +4137,28 @@ impl Parser<'_> {
             _ => return self.unexpected("a pipeline operation"),
         };
         Ok(kind)
+    }
+
+    fn graph_direction_before_over(&mut self) -> crate::ml::GraphDirection {
+        if self.eat_keyword(Keyword::In) {
+            crate::ml::GraphDirection::Incoming
+        } else if self.at_word("out") && !self.word_at(1, "over") {
+            self.advance();
+            crate::ml::GraphDirection::Outgoing
+        } else if self.at_word("both") && !self.word_at(1, "over") {
+            self.advance();
+            crate::ml::GraphDirection::Both
+        } else {
+            crate::ml::GraphDirection::Outgoing
+        }
+    }
+
+    fn over_edge_pair(&mut self) -> SpydResult<(Name, Name)> {
+        self.expect_word("over")?;
+        let from = self.name("the field an edge starts at")?;
+        self.expect(&TokenKind::Comma, "`,`")?;
+        let to = self.name("the field an edge ends at")?;
+        Ok((from, to))
     }
 
     fn expression_list(&mut self) -> SpydResult<Vec<Expression>> {

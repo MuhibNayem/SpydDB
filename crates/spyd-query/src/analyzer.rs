@@ -148,7 +148,9 @@ pub enum Bound {
     /// `create transform …`.
     CreateTransform(crate::ast::TransformDefinition),
     /// `run transform …`.
-    RunTransform { name: Name },
+    RunTransform {
+        name: Name,
+    },
     /// `drop transform …`.
     DropTransform {
         name: Name,
@@ -164,7 +166,9 @@ pub enum Bound {
     /// `create pipeline …`.
     CreatePipeline(crate::ast::PipelineDefinition),
     /// `run pipeline …`.
-    RunPipeline { name: Name },
+    RunPipeline {
+        name: Name,
+    },
     /// `drop pipeline …`.
     DropPipeline {
         name: Name,
@@ -173,7 +177,9 @@ pub enum Bound {
     /// `create stream job …`.
     CreateStreamJob(crate::ast::StreamJobDefinition),
     /// `run stream job …`.
-    RunStreamJob { name: Name },
+    RunStreamJob {
+        name: Name,
+    },
     /// `drop stream job …`.
     DropStreamJob {
         name: Name,
@@ -359,6 +365,7 @@ pub enum Bound {
     },
     GlobalSearch(BoundGlobalSearch),
     Suggest(BoundSuggest),
+    GraphMatch(crate::graph_match::BoundGraphMatch),
 }
 
 /// One target collection selected for `search` or `suggest`, paired with its
@@ -396,7 +403,10 @@ pub enum SystemReport {
     BufferPool,
     Wal,
     Storage,
-    Collection { schema: String, name: String },
+    Collection {
+        schema: String,
+        name: String,
+    },
     Collections,
     Collations,
     Partitions,
@@ -567,7 +577,7 @@ pub struct ProcedureWhileLoop {
 #[derive(Debug, Clone)]
 pub enum ProcedureTransactionStatement {
     /// A read whose rows are discarded unless it is the last statement.
-    Query(Plan),
+    Query(Box<Plan>),
     /// A data write; its affected count and returning rows are discarded
     /// unless it is the last statement.
     Write(Box<Bound>),
@@ -987,9 +997,12 @@ pub(crate) fn analyze_procedure_body(
                             if last {
                                 final_plan = Some(plan.clone());
                             }
-                            analyzed.push(ProcedureTransactionStatement::Query(plan));
+                            analyzed.push(ProcedureTransactionStatement::Query(Box::new(plan)));
                         }
-                        Bound::Insert(_) | Bound::Update(_) | Bound::Delete(_) | Bound::Merge(_) => {
+                        Bound::Insert(_)
+                        | Bound::Update(_)
+                        | Bound::Delete(_)
+                        | Bound::Merge(_) => {
                             analyzed.push(ProcedureTransactionStatement::Write(Box::new(bound)));
                         }
                         _ => {
@@ -1420,8 +1433,7 @@ fn analyze_proc_stmts(
                     TriggerScope::None,
                 )
                 .with_record_columns(cursors);
-                let plan =
-                    procedure_query_plan(&mut analyzer, query, source_text, "return query")?;
+                let plan = procedure_query_plan(&mut analyzer, query, source_text, "return query")?;
                 *rep_plan = Some(plan.clone());
                 out.push(AnalyzedProcStmt::ReturnQuery {
                     plan,
@@ -2713,9 +2725,8 @@ impl<'a> Analyzer<'a> {
                 // carry is refused when it is created rather than when its
                 // consumer first reads.
                 if let Some(filter) = &definition.filter {
-                    let parsed = crate::parser::parse_expression(filter).map_err(|error| {
-                        self.error(definition.name.span, error.to_string())
-                    })?;
+                    let parsed = crate::parser::parse_expression(filter)
+                        .map_err(|error| self.error(definition.name.span, error.to_string()))?;
                     self.change_predicate(&parsed, definition.name.span)?;
                 }
                 Ok(Bound::CreateChangeStream(definition.clone()))
@@ -2770,9 +2781,7 @@ impl<'a> Analyzer<'a> {
             StatementKind::CreateStreamJob(definition) => {
                 Ok(Bound::CreateStreamJob(definition.clone()))
             }
-            StatementKind::RunStreamJob { name } => {
-                Ok(Bound::RunStreamJob { name: name.clone() })
-            }
+            StatementKind::RunStreamJob { name } => Ok(Bound::RunStreamJob { name: name.clone() }),
             StatementKind::DropStreamJob { name, if_exists } => Ok(Bound::DropStreamJob {
                 name: name.clone(),
                 if_exists: *if_exists,
@@ -2913,6 +2922,7 @@ impl<'a> Analyzer<'a> {
             StatementKind::Merge(merge) => self.merge_statement(merge),
             StatementKind::GlobalSearch(search) => self.global_search(search),
             StatementKind::Suggest(suggest) => self.suggest_statement(suggest),
+            StatementKind::GraphMatch(gm) => self.graph_match_statement(gm),
             StatementKind::CreateRole(role) => Ok(Bound::CreateRole(role.clone())),
             StatementKind::CreateRulePolicy(policy) => Ok(Bound::CreateRulePolicy(policy.clone())),
             StatementKind::Policy(policy) => Ok(Bound::CreatePolicy(policy.clone())),
@@ -3053,10 +3063,8 @@ impl<'a> Analyzer<'a> {
                     match &target.schema {
                         Some(schema) => {
                             if !self.catalog.schema_exists(schema) {
-                                return Err(self.error(
-                                    target.span,
-                                    format!("there is no schema `{schema}`"),
-                                ));
+                                return Err(self
+                                    .error(target.span, format!("there is no schema `{schema}`")));
                             }
                             for collection in self.catalog.collections_in(schema) {
                                 if glob_match(&target.pattern, &collection.name)
@@ -3102,6 +3110,35 @@ impl<'a> Analyzer<'a> {
             });
         }
         Ok((explicit_targets, secured))
+    }
+
+    fn graph_match_statement(
+        &mut self,
+        stmt: &crate::graph_match::GraphMatchStatement,
+    ) -> SpydResult<Bound> {
+        let mut params = std::mem::take(&mut self.parameters);
+        let result = crate::graph_match::analyze_match_statement(
+            stmt,
+            self.catalog,
+            self.source,
+            &mut params,
+            &mut |target| {
+                let coll = match target {
+                    crate::graph_match::MatchCollectionRef::ByName(name) => {
+                        self.collection(name)?
+                    }
+                    crate::graph_match::MatchCollectionRef::Known(coll) => coll,
+                };
+                let Plan::Scan(scan) = self.secure_scan(scan_of(Arc::clone(&coll)))? else {
+                    return Err(SpydError::Internal(
+                        "expected a scan plan for collection".to_owned(),
+                    ));
+                };
+                Ok((coll, *scan))
+            },
+        );
+        self.parameters = params;
+        Ok(Bound::GraphMatch(result?))
     }
 }
 
@@ -3191,11 +3228,7 @@ impl<'a> Analyzer<'a> {
     /// `time`, `tenant`, `before` and `after`, and a predicate may only name
     /// those. Checking here is what refuses a typo when the stream is created
     /// rather than when its consumer reads.
-    fn change_predicate(
-        &mut self,
-        predicate: &Expression,
-        span: Span,
-    ) -> SpydResult<()> {
+    fn change_predicate(&mut self, predicate: &Expression, span: Span) -> SpydResult<()> {
         const COLUMNS: [&str; 7] = [
             "kind",
             "collection",
@@ -3548,8 +3581,10 @@ impl<'a> Analyzer<'a> {
                 data_type,
             });
         }
-        let param_types: Vec<DataType> =
-            resolved_params.iter().map(|p| p.data_type.clone()).collect();
+        let param_types: Vec<DataType> = resolved_params
+            .iter()
+            .map(|p| p.data_type.clone())
+            .collect();
 
         match return_def {
             crate::ast::FunctionReturnDef::Table(cols) => {
@@ -3598,10 +3633,9 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(block) = &analyzed.block {
                     if block.has_writes {
-                        return Err(self.error(
-                            name.span,
-                            "table-valued functions must be read-only",
-                        ));
+                        return Err(
+                            self.error(name.span, "table-valued functions must be read-only")
+                        );
                     }
                     validate_udf_block_stmts(&block.statements, true, source, name.span)?;
                 } else {
@@ -3688,10 +3722,7 @@ impl<'a> Analyzer<'a> {
                         ));
                     };
                     if block.has_writes {
-                        return Err(self.error(
-                            name.span,
-                            "scalar functions must be read-only",
-                        ));
+                        return Err(self.error(name.span, "scalar functions must be read-only"));
                     }
                     validate_udf_block_stmts(&block.statements, false, source, name.span)?;
                     match ret_ty_opt {
@@ -3920,8 +3951,13 @@ impl<'a> Analyzer<'a> {
             None
         };
         let analysis_catalog = scratch_catalog.as_ref().unwrap_or(self.catalog);
-        let analyzed =
-            analyze_procedure_body(analysis_catalog, source, self.session, self.tenant, &resolved)?;
+        let analyzed = analyze_procedure_body(
+            analysis_catalog,
+            source,
+            self.session,
+            self.tenant,
+            &resolved,
+        )?;
         let for_source = analyzed.for_loop.map(|for_loop| for_loop.source);
         let transaction = analyzed.transaction;
         let block = analyzed.block;
@@ -5034,7 +5070,10 @@ impl<'a> Analyzer<'a> {
         if star {
             return Err(self.error(
                 span,
-                format!("`{}(*)` is not valid for a user-defined aggregate", uda.name),
+                format!(
+                    "`{}(*)` is not valid for a user-defined aggregate",
+                    uda.name
+                ),
             ));
         }
         let [arg_ast] = arguments else {
@@ -6239,38 +6278,71 @@ impl<'a> Analyzer<'a> {
         let span = operation.span;
         Ok(match &operation.kind {
             OperationKind::Walk {
+                direction,
+                start,
                 hops,
                 from,
                 to,
                 weight,
             } => {
-                // The walk reads the edges of the relation it is given, so the
-                // input has to be a scan of one collection with the three
-                // fields the walk names.
-                let find = |name: &crate::ast::Name| -> SpydResult<usize> {
+                let find = |name: &crate::ast::Name, what: &str| -> SpydResult<usize> {
                     plan.columns()
                         .iter()
                         .position(|column| column.name == name.value)
                         .ok_or_else(|| {
                             self.error(
                                 name.span,
-                                format!("`walk` names a field, and there is no `{}`", name.value),
+                                format!("`{what}` names a field, and there is no `{}`", name.value),
                             )
                         })
                 };
-                let (from, to) = (find(from)?, find(to)?);
-                let weight = weight.as_ref().map(find).transpose()?;
-                for position in std::iter::once(from)
-                    .chain(std::iter::once(to))
-                    .chain(weight)
-                {
-                    if !matches!(plan.columns()[position].ty, Type::Data(_)) {
+                let (from, to) = (find(from, "walk")?, find(to, "walk")?);
+                let weight = weight.as_ref().map(|w| find(w, "walk")).transpose()?;
+                for position in [from, to] {
+                    let Type::Data(dt) = &plan.columns()[position].ty else {
                         return Err(self.error(
                             span,
-                            "a graph node is an integer or a text, and this is not".to_owned(),
+                            "a graph node is an integer, uuid, or text, and this is not".to_owned(),
+                        ));
+                    };
+                    if !crate::catalog::is_graph_node_type(dt) {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "a graph node is an integer, uuid, or text, and `{}` is {dt}",
+                                plan.columns()[position].name
+                            ),
                         ));
                     }
                 }
+                if let Some(w) = weight {
+                    match &plan.columns()[w].ty {
+                        Type::Data(dt) if crate::catalog::is_graph_weight_type(dt) => {}
+                        _ => {
+                            return Err(
+                                self.error(span, "an edge weight must be numeric".to_owned())
+                            );
+                        }
+                    }
+                }
+                let node_ty = plan.columns()[from].ty.clone();
+                let start = match start {
+                    Some(expr) => {
+                        let typed = self.expression(expr, plan.columns())?;
+                        if !crate::types::comparable(&typed.ty, &node_ty) {
+                            return Err(self.error(
+                                expr.span,
+                                format!(
+                                    "`walk` start of type {} is incompatible with node type {}",
+                                    typed.ty.name(),
+                                    node_ty.name()
+                                ),
+                            ));
+                        }
+                        Some(typed.expr)
+                    }
+                    None => None,
+                };
                 let hops = self.expression(hops, &[])?;
                 if !matches!(
                     hops.ty,
@@ -6281,7 +6353,7 @@ impl<'a> Analyzer<'a> {
                 let column = Column {
                     name: "node".to_owned(),
                     qualifier: None,
-                    ty: plan.columns()[from].ty.clone(),
+                    ty: node_ty,
                     encrypted: false,
                     collation: plan.columns()[from].collation,
                 };
@@ -6292,9 +6364,6 @@ impl<'a> Analyzer<'a> {
                     encrypted: false,
                     collation: Collation::Binary,
                 };
-                // The graph a walk follows is the edge relation without the
-                // statement's filter: the filter selects which nodes the walk
-                // answers for, not which edges it may follow.
                 let edges = crate::plan::unfiltered(&plan);
                 Plan::Walk {
                     input: Box::new(plan),
@@ -6302,8 +6371,299 @@ impl<'a> Analyzer<'a> {
                     from,
                     to,
                     weight,
+                    direction: *direction,
+                    start,
                     hops: hops.expr,
+                    graph_index: None,
                     columns: vec![column, hop_column],
+                }
+            }
+            OperationKind::GraphAlgo { kind, from, to } => {
+                use crate::ast::GraphAlgoKind;
+                use crate::plan::BoundGraphAlgo;
+
+                let find = |name: &crate::ast::Name,
+                            what: &str|
+                 -> Result<usize, (crate::token::Span, String)> {
+                    plan.columns()
+                        .iter()
+                        .position(|column| column.name == name.value)
+                        .ok_or_else(|| {
+                            (
+                                name.span,
+                                format!("`{what}` names a field, and there is no `{}`", name.value),
+                            )
+                        })
+                };
+                let op_label = match kind {
+                    GraphAlgoKind::ShortestPath { .. } => "shortest_path",
+                    GraphAlgoKind::Degree { .. } => "graph_degree",
+                    GraphAlgoKind::PageRank { .. } => "pagerank",
+                    GraphAlgoKind::Components => "components",
+                    GraphAlgoKind::StronglyConnectedComponents => "strongly_connected_components",
+                    GraphAlgoKind::Communities { .. } => "graph_communities",
+                    GraphAlgoKind::Betweenness { .. } => "graph_betweenness",
+                    GraphAlgoKind::Closeness => "graph_closeness",
+                    GraphAlgoKind::Triangles => "graph_triangles",
+                };
+                let from = find(from, op_label).map_err(|(s, m)| self.error(s, m))?;
+                let to = find(to, op_label).map_err(|(s, m)| self.error(s, m))?;
+                for position in [from, to] {
+                    let Type::Data(dt) = &plan.columns()[position].ty else {
+                        return Err(self.error(
+                            span,
+                            "a graph node must be an integer, uuid, or text".to_owned(),
+                        ));
+                    };
+                    if !crate::catalog::is_graph_node_type(dt) {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "`{}` ({dt}) cannot serve as a graph node",
+                                plan.columns()[position].name
+                            ),
+                        ));
+                    }
+                }
+                let node_col = |name: &str| Column {
+                    name: name.to_owned(),
+                    qualifier: None,
+                    ty: plan.columns()[from].ty.clone(),
+                    encrypted: false,
+                    collation: plan.columns()[from].collation,
+                };
+                let typed_col = |name: &str, data_type: DataType| Column {
+                    name: name.to_owned(),
+                    qualifier: None,
+                    ty: Type::Data(data_type),
+                    encrypted: false,
+                    collation: Collation::Binary,
+                };
+                let node_ty = plan.columns()[from].ty.clone();
+                let (bound_algo, columns) = match kind {
+                    GraphAlgoKind::ShortestPath {
+                        direction,
+                        start,
+                        target,
+                        max_hops,
+                        weight,
+                    } => {
+                        let start = match start {
+                            Some(e) => {
+                                let t = self.expression(e, plan.columns())?;
+                                if !crate::types::comparable(&t.ty, &node_ty) {
+                                    return Err(self.error(
+                                        e.span,
+                                        format!(
+                                            "`shortest_path` start {} is incompatible with {}",
+                                            t.ty.name(),
+                                            node_ty.name()
+                                        ),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        let target_t = self.expression(target, plan.columns())?;
+                        if !crate::types::comparable(&target_t.ty, &node_ty) {
+                            return Err(self.error(
+                                target.span,
+                                format!(
+                                    "`shortest_path` target {} is incompatible with {}",
+                                    target_t.ty.name(),
+                                    node_ty.name()
+                                ),
+                            ));
+                        }
+                        let max_hops = match max_hops {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !t.ty.is_numeric() {
+                                    return Err(self.error(
+                                        e.span,
+                                        "`max_hops` must be an integer".to_owned(),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        let weight = weight
+                            .as_ref()
+                            .map(|w| find(w, op_label).map_err(|(s, m)| self.error(s, m)))
+                            .transpose()?;
+                        if let Some(w) = weight {
+                            match &plan.columns()[w].ty {
+                                Type::Data(dt) if crate::catalog::is_graph_weight_type(dt) => {}
+                                _ => {
+                                    return Err(self
+                                        .error(span, "an edge weight must be numeric".to_owned()));
+                                }
+                            }
+                        }
+                        let path_ty = DataType::Array {
+                            element: Box::new(node_ty.data_type()),
+                        };
+                        (
+                            BoundGraphAlgo::ShortestPath {
+                                direction: *direction,
+                                start,
+                                target: target_t.expr,
+                                max_hops,
+                                weight,
+                            },
+                            vec![
+                                node_col("start"),
+                                node_col("target"),
+                                typed_col("path", path_ty),
+                                typed_col("cost", DataType::F64),
+                                typed_col("hops", DataType::U64),
+                            ],
+                        )
+                    }
+                    GraphAlgoKind::Degree { node } => {
+                        let node = match node {
+                            Some(e) => {
+                                let t = self.expression(e, plan.columns())?;
+                                if !crate::types::comparable(&t.ty, &node_ty) {
+                                    return Err(self.error(
+                                        e.span,
+                                        format!(
+                                            "`graph_degree` target {} is incompatible with {}",
+                                            t.ty.name(),
+                                            node_ty.name()
+                                        ),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        (
+                            BoundGraphAlgo::Degree { node },
+                            vec![
+                                node_col("node"),
+                                typed_col("in_degree", DataType::U64),
+                                typed_col("out_degree", DataType::U64),
+                                typed_col("degree", DataType::U64),
+                            ],
+                        )
+                    }
+                    GraphAlgoKind::PageRank {
+                        damping,
+                        tolerance,
+                        iterations,
+                    } => {
+                        let damping = match damping {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !t.ty.is_numeric() {
+                                    return Err(
+                                        self.error(e.span, "`damping` must be numeric".to_owned())
+                                    );
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        let tolerance = match tolerance {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !t.ty.is_numeric() {
+                                    return Err(self
+                                        .error(e.span, "`tolerance` must be numeric".to_owned()));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        let iterations = match iterations {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !t.ty.is_numeric() {
+                                    return Err(self.error(
+                                        e.span,
+                                        "`iterations` must be an integer".to_owned(),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        (
+                            BoundGraphAlgo::PageRank {
+                                damping,
+                                tolerance,
+                                iterations,
+                            },
+                            vec![node_col("node"), typed_col("rank", DataType::F64)],
+                        )
+                    }
+                    GraphAlgoKind::Components => (
+                        BoundGraphAlgo::Components,
+                        vec![node_col("node"), typed_col("component", DataType::U64)],
+                    ),
+                    GraphAlgoKind::StronglyConnectedComponents => (
+                        BoundGraphAlgo::StronglyConnectedComponents,
+                        vec![node_col("node"), typed_col("component", DataType::U64)],
+                    ),
+                    GraphAlgoKind::Communities { iterations } => {
+                        let iterations = match iterations {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !t.ty.is_numeric() {
+                                    return Err(self.error(
+                                        e.span,
+                                        "`iterations` must be an integer".to_owned(),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        (
+                            BoundGraphAlgo::Communities { iterations },
+                            vec![node_col("node"), typed_col("community", DataType::U64)],
+                        )
+                    }
+                    GraphAlgoKind::Betweenness { normalized } => {
+                        let normalized = match normalized {
+                            Some(e) => {
+                                let t = self.expression(e, &[])?;
+                                if !matches!(t.ty, Type::Data(DataType::Bool)) {
+                                    return Err(self.error(
+                                        e.span,
+                                        "`normalized` must be a boolean".to_owned(),
+                                    ));
+                                }
+                                Some(t.expr)
+                            }
+                            None => None,
+                        };
+                        (
+                            BoundGraphAlgo::Betweenness { normalized },
+                            vec![node_col("node"), typed_col("score", DataType::F64)],
+                        )
+                    }
+                    GraphAlgoKind::Closeness => (
+                        BoundGraphAlgo::Closeness,
+                        vec![node_col("node"), typed_col("score", DataType::F64)],
+                    ),
+                    GraphAlgoKind::Triangles => (
+                        BoundGraphAlgo::Triangles,
+                        vec![node_col("node"), typed_col("triangles", DataType::U64)],
+                    ),
+                };
+                let edges = crate::plan::unfiltered(&plan);
+                Plan::GraphAlgo {
+                    input: Box::new(plan),
+                    edges: Box::new(edges),
+                    from,
+                    to,
+                    algo: bound_algo,
+                    graph_index: None,
+                    columns,
                 }
             }
             OperationKind::Unnest { expression, alias } => {
@@ -6334,56 +6694,264 @@ impl<'a> Analyzer<'a> {
                     columns,
                 }
             }
-            OperationKind::ForUpdate(policy) => {
+            OperationKind::LockRows(clauses) => {
                 if self.writing {
                     return Err(
                         self.error(span, "lock rows in a separate SELECT before updating them")
                     );
                 }
-                fn base_scan(plan: &Plan) -> Option<&Scan> {
+                struct LockSource {
+                    collection: Arc<crate::catalog::CollectionSchema>,
+                    qualifier: String,
+                    key_fields: Vec<usize>,
+                    nullable: bool,
+                    unsupported: Option<&'static str>,
+                    masked_key: bool,
+                }
+                fn collect_lock_sources(
+                    plan: &Plan,
+                    offset: usize,
+                    nullable: bool,
+                    out: &mut Vec<LockSource>,
+                ) -> Result<(), &'static str> {
+                    use crate::ast::JoinKind;
                     match plan {
-                        Plan::Scan(scan) if scan.materialized.is_none() && !scan.downsample => {
-                            Some(scan)
+                        Plan::Scan(scan) => {
+                            let qualifier = scan
+                                .columns
+                                .first()
+                                .and_then(|c| c.qualifier.clone())
+                                .unwrap_or_else(|| scan.collection.name.clone());
+                            let raw_keys: Vec<usize> = scan
+                                .collection
+                                .primary_key
+                                .iter()
+                                .map(|id| {
+                                    scan.field_ids
+                                        .iter()
+                                        .position(|field| field == id)
+                                        .expect("base scan carries the full collection schema")
+                                })
+                                .collect();
+                            let masked_key = scan
+                                .masks
+                                .iter()
+                                .any(|(position, _)| raw_keys.contains(position));
+                            let unsupported = if scan.materialized.is_some() {
+                                Some("FOR UPDATE/SHARE cannot lock a materialized view")
+                            } else if scan.downsample {
+                                Some("FOR UPDATE/SHARE cannot lock a downsampled collection")
+                            } else {
+                                None
+                            };
+                            out.push(LockSource {
+                                collection: scan.collection.clone(),
+                                qualifier,
+                                key_fields: raw_keys.into_iter().map(|p| offset + p).collect(),
+                                nullable,
+                                unsupported,
+                                masked_key,
+                            });
+                            Ok(())
                         }
-                        Plan::Filter { input, .. } | Plan::Sort { input, .. } => base_scan(input),
-                        _ => None,
+                        Plan::Filter { input, .. } | Plan::Sort { input, .. } => {
+                            collect_lock_sources(input, offset, nullable, out)
+                        }
+                        Plan::Project {
+                            input,
+                            expressions,
+                            columns,
+                        } => {
+                            let mut inner = Vec::new();
+                            collect_lock_sources(input, 0, nullable, &mut inner)?;
+                            for mut src in inner {
+                                let mut mapped = Vec::with_capacity(src.key_fields.len());
+                                let mut preserved = true;
+                                for &k in &src.key_fields {
+                                    if let Some(pos) = expressions.iter().position(|expr| {
+                                        matches!(expr, Expr::Column { position, .. } if *position == k)
+                                    }) {
+                                        mapped.push(pos);
+                                    } else {
+                                        preserved = false;
+                                        break;
+                                    }
+                                }
+                                if preserved {
+                                    if let Some(q) = mapped
+                                        .first()
+                                        .and_then(|&p| columns.get(p))
+                                        .and_then(|c| c.qualifier.clone())
+                                    {
+                                        src.qualifier = q;
+                                    }
+                                    src.key_fields =
+                                        mapped.into_iter().map(|p| offset + p).collect();
+                                } else {
+                                    src.unsupported = Some(
+                                        "FOR UPDATE/SHARE requires primary-key columns to remain in scope",
+                                    );
+                                }
+                                out.push(src);
+                            }
+                            Ok(())
+                        }
+                        Plan::Join {
+                            kind, left, right, ..
+                        } => {
+                            let left_width = left.columns().len();
+                            match kind {
+                                JoinKind::Inner | JoinKind::Cross => {
+                                    collect_lock_sources(left, offset, nullable, out)?;
+                                    collect_lock_sources(right, offset + left_width, nullable, out)
+                                }
+                                JoinKind::Left => {
+                                    collect_lock_sources(left, offset, nullable, out)?;
+                                    collect_lock_sources(right, offset + left_width, true, out)
+                                }
+                                JoinKind::Right => {
+                                    collect_lock_sources(left, offset, true, out)?;
+                                    collect_lock_sources(right, offset + left_width, nullable, out)
+                                }
+                                JoinKind::Full => {
+                                    collect_lock_sources(left, offset, true, out)?;
+                                    collect_lock_sources(right, offset + left_width, true, out)
+                                }
+                                JoinKind::Semi | JoinKind::Anti => {
+                                    collect_lock_sources(left, offset, nullable, out)
+                                }
+                            }
+                        }
+                        _ => Err("FOR UPDATE/SHARE requires one or more base collections"),
                     }
                 }
-                let scan = base_scan(&plan)
-                    .ok_or_else(|| self.error(span, "FOR UPDATE requires a base collection"))?;
-                let key_fields: Vec<_> = scan
-                    .collection
-                    .primary_key
-                    .iter()
-                    .map(|id| {
-                        scan.field_ids
-                            .iter()
-                            .position(|field| field == id)
-                            .expect("base scan carries the full collection schema")
-                    })
-                    .collect();
-                if let Some(session) = self.session
-                    && !session.is_system()
-                {
-                    crate::security::require_any_field(
-                        self.catalog,
-                        session,
-                        "update",
-                        &scan.collection,
-                    )?;
+                let mut sources = Vec::new();
+                collect_lock_sources(&plan, 0, false, &mut sources)
+                    .map_err(|msg| self.error(span, msg))?;
+                if sources.is_empty() {
+                    return Err(self.error(span, "FOR UPDATE/SHARE requires a base collection"));
                 }
-                if scan
-                    .masks
-                    .iter()
-                    .any(|(position, _)| key_fields.contains(position))
-                {
-                    return Err(self.error(span, "FOR UPDATE cannot use a masked primary key"));
+                let mut resolved: Vec<(usize, crate::LockMode, crate::LockPolicy)> = Vec::new();
+                for clause in clauses {
+                    let indices: Vec<usize> = if clause.targets.is_empty() {
+                        (0..sources.len()).collect()
+                    } else {
+                        let mut matched = Vec::with_capacity(clause.targets.len());
+                        for target in &clause.targets {
+                            let mut hits: Vec<usize> = if target.schema_name().is_none() {
+                                sources
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, src)| src.qualifier == target.value)
+                                    .map(|(i, _)| i)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if hits.is_empty() {
+                                hits = sources
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, src)| {
+                                        src.collection.name == target.value
+                                            && target
+                                                .schema_name()
+                                                .is_none_or(|s| src.collection.schema == s)
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect();
+                            }
+                            match hits.as_slice() {
+                                [] => {
+                                    return Err(self.error(
+                                        target.span,
+                                        format!(
+                                            "relation `{}` in FOR UPDATE/SHARE OF is not in the query",
+                                            target.display()
+                                        ),
+                                    ));
+                                }
+                                [idx] => matched.push(*idx),
+                                _ => {
+                                    return Err(self.error(
+                                        target.span,
+                                        format!(
+                                            "relation `{}` in FOR UPDATE/SHARE OF is ambiguous; name its join alias",
+                                            target.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        matched
+                    };
+                    for idx in indices {
+                        let src = &sources[idx];
+                        if let Some(reason) = src.unsupported {
+                            return Err(self.error(span, reason));
+                        }
+                        if src.nullable {
+                            return Err(self.error(
+                                span,
+                                "FOR UPDATE/SHARE cannot be applied to the nullable side of an outer join",
+                            ));
+                        }
+                        if src.masked_key {
+                            return Err(self
+                                .error(span, "FOR UPDATE/SHARE cannot use a masked primary key"));
+                        }
+                        if let Some(entry) = resolved.iter_mut().find(|(i, _, _)| *i == idx) {
+                            if clause.mode == crate::LockMode::Exclusive {
+                                entry.1 = crate::LockMode::Exclusive;
+                            }
+                            if entry.2 != clause.policy {
+                                match (entry.2, clause.policy) {
+                                    (crate::LockPolicy::NoWait, crate::LockPolicy::SkipLocked)
+                                    | (crate::LockPolicy::SkipLocked, crate::LockPolicy::NoWait) => {
+                                        return Err(self.error(
+                                            span,
+                                            format!(
+                                                "conflicting NOWAIT and SKIP LOCKED policies on `{}`",
+                                                src.qualifier
+                                            ),
+                                        ));
+                                    }
+                                    (crate::LockPolicy::Wait(_), other) => entry.2 = other,
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            resolved.push((idx, clause.mode, clause.policy));
+                        }
+                    }
+                }
+                let mut targets = Vec::with_capacity(resolved.len());
+                for (idx, mode, policy) in resolved {
+                    let src = &sources[idx];
+                    if let Some(session) = self.session
+                        && !session.is_system()
+                    {
+                        let privilege = match mode {
+                            crate::LockMode::Exclusive => "update",
+                            crate::LockMode::Shared => "select",
+                        };
+                        crate::security::require_any_field(
+                            self.catalog,
+                            session,
+                            privilege,
+                            &src.collection,
+                        )?;
+                    }
+                    targets.push(crate::plan::RowLockTarget {
+                        collection: src.collection.clone(),
+                        key_fields: src.key_fields.clone(),
+                        mode,
+                        policy,
+                    });
                 }
                 Plan::LockRows {
-                    collection: scan.collection.clone(),
                     input: Box::new(plan),
-                    key_fields,
-                    policy: *policy,
+                    targets,
                 }
             }
             OperationKind::Where(condition) => {
@@ -7057,9 +7625,8 @@ impl<'a> Analyzer<'a> {
                     // would need a JSON constructor the language does not have.
                     let mut extra = serde_json::Map::new();
                     for (name, value) in entries {
-                        let Some(position) = fields
-                            .iter()
-                            .position(|field| field.name == name.value)
+                        let Some(position) =
+                            fields.iter().position(|field| field.name == name.value)
                         else {
                             if !collection.schemaless {
                                 return Err(self.error(
@@ -7101,9 +7668,7 @@ impl<'a> Analyzer<'a> {
                     if !extra.is_empty() {
                         let position = fields
                             .iter()
-                            .position(|field| {
-                                field.name == crate::catalog::DOCUMENT_FIELD
-                            })
+                            .position(|field| field.name == crate::catalog::DOCUMENT_FIELD)
                             .ok_or_else(|| {
                                 self.error(
                                     row.span,
@@ -7114,9 +7679,8 @@ impl<'a> Analyzer<'a> {
                                     ),
                                 )
                             })?;
-                        values[position] = Some(Expr::Literal(Value::Json(
-                            serde_json::Value::Object(extra),
-                        )));
+                        values[position] =
+                            Some(Expr::Literal(Value::Json(serde_json::Value::Object(extra))));
                     }
                 }
                 ExpressionKind::Parameter(parameter) => {
@@ -8700,7 +9264,10 @@ impl<'a> Analyzer<'a> {
         let return_type = function.return_type.clone().ok_or_else(|| {
             self.error(
                 span,
-                format!("scalar function `{}` has no return type", function.display()),
+                format!(
+                    "scalar function `{}` has no return type",
+                    function.display()
+                ),
             )
         })?;
         let coerced_args: Vec<Expr> = arg_typed
@@ -10239,12 +10806,7 @@ fn remap_expr_params(expr: &mut Expr, collected: &Parameters, declared: &[Proced
     let mapping: Vec<usize> = collected
         .named
         .iter()
-        .map(|name| {
-            declared
-                .iter()
-                .position(|p| p.name == *name)
-                .unwrap_or(0)
-        })
+        .map(|name| declared.iter().position(|p| p.name == *name).unwrap_or(0))
         .collect();
     expr.visit_mut(&mut |node| {
         if let Expr::Parameter(idx) = node
@@ -10339,10 +10901,64 @@ fn operation_reads_name(operation: &Operation, name: &str) -> bool {
         | OperationKind::Take(expression)
         | OperationKind::Skip(expression)
         | OperationKind::Refresh(expression)
-        | OperationKind::Unnest { expression, .. }
-        | OperationKind::Walk {
-            hops: expression, ..
-        } => expression_reads_name(expression, name),
+        | OperationKind::Unnest { expression, .. } => expression_reads_name(expression, name),
+        OperationKind::Walk { hops, start, .. } => {
+            expression_reads_name(hops, name)
+                || start
+                    .as_ref()
+                    .is_some_and(|e| expression_reads_name(e, name))
+        }
+        OperationKind::GraphAlgo { kind, from, to } => {
+            use crate::ast::GraphAlgoKind;
+            from.value == name
+                || to.value == name
+                || match kind {
+                    GraphAlgoKind::ShortestPath {
+                        start,
+                        target,
+                        max_hops,
+                        weight,
+                        ..
+                    } => {
+                        start
+                            .as_ref()
+                            .is_some_and(|e| expression_reads_name(e, name))
+                            || expression_reads_name(target, name)
+                            || max_hops
+                                .as_ref()
+                                .is_some_and(|e| expression_reads_name(e, name))
+                            || weight.as_ref().is_some_and(|w| w.value == name)
+                    }
+                    GraphAlgoKind::Degree { node } => node
+                        .as_ref()
+                        .is_some_and(|e| expression_reads_name(e, name)),
+                    GraphAlgoKind::PageRank {
+                        damping,
+                        tolerance,
+                        iterations,
+                    } => {
+                        damping
+                            .as_ref()
+                            .is_some_and(|e| expression_reads_name(e, name))
+                            || tolerance
+                                .as_ref()
+                                .is_some_and(|e| expression_reads_name(e, name))
+                            || iterations
+                                .as_ref()
+                                .is_some_and(|e| expression_reads_name(e, name))
+                    }
+                    GraphAlgoKind::Communities { iterations } => iterations
+                        .as_ref()
+                        .is_some_and(|e| expression_reads_name(e, name)),
+                    GraphAlgoKind::Betweenness { normalized } => normalized
+                        .as_ref()
+                        .is_some_and(|e| expression_reads_name(e, name)),
+                    GraphAlgoKind::Components
+                    | GraphAlgoKind::StronglyConnectedComponents
+                    | GraphAlgoKind::Closeness
+                    | GraphAlgoKind::Triangles => false,
+                }
+        }
         OperationKind::Pick(items)
         | OperationKind::Extend(items)
         | OperationKind::Window(items)
@@ -10376,7 +10992,7 @@ fn operation_reads_name(operation: &Operation, name: &str) -> bool {
         | OperationKind::Count
         | OperationKind::Delete
         | OperationKind::Consistency(_)
-        | OperationKind::ForUpdate(_)
+        | OperationKind::LockRows(_)
         | OperationKind::Stats(_)
         | OperationKind::Queries(_) => false,
     }
@@ -10885,11 +11501,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 /// The default of a field, stored as SpydQL text, as an expression to
 /// compute for a row that leaves the field out.
-pub fn default_expression(
-    text: &str,
-    data_type: &DataType,
-    catalog: &Catalog,
-) -> SpydResult<Expr> {
+pub fn default_expression(text: &str, data_type: &DataType, catalog: &Catalog) -> SpydResult<Expr> {
     let expression = crate::parser::parse_expression(text)?;
     let mut analyzer = Analyzer::new(catalog, text, None, None, None, None, TriggerScope::None);
     let typed = analyzer.expression(&expression, &[])?;

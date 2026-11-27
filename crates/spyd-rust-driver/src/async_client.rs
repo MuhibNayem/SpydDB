@@ -67,12 +67,8 @@ impl AsyncTransport {
         frame_buf: &mut [u8],
     ) -> Result<(), Error> {
         match self {
-            AsyncTransport::Plain(reader) => {
-                write_frame(reader.get_mut(), format, frame_buf).await
-            }
-            AsyncTransport::Tls(reader) => {
-                write_frame(reader.get_mut(), format, frame_buf).await
-            }
+            AsyncTransport::Plain(reader) => write_frame(reader.get_mut(), format, frame_buf).await,
+            AsyncTransport::Tls(reader) => write_frame(reader.get_mut(), format, frame_buf).await,
         }
     }
 
@@ -82,12 +78,8 @@ impl AsyncTransport {
         in_buf: &mut Vec<u8>,
     ) -> Result<WireFormat, Error> {
         match self {
-            AsyncTransport::Plain(reader) => {
-                read_frame(reader, max_frame_bytes, in_buf).await
-            }
-            AsyncTransport::Tls(reader) => {
-                read_frame(&mut **reader, max_frame_bytes, in_buf).await
-            }
+            AsyncTransport::Plain(reader) => read_frame(reader, max_frame_bytes, in_buf).await,
+            AsyncTransport::Tls(reader) => read_frame(&mut **reader, max_frame_bytes, in_buf).await,
         }
     }
 }
@@ -211,8 +203,9 @@ impl AsyncClient {
         .await?;
 
         let response = match format {
-            WireFormat::Binary => decode_response_v2(&self.in_buf)
-                .map_err(|error| Error::Protocol(format!("a response is not valid SPD2: {error}")))?,
+            WireFormat::Binary => decode_response_v2(&self.in_buf).map_err(|error| {
+                Error::Protocol(format!("a response is not valid SPD2: {error}"))
+            })?,
             WireFormat::Json => decode_response(&self.in_buf)
                 .map_err(|error| Error::Protocol(format!("a response is not JSON: {error}")))?,
         };
@@ -223,7 +216,11 @@ impl AsyncClient {
     }
 
     /// Run a statement and return its rows.
-    pub async fn query(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>, Error> {
+    pub async fn query(
+        &mut self,
+        sql: &str,
+        parameters: &[Value],
+    ) -> Result<Vec<Vec<Value>>, Error> {
         match self.run(sql, parameters).await? {
             Response::Result { rows, .. } => Ok(rows),
             other => Err(unexpected(&other)),
@@ -748,10 +745,7 @@ mod tests {
 
         let mut single = AsyncClient::connect(&dsn).await.unwrap();
         single.ping().await.unwrap();
-        let rows = single
-            .query("echo", &[Value::U64(42)])
-            .await
-            .unwrap();
+        let rows = single.query("echo", &[Value::U64(42)]).await.unwrap();
         assert_eq!(rows, vec![vec![Value::U64(42)]]);
         drop(single);
 

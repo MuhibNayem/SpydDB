@@ -72,19 +72,32 @@ fn a_rerun_updates_rather_than_duplicating_because_the_target_has_a_key() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform rollup from sales | group by region | agg sum(amount) as total \
          into totals key region mode upsert every 60s",
     );
     run(&database, "run transform rollup");
-    assert_eq!(rows(&database, "totals | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "totals | agg count() as n")[0][0],
+        Value::U64(1)
+    );
     // More sales, then a second run: the group's row is updated in place.
-    run(&database, "sales | insert [{ id: 2, region: \"eu\", amount: 15 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 2, region: \"eu\", amount: 15 }]",
+    );
     run(&database, "run transform rollup");
     let read = rows(&database, "totals | pick region, total");
-    assert_eq!(read.len(), 1, "one row per group, not one per run: {read:?}");
+    assert_eq!(
+        read.len(),
+        1,
+        "one row per group, not one per run: {read:?}"
+    );
     assert_eq!(read[0][1], Value::I64(25));
 }
 
@@ -104,7 +117,10 @@ fn replace_removes_the_rows_the_source_no_longer_produces() {
          into totals key region mode replace every 60s",
     );
     run(&database, "run transform mirror");
-    assert_eq!(rows(&database, "totals | agg count() as n")[0][0], Value::U64(2));
+    assert_eq!(
+        rows(&database, "totals | agg count() as n")[0][0],
+        Value::U64(2)
+    );
     // Every `us` sale goes away, so the group disappears from the source and
     // the mirror must drop its row rather than keep the last value for ever.
     run(&database, "sales | where region == \"us\" | delete");
@@ -155,7 +171,10 @@ fn enrichment_is_a_join_against_a_lookup_collection() {
         "regions | insert [{ region: \"eu\", name: \"Europe\" }, \
          { region: \"us\", name: \"United States\" }]",
     );
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     // The target exists before the transform that writes to it, because a
     // declaration is checked against the target's key when it is created.
     run(
@@ -182,7 +201,10 @@ fn a_transform_is_due_only_when_its_interval_has_passed() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform scheduled from sales | group by region | agg sum(amount) as total \
@@ -207,7 +229,10 @@ fn a_transform_keyed_on_a_field_outside_the_primary_key_is_refused() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     let error = database
         .execute(
             "create transform bad from sales | group by region | agg sum(amount) as total \
@@ -267,7 +292,10 @@ fn a_failing_transform_does_not_stop_the_others() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform good from sales | group by region | agg sum(amount) as total \
@@ -275,7 +303,10 @@ fn a_failing_transform_does_not_stop_the_others() {
     );
     // A transform whose target disappears after it was declared: the run fails,
     // and that failure is recorded rather than thrown.
-    run(&database, "create collection scratch { region: text primary, total: i64 }");
+    run(
+        &database,
+        "create collection scratch { region: text primary, total: i64 }",
+    );
     run(
         &database,
         "create transform broken from sales | group by region | agg sum(amount) as total \
@@ -293,7 +324,10 @@ fn a_failing_transform_does_not_stop_the_others() {
         .iter()
         .find(|row| row[0] == Value::Text("public.broken".into()))
         .expect("the broken transform is reported");
-    assert!(!matches!(broken[7], Value::Null), "the failure is recorded: {broken:?}");
+    assert!(
+        !matches!(broken[7], Value::Null),
+        "the failure is recorded: {broken:?}"
+    );
 }
 
 #[test]
@@ -302,7 +336,10 @@ fn a_transform_survives_a_reopen() {
     {
         let database = open(directory.path());
         setup(&database);
-        run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+        run(
+            &database,
+            "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+        );
         run(
             &database,
             "create transform durable from sales | group by region | agg sum(amount) as total \
@@ -324,7 +361,10 @@ fn dropping_a_transform_leaves_the_target_and_its_rows() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform gone from sales | group by region | agg sum(amount) as total \
@@ -332,7 +372,12 @@ fn dropping_a_transform_leaves_the_target_and_its_rows() {
     );
     run(&database, "run transform gone");
     run(&database, "drop transform gone");
-    assert!(database.run_transforms(1_700_000_000_000_000).unwrap().is_empty());
+    assert!(
+        database
+            .run_transforms(1_700_000_000_000_000)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         rows(&database, "totals | agg count() as n")[0][0],
         Value::U64(1),
@@ -353,7 +398,10 @@ fn a_transform_writes_a_change_a_stream_on_the_target_sees() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform seen from sales | group by region | agg sum(amount) as total \
@@ -366,7 +414,11 @@ fn a_transform_writes_a_change_a_stream_on_the_target_sees() {
         !changes.is_empty(),
         "the transform's write is a change: {changes:?}"
     );
-    assert!(changes.iter().all(|row| row[3] == Value::Text("totals".into())));
+    assert!(
+        changes
+            .iter()
+            .all(|row| row[3] == Value::Text("totals".into()))
+    );
 }
 
 #[test]
@@ -376,7 +428,10 @@ fn a_daily_schedule_means_a_day() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]");
+    run(
+        &database,
+        "sales | insert [{ id: 1, region: \"eu\", amount: 10 }]",
+    );
     run(
         &database,
         "create transform daily from sales | group by region | agg sum(amount) as total \
@@ -404,13 +459,12 @@ fn a_replace_over_a_large_target_removes_the_stale_rows_by_the_engines_own_compa
     // Two thousand regions, which is more than one `in` chunk and more than the
     // old 500-key delete batches.
     let values: Vec<String> = (0..2_000)
-        .map(|index| {
-            format!(
-                "{{ id: {index}, region: \"r{index}\", amount: {index} }}"
-            )
-        })
+        .map(|index| format!("{{ id: {index}, region: \"r{index}\", amount: {index} }}"))
         .collect();
-    run(&database, &format!("sales | insert [{}]", values.join(", ")));
+    run(
+        &database,
+        &format!("sales | insert [{}]", values.join(", ")),
+    );
     run(&database, "run transform sweep");
     assert_eq!(
         rows(&database, "totals | agg count() as n")[0][0],
@@ -426,11 +480,17 @@ fn a_replace_over_a_large_target_removes_the_stale_rows_by_the_engines_own_compa
     );
     // And the ones that remain are the right ones.
     assert_eq!(
-        rows(&database, "totals | where region == \"r0\" | agg count() as n")[0][0],
+        rows(
+            &database,
+            "totals | where region == \"r0\" | agg count() as n"
+        )[0][0],
         Value::U64(1)
     );
     assert_eq!(
-        rows(&database, "totals | where region == \"r1999\" | agg count() as n")[0][0],
+        rows(
+            &database,
+            "totals | where region == \"r1999\" | agg count() as n"
+        )[0][0],
         Value::U64(0),
         "a region the source stopped producing is gone"
     );

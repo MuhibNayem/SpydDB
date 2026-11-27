@@ -23,9 +23,9 @@ use spyd_query::parse_statement;
 use spyd_query::security::Session;
 use spyd_query::sharding::{
     CcrSubscription, ClusterLink, ClusterNode, ConflictPolicy, MigrationPhase, NodeRole,
-    NodeStatus, SHARD_NAMESPACE, ShardCatalog, ShardDescriptor, ShardMigration,
-    ShardStrategy, ShardedCollection, compare_shard_keys, create_initial_shards,
-    normalize_collection_name, normalize_http_url, prune_shards, validate_cluster_ident,
+    NodeStatus, SHARD_NAMESPACE, ShardCatalog, ShardDescriptor, ShardMigration, ShardStrategy,
+    ShardedCollection, compare_shard_keys, create_initial_shards, normalize_collection_name,
+    normalize_http_url, prune_shards, validate_cluster_ident,
 };
 use spyd_storage::StorageEngine;
 
@@ -76,11 +76,11 @@ impl SeedHealthTracker {
                     healthy: true,
                     ..SeedEndpointHealth::default()
                 });
+            // A seed whose backoff has run out is tried again, but it stays
+            // unhealthy until a request to it succeeds.
             if now >= entry.unhealthy_until_us {
-                entry.healthy = true;
                 healthy.push(url.clone());
             } else {
-                entry.healthy = false;
                 backoff.push((entry.unhealthy_until_us, url.clone()));
             }
         }
@@ -124,8 +124,13 @@ impl SeedHealthTracker {
         entry.healthy = false;
     }
 
-    pub(crate) fn snapshot(&self, link_name: &str, seed_urls: &[String]) -> Vec<SeedEndpointHealth> {
-        let now = now_micros();
+    /// The health of each seed: healthy when the last request to it
+    /// succeeded (or none was made), whatever its retry backoff.
+    pub(crate) fn snapshot(
+        &self,
+        link_name: &str,
+        seed_urls: &[String],
+    ) -> Vec<SeedEndpointHealth> {
         seed_urls
             .iter()
             .map(|url| {
@@ -135,7 +140,7 @@ impl SeedHealthTracker {
                     .cloned()
                 {
                     let mut view = st;
-                    view.healthy = now >= view.unhealthy_until_us;
+                    view.healthy = view.consecutive_failures == 0;
                     view
                 } else {
                     SeedEndpointHealth {
@@ -196,7 +201,10 @@ pub(crate) fn call_cluster_link(
         link.seed_urls.clone()
     };
     if urls.is_empty() {
-        return Err((502, format!("cluster link `{}` has no seed_urls", link.name)));
+        return Err((
+            502,
+            format!("cluster link `{}` has no seed_urls", link.name),
+        ));
     }
     let auth_hdr = (!link.auth_token.is_empty()).then(|| format!("Bearer {}", link.auth_token));
     let mut headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 2);
@@ -220,7 +228,9 @@ pub(crate) fn call_cluster_link(
                         String::from_utf8_lossy(&resp.body)
                     );
                     if let Some(rt) = runtime {
-                        rt.seed_health.lock().record_failure(&link.name, &seed, msg.clone());
+                        rt.seed_health
+                            .lock()
+                            .record_failure(&link.name, &seed, msg.clone());
                     }
                     last_err = (resp.status, msg);
                     continue;
@@ -233,7 +243,9 @@ pub(crate) fn call_cluster_link(
             Err(e) => {
                 let msg = format!("seed `{seed}` request to `{path}` failed: {e}");
                 if let Some(rt) = runtime {
-                    rt.seed_health.lock().record_failure(&link.name, &seed, msg.clone());
+                    rt.seed_health
+                        .lock()
+                        .record_failure(&link.name, &seed, msg.clone());
                 }
                 last_err = (502, msg);
             }
@@ -254,10 +266,20 @@ pub(crate) fn call_cluster_link_json(
         call_cluster_link(runtime, link, method, path, body.as_deref(), &[])?;
     if status >= 400 {
         let msg = String::from_utf8_lossy(&resp_body);
-        return Err((status, format!("remote cluster `{}` ({used_seed}) error ({status}): {msg}", link.name)));
+        return Err((
+            status,
+            format!(
+                "remote cluster `{}` ({used_seed}) error ({status}): {msg}",
+                link.name
+            ),
+        ));
     }
-    serde_json::from_slice(&resp_body)
-        .map_err(|e| (502, format!("invalid JSON response from `{used_seed}{path}`: {e}")))
+    serde_json::from_slice(&resp_body).map_err(|e| {
+        (
+            502,
+            format!("invalid JSON response from `{used_seed}{path}`: {e}"),
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -326,7 +348,10 @@ pub(crate) fn caller_bearer_token(request: &HttpRequest) -> Option<String> {
     }
 }
 
-pub(crate) fn ensure_valid_ident(name: &str, label: &str) -> std::result::Result<(), (u16, String)> {
+pub(crate) fn ensure_valid_ident(
+    name: &str,
+    label: &str,
+) -> std::result::Result<(), (u16, String)> {
     let clean = name.trim();
     if clean.is_empty() || clean.len() > 128 {
         return Err((400, format!("invalid {label}: must be 1..=128 chars")));
@@ -522,7 +547,10 @@ fn execute_remote_http_query(
         .map_err(|e| (502, format!("peer HTTP call to {url} failed: {e}")))?;
     if resp.status >= 400 {
         let msg = String::from_utf8_lossy(&resp.body);
-        return Err((resp.status, format!("peer {url} error ({}): {msg}", resp.status)));
+        return Err((
+            resp.status,
+            format!("peer {url} error ({}): {msg}", resp.status),
+        ));
     }
     let parsed: RemoteQueryResponse = serde_json::from_slice(&resp.body)
         .map_err(|e| (502, format!("invalid response JSON from {url}: {e}")))?;
@@ -550,7 +578,10 @@ pub(crate) enum NodeAuth<'a> {
 }
 
 /// The bearer token for a call to `node` under `auth`.
-fn node_token<'a>(node: &'a ClusterNode, auth: NodeAuth<'a>) -> std::result::Result<&'a str, (u16, String)> {
+fn node_token<'a>(
+    node: &'a ClusterNode,
+    auth: NodeAuth<'a>,
+) -> std::result::Result<&'a str, (u16, String)> {
     match auth {
         NodeAuth::User(Some(token)) => Ok(token),
         NodeAuth::User(None) => Err((
@@ -599,8 +630,12 @@ fn execute_on_node(
     execute_remote_http_query(&node_urls(node), "/v1/query", tok, sql, params)
 }
 
+/// One shard a statement runs on: label, member URLs, caller token, whether
+/// it is this node, and the statement.
+type QueryTarget = (String, Vec<String>, Option<String>, bool, String);
+
 fn dispatch_parallel_queries(
-    targets: Vec<(String, Vec<String>, Option<String>, bool, String)>, // (label, urls, token, is_local, sql)
+    targets: Vec<QueryTarget>,
     params: &[Value],
     database: &Arc<Database>,
     session: &Session,
@@ -644,7 +679,10 @@ fn dispatch_parallel_queries(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err((500, "shard worker panicked".to_owned()))))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err((500, "shard worker panicked".to_owned())))
+                })
                 .collect()
         });
 
@@ -703,7 +741,10 @@ pub(crate) fn fetch_collection_meta(
     let resp = send_to_urls(&urls, "GET", "/v1/catalog", &headers, None)
         .map_err(|e| (502, format!("catalog fetch failed from `{url}`: {e}")))?;
     if resp.status >= 400 {
-        return Err((resp.status, format!("catalog fetch returned {}", resp.status)));
+        return Err((
+            resp.status,
+            format!("catalog fetch returned {}", resp.status),
+        ));
     }
     let v: JsonValue = serde_json::from_slice(&resp.body)
         .map_err(|e| (502, format!("invalid catalog JSON: {e}")))?;
@@ -793,7 +834,13 @@ fn save_catalog_replicated(
         })?;
         let _scope = (term > 0).then(|| engine.replication_term_scope(term));
         let previous = ShardCatalog::load(engine).map_err(|e| {
-            error_response(500, "shard_catalog_error", &e.to_string(), Some(request_id), None)
+            error_response(
+                500,
+                "shard_catalog_error",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            )
         })?;
         if catalog.coordinator_leader.is_none() && !catalog.local_node_id.is_empty() {
             catalog.coordinator_leader = Some(catalog.local_node_id.clone());
@@ -943,7 +990,10 @@ pub(crate) fn cluster_topology(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    HttpResponse::json_value(200, &redacted_topology_json(&cat, Some(&context.cluster_runtime)))
+    HttpResponse::json_value(
+        200,
+        &redacted_topology_json(&cat, Some(&context.cluster_runtime)),
+    )
 }
 
 /// `GET /v1/cluster/catalog/sync`
@@ -983,7 +1033,13 @@ pub(crate) fn cluster_catalog_replicate(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let mut incoming: ShardCatalog = match serde_json::from_slice(&request.body) {
         Ok(v) => {
@@ -1023,10 +1079,20 @@ pub(crate) fn cluster_catalog_replicate(
             }
             match serde_json::from_slice::<ShardCatalog>(&request.body) {
                 Ok(c) => c,
-                Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+                Err(e) => {
+                    return error_response(
+                        400,
+                        "invalid_json",
+                        &e.to_string(),
+                        Some(request_id),
+                        None,
+                    );
+                }
             }
         }
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
 
     let _g = context.cluster_lock.lock();
@@ -1089,25 +1155,37 @@ pub(crate) fn cluster_upsert_node(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: RegisterNodeInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err(e) = validate_cluster_ident(&input.node_id, "node_id") {
         return error_response(400, "invalid_node", &e.to_string(), Some(request_id), None);
     }
     let norm_url = match normalize_http_url(&input.http_url) {
         Ok(u) => u,
-        Err(e) => return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None);
+        }
     };
     let mut members = Vec::with_capacity(input.members.len());
     for member in &input.members {
         match normalize_http_url(member) {
             Ok(url) if url != norm_url && !members.contains(&url) => members.push(url),
             Ok(_) => {}
-            Err(e) => return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None);
+            }
         }
     }
 
@@ -1139,7 +1217,10 @@ pub(crate) fn cluster_upsert_node(
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
         return resp;
     }
-    HttpResponse::json_value(200, &redacted_topology_json(&cat, Some(&context.cluster_runtime)))
+    HttpResponse::json_value(
+        200,
+        &redacted_topology_json(&cat, Some(&context.cluster_runtime)),
+    )
 }
 
 /// `DELETE /v1/cluster/nodes/{id}`
@@ -1159,14 +1240,23 @@ pub(crate) fn cluster_delete_node(
         Err(resp) => return resp,
     };
     if !cat.nodes.contains_key(node_id) {
-        return error_response(404, "not_found", &format!("node `{node_id}` not found"), Some(request_id), None);
+        return error_response(
+            404,
+            "not_found",
+            &format!("node `{node_id}` not found"),
+            Some(request_id),
+            None,
+        );
     }
     for col in cat.collections.values() {
         if col.shards.iter().any(|s| s.primary_node == node_id) {
             return error_response(
                 409,
                 "node_in_use",
-                &format!("node `{node_id}` still owns primary shards in `{}` — rebalance first", col.collection),
+                &format!(
+                    "node `{node_id}` still owns primary shards in `{}` — rebalance first",
+                    col.collection
+                ),
                 Some(request_id),
                 None,
             );
@@ -1211,11 +1301,19 @@ pub(crate) fn cluster_create_shards(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateShardsInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err((_, msg)) = ensure_valid_ident(&input.collection, "collection") {
         return error_response(400, "invalid_collection", &msg, Some(request_id), None);
@@ -1238,7 +1336,13 @@ pub(crate) fn cluster_create_shards(
     } else {
         for n in &input.nodes {
             if !cat.nodes.contains_key(n) {
-                return error_response(400, "unknown_node", &format!("unknown cluster node `{n}`"), Some(request_id), None);
+                return error_response(
+                    400,
+                    "unknown_node",
+                    &format!("unknown cluster node `{n}`"),
+                    Some(request_id),
+                    None,
+                );
             }
         }
         input.nodes.clone()
@@ -1260,21 +1364,23 @@ pub(crate) fn cluster_create_shards(
         input.split_points,
     ) {
         Ok(s) => s,
-        Err(e) => return error_response(400, "invalid_sharding", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(
+                400,
+                "invalid_sharding",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
+        }
     };
 
     if let Some(ddl) = input.ddl.as_deref().filter(|s| !s.trim().is_empty()) {
         let unique_nodes: BTreeSet<String> = placed_nodes.iter().cloned().collect();
         for nid in unique_nodes {
-            if let Err((code, msg)) = execute_on_node(
-                &cat,
-                &nid,
-                NodeAuth::Service,
-                database,
-                session,
-                ddl,
-                &[],
-            ) {
+            if let Err((code, msg)) =
+                execute_on_node(&cat, &nid, NodeAuth::Service, database, session, ddl, &[])
+            {
                 return error_response(code, "ddl_failed", &msg, Some(request_id), None);
             }
         }
@@ -1292,7 +1398,10 @@ pub(crate) fn cluster_create_shards(
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
         return resp;
     }
-    HttpResponse::json_value(200, &json!({ "sharded_collection": entry, "generation": cat.generation }))
+    HttpResponse::json_value(
+        200,
+        &json!({ "sharded_collection": entry, "generation": cat.generation }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1434,7 +1543,8 @@ fn upsert_rows_on_node(
             let dt = meta.field_types.get(*k).map(String::as_str);
             params.push(json_to_typed_datum(&row[*k], dt));
         }
-        let sql = if !meta.pk_cols.is_empty() && meta.pk_cols.iter().all(|pk| row.contains_key(pk)) {
+        let sql = if !meta.pk_cols.is_empty() && meta.pk_cols.iter().all(|pk| row.contains_key(pk))
+        {
             format!(
                 "{collection} | upsert on {} {{ {fields} }}",
                 meta.pk_cols.join(", ")
@@ -1484,7 +1594,10 @@ fn ensure_migration_stream_on_node(
         .nodes
         .get(node_id)
         .ok_or_else(|| (404u16, format!("unknown cluster node `{node_id}`")))?;
-    let url = format!("{}/v1/cluster/ccr/feed/ensure", node.http_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/v1/cluster/ccr/feed/ensure",
+        node.http_url.trim_end_matches('/')
+    );
     let body = serde_json::to_vec(&json!({
         "collection": collection,
         "stream_name": stream_name,
@@ -1497,8 +1610,13 @@ fn ensure_migration_stream_on_node(
         auth_hdr = format!("Bearer {t}");
         headers.push(("Authorization", auth_hdr.as_str()));
     }
-    let resp = send_http(&url, "POST", &headers, Some(&body), CLUSTER_HTTP_TIMEOUT)
-        .map_err(|e| (502u16, format!("migration stream ensure failed on `{node_id}`: {e}")))?;
+    let resp =
+        send_http(&url, "POST", &headers, Some(&body), CLUSTER_HTTP_TIMEOUT).map_err(|e| {
+            (
+                502u16,
+                format!("migration stream ensure failed on `{node_id}`: {e}"),
+            )
+        })?;
     if resp.status >= 400 {
         return Err((
             resp.status,
@@ -1522,7 +1640,10 @@ fn read_migration_stream_on_node(
     if node_id == catalog.local_node_id {
         let sys = Session::system();
         let res = database
-            .execute_as(&sys, &format!("read change stream {stream_name} limit 1000"))
+            .execute_as(
+                &sys,
+                &format!("read change stream {stream_name} limit 1000"),
+            )
             .map_err(|e| (400u16, e.to_string()))?;
         let cursor = res
             .message
@@ -1549,8 +1670,12 @@ fn read_migration_stream_on_node(
         .nodes
         .get(node_id)
         .ok_or_else(|| (404u16, format!("unknown cluster node `{node_id}`")))?;
-    let url = format!("{}/v1/cluster/ccr/feed/read", node.http_url.trim_end_matches('/'));
-    let body = serde_json::to_vec(&json!({ "stream_name": stream_name, "limit": 1000 })).unwrap_or_default();
+    let url = format!(
+        "{}/v1/cluster/ccr/feed/read",
+        node.http_url.trim_end_matches('/')
+    );
+    let body = serde_json::to_vec(&json!({ "stream_name": stream_name, "limit": 1000 }))
+        .unwrap_or_default();
     let tok = Some(node_token(node, auth)?);
     let mut headers = vec![("Content-Type", "application/json")];
     let auth_hdr;
@@ -1558,8 +1683,13 @@ fn read_migration_stream_on_node(
         auth_hdr = format!("Bearer {t}");
         headers.push(("Authorization", auth_hdr.as_str()));
     }
-    let resp = send_http(&url, "POST", &headers, Some(&body), CLUSTER_HTTP_TIMEOUT)
-        .map_err(|e| (502u16, format!("migration stream read failed on `{node_id}`: {e}")))?;
+    let resp =
+        send_http(&url, "POST", &headers, Some(&body), CLUSTER_HTTP_TIMEOUT).map_err(|e| {
+            (
+                502u16,
+                format!("migration stream read failed on `{node_id}`: {e}"),
+            )
+        })?;
     if resp.status >= 400 {
         return Err((
             resp.status,
@@ -1600,7 +1730,10 @@ fn ack_migration_stream_on_node(
     let Some(node) = catalog.nodes.get(node_id) else {
         return Ok(());
     };
-    let url = format!("{}/v1/cluster/ccr/feed/ack", node.http_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/v1/cluster/ccr/feed/ack",
+        node.http_url.trim_end_matches('/')
+    );
     let body = serde_json::to_vec(&json!({ "stream_name": stream_name, "sequence": sequence }))
         .unwrap_or_default();
     let tok = Some(node_token(node, auth)?);
@@ -1769,11 +1902,19 @@ pub(crate) fn cluster_split_shard(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: SplitShardInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     let norm = normalize_collection_name(&input.collection);
 
@@ -1791,7 +1932,15 @@ pub(crate) fn cluster_split_shard(
             input.target_node.as_deref(),
         ) {
             Ok(p) => p,
-            Err(e) => return error_response(400, "split_plan_failed", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(
+                    400,
+                    "split_plan_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         let col_cfg = cat.collection(&norm).unwrap().clone();
         let old_shard = col_cfg
@@ -1837,7 +1986,15 @@ pub(crate) fn cluster_split_shard(
         if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
             return resp;
         }
-        (cat, plan, col_cfg, old_primary, new_primary, migration_id, stream_name)
+        (
+            cat,
+            plan,
+            col_cfg,
+            old_primary,
+            new_primary,
+            migration_id,
+            stream_name,
+        )
     };
 
     let meta = match fetch_collection_meta(
@@ -1849,7 +2006,9 @@ pub(crate) fn cluster_split_shard(
         &norm,
     ) {
         Ok(m) => m,
-        Err((code, msg)) => return error_response(code, "pk_lookup_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "pk_lookup_failed", &msg, Some(request_id), None);
+        }
     };
 
     let mut migrated_rows: Vec<JsonMap<String, JsonValue>> = Vec::new();
@@ -1863,7 +2022,9 @@ pub(crate) fn cluster_split_shard(
         &[],
     ) {
         Ok(r) => r,
-        Err((code, msg)) => return error_response(code, "split_read_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "split_read_failed", &msg, Some(request_id), None);
+        }
     };
     for r in &existing.rows {
         let obj = row_to_object(&existing.columns, r);
@@ -1883,16 +2044,12 @@ pub(crate) fn cluster_split_shard(
         database,
         session,
     };
-    if new_primary != old_primary && !migrated_rows.is_empty() {
-        if let Err((code, msg)) = upsert_rows_on_node(
-            &exec_ctx,
-            &new_primary,
-            &norm,
-            &migrated_rows,
-            &meta,
-        ) {
-            return error_response(code, "split_copy_failed", &msg, Some(request_id), None);
-        }
+    if new_primary != old_primary
+        && !migrated_rows.is_empty()
+        && let Err((code, msg)) =
+            upsert_rows_on_node(&exec_ctx, &new_primary, &norm, &migrated_rows, &meta)
+    {
+        return error_response(code, "split_copy_failed", &msg, Some(request_id), None);
     }
     let mut delta_rows = 0usize;
     if new_primary != old_primary {
@@ -1908,7 +2065,9 @@ pub(crate) fn cluster_split_shard(
             &meta,
         ) {
             Ok(d) => d,
-            Err((code, msg)) => return error_response(code, "split_drain_failed", &msg, Some(request_id), None),
+            Err((code, msg)) => {
+                return error_response(code, "split_drain_failed", &msg, Some(request_id), None);
+            }
         };
     }
 
@@ -1930,7 +2089,15 @@ pub(crate) fn cluster_split_shard(
             &meta,
         ) {
             Ok(d) => d,
-            Err((code, msg)) => return error_response(code, "split_final_drain_failed", &msg, Some(request_id), None),
+            Err((code, msg)) => {
+                return error_response(
+                    code,
+                    "split_final_drain_failed",
+                    &msg,
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         delta_rows += final_deltas;
     }
@@ -1948,12 +2115,26 @@ pub(crate) fn cluster_split_shard(
             input.target_node.as_deref(),
         ) {
             Ok(p) => p,
-            Err(e) => return error_response(400, "split_plan_failed", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(
+                    400,
+                    "split_plan_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         let l_out = fresh_plan.updated_left_shard.clone();
         let r_out = fresh_plan.new_right_shard.clone();
         if let Err(e) = fresh_cat.apply_split_plan(&norm, fresh_plan) {
-            return error_response(500, "split_apply_failed", &e.to_string(), Some(request_id), None);
+            return error_response(
+                500,
+                "split_apply_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
         }
         if let Some(m) = fresh_cat.active_migrations.get_mut(&migration_id) {
             m.phase = MigrationPhase::Committed;
@@ -1987,20 +2168,23 @@ pub(crate) fn cluster_split_shard(
             };
             for r in &stale_existing.rows {
                 let obj = row_to_object(&stale_existing.columns, r);
-                if row_belongs_to_shard(
-                    col_cfg.strategy,
-                    &right_out,
-                    &col_cfg.shard_key,
-                    &obj,
-                ) && let Err((code, msg)) = delete_row_by_keys(
-                    &del_ctx,
-                    &old_primary,
-                    &norm,
-                    &meta,
-                    &col_cfg.shard_key,
-                    &obj,
-                ) {
-                    return error_response(code, "split_cleanup_failed", &msg, Some(request_id), None);
+                if row_belongs_to_shard(col_cfg.strategy, &right_out, &col_cfg.shard_key, &obj)
+                    && let Err((code, msg)) = delete_row_by_keys(
+                        &del_ctx,
+                        &old_primary,
+                        &norm,
+                        &meta,
+                        &col_cfg.shard_key,
+                        &obj,
+                    )
+                {
+                    return error_response(
+                        code,
+                        "split_cleanup_failed",
+                        &msg,
+                        Some(request_id),
+                        None,
+                    );
                 }
             }
         }
@@ -2058,11 +2242,19 @@ pub(crate) fn cluster_rebalance_shard(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: RebalanceShardInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     let norm = normalize_collection_name(&input.collection);
 
@@ -2075,7 +2267,15 @@ pub(crate) fn cluster_rebalance_shard(
         };
         let plan = match cat.plan_rebalance(&input.collection, input.shard_id, &input.to_node) {
             Ok(p) => p,
-            Err(e) => return error_response(400, "rebalance_plan_failed", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(
+                    400,
+                    "rebalance_plan_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         let col_cfg = cat.collection(&norm).unwrap().clone();
         let old_primary = plan.old_primary.clone();
@@ -2092,7 +2292,13 @@ pub(crate) fn cluster_rebalance_shard(
             NodeAuth::Service,
             database,
         ) {
-            return error_response(code, "rebalance_stream_failed", &msg, Some(request_id), None);
+            return error_response(
+                code,
+                "rebalance_stream_failed",
+                &msg,
+                Some(request_id),
+                None,
+            );
         }
 
         cat.active_migrations.insert(
@@ -2113,7 +2319,15 @@ pub(crate) fn cluster_rebalance_shard(
         if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
             return resp;
         }
-        (cat, plan, col_cfg, old_primary, new_primary, migration_id, stream_name)
+        (
+            cat,
+            plan,
+            col_cfg,
+            old_primary,
+            new_primary,
+            migration_id,
+            stream_name,
+        )
     };
 
     let meta = match fetch_collection_meta(
@@ -2125,7 +2339,9 @@ pub(crate) fn cluster_rebalance_shard(
         &norm,
     ) {
         Ok(m) => m,
-        Err((code, msg)) => return error_response(code, "pk_lookup_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "pk_lookup_failed", &msg, Some(request_id), None);
+        }
     };
     let existing = match execute_on_node(
         &cat_snap,
@@ -2137,7 +2353,9 @@ pub(crate) fn cluster_rebalance_shard(
         &[],
     ) {
         Ok(r) => r,
-        Err((code, msg)) => return error_response(code, "rebalance_read_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "rebalance_read_failed", &msg, Some(request_id), None);
+        }
     };
 
     let mut moved = Vec::new();
@@ -2176,7 +2394,9 @@ pub(crate) fn cluster_rebalance_shard(
         &meta,
     ) {
         Ok(d) => d,
-        Err((code, msg)) => return error_response(code, "rebalance_drain_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "rebalance_drain_failed", &msg, Some(request_id), None);
+        }
     };
 
     // Phase 2 (Fencing -> Committed).
@@ -2195,7 +2415,15 @@ pub(crate) fn cluster_rebalance_shard(
         &meta,
     ) {
         Ok(d) => d,
-        Err((code, msg)) => return error_response(code, "rebalance_final_drain_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(
+                code,
+                "rebalance_final_drain_failed",
+                &msg,
+                Some(request_id),
+                None,
+            );
+        }
     };
     delta_rows += final_deltas;
 
@@ -2207,11 +2435,25 @@ pub(crate) fn cluster_rebalance_shard(
         };
         let fresh_plan = match fresh_cat.plan_rebalance(&norm, input.shard_id, &input.to_node) {
             Ok(p) => p,
-            Err(e) => return error_response(400, "rebalance_plan_failed", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(
+                    400,
+                    "rebalance_plan_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         let s_out = fresh_plan.updated_shard.clone();
         if let Err(e) = fresh_cat.apply_rebalance_plan(&norm, fresh_plan) {
-            return error_response(500, "rebalance_apply_failed", &e.to_string(), Some(request_id), None);
+            return error_response(
+                500,
+                "rebalance_apply_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
         }
         if let Some(m) = fresh_cat.active_migrations.get_mut(&migration_id) {
             m.phase = MigrationPhase::Committed;
@@ -2244,20 +2486,23 @@ pub(crate) fn cluster_rebalance_shard(
         };
         for r in &stale_existing.rows {
             let obj = row_to_object(&stale_existing.columns, r);
-            if row_belongs_to_shard(
-                col_cfg.strategy,
-                &shard_out,
-                &col_cfg.shard_key,
-                &obj,
-            ) && let Err((code, msg)) = delete_row_by_keys(
-                &del_ctx,
-                &old_primary,
-                &norm,
-                &meta,
-                &col_cfg.shard_key,
-                &obj,
-            ) {
-                return error_response(code, "rebalance_cleanup_failed", &msg, Some(request_id), None);
+            if row_belongs_to_shard(col_cfg.strategy, &shard_out, &col_cfg.shard_key, &obj)
+                && let Err((code, msg)) = delete_row_by_keys(
+                    &del_ctx,
+                    &old_primary,
+                    &norm,
+                    &meta,
+                    &col_cfg.shard_key,
+                    &obj,
+                )
+            {
+                return error_response(
+                    code,
+                    "rebalance_cleanup_failed",
+                    &msg,
+                    Some(request_id),
+                    None,
+                );
             }
         }
     }
@@ -2327,11 +2572,19 @@ pub(crate) fn cluster_insert(
     request_id: &str,
 ) -> HttpResponse {
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ClusterInsertInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err(resp) = ensure_not_fenced(database, request_id) {
         return resp;
@@ -2376,7 +2629,10 @@ pub(crate) fn cluster_insert(
             ) {
                 return error_response(code, "insert_failed", &msg, Some(request_id), None);
             }
-            return HttpResponse::json_value(200, &json!({ "inserted": input.rows.len(), "routed_shards": {} }));
+            return HttpResponse::json_value(
+                200,
+                &json!({ "inserted": input.rows.len(), "routed_shards": {} }),
+            );
         };
 
         let mut shard_batches: BTreeMap<u32, (ShardDescriptor, Vec<JsonMap<String, JsonValue>>)> =
@@ -2487,7 +2743,9 @@ pub(crate) fn cluster_insert(
                             database: &db,
                             session: &sess,
                         };
-                        let r = insert_rows_on_node(&exec_ctx, &t.node_id, &col_name, &t.rows, et, false);
+                        let r = insert_rows_on_node(
+                            &exec_ctx, &t.node_id, &col_name, &t.rows, et, false,
+                        );
                         (t.shard_id, r)
                     })
                 })
@@ -2587,7 +2845,9 @@ fn extract_inline_ccs_cluster(sql: &str) -> (Option<String>, String) {
     if i > 0
         && i < bytes.len()
         && bytes[i] == b':'
-        && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
     {
         let cluster = trimmed[..i].to_owned();
         let rest = trimmed[i + 1..].to_owned();
@@ -2653,7 +2913,10 @@ fn inspect_agg_plan(sql: &str, operations: &[Operation]) -> Option<AggPlanRewrit
 
     let source_end = operations[prefix_end].span.start;
     let base_prefix = sql[..source_end].trim_end();
-    let base_prefix = base_prefix.strip_suffix('|').unwrap_or(base_prefix).trim_end();
+    let base_prefix = base_prefix
+        .strip_suffix('|')
+        .unwrap_or(base_prefix)
+        .trim_end();
     let trailing_ops = operations[agg_pos + 1..].to_vec();
 
     if is_count {
@@ -2667,7 +2930,8 @@ fn inspect_agg_plan(sql: &str, operations: &[Operation]) -> Option<AggPlanRewrit
 
     let group_key_len = group_items.len();
     let mut partial_exprs: Vec<String> = Vec::new();
-    let mut outputs: Vec<(String, PartialAggKind, usize)> = Vec::with_capacity(agg_projections.len());
+    let mut outputs: Vec<(String, PartialAggKind, usize)> =
+        Vec::with_capacity(agg_projections.len());
     let mut partial_col_cursor = group_key_len;
 
     for (idx, proj) in agg_projections.iter().enumerate() {
@@ -2707,11 +2971,7 @@ fn inspect_agg_plan(sql: &str, operations: &[Operation]) -> Option<AggPlanRewrit
                 partial_exprs.push(format!("count({arg_src}) as __spyd_p{idx}_cnt"));
                 let sum_idx = partial_col_cursor;
                 let cnt_idx = partial_col_cursor + 1;
-                outputs.push((
-                    out_name,
-                    PartialAggKind::Avg { sum_idx, cnt_idx },
-                    sum_idx,
-                ));
+                outputs.push((out_name, PartialAggKind::Avg { sum_idx, cnt_idx }, sum_idx));
                 partial_col_cursor += 2;
             }
             _ => return None,
@@ -2839,7 +3099,8 @@ fn merge_partial_agg_results(
         .map(|r| r.columns.clone())
         .unwrap_or_default();
 
-    let mut columns: Vec<(String, String)> = Vec::with_capacity(plan.group_key_len + plan.outputs.len());
+    let mut columns: Vec<(String, String)> =
+        Vec::with_capacity(plan.group_key_len + plan.outputs.len());
     for i in 0..plan.group_key_len {
         let (name, dt) = first_cols
             .get(i)
@@ -2891,7 +3152,8 @@ fn merge_partial_agg_results(
                         let v = row.get(*p_idx).cloned().unwrap_or(JsonValue::Null);
                         if !v.is_null()
                             && (entry.partial_vals[out_i].0.is_null()
-                                || cmp_json_values(&v, &entry.partial_vals[out_i].0) == Ordering::Less)
+                                || cmp_json_values(&v, &entry.partial_vals[out_i].0)
+                                    == Ordering::Less)
                         {
                             entry.partial_vals[out_i].0 = v;
                         }
@@ -2948,7 +3210,10 @@ fn merge_partial_agg_results(
         merged_rows.push(row);
     }
 
-    if plan.outputs.iter().all(|(_, k, _)| *k == PartialAggKind::Count)
+    if plan
+        .outputs
+        .iter()
+        .all(|(_, k, _)| *k == PartialAggKind::Count)
         && plan.group_key_len == 0
         && merged_rows.is_empty()
     {
@@ -2981,11 +3246,7 @@ fn resolve_usize_expr(expr: &Expression, params: &[JsonValue]) -> Option<usize> 
     }
 }
 
-fn apply_sort(
-    columns: &[(String, String)],
-    rows: &mut [Vec<JsonValue>],
-    keys: &[SortKey],
-) {
+fn apply_sort(columns: &[(String, String)], rows: &mut [Vec<JsonValue>], keys: &[SortKey]) {
     if keys.is_empty() || rows.len() <= 1 {
         return;
     }
@@ -3020,12 +3281,24 @@ fn apply_sort(
                 (true, false) => match nulls {
                     Some(NullsOrder::First) => Ordering::Less,
                     Some(NullsOrder::Last) => Ordering::Greater,
-                    None => if desc { Ordering::Less } else { Ordering::Greater },
+                    None => {
+                        if desc {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
                 },
                 (false, true) => match nulls {
                     Some(NullsOrder::First) => Ordering::Greater,
                     Some(NullsOrder::Last) => Ordering::Less,
-                    None => if desc { Ordering::Greater } else { Ordering::Less },
+                    None => {
+                        if desc {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
                 },
                 (false, false) => {
                     let c = cmp_json_values(va, vb);
@@ -3152,14 +3425,28 @@ pub(crate) fn cluster_query(
     request_id: &str,
 ) -> HttpResponse {
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ClusterQueryInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if input.sql.trim().is_empty() {
-        return error_response(400, "invalid_request", "`sql` must not be empty", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_request",
+            "`sql` must not be empty",
+            Some(request_id),
+            None,
+        );
     }
 
     let caller_tok = caller_bearer_token(request);
@@ -3179,7 +3466,13 @@ pub(crate) fn cluster_query(
     let mut query_local = false;
     if let Some(ref c) = inline_cluster {
         let Some(link) = cat.links.get(c) else {
-            return error_response(404, "unknown_cluster", &format!("CCS link `{c}` not found"), Some(request_id), None);
+            return error_response(
+                404,
+                "unknown_cluster",
+                &format!("CCS link `{c}` not found"),
+                Some(request_id),
+                None,
+            );
         };
         remote_links.push(link);
     } else if !input.clusters.is_empty() {
@@ -3189,7 +3482,13 @@ pub(crate) fn cluster_query(
             } else if let Some(link) = cat.links.get(cname) {
                 remote_links.push(link);
             } else {
-                return error_response(404, "unknown_cluster", &format!("CCS link `{cname}` not found"), Some(request_id), None);
+                return error_response(
+                    404,
+                    "unknown_cluster",
+                    &format!("CCS link `{cname}` not found"),
+                    Some(request_id),
+                    None,
+                );
             }
         }
     } else {
@@ -3198,14 +3497,18 @@ pub(crate) fn cluster_query(
 
     let stmt = match parse_statement(&clean_sql) {
         Ok(s) => s,
-        Err(e) => return error_response(400, "parse_error", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "parse_error", &e.to_string(), Some(request_id), None);
+        }
     };
 
     let StatementKind::Query(parsed_query) = &stmt.kind else {
         // Non-SELECT statement fallback
         let res = match database.execute_with_as(session, &clean_sql, &datum_params) {
             Ok(r) => query_result_to_shard(r),
-            Err(e) => return error_response(400, "query_error", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "query_error", &e.to_string(), Some(request_id), None);
+            }
         };
         return cluster_query_http_response(res, 1, vec![], vec!["local".to_owned()]);
     };
@@ -3217,7 +3520,7 @@ pub(crate) fn cluster_query(
         (clean_sql.clone(), Vec::new())
     };
 
-    let mut targets: Vec<(String, Vec<String>, Option<String>, bool, String)> = Vec::new();
+    let mut targets: Vec<QueryTarget> = Vec::new();
     let mut pruned_shards: Vec<u32> = Vec::new();
     let mut clusters_queried: Vec<String> = Vec::new();
 
@@ -3268,14 +3571,23 @@ pub(crate) fn cluster_query(
                     (Vec::new(), caller_tok.clone())
                 } else {
                     let Some(node) = cat.nodes.get(&primary_node) else {
-                        return error_response(500, "unknown_node", &format!("shard {sid} points to unknown node `{primary_node}`"), Some(request_id), None);
+                        return error_response(
+                            500,
+                            "unknown_node",
+                            &format!("shard {sid} points to unknown node `{primary_node}`"),
+                            Some(request_id),
+                            None,
+                        );
                     };
-                    (
-                        node_urls(node),
-                        caller_tok.clone(),
-                    )
+                    (node_urls(node), caller_tok.clone())
                 };
-                targets.push((format!("shard-{sid}"), url, tok, is_local, shard_sql.clone()));
+                targets.push((
+                    format!("shard-{sid}"),
+                    url,
+                    tok,
+                    is_local,
+                    shard_sql.clone(),
+                ));
             }
         } else {
             let exec_sql = if let Some(ref ap) = agg_plan {
@@ -3289,7 +3601,13 @@ pub(crate) fn cluster_query(
             } else {
                 clean_sql.clone()
             };
-            targets.push(("local".to_owned(), Vec::new(), caller_tok.clone(), true, exec_sql));
+            targets.push((
+                "local".to_owned(),
+                Vec::new(),
+                caller_tok.clone(),
+                true,
+                exec_sql,
+            ));
         }
     }
 
@@ -3306,54 +3624,62 @@ pub(crate) fn cluster_query(
         } else {
             non_agg_shard_sql.as_str()
         };
-        let ccs_res: std::result::Result<Vec<ShardResult>, (u16, String)> = std::thread::scope(|s| {
-            let handles: Vec<_> = remote_links
-                .iter()
-                .map(|link| {
-                    let body = json!({
-                        "sql": forward_sql,
-                        "parameters": &input.parameters,
-                        "clusters": []
-                    });
-                    let rt = &context.cluster_runtime;
-                    s.spawn(move || {
-                        let parsed_v = call_cluster_link_json(
-                            Some(rt),
-                            link,
-                            "POST",
-                            "/v1/cluster/query",
-                            Some(&body),
-                        )?;
-                        let parsed: RemoteQueryResponse = serde_json::from_value(parsed_v)
-                            .map_err(|e| (502u16, format!("invalid CCS JSON: {e}")))?;
-                        Ok(ShardResult {
-                            columns: parsed
-                                .columns
-                                .into_iter()
-                                .map(|c| (c.name, c.data_type))
-                                .collect(),
-                            rows: parsed.rows,
-                            affected: parsed.affected,
-                            message: parsed.message,
+        let ccs_res: std::result::Result<Vec<ShardResult>, (u16, String)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = remote_links
+                    .iter()
+                    .map(|link| {
+                        let body = json!({
+                            "sql": forward_sql,
+                            "parameters": &input.parameters,
+                            "clusters": []
+                        });
+                        let rt = &context.cluster_runtime;
+                        s.spawn(move || {
+                            let parsed_v = call_cluster_link_json(
+                                Some(rt),
+                                link,
+                                "POST",
+                                "/v1/cluster/query",
+                                Some(&body),
+                            )?;
+                            let parsed: RemoteQueryResponse = serde_json::from_value(parsed_v)
+                                .map_err(|e| (502u16, format!("invalid CCS JSON: {e}")))?;
+                            Ok(ShardResult {
+                                columns: parsed
+                                    .columns
+                                    .into_iter()
+                                    .map(|c| (c.name, c.data_type))
+                                    .collect(),
+                                rows: parsed.rows,
+                                affected: parsed.affected,
+                                message: parsed.message,
+                            })
                         })
                     })
-                })
-                .collect();
-            let mut acc = Vec::with_capacity(handles.len());
-            for h in handles {
-                acc.push(h.join().map_err(|_| (500u16, "CCS worker panicked".to_owned()))??);
-            }
-            Ok(acc)
-        });
+                    .collect();
+                let mut acc = Vec::with_capacity(handles.len());
+                for h in handles {
+                    acc.push(
+                        h.join()
+                            .map_err(|_| (500u16, "CCS worker panicked".to_owned()))??,
+                    );
+                }
+                Ok(acc)
+            });
         match ccs_res {
             Ok(v) => ccs_results = v,
-            Err((code, msg)) => return error_response(code, "ccs_query_failed", &msg, Some(request_id), None),
+            Err((code, msg)) => {
+                return error_response(code, "ccs_query_failed", &msg, Some(request_id), None);
+            }
         }
     }
 
     let local_results = match dispatch_parallel_queries(targets, &datum_params, database, session) {
         Ok(v) => v.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
-        Err((code, msg)) => return error_response(code, "scatter_query_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(code, "scatter_query_failed", &msg, Some(request_id), None);
+        }
     };
     let mut all_parts = local_results;
     all_parts.extend(ccs_results);
@@ -3612,7 +3938,8 @@ pub(crate) fn distributed_search(
                                 };
                                 let document = match row.get(5) {
                                     Some(Value::Text(st) | Value::String(st)) => {
-                                        serde_json::from_str::<JsonValue>(st).unwrap_or(JsonValue::Null)
+                                        serde_json::from_str::<JsonValue>(st)
+                                            .unwrap_or(JsonValue::Null)
                                     }
                                     _ => JsonValue::Null,
                                 };
@@ -3621,9 +3948,15 @@ pub(crate) fn distributed_search(
                                     for (fnm, val) in map {
                                         if let Some(raw_text) = val.as_str() {
                                             let hl = if raw_text.chars().count() <= 220 {
-                                                spyd_query::search::highlight_partial(raw_text, &qstr, &h_opts).ok()
+                                                spyd_query::search::highlight_partial(
+                                                    raw_text, &qstr, &h_opts,
+                                                )
+                                                .ok()
                                             } else {
-                                                spyd_query::search::snippet_partial(raw_text, &qstr, 220).ok()
+                                                spyd_query::search::snippet_partial(
+                                                    raw_text, &qstr, 220,
+                                                )
+                                                .ok()
                                             };
                                             if let Some(rendered) = hl
                                                 && rendered.contains(&h_opts.before)
@@ -3659,8 +3992,15 @@ pub(crate) fn distributed_search(
                                     "/v1/search",
                                     Some(req_ref),
                                 )?;
-                                serde_json::from_value(v)
-                                    .map_err(|e| (502, format!("invalid search JSON from link `{}`: {e}", lnk.name)))?
+                                serde_json::from_value(v).map_err(|e| {
+                                    (
+                                        502,
+                                        format!(
+                                            "invalid search JSON from link `{}`: {e}",
+                                            lnk.name
+                                        ),
+                                    )
+                                })?
                             } else {
                                 let url = tgt.urls.first().cloned().unwrap_or_default();
                                 let mut headers = vec![("Content-Type", "application/json")];
@@ -3669,14 +4009,23 @@ pub(crate) fn distributed_search(
                                     auth_hdr = format!("Bearer {t}");
                                     headers.push(("Authorization", &auth_hdr));
                                 }
-                                let resp = send_to_urls(&tgt.urls, "POST", "/v1/search", &headers, Some(&bbytes))
-                                    .map_err(|e| (502u16, format!("remote search `{url}` failed: {e}")))?;
+                                let resp = send_to_urls(
+                                    &tgt.urls,
+                                    "POST",
+                                    "/v1/search",
+                                    &headers,
+                                    Some(&bbytes),
+                                )
+                                .map_err(|e| {
+                                    (502u16, format!("remote search `{url}` failed: {e}"))
+                                })?;
                                 if resp.status >= 400 {
                                     let m = String::from_utf8_lossy(&resp.body);
                                     return Err((resp.status, format!("remote search error: {m}")));
                                 }
-                                serde_json::from_slice(&resp.body)
-                                    .map_err(|e| (502, format!("invalid search JSON from `{url}`: {e}")))?
+                                serde_json::from_slice(&resp.body).map_err(|e| {
+                                    (502, format!("invalid search JSON from `{url}`: {e}"))
+                                })?
                             };
                             Ok((tgt.cluster_label, parsed))
                         }
@@ -3685,21 +4034,36 @@ pub(crate) fn distributed_search(
                 .collect();
             let mut acc = Vec::with_capacity(handles.len());
             for h in handles {
-                acc.push(h.join().map_err(|_| (500u16, "search worker panicked".to_owned()))??);
+                acc.push(
+                    h.join()
+                        .map_err(|_| (500u16, "search worker panicked".to_owned()))??,
+                );
             }
             Ok(acc)
         });
 
     let parts = match fanout {
         Ok(p) => p,
-        Err((code, msg)) => return error_response(code, "distributed_search_failed", &msg, Some(request_id), None),
+        Err((code, msg)) => {
+            return error_response(
+                code,
+                "distributed_search_failed",
+                &msg,
+                Some(request_id),
+                None,
+            );
+        }
     };
 
     let mut dedup: HashMap<(String, String, String), (String, RemoteSearchHit)> = HashMap::new();
     for (cluster_label, part) in parts {
         let _ = part.total;
         for hit in part.hits {
-            let key = (cluster_label.clone(), hit.collection.clone(), hit.id.clone());
+            let key = (
+                cluster_label.clone(),
+                hit.collection.clone(),
+                hit.id.clone(),
+            );
             match dedup.get(&key) {
                 Some((_, prev)) if prev.score >= hit.score => {}
                 _ => {
@@ -3771,23 +4135,45 @@ pub(crate) fn cluster_create_link(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateLinkInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err(e) = validate_cluster_ident(&input.name, "link name") {
-        return error_response(400, "invalid_link_name", &e.to_string(), Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_link_name",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        );
     }
     if input.seed_urls.is_empty() {
-        return error_response(400, "invalid_request", "seed_urls must be non-empty", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_request",
+            "seed_urls must be non-empty",
+            Some(request_id),
+            None,
+        );
     }
     let mut norm_urls = Vec::with_capacity(input.seed_urls.len());
     for u in &input.seed_urls {
         match normalize_http_url(u) {
             Ok(nu) => norm_urls.push(nu),
-            Err(e) => return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_url", &e.to_string(), Some(request_id), None);
+            }
         }
     }
 
@@ -3806,7 +4192,10 @@ pub(crate) fn cluster_create_link(
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
         return resp;
     }
-    HttpResponse::json_value(200, &redacted_topology_json(&cat, Some(&context.cluster_runtime)))
+    HttpResponse::json_value(
+        200,
+        &redacted_topology_json(&cat, Some(&context.cluster_runtime)),
+    )
 }
 
 /// `DELETE /v1/cluster/links/{name}`
@@ -3826,7 +4215,13 @@ pub(crate) fn cluster_delete_link(
         Err(resp) => return resp,
     };
     if cat.links.remove(name).is_none() {
-        return error_response(404, "not_found", &format!("cluster link `{name}` not found"), Some(request_id), None);
+        return error_response(
+            404,
+            "not_found",
+            &format!("cluster link `{name}` not found"),
+            Some(request_id),
+            None,
+        );
     }
     cat.ccr_subscriptions.retain(|_, sub| sub.link_name != name);
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
@@ -4002,7 +4397,10 @@ fn ensure_local_schema_matches_remote(
             for f in &schema.fields {
                 if !existing_names.contains(&f.name) {
                     // Use nullable column addition so existing rows stay valid cleanly.
-                    let alter = format!("alter collection {local_norm} {{ add {}: {} }}", f.name, f.ddl_type);
+                    let alter = format!(
+                        "alter collection {local_norm} {{ add {}: {} }}",
+                        f.name, f.ddl_type
+                    );
                     database
                         .execute_as(session, &alter)
                         .map_err(|e| (400u16, format!("auto DDL alter failed: {e}")))?;
@@ -4116,7 +4514,10 @@ fn compute_row_hash(row: &JsonMap<String, JsonValue>) -> u64 {
     h
 }
 
-fn extract_pk_key(row: &JsonMap<String, JsonValue>, meta: &CollectionMeta) -> (Vec<(String, JsonValue)>, String) {
+fn extract_pk_key(
+    row: &JsonMap<String, JsonValue>,
+    meta: &CollectionMeta,
+) -> (Vec<(String, JsonValue)>, String) {
     let cols: Vec<String> = if !meta.pk_cols.is_empty() {
         meta.pk_cols.clone()
     } else {
@@ -4209,9 +4610,9 @@ fn lookup_local_commit_ts(
             }
             let vals_opt = ch.after.as_ref().or(ch.before.as_ref());
             if let Some(vals) = vals_opt
-                && pk_indices
-                    .iter()
-                    .all(|(idx, target)| vals.get(*idx).map(datum_to_json).as_ref() == Some(*target))
+                && pk_indices.iter().all(|(idx, target)| {
+                    vals.get(*idx).map(datum_to_json).as_ref() == Some(*target)
+                })
             {
                 best_ts = Some(best_ts.map_or(ch.time, |prev| prev.max(ch.time)));
             }
@@ -4311,7 +4712,10 @@ pub(crate) fn cluster_ccr_conflicts(
         .collection_in("public", "_spyd_ccr_conflicts")
         .is_some()
     {
-        match database.execute_as(session, "_spyd_ccr_conflicts | sort resolved_us desc | take 200") {
+        match database.execute_as(
+            session,
+            "_spyd_ccr_conflicts | sort resolved_us desc | take 200",
+        ) {
             Ok(res) => {
                 let cols: Vec<(String, String)> = res
                     .columns
@@ -4355,11 +4759,19 @@ pub(crate) fn cluster_ccr_create(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateCcrInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err(e) = validate_cluster_ident(&input.name, "subscription name") {
         return error_response(400, "invalid_name", &e.to_string(), Some(request_id), None);
@@ -4377,7 +4789,13 @@ pub(crate) fn cluster_ccr_create(
         Err(resp) => return resp,
     };
     let Some(link) = cat.links.get(&input.link_name).cloned() else {
-        return error_response(404, "unknown_link", &format!("cluster link `{}` not found", input.link_name), Some(request_id), None);
+        return error_response(
+            404,
+            "unknown_link",
+            &format!("cluster link `{}` not found", input.link_name),
+            Some(request_id),
+            None,
+        );
     };
 
     if input.auto_create_schema
@@ -4439,20 +4857,33 @@ pub(crate) fn cluster_ccr_create(
             &[("X-Spyd-Shard-Local", "1")],
         ) {
             Ok(v) => v,
-            Err((code, msg)) => return error_response(code, "ccr_bootstrap_failed", &msg, Some(request_id), None),
+            Err((code, msg)) => {
+                return error_response(code, "ccr_bootstrap_failed", &msg, Some(request_id), None);
+            }
         };
         if status >= 400 {
             return error_response(
                 status,
                 "ccr_bootstrap_failed",
-                &format!("bootstrap query returned {status}: {}", String::from_utf8_lossy(&resp_body)),
+                &format!(
+                    "bootstrap query returned {status}: {}",
+                    String::from_utf8_lossy(&resp_body)
+                ),
                 Some(request_id),
                 None,
             );
         }
         let remote_parsed: RemoteQueryResponse = match serde_json::from_slice(&resp_body) {
             Ok(v) => v,
-            Err(e) => return error_response(502, "ccr_bootstrap_failed", &format!("invalid bootstrap JSON: {e}"), Some(request_id), None),
+            Err(e) => {
+                return error_response(
+                    502,
+                    "ccr_bootstrap_failed",
+                    &format!("invalid bootstrap JSON: {e}"),
+                    Some(request_id),
+                    None,
+                );
+            }
         };
         let cols: Vec<(String, String)> = remote_parsed
             .columns
@@ -4468,7 +4899,13 @@ pub(crate) fn cluster_ccr_create(
                 &local_meta,
                 &obj,
             ) {
-                return error_response(code, "ccr_bootstrap_apply_failed", &msg, Some(request_id), None);
+                return error_response(
+                    code,
+                    "ccr_bootstrap_apply_failed",
+                    &msg,
+                    Some(request_id),
+                    None,
+                );
             }
             let (_, pk_key) = extract_pk_key(&obj, &local_meta);
             if input.bidirectional {
@@ -4609,12 +5046,20 @@ pub(crate) fn run_ccr_sync_all(
                     if let Some(after) = ch.get("after").and_then(|v| v.as_object()) {
                         let (pk_pairs, pk_key) = extract_pk_key(after, &local_meta);
                         let remote_hash = compute_row_hash(after);
-                        let stored_hlc = load_ccr_hlc(database.engine(), &sub.local_collection, &pk_key);
-                        let existing_row = if sub.bidirectional || sub.conflict_policy != ConflictPolicy::Lww {
-                            lookup_local_row(database, &sys, &sub.local_collection, &local_meta, &pk_pairs)
-                        } else {
-                            None
-                        };
+                        let stored_hlc =
+                            load_ccr_hlc(database.engine(), &sub.local_collection, &pk_key);
+                        let existing_row =
+                            if sub.bidirectional || sub.conflict_policy != ConflictPolicy::Lww {
+                                lookup_local_row(
+                                    database,
+                                    &sys,
+                                    &sub.local_collection,
+                                    &local_meta,
+                                    &pk_pairs,
+                                )
+                            } else {
+                                None
+                            };
 
                         if let Some(ref ex) = existing_row {
                             let local_hash = compute_row_hash(ex);
@@ -4639,15 +5084,17 @@ pub(crate) fn run_ccr_sync_all(
                             }
 
                             // Conflict detected under bidirectional or explicit conflict policy.
-                            let changelog_ts = lookup_local_commit_ts(database, &sub.local_collection, &pk_pairs);
+                            let changelog_ts =
+                                lookup_local_commit_ts(database, &sub.local_collection, &pk_pairs);
                             let local_ts_us = stored_hlc
                                 .as_ref()
                                 .map_or(0, |h| h.ts_us)
                                 .max(changelog_ts.unwrap_or(0));
                             let local_seq = stored_hlc.as_ref().map_or(0, |h| h.seq);
-                            let local_origin = stored_hlc
-                                .as_ref()
-                                .map_or_else(|| cat.local_node_id.clone(), |h| h.origin_cluster.clone());
+                            let local_origin = stored_hlc.as_ref().map_or_else(
+                                || cat.local_node_id.clone(),
+                                |h| h.origin_cluster.clone(),
+                            );
 
                             let remote_wins = match sub.conflict_policy {
                                 ConflictPolicy::SourceWins => true,
@@ -4657,7 +5104,11 @@ pub(crate) fn run_ccr_sync_all(
                                         > (local_ts_us, local_seq, local_origin.as_str())
                                 }
                             };
-                            let winner = if remote_wins { remote_origin } else { cat.local_node_id.as_str() };
+                            let winner = if remote_wins {
+                                remote_origin
+                            } else {
+                                cat.local_node_id.as_str()
+                            };
                             record_ccr_conflict(
                                 database,
                                 &sys,
@@ -4824,7 +5275,8 @@ pub(crate) fn run_ccr_sync_all(
         }));
     }
 
-    cat.save(database.engine()).map_err(|e| (500u16, e.to_string()))?;
+    cat.save(database.engine())
+        .map_err(|e| (500u16, e.to_string()))?;
     Ok(json!({ "synced": summary }))
 }
 
@@ -4848,11 +5300,19 @@ pub(crate) fn cluster_ccr_sync(
     let target = if request.body.is_empty() {
         None
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         let input: CcrSyncInput = match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         };
         input.name
     };
@@ -4885,7 +5345,9 @@ pub(crate) fn cluster_ccr_feed_ensure(
     }
     let input: FeedEnsureInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err((_, msg)) = ensure_valid_ident(&input.collection, "collection") {
         return error_response(400, "invalid_collection", &msg, Some(request_id), None);
@@ -4894,7 +5356,13 @@ pub(crate) fn cluster_ccr_feed_ensure(
         return error_response(400, "invalid_stream_name", &msg, Some(request_id), None);
     }
     if let Err(e) = database.start_logical_replication() {
-        return error_response(500, "replication_init_failed", &e.to_string(), Some(request_id), None);
+        return error_response(
+            500,
+            "replication_init_failed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        );
     }
     let sys = Session::system();
     let ddl = format!(
@@ -4905,10 +5373,19 @@ pub(crate) fn cluster_ccr_feed_ensure(
     if let Err(e) = database.execute_as(&sys, &ddl) {
         let msg = e.to_string();
         if !msg.contains("already exists") {
-            return error_response(400, "change_stream_create_failed", &msg, Some(request_id), None);
+            return error_response(
+                400,
+                "change_stream_create_failed",
+                &msg,
+                Some(request_id),
+                None,
+            );
         }
     }
-    HttpResponse::json_value(200, &json!({ "ensured": true, "stream_name": input.stream_name }))
+    HttpResponse::json_value(
+        200,
+        &json!({ "ensured": true, "stream_name": input.stream_name }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -4930,7 +5407,9 @@ pub(crate) fn cluster_ccr_feed_read(
     }
     let input: FeedReadInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err((_, msg)) = ensure_valid_ident(&input.stream_name, "stream_name") {
         return error_response(400, "invalid_stream_name", &msg, Some(request_id), None);
@@ -4940,7 +5419,15 @@ pub(crate) fn cluster_ccr_feed_read(
     let sql = format!("read change stream {} limit {limit}", input.stream_name);
     let res = match database.execute_as(&sys, &sql) {
         Ok(r) => r,
-        Err(e) => return error_response(400, "change_stream_read_failed", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(
+                400,
+                "change_stream_read_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
+        }
     };
     let cursor = res
         .message
@@ -4983,7 +5470,9 @@ pub(crate) fn cluster_ccr_feed_ack(
     }
     let input: FeedAckInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if let Err((_, msg)) = ensure_valid_ident(&input.stream_name, "stream_name") {
         return error_response(400, "invalid_stream_name", &msg, Some(request_id), None);
@@ -4991,7 +5480,13 @@ pub(crate) fn cluster_ccr_feed_ack(
     let sys = Session::system();
     let sql = format!("ack change stream {} {}", input.stream_name, input.sequence);
     if let Err(e) = database.execute_as(&sys, &sql) {
-        return error_response(400, "change_stream_ack_failed", &e.to_string(), Some(request_id), None);
+        return error_response(
+            400,
+            "change_stream_ack_failed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        );
     }
     HttpResponse::json_value(200, &json!({ "acked": true, "sequence": input.sequence }))
 }
@@ -5069,11 +5564,19 @@ pub(crate) fn cluster_raft_groups_create(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let action: RaftGroupAction = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     let Some(cluster) = context.cluster_runtime.replication.read().clone() else {
         return error_response(
@@ -5098,7 +5601,10 @@ pub(crate) fn cluster_raft_groups_create(
     };
     match outcome {
         Ok(()) => {
-            let report = cluster.reports().into_iter().find(|r| r.group_id == group_id);
+            let report = cluster
+                .reports()
+                .into_iter()
+                .find(|r| r.group_id == group_id);
             HttpResponse::json_value(200, &json!({ "accepted": true, "group": report }))
         }
         Err(e) => {
@@ -5135,11 +5641,19 @@ pub(crate) fn cluster_dr_drill(
     let input: DrActionInput = if request.body.is_empty() {
         DrActionInput::default()
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
 
@@ -5157,14 +5671,29 @@ pub(crate) fn cluster_dr_drill(
     let links: Vec<&ClusterLink> = if let Some(ref ln) = input.link_name {
         match cat.links.get(ln) {
             Some(l) => vec![l],
-            None => return error_response(404, "unknown_link", &format!("cluster link `{ln}` not found"), Some(request_id), None),
+            None => {
+                return error_response(
+                    404,
+                    "unknown_link",
+                    &format!("cluster link `{ln}` not found"),
+                    Some(request_id),
+                    None,
+                );
+            }
         }
     } else {
         cat.links.values().collect()
     };
 
     for link in links {
-        let reach = call_cluster_link(Some(&context.cluster_runtime), link, "GET", "/v1/catalog", None, &[]);
+        let reach = call_cluster_link(
+            Some(&context.cluster_runtime),
+            link,
+            "GET",
+            "/v1/catalog",
+            None,
+            &[],
+        );
         match reach {
             Ok((status, _, used_seed)) if status < 400 => checks.push(json!({
                 "check": "link_reachability",
@@ -5194,7 +5723,12 @@ pub(crate) fn cluster_dr_drill(
         }
     }
 
-    let ccr_res = run_ccr_sync_all(database, &context.cluster_lock, Some(&context.cluster_runtime), None);
+    let ccr_res = run_ccr_sync_all(
+        database,
+        &context.cluster_lock,
+        Some(&context.cluster_runtime),
+        None,
+    );
     let mut rpo_lag_events = 0u64;
     match ccr_res {
         Ok(v) => {
@@ -5259,16 +5793,29 @@ pub(crate) fn cluster_dr_failover(
     let input: DrActionInput = if request.body.is_empty() {
         DrActionInput::default()
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
 
-    let synced = run_ccr_sync_all(database, &context.cluster_lock, Some(&context.cluster_runtime), None)
-        .unwrap_or_else(|_| json!({ "synced": [] }));
+    let synced = run_ccr_sync_all(
+        database,
+        &context.cluster_lock,
+        Some(&context.cluster_runtime),
+        None,
+    )
+    .unwrap_or_else(|_| json!({ "synced": [] }));
     let cat = {
         let _g = context.cluster_lock.lock();
         match load_catalog(database, request_id) {
@@ -5340,7 +5887,11 @@ pub(crate) fn cluster_dr_failover(
         Ok(s) => s,
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("split_brain_risk") { 409 } else { 500 };
+            let status = if msg.contains("split_brain_risk") {
+                409
+            } else {
+                500
+            };
             return error_response(status, "dr_failover_blocked", &msg, Some(request_id), None);
         }
     };
@@ -5373,11 +5924,19 @@ pub(crate) fn cluster_dr_failback(
     let input: DrActionInput = if request.body.is_empty() {
         DrActionInput::default()
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
 
@@ -5391,7 +5950,15 @@ pub(crate) fn cluster_dr_failback(
     let links: Vec<&ClusterLink> = if let Some(ref ln) = input.link_name {
         match cat.links.get(ln) {
             Some(l) => vec![l],
-            None => return error_response(404, "unknown_link", &format!("cluster link `{ln}` not found"), Some(request_id), None),
+            None => {
+                return error_response(
+                    404,
+                    "unknown_link",
+                    &format!("cluster link `{ln}` not found"),
+                    Some(request_id),
+                    None,
+                );
+            }
         }
     } else {
         cat.links.values().collect()
@@ -5414,8 +5981,13 @@ pub(crate) fn cluster_dr_failback(
             "remote_sync": rev_res.unwrap_or_else(|(code, msg)| json!({ "status": code, "error": msg })),
         }));
     }
-    let local_sync = run_ccr_sync_all(database, &context.cluster_lock, Some(&context.cluster_runtime), None)
-        .unwrap_or_else(|(_, msg)| json!({ "error": msg }));
+    let local_sync = run_ccr_sync_all(
+        database,
+        &context.cluster_lock,
+        Some(&context.cluster_runtime),
+        None,
+    )
+    .unwrap_or_else(|(_, msg)| json!({ "error": msg }));
 
     HttpResponse::json_value(
         200,

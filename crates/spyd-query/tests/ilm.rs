@@ -79,7 +79,10 @@ fn a_data_stream_ages_rows_through_cold_and_into_deletion() {
         .find(|(name, _)| name.contains("events_life"))
         .unwrap_or_else(|| panic!("no outcome for the stream: {outcome:?}"));
     // The 20-day row is past the delete stage, the 10-day row is due for cold.
-    assert_eq!(tick.deleted_rows, 1, "only the row past the delete stage: {tick:?}");
+    assert_eq!(
+        tick.deleted_rows, 1,
+        "only the row past the delete stage: {tick:?}"
+    );
     // The rows that remain are the 10-day and 3-day ones.
     let remaining = rows(&database, "events | sort id | pick id");
     assert_eq!(remaining.len(), 2, "{remaining:?}");
@@ -103,8 +106,14 @@ fn a_stage_that_is_not_due_does_nothing() {
     let outcome = database.run_lifecycle(now).unwrap();
     let (_, tick) = &outcome[0];
     assert_eq!(tick.deleted_rows, 0, "nothing is old enough: {tick:?}");
-    assert_eq!(tick.migrated_rows, 0, "nothing is old enough to migrate: {tick:?}");
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(2));
+    assert_eq!(
+        tick.migrated_rows, 0,
+        "nothing is old enough to migrate: {tick:?}"
+    );
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(2)
+    );
 }
 
 #[test]
@@ -149,7 +158,9 @@ fn a_deletion_is_a_real_change_so_a_change_stream_sees_it() {
     // write: an archive consumer sees the row the policy removed.
     let changes = rows(&database, "read change stream watching");
     assert!(
-        changes.iter().any(|row| row[2] == Value::Text("delete".into())),
+        changes
+            .iter()
+            .any(|row| row[2] == Value::Text("delete".into())),
         "the lifecycle deletion is a change: {changes:?}"
     );
 }
@@ -160,9 +171,7 @@ fn a_policy_over_a_field_that_is_not_a_timestamp_is_refused() {
     let database = open(directory.path());
     setup(&database);
     let error = database
-        .execute(
-            "create data stream bad on events by payload stages { hot, delete after 7d }",
-        )
+        .execute("create data stream bad on events by payload stages { hot, delete after 7d }")
         .unwrap_err();
     assert!(error.to_string().contains("not a timestamp"), "{error}");
 }
@@ -200,7 +209,10 @@ fn a_policy_whose_stages_go_backwards_is_refused() {
              { hot, delete after 30d, warm after 7d }",
         )
         .unwrap_err();
-    assert!(error.to_string().contains("later than the one before"), "{error}");
+    assert!(
+        error.to_string().contains("later than the one before"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -282,7 +294,12 @@ fn dropping_a_data_stream_twice_with_if_exists_says_it_was_gone() {
     );
     run(&database, "drop data stream gone");
     let result = run(&database, "drop data stream if exists gone");
-    assert!(result.message.unwrap_or_default().contains("does not exist"));
+    assert!(
+        result
+            .message
+            .unwrap_or_default()
+            .contains("does not exist")
+    );
 }
 
 #[test]
@@ -321,7 +338,10 @@ fn the_lifecycle_worker_runs_on_its_own_and_stops_promptly() {
     // running would pass and then interfere with the next one.
     let started = Instant::now();
     drop(handle);
-    assert!(started.elapsed() < Duration::from_secs(5), "the worker stopped");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the worker stopped"
+    );
 }
 
 #[test]
@@ -346,7 +366,10 @@ fn two_streams_over_one_collection_each_age_it_once() {
     let deleted: u64 = outcome.iter().map(|(_, tick)| tick.deleted_rows).sum();
     // Both rows are deleted exactly once between the two streams.
     assert_eq!(deleted, 2, "{outcome:?}");
-    assert_eq!(rows(&database, "events | agg count() as n")[0][0], Value::U64(0));
+    assert_eq!(
+        rows(&database, "events | agg count() as n")[0][0],
+        Value::U64(0)
+    );
 }
 
 #[test]
@@ -465,14 +488,21 @@ fn a_multi_tenant_lifecycle_leaves_rows_that_are_not_old_enough() {
         "create data stream young_multi on events by ts stages { hot, delete after 30d }",
     );
     let outcome = database.run_lifecycle(now).unwrap();
-    assert_eq!(outcome[0].1.deleted_rows, 0, "nothing is old enough: {outcome:?}");
+    assert_eq!(
+        outcome[0].1.deleted_rows, 0,
+        "nothing is old enough: {outcome:?}"
+    );
     for tenant in [3u64, 4u64] {
         let session = spyd_query::security::Session::system().with_tenant(tenant);
         let remaining = database
             .execute_as(&session, "events | agg count() as n")
             .unwrap()
             .rows;
-        assert_eq!(remaining[0][0], Value::U64(1), "tenant {tenant} keeps its row");
+        assert_eq!(
+            remaining[0][0],
+            Value::U64(1),
+            "tenant {tenant} keeps its row"
+        );
     }
 }
 
@@ -519,7 +549,10 @@ fn a_collection_larger_than_one_batch_is_migrated_across_several_ticks() {
     let mut total = 0u64;
     for _ in 0..6 {
         let outcome = database.run_lifecycle(now).unwrap();
-        total += outcome.first().map(|(_, tick)| tick.migrated_rows).unwrap_or(0);
+        total += outcome
+            .first()
+            .map(|(_, tick)| tick.migrated_rows)
+            .unwrap_or(0);
     }
     assert_eq!(
         total, 300,

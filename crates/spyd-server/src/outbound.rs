@@ -34,7 +34,9 @@ impl OutboundEndpoint {
             ));
         };
         if rest.is_empty() {
-            return Err(SpydError::InvalidArgument("URL is missing a host".to_owned()));
+            return Err(SpydError::InvalidArgument(
+                "URL is missing a host".to_owned(),
+            ));
         }
         let (authority, path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -54,7 +56,10 @@ impl OutboundEndpoint {
             }
             _ => (authority, if secure { 443 } else { 80 }),
         };
-        let host = host.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
         if host.is_empty() || host.len() > 253 {
             return Err(SpydError::InvalidArgument(
                 "URL host is empty or too long".to_owned(),
@@ -91,7 +96,10 @@ pub(crate) struct OutboundResponse {
     pub(crate) body: Vec<u8>,
 }
 
-pub(crate) fn tcp_connect_probe(target: &str, timeout: Duration) -> std::result::Result<(), String> {
+pub(crate) fn tcp_connect_probe(
+    target: &str,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("target resolves to no socket addresses");
     let addrs = target
@@ -175,7 +183,11 @@ pub(crate) fn send_http(
     }
 }
 
-fn connect_with_timeout(host: &str, port: u16, deadline: Instant) -> std::result::Result<TcpStream, String> {
+fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> std::result::Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("host resolution failed: {e}"))?
@@ -198,7 +210,9 @@ fn connect_with_timeout(host: &str, port: u16, deadline: Instant) -> std::result
 }
 
 fn configure_socket(stream: &TcpStream, deadline: Instant) {
-    let rem = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(50));
+    let rem = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50));
     let _ = stream.set_read_timeout(Some(rem));
     let _ = stream.set_write_timeout(Some(rem));
     let _ = stream.set_nodelay(true);
@@ -216,11 +230,17 @@ fn write_all_deadline<W: Write>(
         match writer.write(data) {
             Ok(0) => return Err("peer closed connection during write".to_owned()),
             Ok(n) => data = &data[n..],
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(e) => return Err(format!("outbound write failed: {e}")),
         }
     }
-    writer.flush().map_err(|e| format!("outbound flush failed: {e}"))
+    writer
+        .flush()
+        .map_err(|e| format!("outbound flush failed: {e}"))
 }
 
 fn read_http_response<R: Read>(
@@ -246,7 +266,11 @@ fn read_http_response<R: Read>(
                     return Err("response headers exceeded 16 KiB".to_owned());
                 }
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(e) => return Err(format!("read failed: {e}")),
         }
     }
@@ -254,7 +278,9 @@ fn read_http_response<R: Read>(
     let header_str = std::str::from_utf8(&buf[..header_end])
         .map_err(|_| "response headers are not valid UTF-8".to_owned())?;
     let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| "missing HTTP status line".to_owned())?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_owned())?;
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -289,7 +315,11 @@ fn read_http_response<R: Read>(
             match reader.read(&mut chunk) {
                 Ok(0) => return Err("unexpected EOF reading response body".to_owned()),
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
                 Err(e) => return Err(format!("read failed: {e}")),
             }
         }
@@ -307,7 +337,11 @@ fn read_http_response<R: Read>(
                     }
                     body.extend_from_slice(&chunk[..n]);
                 }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
                 Err(e) => return Err(format!("read failed: {e}")),
             }
         }

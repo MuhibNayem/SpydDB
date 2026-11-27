@@ -523,10 +523,183 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
             &suggest.explicit_targets,
             suggest.collections.iter().map(|c| c.collection.as_ref()),
         ),
+        Bound::GraphMatch(m) => authorize_graph_match(catalog, session, m),
         Bound::CreateRole(_) | Bound::CreatePolicy(_) | Bound::CreateRulePolicy(_) => {
             require(catalog, session, "manage", "database", "security")
         }
     }
+}
+
+/// Authorize property-graph `MATCH` node and edge accesses (collection + field-level `select`).
+fn authorize_graph_match(
+    catalog: &Catalog,
+    session: &Session,
+    m: &crate::graph_match::BoundGraphMatch,
+) -> SpydResult<()> {
+    if session.is_system() {
+        return Ok(());
+    }
+    let mut node_fields: Vec<Vec<String>> = vec![Vec::new(); m.nodes.len()];
+    let mut edge_fields: Vec<Vec<String>> = vec![Vec::new(); m.edges.len()];
+
+    fn push_unique(list: &mut Vec<String>, name: &str) {
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_owned());
+        }
+    }
+
+    fn collect_expr_fields(
+        expr: &crate::graph_match::BoundExpr,
+        m: &crate::graph_match::BoundGraphMatch,
+        node_fields: &mut [Vec<String>],
+        edge_fields: &mut [Vec<String>],
+    ) {
+        use crate::graph_match::BoundExpr;
+        match expr {
+            BoundExpr::NodeProp {
+                node_idx,
+                field_pos,
+                ..
+            } => {
+                if let (Some(node), Some(target)) =
+                    (m.nodes.get(*node_idx), node_fields.get_mut(*node_idx))
+                    && let Some(col) = node.scan.columns.get(*field_pos)
+                {
+                    push_unique(target, &col.name);
+                }
+            }
+            BoundExpr::NodeSelf {
+                node_idx,
+                pk_positions,
+            } => {
+                if let (Some(node), Some(target)) =
+                    (m.nodes.get(*node_idx), node_fields.get_mut(*node_idx))
+                {
+                    for &pos in pk_positions {
+                        if let Some(col) = node.scan.columns.get(pos) {
+                            push_unique(target, &col.name);
+                        }
+                    }
+                }
+            }
+            BoundExpr::EdgeProp {
+                edge_idx,
+                field_pos,
+            } => {
+                if let (Some(edge), Some(target)) =
+                    (m.edges.get(*edge_idx), edge_fields.get_mut(*edge_idx))
+                    && let Some(col) = edge.scan.columns.get(*field_pos)
+                {
+                    push_unique(target, &col.name);
+                }
+            }
+            BoundExpr::PathNodes { path_idx } => {
+                if let Some(path) = m.paths.get(*path_idx) {
+                    for &node_idx in &path.node_indices {
+                        if let (Some(node), Some(target)) =
+                            (m.nodes.get(node_idx), node_fields.get_mut(node_idx))
+                        {
+                            for &pos in &node.pk_positions {
+                                if let Some(col) = node.scan.columns.get(pos) {
+                                    push_unique(target, &col.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            BoundExpr::Unary { expr, .. } | BoundExpr::IsNull { expr, .. } => {
+                collect_expr_fields(expr, m, node_fields, edge_fields);
+            }
+            BoundExpr::Binary { left, right, .. } => {
+                collect_expr_fields(left, m, node_fields, edge_fields);
+                collect_expr_fields(right, m, node_fields, edge_fields);
+            }
+            BoundExpr::InList { expr, list, .. } => {
+                collect_expr_fields(expr, m, node_fields, edge_fields);
+                for item in list {
+                    collect_expr_fields(item, m, node_fields, edge_fields);
+                }
+            }
+            BoundExpr::ScalarCall { args, .. } => {
+                for arg in args {
+                    collect_expr_fields(arg, m, node_fields, edge_fields);
+                }
+            }
+            BoundExpr::Agg { arg: Some(arg), .. } => {
+                collect_expr_fields(arg, m, node_fields, edge_fields);
+            }
+            BoundExpr::Literal(_)
+            | BoundExpr::Param { .. }
+            | BoundExpr::EdgeHops { .. }
+            | BoundExpr::PathLength { .. }
+            | BoundExpr::Agg { arg: None, .. } => {}
+        }
+    }
+
+    for node in &m.nodes {
+        for expr in &node.local_preds {
+            collect_expr_fields(expr, m, &mut node_fields, &mut edge_fields);
+        }
+    }
+    for edge in &m.edges {
+        for expr in &edge.local_preds {
+            collect_expr_fields(expr, m, &mut node_fields, &mut edge_fields);
+        }
+    }
+    for expr in &m.where_predicates {
+        collect_expr_fields(expr, m, &mut node_fields, &mut edge_fields);
+    }
+    for item in &m.return_items {
+        collect_expr_fields(&item.expr, m, &mut node_fields, &mut edge_fields);
+    }
+    for (expr, _) in &m.order_by {
+        collect_expr_fields(expr, m, &mut node_fields, &mut edge_fields);
+    }
+    if let Some(skip) = &m.skip {
+        collect_expr_fields(skip, m, &mut node_fields, &mut edge_fields);
+    }
+    if let Some(limit) = &m.limit {
+        collect_expr_fields(limit, m, &mut node_fields, &mut edge_fields);
+    }
+
+    for (node, mut needed) in m.nodes.iter().zip(node_fields) {
+        for &pos in &node.pk_positions {
+            if let Some(col) = node.scan.columns.get(pos) {
+                push_unique(&mut needed, &col.name);
+            }
+        }
+        let scan_fields = ScanFields {
+            collection: node.collection.name.clone(),
+            needed,
+            columns: node.scan.columns.iter().map(|c| c.name.clone()).collect(),
+            filtered: Vec::new(),
+        };
+        require_scan_select(catalog, session, &scan_fields)?;
+    }
+
+    for (edge, mut needed) in m.edges.iter().zip(edge_fields) {
+        for pos in [edge.from_pos, edge.to_pos] {
+            if let Some(col) = edge.scan.columns.get(pos) {
+                push_unique(&mut needed, &col.name);
+            }
+        }
+        if edge.needs_full_row
+            && let Some(weight_pos) = edge.weight_pos
+            && let Some(col) = edge.scan.columns.get(weight_pos)
+        {
+            push_unique(&mut needed, &col.name);
+        }
+        let scan_fields = ScanFields {
+            collection: edge.collection.name.clone(),
+            needed,
+            columns: edge.scan.columns.iter().map(|c| c.name.clone()).collect(),
+            filtered: Vec::new(),
+        };
+        require_scan_select(catalog, session, &scan_fields)?;
+    }
+
+    Ok(())
 }
 
 /// Authorize `search` / `suggest` requests against explicit and global targets.
@@ -1150,9 +1323,26 @@ fn plan_scans(plan: &Plan, out: &mut Vec<ScanFields>) {
             plan_scans(input, out);
             expression_scans(expression, out);
         }
-        Plan::Walk { input, hops, .. } => {
+        Plan::Walk {
+            input,
+            edges,
+            start,
+            hops,
+            ..
+        } => {
             plan_scans(input, out);
+            plan_scans(edges, out);
+            if let Some(start) = start {
+                expression_scans(start, out);
+            }
             expression_scans(hops, out);
+        }
+        Plan::GraphAlgo {
+            input, edges, algo, ..
+        } => {
+            plan_scans(input, out);
+            plan_scans(edges, out);
+            algo.visit_exprs(&mut |expr| expression_scans(expr, out));
         }
         Plan::Project {
             input, expressions, ..
@@ -1283,9 +1473,26 @@ fn plan_collections(plan: &Plan, out: &mut Vec<String>) {
             plan_collections(input, out);
             expression_collections(expression, out);
         }
-        Plan::Walk { input, hops, .. } => {
+        Plan::Walk {
+            input,
+            edges,
+            start,
+            hops,
+            ..
+        } => {
             plan_collections(input, out);
+            plan_collections(edges, out);
+            if let Some(start) = start {
+                expression_collections(start, out);
+            }
             expression_collections(hops, out);
+        }
+        Plan::GraphAlgo {
+            input, edges, algo, ..
+        } => {
+            plan_collections(input, out);
+            plan_collections(edges, out);
+            algo.visit_exprs(&mut |expr| expression_collections(expr, out));
         }
         Plan::Project {
             input, expressions, ..

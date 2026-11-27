@@ -56,6 +56,7 @@ const REQ_USE_DATABASE: u8 = 0x16;
 const REQ_BEGIN_TRANSACTION: u8 = 0x17;
 const REQ_COMMIT_TRANSACTION: u8 = 0x18;
 const REQ_ROLLBACK_TRANSACTION: u8 = 0x19;
+const REQ_CATALOG: u8 = 0x1A;
 const REQ_PREPARE_2PC: u8 = 0x20;
 const REQ_DECIDE_2PC: u8 = 0x21;
 const REQ_APPLY_PREPARED_2PC: u8 = 0x22;
@@ -73,6 +74,7 @@ const RESP_STATEMENT_PREPARED: u8 = 0x88;
 const RESP_STATEMENT_CLOSED: u8 = 0x89;
 const RESP_DATABASE_SELECTED: u8 = 0x8A;
 const RESP_TRANSACTION_STATE: u8 = 0x8B;
+const RESP_CATALOG: u8 = 0x8C;
 const RESP_PREPARED_2PC: u8 = 0x90;
 const RESP_DECIDED_2PC: u8 = 0x91;
 const RESP_APPLIED_2PC: u8 = 0x92;
@@ -283,6 +285,10 @@ pub fn encode_request_into(out: &mut Vec<u8>, request: &Request) -> Result<(), B
             out.push(REQ_CANCEL);
             out.extend_from_slice(&id.to_be_bytes());
         }
+        Request::Catalog { id } => {
+            out.push(REQ_CATALOG);
+            out.extend_from_slice(&id.to_be_bytes());
+        }
         Request::Query {
             id,
             sql,
@@ -390,6 +396,11 @@ pub fn encode_response_into(out: &mut Vec<u8>, response: &Response) -> Result<()
             out.extend_from_slice(&id.to_be_bytes());
             out.push(u8::from(*found));
         }
+        Response::Catalog { id, document } => {
+            out.push(RESP_CATALOG);
+            out.extend_from_slice(&id.to_be_bytes());
+            push_str(out, document)?;
+        }
         Response::Error { id, code, message } => {
             out.push(RESP_ERROR);
             match id {
@@ -408,14 +419,7 @@ pub fn encode_response_into(out: &mut Vec<u8>, response: &Response) -> Result<()
             rows,
             affected,
             message,
-        } => encode_result_fields_into(
-            out,
-            *id,
-            *affected,
-            message.as_deref(),
-            columns,
-            rows,
-        )?,
+        } => encode_result_fields_into(out, *id, *affected, message.as_deref(), columns, rows)?,
         Response::StatementPrepared {
             id,
             statement_id,
@@ -701,7 +705,9 @@ impl<'a> Reader<'a> {
                     BinaryError::new(format!("invalid extended value JSON: {error}"))
                 })
             }
-            other => Err(BinaryError::new(format!("unknown binary value tag 0x{other:02x}"))),
+            other => Err(BinaryError::new(format!(
+                "unknown binary value tag 0x{other:02x}"
+            ))),
         }
     }
 
@@ -762,6 +768,9 @@ pub fn decode_request(body: &[u8]) -> Result<Request, BinaryError> {
         },
         REQ_PING => Request::Ping,
         REQ_CANCEL => Request::Cancel {
+            id: reader.read_u64()?,
+        },
+        REQ_CATALOG => Request::Catalog {
             id: reader.read_u64()?,
         },
         REQ_QUERY => Request::Query {
@@ -839,6 +848,10 @@ pub fn decode_response(body: &[u8]) -> Result<Response, BinaryError> {
         RESP_CANCELLED => Response::Cancelled {
             id: reader.read_u64()?,
             found: reader.read_bool()?,
+        },
+        RESP_CATALOG => Response::Catalog {
+            id: reader.read_u64()?,
+            document: reader.read_str()?,
         },
         RESP_ERROR => {
             let has_id = reader.read_bool()?;

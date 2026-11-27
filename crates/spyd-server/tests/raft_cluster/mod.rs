@@ -20,8 +20,8 @@ use serde_json::{Value as JsonValue, json};
 use spyd_core::config::{NetworkConfig, SpydConfig};
 use spyd_query::Database;
 use spyd_server::{
-    ClientIdentity, Databases, RaftFiles, RaftGroupFiles, RaftPeerFiles, ReplicationCluster, Server,
-    ServerConfig, ServerHandle,
+    ClientIdentity, Databases, RaftFiles, RaftGroupFiles, RaftPeerFiles, ReplicationCluster,
+    Server, ServerConfig, ServerHandle,
 };
 use tempfile::TempDir;
 
@@ -106,8 +106,10 @@ impl RaftTestCluster {
             let key = rcgen::KeyPair::generate().unwrap();
             let name = format!("node-{}", index + 1);
             let mut leaf = rcgen::CertificateParams::new(vec![name.clone()]).unwrap();
-            leaf.distinguished_name
-                .push(rcgen::DnType::CommonName, rcgen::DnValue::Utf8String(name.clone()));
+            leaf.distinguished_name.push(
+                rcgen::DnType::CommonName,
+                rcgen::DnValue::Utf8String(name.clone()),
+            );
             let certificate = leaf.signed_by(&key, &ca, &ca_key).unwrap();
             let certificate_path = root.path().join(format!("{name}.crt"));
             let key_path = root.path().join(format!("{name}.key"));
@@ -207,19 +209,40 @@ impl RaftTestCluster {
 
     /// Elect `node` (1-based) in `group_id`, wait until it serves writes, and
     /// seed the group's admin role through it, as a replicated write.
+    ///
+    /// A group may elect a leader by itself before this runs. A campaign
+    /// cannot unseat a leader that holds its lease, so leadership is then
+    /// handed over by the current leader, as an operator would.
     pub fn elect(&self, group_id: u64, node: u64) {
         let target = &self.nodes[(node - 1) as usize];
-        target.cluster.campaign(group_id).unwrap();
         let database = target.group_database(group_id);
+        let mut last_attempt: Option<Instant> = None;
         until(&format!("node {node} leads group {group_id}"), || {
-            target.leads(group_id) && database.engine().replication_read_barrier().is_ok()
+            if target.leads(group_id) {
+                return database.engine().replication_read_barrier().is_ok();
+            }
+            if last_attempt.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+                return false;
+            }
+            last_attempt = Some(Instant::now());
+            let _ = match self.leader(group_id) {
+                Some(current) => self
+                    .node(current)
+                    .cluster
+                    .transfer_leadership(group_id, node),
+                None => target.cluster.campaign(group_id),
+            };
+            false
         });
         seed(&database);
     }
 
     /// The node (1-based) currently leading `group_id`, among running nodes.
     pub fn leader(&self, group_id: u64) -> Option<u64> {
-        self.nodes.iter().find(|node| node.leads(group_id)).map(|node| node.id)
+        self.nodes
+            .iter()
+            .find(|node| node.leads(group_id))
+            .map(|node| node.id)
     }
 
     /// Wait until some running node leads `group_id`, and answer it.
@@ -318,8 +341,12 @@ pub fn request(
     body: Option<&JsonValue>,
 ) -> Reply {
     let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let payload = body.map(|value| serde_json::to_vec(value).unwrap()).unwrap_or_default();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let payload = body
+        .map(|value| serde_json::to_vec(value).unwrap())
+        .unwrap_or_default();
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer {ADMIN}\r\n"
     );
@@ -335,7 +362,10 @@ pub fn request(
     stream.write_all(&payload).unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
     let status = String::from_utf8_lossy(&raw[..split])
         .lines()
         .next()
@@ -353,5 +383,11 @@ pub fn request(
 
 /// Run one statement over HTTP against `database` (the main one when `None`).
 pub fn sql(address: SocketAddr, database: Option<&str>, statement: &str) -> Reply {
-    request(address, "POST", "/v1/query", database, Some(&json!({ "sql": statement })))
+    request(
+        address,
+        "POST",
+        "/v1/query",
+        database,
+        Some(&json!({ "sql": statement })),
+    )
 }

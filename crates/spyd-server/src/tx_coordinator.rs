@@ -14,8 +14,8 @@ use spyd_query::security::Session;
 use spyd_query::sharding::{NodeStatus, SHARD_NAMESPACE, ShardCatalog, normalize_collection_name};
 
 use crate::cluster::{
-    CollectionMeta, ensure_valid_ident,
-    format_upsert_or_insert_query, load_catalog, require_cluster_admin,
+    CollectionMeta, ensure_valid_ident, format_upsert_or_insert_query, load_catalog,
+    require_cluster_admin,
 };
 use crate::http::{HttpContext, HttpRequest, HttpResponse, error_response, is_json};
 use crate::replication_api::ensure_not_fenced;
@@ -269,23 +269,23 @@ fn call_participant(
     if node_id == catalog.local_node_id {
         let resp = match endpoint {
             "/v1/cluster/tx/prepare" => {
-                let input: ParticipantPrepareInput = serde_json::from_value(payload.clone())
-                    .map_err(|e| (400u16, e.to_string()))?;
+                let input: ParticipantPrepareInput =
+                    serde_json::from_value(payload.clone()).map_err(|e| (400u16, e.to_string()))?;
                 local_tx_prepare(input, session, database, "tx-local")
             }
             "/v1/cluster/tx/commit" => {
-                let input: ParticipantDecisionInput = serde_json::from_value(payload.clone())
-                    .map_err(|e| (400u16, e.to_string()))?;
+                let input: ParticipantDecisionInput =
+                    serde_json::from_value(payload.clone()).map_err(|e| (400u16, e.to_string()))?;
                 local_tx_commit(input, database, "tx-local")
             }
             "/v1/cluster/tx/abort" => {
-                let input: ParticipantDecisionInput = serde_json::from_value(payload.clone())
-                    .map_err(|e| (400u16, e.to_string()))?;
+                let input: ParticipantDecisionInput =
+                    serde_json::from_value(payload.clone()).map_err(|e| (400u16, e.to_string()))?;
                 local_tx_abort(input, database, "tx-local")
             }
             "/v1/cluster/tx/forget" => {
-                let input: ParticipantDecisionInput = serde_json::from_value(payload.clone())
-                    .map_err(|e| (400u16, e.to_string()))?;
+                let input: ParticipantDecisionInput =
+                    serde_json::from_value(payload.clone()).map_err(|e| (400u16, e.to_string()))?;
                 local_tx_forget(input, database, "tx-local")
             }
             _ => {
@@ -326,7 +326,13 @@ fn call_participant(
         .map_err(|e| (502u16, format!("tx RPC to `{url}` failed: {e}")))?;
     if resp.status >= 400 {
         let msg = String::from_utf8_lossy(&resp.body).into_owned();
-        return Err((resp.status, format!("tx participant `{node_id}` ({endpoint}) error {}: {msg}", resp.status)));
+        return Err((
+            resp.status,
+            format!(
+                "tx participant `{node_id}` ({endpoint}) error {}: {msg}",
+                resp.status
+            ),
+        ));
     }
     Ok(serde_json::from_slice(&resp.body).unwrap_or(JsonValue::Null))
 }
@@ -376,7 +382,9 @@ pub(crate) fn update_tx_record(
 ) -> std::result::Result<CoordinatorTxRecord, TxLogError> {
     let _g = tx_lock.lock();
     let engine = database.engine();
-    let term = engine.replication_read_barrier().map_err(TxLogError::Storage)?;
+    let term = engine
+        .replication_read_barrier()
+        .map_err(TxLogError::Storage)?;
     let _scope = (term > 0).then(|| engine.replication_term_scope(term));
     let current = load_tx_record(database, tx_id).map_err(TxLogError::Storage)?;
     let previous_state = current.as_ref().map(|rec| rec.state);
@@ -404,7 +412,9 @@ fn allocate_tx_id(database: &Database, tx_lock: &parking_lot::Mutex<()>) -> Spyd
     let term = engine.replication_read_barrier()?;
     let _scope = (term > 0).then(|| engine.replication_term_scope(term));
     let current = match engine.get(&tx_counter_key())? {
-        Some(raw) if raw.len() == 8 => u64::from_be_bytes(raw.as_slice().try_into().expect("eight bytes")),
+        Some(raw) if raw.len() == 8 => {
+            u64::from_be_bytes(raw.as_slice().try_into().expect("eight bytes"))
+        }
         Some(_) => {
             return Err(SpydError::Corruption(
                 "the coordinator transaction counter is damaged".to_owned(),
@@ -456,7 +466,13 @@ pub(crate) fn execute_distributed_tx_with_ddl(
     let session = env.session;
     let request_id = env.request_id;
     if ops.is_empty() && top_level_ddl.is_empty() {
-        return error_response(400, "empty_tx", "distributed transaction has no operations", Some(request_id), None);
+        return error_response(
+            400,
+            "empty_tx",
+            "distributed transaction has no operations",
+            Some(request_id),
+            None,
+        );
     }
 
     // Group writes and per-node DDL by participant node_id.
@@ -522,7 +538,11 @@ pub(crate) fn execute_distributed_tx_with_ddl(
                     .collect()
             };
             for nid in targets {
-                per_node.entry(nid).or_default().2.extend(top_level_ddl.clone());
+                per_node
+                    .entry(nid)
+                    .or_default()
+                    .2
+                    .extend(top_level_ddl.clone());
             }
         } else {
             for entry in per_node.values_mut() {
@@ -534,7 +554,13 @@ pub(crate) fn execute_distributed_tx_with_ddl(
     }
 
     if per_node.is_empty() {
-        return error_response(400, "empty_tx", "no target participant operations resolved", Some(request_id), None);
+        return error_response(
+            400,
+            "empty_tx",
+            "no target participant operations resolved",
+            Some(request_id),
+            None,
+        );
     }
 
     let mut participants = Vec::with_capacity(per_node.len());
@@ -580,7 +606,13 @@ pub(crate) fn execute_distributed_tx_with_ddl(
     let tx_id = match allocate_tx_id(database, tx_lock) {
         Ok(id) => id,
         Err(e) => {
-            return error_response(503, "tx_alloc_failed", &e.to_string(), Some(request_id), None);
+            return error_response(
+                503,
+                "tx_alloc_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
         }
     };
     let now = now_micros();
@@ -615,14 +647,24 @@ pub(crate) fn execute_distributed_tx_with_ddl(
                 });
                 let nid = p.node_id.clone();
                 s.spawn(move || {
-                    call_participant(catalog, &nid, &db, &sess, "/v1/cluster/tx/prepare", &payload)
-                        .map(|_| ())
+                    call_participant(
+                        catalog,
+                        &nid,
+                        &db,
+                        &sess,
+                        "/v1/cluster/tx/prepare",
+                        &payload,
+                    )
+                    .map(|_| ())
                 })
             })
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err((500, "tx prepare panicked".to_owned()))))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err((500, "tx prepare panicked".to_owned())))
+            })
             .collect()
     });
     let mut refusal: Option<String> = None;
@@ -725,7 +767,10 @@ pub(crate) fn execute_distributed_tx_with_ddl(
             "tx_prepare_aborted",
             &format!(
                 "distributed tx {tx_id} aborted: {}",
-                finished.abort_reason.as_deref().unwrap_or("a participant could not prepare")
+                finished
+                    .abort_reason
+                    .as_deref()
+                    .unwrap_or("a participant could not prepare")
             ),
             Some(request_id),
             None,
@@ -742,7 +787,10 @@ fn tx_log_failure(error: &TxLogError, request_id: &str) -> HttpResponse {
         TxLogError::Decided(existing) => error_response(
             409,
             "tx_already_decided",
-            &format!("distributed tx {} is already {:?}", existing.tx_id, existing.state),
+            &format!(
+                "distributed tx {} is already {:?}",
+                existing.tx_id, existing.state
+            ),
             Some(request_id),
             None,
         ),
@@ -766,7 +814,11 @@ fn settle_tx(
         CoordinatorTxState::Committed => ("/v1/cluster/tx/commit", None),
         CoordinatorTxState::Aborted => (
             "/v1/cluster/tx/abort",
-            Some(rec.abort_reason.clone().unwrap_or_else(|| "aborted".to_owned())),
+            Some(
+                rec.abort_reason
+                    .clone()
+                    .unwrap_or_else(|| "aborted".to_owned()),
+            ),
         ),
         _ => return rec,
     };
@@ -781,7 +833,14 @@ fn settle_tx(
         if *done {
             continue;
         }
-        match call_participant(catalog, &participant.node_id, database, session, endpoint, &payload) {
+        match call_participant(
+            catalog,
+            &participant.node_id,
+            database,
+            session,
+            endpoint,
+            &payload,
+        ) {
             Ok(_) => *done = true,
             Err((code, msg)) => tracing::warn!(
                 tx_id = rec.tx_id,
@@ -807,7 +866,8 @@ fn settle_tx(
     }) {
         Ok(mut next) => {
             // Report what was decided, not only that it finished.
-            if next.state == CoordinatorTxState::Completed && state == CoordinatorTxState::Aborted
+            if next.state == CoordinatorTxState::Completed
+                && state == CoordinatorTxState::Aborted
                 && next.abort_reason.is_none()
             {
                 next.abort_reason = Some("aborted".to_owned());
@@ -920,8 +980,15 @@ fn forget_tx(
         reason: None,
     });
     for participant in &rec.participants {
-        if call_participant(catalog, &participant.node_id, database, session, "/v1/cluster/tx/forget", &payload)
-            .is_err()
+        if call_participant(
+            catalog,
+            &participant.node_id,
+            database,
+            session,
+            "/v1/cluster/tx/forget",
+            &payload,
+        )
+        .is_err()
         {
             // Try again on a later pass; the record stays until every
             // participant has forgotten.
@@ -935,7 +1002,6 @@ fn forget_tx(
     engine.remove(&tx_log_key(rec.tx_id))?;
     Ok(())
 }
-
 
 /// `POST /v1/cluster/tx`
 pub(crate) fn cluster_tx_execute(
@@ -952,11 +1018,19 @@ pub(crate) fn cluster_tx_execute(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: DistributedTxRequest = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     let faults = FaultPlan::from_request(&input);
     let mut ops = input.operations;
@@ -1007,7 +1081,13 @@ fn local_tx_prepare(
     for entry in &input.entries {
         for ddl_stmt in &entry.ddl {
             if let Err(e) = tx.execute(session, ddl_stmt) {
-                return error_response(400, "tx_ddl_prepare_failed", &e.to_string(), Some(request_id), None);
+                return error_response(
+                    400,
+                    "tx_ddl_prepare_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
             }
         }
         if entry.collection.is_empty() || entry.rows.is_empty() {
@@ -1041,18 +1121,36 @@ fn local_tx_prepare(
             let (sql, params) = match format_upsert_or_insert_query(&norm, &meta, row) {
                 Ok(q) => q,
                 Err((code, msg)) => {
-                    return error_response(code, "tx_row_prepare_failed", &msg, Some(request_id), None);
+                    return error_response(
+                        code,
+                        "tx_row_prepare_failed",
+                        &msg,
+                        Some(request_id),
+                        None,
+                    );
                 }
             };
             if let Err(e) = tx.execute_with(session, &sql, &params) {
-                return error_response(400, "tx_row_prepare_failed", &e.to_string(), Some(request_id), None);
+                return error_response(
+                    400,
+                    "tx_row_prepare_failed",
+                    &e.to_string(),
+                    Some(request_id),
+                    None,
+                );
             }
         }
     }
     let mut prepared = match tx.into_prepared("tx-participant") {
         Ok(p) => p,
         Err(e) => {
-            return error_response(409, "tx_prepare_failed", &e.to_string(), Some(request_id), None);
+            return error_response(
+                409,
+                "tx_prepare_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            );
         }
     };
     // The decision lives in the coordinator's replicated log, not here, so an
@@ -1068,7 +1166,13 @@ fn local_tx_prepare(
         ),
         Err(e) => {
             let status = if is_conflict(&e) { 409 } else { 500 };
-            error_response(status, "tx_prepare_failed", &e.to_string(), Some(request_id), None)
+            error_response(
+                status,
+                "tx_prepare_failed",
+                &e.to_string(),
+                Some(request_id),
+                None,
+            )
         }
     }
 }
@@ -1091,11 +1195,19 @@ pub(crate) fn cluster_tx_prepare(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ParticipantPrepareInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     local_tx_prepare(input, session, database, request_id)
 }
@@ -1116,13 +1228,27 @@ fn local_tx_commit(
             200,
             &json!({ "committed": true, "idempotent": true, "tx_id": input.tx_id }),
         ),
-        Err(e) if is_conflict(&e) => {
-            error_response(409, "tx_already_aborted", &e.to_string(), Some(request_id), None)
-        }
-        Err(SpydError::InvalidArgument(message)) => {
-            error_response(404, "missing_prepared_intent", &message, Some(request_id), None)
-        }
-        Err(e) => error_response(500, "tx_apply_failed", &e.to_string(), Some(request_id), None),
+        Err(e) if is_conflict(&e) => error_response(
+            409,
+            "tx_already_aborted",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        ),
+        Err(SpydError::InvalidArgument(message)) => error_response(
+            404,
+            "missing_prepared_intent",
+            &message,
+            Some(request_id),
+            None,
+        ),
+        Err(e) => error_response(
+            500,
+            "tx_apply_failed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        ),
     }
 }
 
@@ -1137,11 +1263,19 @@ pub(crate) fn cluster_tx_commit(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ParticipantDecisionInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     local_tx_commit(input, database, request_id)
 }
@@ -1154,10 +1288,20 @@ fn local_tx_abort(
     let reason = input.reason.unwrap_or_else(|| "aborted".to_owned());
     match database.abort_distributed(input.tx_id, &input.participants, &reason) {
         Ok(()) => HttpResponse::json_value(200, &json!({ "aborted": true, "tx_id": input.tx_id })),
-        Err(e) if is_conflict(&e) => {
-            error_response(409, "tx_already_committed", &e.to_string(), Some(request_id), None)
-        }
-        Err(e) => error_response(500, "decision_write_failed", &e.to_string(), Some(request_id), None),
+        Err(e) if is_conflict(&e) => error_response(
+            409,
+            "tx_already_committed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        ),
+        Err(e) => error_response(
+            500,
+            "decision_write_failed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        ),
     }
 }
 
@@ -1172,11 +1316,19 @@ pub(crate) fn cluster_tx_abort(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ParticipantDecisionInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     local_tx_abort(input, database, request_id)
 }
@@ -1191,7 +1343,13 @@ fn local_tx_forget(
             200,
             &json!({ "forgotten": forgotten, "tx_id": input.tx_id }),
         ),
-        Err(e) => error_response(500, "tx_forget_failed", &e.to_string(), Some(request_id), None),
+        Err(e) => error_response(
+            500,
+            "tx_forget_failed",
+            &e.to_string(),
+            Some(request_id),
+            None,
+        ),
     }
 }
 
@@ -1206,11 +1364,19 @@ pub(crate) fn cluster_tx_forget(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: ParticipantDecisionInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     local_tx_forget(input, database, request_id)
 }
@@ -1229,11 +1395,19 @@ pub(crate) fn cluster_tx_recover(
     let filter: RecoverTxInput = if request.body.is_empty() {
         RecoverTxInput::default()
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
     let cat = {

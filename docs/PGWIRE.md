@@ -142,20 +142,36 @@ low-latency wire path, not evidence of market leadership.
 
 ### Locking reads
 
-Standalone servers support `SELECT ... FOR UPDATE` over one base table.
-Run the locking read and its update in the same transaction. Locks release on
-commit or rollback. Rolling back to a savepoint releases locks taken after it.
+Standalone servers support `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`,
+`FOR SHARE`, and `FOR KEY SHARE`, including `OF table_name [, ...]` targets,
+multiple locking clauses on joined queries (for example
+`FOR UPDATE OF o FOR SHARE OF c`), `NOWAIT`, and `SKIP LOCKED`.
+Run the locking read and any follow-up update in the same transaction.
+Locks release on commit or rollback. Rolling back to a savepoint releases
+locks taken after it and downgrades locks upgraded after it back to shared.
+
+Shared locks (`FOR SHARE`, `FOR KEY SHARE`) coexist with other shared locks
+and block concurrent exclusive locks and writes. Exclusive locks (`FOR UPDATE`,
+`FOR NO KEY UPDATE`) block concurrent readers taking row locks and writers.
+`FOR NO KEY UPDATE` maps to exclusive row locks and `FOR KEY SHARE` maps to
+shared row locks.
 
 `NOWAIT` returns SQLSTATE `55P03` when a candidate is locked.
 `SKIP LOCKED` scans past busy rows before applying the result limit, which
-lets queue workers claim different rows. A skipped candidate does not enter
-the transaction's read set. Regular locking reads retain snapshot semantics
-and can return `40001` if a selected row changed after the snapshot.
-A lock wait cycle returns `40P01`.
+lets queue workers claim different rows. On joined queries, skipping a
+candidate row atomically releases any locks already taken for earlier tables
+in that same joined row. A skipped candidate does not enter the transaction's
+read set. Regular locking reads retain snapshot semantics and can return
+`40001` if a selected row changed after the snapshot. A lock wait cycle
+returns `40P01`.
 
-Locking requires SELECT access and UPDATE access on at least one field of
-the table. Rows still pass row policies before locking. Queries with masked
-primary keys, joins, aggregation, or other lock strengths are refused.
+`FOR SHARE` / `FOR KEY SHARE` requires `SELECT` access on each locked table.
+`FOR UPDATE` / `FOR NO KEY UPDATE` requires `SELECT` access and `UPDATE`
+access on at least one field of each locked table. Rows still pass row
+policies before locking. Locking the nullable side of an outer join (`LEFT`,
+`RIGHT`, or `FULL` outer join), referencing an unknown table in `OF`
+(`42P01`), or locking queries with masked primary keys, `DISTINCT`,
+`HAVING`, aggregation, or non-table sources is refused.
 
 
 In a point update, `balance_delta(balance, minimum, maximum, delta, ...)`

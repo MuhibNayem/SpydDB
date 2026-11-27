@@ -211,14 +211,19 @@ fn an_ingestor_writes_a_topic_into_a_collection_and_commits_after_the_write() {
     // only after the row is written.
     let mut outcome = Default::default();
     for _ in 0..100 {
-        outcome = ingestor.poll_and_write(&database, &spyd_query::security::Session::system()).unwrap();
+        outcome = ingestor
+            .poll_and_write(&database, &spyd_query::security::Session::system())
+            .unwrap();
         if outcome.rows > 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(outcome.rows, 1, "the row is written: {outcome:?}");
-    assert!(outcome.committed, "the checkpoint is committed after the write");
+    assert!(
+        outcome.committed,
+        "the checkpoint is committed after the write"
+    );
 
     let read = database
         .execute("ingested | sort id | pick id, label")

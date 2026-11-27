@@ -108,10 +108,7 @@ impl RaftFiles {
     /// at the first write. The certificate and key are this node's own; each
     /// peer's pin is what authorizes that peer, because a shared CA alone does
     /// not say which cluster a certificate belongs to.
-    pub fn start(
-        &self,
-        database: &spyd_query::Database,
-    ) -> SpydResult<spyd_raft::Node> {
+    pub fn start(&self, database: &spyd_query::Database) -> SpydResult<spyd_raft::Node> {
         self.validate()?;
         let transport = self.bind_transport()?;
         let node = self.start_node(
@@ -141,7 +138,11 @@ impl RaftFiles {
         groups: &[(String, std::sync::Arc<spyd_query::Database>)],
     ) -> SpydResult<ReplicationCluster> {
         self.validate()?;
-        for group in self.groups.iter().filter(|group| group.voters.contains(&self.id)) {
+        for group in self
+            .groups
+            .iter()
+            .filter(|group| group.voters.contains(&self.id))
+        {
             if !groups.iter().any(|(name, _)| *name == group.database) {
                 return Err(SpydError::InvalidArgument(format!(
                     "the replicated database `{}` was not opened",
@@ -239,21 +240,20 @@ impl RaftFiles {
                     })?,
                     server_name: peer.server_name.clone(),
                     certificate_pin: hex_bytes::<32>(&peer.certificate_pin).ok_or_else(|| {
-                            SpydError::InvalidArgument(format!(
-                                "the certificate pin of peer {} is not hexadecimal",
-                                peer.id
-                            ))
-                        })?,
+                        SpydError::InvalidArgument(format!(
+                            "the certificate pin of peer {} is not hexadecimal",
+                            peer.id
+                        ))
+                    })?,
                 })
             })
             .collect::<SpydResult<Vec<_>>>()?;
-        let transport = NetworkTransport::bind(
-            NetworkConfig::new(self.id, bind, peers),
-            identity,
-        )
-        .map_err(|error| {
-            SpydError::InvalidArgument(format!("the replication transport cannot bind: {error}"))
-        })?;
+        let transport = NetworkTransport::bind(NetworkConfig::new(self.id, bind, peers), identity)
+            .map_err(|error| {
+                SpydError::InvalidArgument(format!(
+                    "the replication transport cannot bind: {error}"
+                ))
+            })?;
         Ok(std::sync::Arc::new(transport))
     }
 
@@ -277,11 +277,12 @@ impl RaftFiles {
             let shared: std::sync::Arc<dyn spyd_raft::GroupTransport> = transport.clone();
             spyd_raft::multiraft::group_transport(group_id, shared)
         };
-        let node = spyd_raft::Node::start(node_config, database.engine(), link).map_err(|error| {
-            SpydError::InvalidArgument(format!(
-                "replication of group {group_id} cannot start: {error}"
-            ))
-        })?;
+        let node =
+            spyd_raft::Node::start(node_config, database.engine(), link).map_err(|error| {
+                SpydError::InvalidArgument(format!(
+                    "replication of group {group_id} cannot start: {error}"
+                ))
+            })?;
         let attached = if group_id == 0 {
             transport.attach(node.mailbox())
         } else {
@@ -348,7 +349,11 @@ impl RaftFiles {
                 )));
             }
         }
-        if self.bootstrap_digest.as_ref().is_some_and(|digest| hex_bytes::<32>(digest).is_none()) {
+        if self
+            .bootstrap_digest
+            .as_ref()
+            .is_some_and(|digest| hex_bytes::<32>(digest).is_none())
+        {
             return Err(SpydError::InvalidArgument(
                 "the bootstrap digest is 64 hexadecimal characters".to_owned(),
             ));
@@ -374,7 +379,12 @@ impl RaftFiles {
                     group.database
                 )));
             }
-            if group.voters.is_empty() || group.voters.iter().any(|voter| !self.voters.contains(voter)) {
+            if group.voters.is_empty()
+                || group
+                    .voters
+                    .iter()
+                    .any(|voter| !self.voters.contains(voter))
+            {
                 return Err(SpydError::InvalidArgument(format!(
                     "the voters of group {} must be a nonempty subset of {:?}",
                     group.group_id, self.voters
@@ -459,7 +469,12 @@ impl ReplicationCluster {
     pub fn group_databases(&self) -> Vec<(String, std::sync::Arc<spyd_query::Database>)> {
         self.groups
             .iter()
-            .map(|group| (group.database_name.clone(), std::sync::Arc::clone(&group.database)))
+            .map(|group| {
+                (
+                    group.database_name.clone(),
+                    std::sync::Arc::clone(&group.database),
+                )
+            })
             .collect()
     }
 
@@ -486,7 +501,11 @@ impl ReplicationCluster {
         }
         for group in &self.groups {
             if let Some(node) = group.node.lock().as_ref() {
-                out.push(report(group.group_id, Some(group.database_name.clone()), node));
+                out.push(report(
+                    group.group_id,
+                    Some(group.database_name.clone()),
+                    node,
+                ));
             }
         }
         out
@@ -519,7 +538,9 @@ impl ReplicationCluster {
                 .iter()
                 .find(|group| group.group_id == group_id)
                 .ok_or_else(|| {
-                    SpydError::InvalidArgument(format!("this server is not in Raft group {group_id}"))
+                    SpydError::InvalidArgument(format!(
+                        "this server is not in Raft group {group_id}"
+                    ))
                 })?
                 .node
                 .lock()
@@ -1059,9 +1080,7 @@ impl ServerFileConfig {
             let address = bind
                 .to_socket_addrs()
                 .map_err(|error| {
-                    SpydError::InvalidArgument(format!(
-                        "the HTTP bind address is invalid: {error}"
-                    ))
+                    SpydError::InvalidArgument(format!("the HTTP bind address is invalid: {error}"))
                 })?
                 .next()
                 .ok_or_else(|| {
@@ -1128,9 +1147,7 @@ impl ServerFileConfig {
             let address = bind
                 .to_socket_addrs()
                 .map_err(|error| {
-                    SpydError::InvalidArgument(format!(
-                        "the gRPC bind address is invalid: {error}"
-                    ))
+                    SpydError::InvalidArgument(format!("the gRPC bind address is invalid: {error}"))
                 })?
                 .next()
                 .ok_or_else(|| {
@@ -1320,316 +1337,329 @@ impl ServerFileConfig {
 
 #[cfg(test)]
 mod tests {
-#[test]
-fn a_raft_section_in_the_configuration_starts_replication() {
-    // This is what P1-17's remaining gap was: the raft core existed and nothing
-    // started it from a deployment's configuration file. A single-voter section
-    // is enough to prove the path — the config is read, validated, the TLS
-    // material is loaded, the node starts, and the store it is attached to
-    // begins committing through the consensus gate.
-    use rustls::pki_types::CertificateDer;
-    let directory = TempDir::new().unwrap();
-    let mut engine_config = spyd_core::config::SpydConfig::default();
-    engine_config.storage.data_dir = directory.path().join("data");
-    let database = spyd_query::Database::open(&engine_config).unwrap();
+    #[test]
+    fn a_raft_section_in_the_configuration_starts_replication() {
+        // This is what P1-17's remaining gap was: the raft core existed and nothing
+        // started it from a deployment's configuration file. A single-voter section
+        // is enough to prove the path — the config is read, validated, the TLS
+        // material is loaded, the node starts, and the store it is attached to
+        // begins committing through the consensus gate.
+        use rustls::pki_types::CertificateDer;
+        let directory = TempDir::new().unwrap();
+        let mut engine_config = spyd_core::config::SpydConfig::default();
+        engine_config.storage.data_dir = directory.path().join("data");
+        let database = spyd_query::Database::open(&engine_config).unwrap();
 
-    // A CA and one leaf, which is the material a deployment would mount.
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["spyd-ca".to_owned()]).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = params.self_signed(&ca_key).unwrap();
-    let node_key = rcgen::KeyPair::generate().unwrap();
-    let mut leaf = rcgen::CertificateParams::new(vec!["node-1".to_owned()]).unwrap();
-    leaf.distinguished_name.push(
-        rcgen::DnType::CommonName,
-        rcgen::DnValue::Utf8String("node-1".to_owned()),
-    );
-    let node = leaf.signed_by(&node_key, &ca, &ca_key).unwrap();
-
-    let certificate_path = directory.path().join("node.crt");
-    let key_path = directory.path().join("node.key");
-    let ca_path = directory.path().join("ca.crt");
-    std::fs::write(&certificate_path, node.pem()).unwrap();
-    std::fs::write(&key_path, node_key.serialize_pem()).unwrap();
-    std::fs::write(&ca_path, ca.pem()).unwrap();
-    let pin = {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(CertificateDer::from(node.der().to_vec()).as_ref()))
-    };
-
-    // The digest of the empty store, so the bootstrap image check passes.
-    let digest = spyd_raft::state_digest(database.engine()).unwrap();
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-
-    let section = RaftFiles {
-        id: 1,
-        cluster_id: "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned(),
-        voters: vec![1],
-        peer_bind: "127.0.0.1:0".to_owned(),
-        peers: Vec::new(),
-        certificate: certificate_path,
-        private_key: key_path,
-        client_ca: ca_path,
-        bootstrap_digest: Some(digest),
-        request_timeout_millis: 2000,
-        tick_millis: 20,
-        groups: Vec::new(),
-    };
-    section.validate().unwrap();
-    let mut node = section.start(&database).unwrap();
-    node.campaign().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        if node.status().is_leader && database.engine().replication_read_barrier().is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(node.status().is_leader, "the configured node leads its own cluster");
-    // A write now has to pass the consensus gate, which is what makes the
-    // activation real rather than a node beside an independent store.
-    database.execute("create collection replicated { id: u64 primary }").unwrap();
-    database
-        .execute("replicated | insert { id: 1 }")
-        .unwrap();
-    assert_eq!(
-        database.execute("replicated | count").unwrap().rows,
-        vec![vec!(spyd_core::types::datum::Value::U64(1))]
-    );
-    let _ = pin;
-    node.shutdown();
-}
-
-#[test]
-fn three_configured_nodes_form_one_cluster_and_commit_through_a_server_path() {
-    // The activation path and the multi-node path were each proved and never
-    // joined. This joins them: three data directories, three configurations
-    // written the way a deployment writes them, three nodes started through
-    // `RaftFiles::start`, and a write that has to reach a quorum of the real
-    // sockets before any of them applies it.
-    use rustls::pki_types::CertificateDer;
-    use std::net::TcpListener;
-    use std::sync::Arc;
-
-    let count = 3usize;
-    let root = TempDir::new().unwrap();
-    // A CA, and one leaf per node with its own name.
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["spyd-ca".to_owned()]).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = params.self_signed(&ca_key).unwrap();
-    let ca_path = root.path().join("ca.crt");
-    std::fs::write(&ca_path, ca.pem()).unwrap();
-    let mut leaves = Vec::new();
-    for index in 0..count {
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut leaf =
-            rcgen::CertificateParams::new(vec![format!("node-{}", index + 1)]).unwrap();
+        // A CA and one leaf, which is the material a deployment would mount.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["spyd-ca".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key).unwrap();
+        let node_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["node-1".to_owned()]).unwrap();
         leaf.distinguished_name.push(
             rcgen::DnType::CommonName,
-            rcgen::DnValue::Utf8String(format!("node-{}", index + 1)),
+            rcgen::DnValue::Utf8String("node-1".to_owned()),
         );
-        let certificate = leaf.signed_by(&key, &ca, &ca_key).unwrap();
-        let certificate_path = root.path().join(format!("node-{}.crt", index + 1));
-        let key_path = root.path().join(format!("node-{}.key", index + 1));
-        std::fs::write(&certificate_path, certificate.pem()).unwrap();
-        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let node = leaf.signed_by(&node_key, &ca, &ca_key).unwrap();
+
+        let certificate_path = directory.path().join("node.crt");
+        let key_path = directory.path().join("node.key");
+        let ca_path = directory.path().join("ca.crt");
+        std::fs::write(&certificate_path, node.pem()).unwrap();
+        std::fs::write(&key_path, node_key.serialize_pem()).unwrap();
+        std::fs::write(&ca_path, ca.pem()).unwrap();
         let pin = {
             use sha2::{Digest, Sha256};
-            let der = CertificateDer::from(certificate.der().to_vec());
-            format!("{:x}", Sha256::digest(der.as_ref()))
+            format!(
+                "{:x}",
+                Sha256::digest(CertificateDer::from(node.der().to_vec()).as_ref())
+            )
         };
-        leaves.push((certificate_path, key_path, pin));
-    }
 
-    // Reserve every peer port before any configuration names it, which is how a
-    // deployment pins addresses in advance.
-    let mut reservations: Vec<Option<TcpListener>> = (0..count)
-        .map(|_| Some(TcpListener::bind("127.0.0.1:0").unwrap()))
-        .collect();
-    let addresses: Vec<String> = reservations
-        .iter()
-        .map(|listener| listener.as_ref().unwrap().local_addr().unwrap().to_string())
-        .collect();
+        // The digest of the empty store, so the bootstrap image check passes.
+        let digest = spyd_raft::state_digest(database.engine()).unwrap();
+        let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
 
-    let cluster_id = "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b".to_owned();
-    let mut databases = Vec::new();
-    let mut nodes = Vec::new();
-    for index in 0..count {
-        let data = root.path().join(format!("data-{index}"));
-        let mut engine_config = spyd_core::config::SpydConfig::default();
-        engine_config.storage.data_dir = data;
-        let database = Arc::new(spyd_query::Database::open(&engine_config).unwrap());
-        // Every voter is seeded with the same empty image, which the digest
-        // says; a node whose store differed would be refused rather than
-        // combined.
-        let digest: String = spyd_raft::state_digest(database.engine())
-            .unwrap()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let peers = (0..count)
-            .filter(|other| *other != index)
-            .map(|other| RaftPeerFiles {
-                id: other as u64 + 1,
-                address: addresses[other].clone(),
-                server_name: format!("node-{}", other + 1),
-                certificate_pin: leaves[other].2.clone(),
-            })
-            .collect();
-        drop(reservations[index].take());
         let section = RaftFiles {
-            id: index as u64 + 1,
-            cluster_id: cluster_id.clone(),
-            voters: (1..=count as u64).collect(),
-            peer_bind: addresses[index].clone(),
-            peers,
-            certificate: leaves[index].0.clone(),
-            private_key: leaves[index].1.clone(),
-            client_ca: ca_path.clone(),
+            id: 1,
+            cluster_id: "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned(),
+            voters: vec![1],
+            peer_bind: "127.0.0.1:0".to_owned(),
+            peers: Vec::new(),
+            certificate: certificate_path,
+            private_key: key_path,
+            client_ca: ca_path,
             bootstrap_digest: Some(digest),
-            request_timeout_millis: 3000,
+            request_timeout_millis: 2000,
             tick_millis: 20,
             groups: Vec::new(),
         };
         section.validate().unwrap();
-        let node = section.start(&database).unwrap();
-        databases.push(database);
-        nodes.push(node);
-    }
-    nodes[0].campaign().unwrap();
-
-    // One leader, and every node able to answer a read barrier.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut leader = None;
-    while std::time::Instant::now() < deadline {
-        for (index, node) in nodes.iter().enumerate() {
-            let status = node.status();
-            assert!(
-                status.failure.is_none(),
-                "node {} failed: {:?}",
-                status.id,
-                status.failure
-            );
-            if status.is_leader && databases[index].engine().replication_read_barrier().is_ok() {
-                leader = Some(index);
+        let mut node = section.start(&database).unwrap();
+        node.campaign().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if node.status().is_leader && database.engine().replication_read_barrier().is_ok() {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if leader.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let leader = leader.expect("a leader among three configured nodes");
-
-    // A write on the leader reaches every voter, which is what proves the
-    // configurations describe one cluster rather than three.
-    databases[leader]
-        .execute("create collection replicated { id: u64 primary, note: text }")
-        .unwrap();
-    databases[leader]
-        .execute(r#"replicated | insert { id: 1, note: "one" }"#)
-        .unwrap();
-    // Every voter applies the row. Reads go through the leader, because a
-    // replicated store's read has to prove it is not stale: the follower
-    // answers the applied state, but the *gate* refuses a read on a node that
-    // cannot prove its view is current, and that refusal is the property this
-    // test relies on below.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut applied = vec![false; count];
-    while std::time::Instant::now() < deadline {
-        for (index, database) in databases.iter().enumerate() {
-            // The applied index is what a follower can be asked about without a
-            // leadership check: it is the durable state, not a read barrier.
-            let index_applied = database.engine().replica_apply_handle().unwrap()
-                .applied_index()
-                .unwrap_or(0);
-            applied[index] = index_applied > 0;
-        }
-        if applied.iter().all(|applied| *applied) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        applied.iter().all(|applied| *applied),
-        "every node applied the replicated entry: {applied:?}"
-    );
-    assert_eq!(
-        databases[leader].execute("replicated | count").unwrap().rows,
-        vec![vec![spyd_core::types::datum::Value::U64(1)]],
-        "the leader holds the row"
-    );
-
-    // A follower's *state* holds the row even though a read through the gate is
-    // refused: the row is in the store, which is what replication means.
-    let follower = (leader + 1) % count;
-    let image = databases[follower]
-        .engine()
-        .replica_apply_handle()
-        .unwrap()
-        .application_image()
-        .unwrap();
-    assert!(
-        !image.is_empty(),
-        "the follower's applied state is not empty"
-    );
-    let refused = databases[follower].execute("replicated | count");
-    assert!(
-        refused.is_err(),
-        "a node that cannot prove its view is current refuses the read rather than \
-         answering a stale one"
-    );
-    assert!(
-        refused.unwrap_err().to_string().contains("leader"),
-        "the refusal says the node is not the leader, which is what a client retries around"
-    );
-
-    for node in &mut nodes {
+        assert!(
+            node.status().is_leader,
+            "the configured node leads its own cluster"
+        );
+        // A write now has to pass the consensus gate, which is what makes the
+        // activation real rather than a node beside an independent store.
+        database
+            .execute("create collection replicated { id: u64 primary }")
+            .unwrap();
+        database.execute("replicated | insert { id: 1 }").unwrap();
+        assert_eq!(
+            database.execute("replicated | count").unwrap().rows,
+            vec![vec!(spyd_core::types::datum::Value::U64(1))]
+        );
+        let _ = pin;
         node.shutdown();
     }
-}
 
-#[test]
-fn a_raft_section_that_cannot_work_is_refused_before_anything_is_attached() {
-    let mut section = RaftFiles {
-        id: 1,
-        cluster_id: "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned(),
-        voters: vec![1, 2, 3],
-        peer_bind: "127.0.0.1:0".to_owned(),
-        peers: Vec::new(),
-        certificate: "/nonexistent/cert".into(),
-        private_key: "/nonexistent/key".into(),
-        client_ca: "/nonexistent/ca".into(),
-        bootstrap_digest: None,
-        request_timeout_millis: 2000,
-        tick_millis: 20,
-        groups: Vec::new(),
-    };
-    // Three voters and no peers: the count cannot add up.
-    let error = section.validate().unwrap_err();
-    assert!(error.to_string().contains("peers"), "{error}");
-    // This node must be a voter.
-    section.voters = vec![2, 3];
-    let error = section.validate().unwrap_err();
-    assert!(error.to_string().contains("this node"), "{error}");
-    // A cluster identifier must be sixteen bytes of hexadecimal.
-    section.voters = vec![1];
-    section.cluster_id = "not-hex".to_owned();
-    let error = section.validate().unwrap_err();
-    assert!(error.to_string().contains("hexadecimal"), "{error}");
-    // And a peer's pin must be a SHA-256.
-    section.cluster_id = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned();
-    section.voters = vec![1, 2];
-    section.peers = vec![RaftPeerFiles {
-        id: 2,
-        address: "127.0.0.1:7002".to_owned(),
-        server_name: "node-2".to_owned(),
-        certificate_pin: "zz".to_owned(),
-    }];
-    let error = section.validate().unwrap_err();
-    assert!(error.to_string().contains("pin"), "{error}");
-}
+    #[test]
+    fn three_configured_nodes_form_one_cluster_and_commit_through_a_server_path() {
+        // The activation path and the multi-node path were each proved and never
+        // joined. This joins them: three data directories, three configurations
+        // written the way a deployment writes them, three nodes started through
+        // `RaftFiles::start`, and a write that has to reach a quorum of the real
+        // sockets before any of them applies it.
+        use rustls::pki_types::CertificateDer;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let count = 3usize;
+        let root = TempDir::new().unwrap();
+        // A CA, and one leaf per node with its own name.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["spyd-ca".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key).unwrap();
+        let ca_path = root.path().join("ca.crt");
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+        let mut leaves = Vec::new();
+        for index in 0..count {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut leaf =
+                rcgen::CertificateParams::new(vec![format!("node-{}", index + 1)]).unwrap();
+            leaf.distinguished_name.push(
+                rcgen::DnType::CommonName,
+                rcgen::DnValue::Utf8String(format!("node-{}", index + 1)),
+            );
+            let certificate = leaf.signed_by(&key, &ca, &ca_key).unwrap();
+            let certificate_path = root.path().join(format!("node-{}.crt", index + 1));
+            let key_path = root.path().join(format!("node-{}.key", index + 1));
+            std::fs::write(&certificate_path, certificate.pem()).unwrap();
+            std::fs::write(&key_path, key.serialize_pem()).unwrap();
+            let pin = {
+                use sha2::{Digest, Sha256};
+                let der = CertificateDer::from(certificate.der().to_vec());
+                format!("{:x}", Sha256::digest(der.as_ref()))
+            };
+            leaves.push((certificate_path, key_path, pin));
+        }
+
+        // Reserve every peer port before any configuration names it, which is how a
+        // deployment pins addresses in advance.
+        let mut reservations: Vec<Option<TcpListener>> = (0..count)
+            .map(|_| Some(TcpListener::bind("127.0.0.1:0").unwrap()))
+            .collect();
+        let addresses: Vec<String> = reservations
+            .iter()
+            .map(|listener| listener.as_ref().unwrap().local_addr().unwrap().to_string())
+            .collect();
+
+        let cluster_id = "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b".to_owned();
+        let mut databases = Vec::new();
+        let mut nodes = Vec::new();
+        for index in 0..count {
+            let data = root.path().join(format!("data-{index}"));
+            let mut engine_config = spyd_core::config::SpydConfig::default();
+            engine_config.storage.data_dir = data;
+            let database = Arc::new(spyd_query::Database::open(&engine_config).unwrap());
+            // Every voter is seeded with the same empty image, which the digest
+            // says; a node whose store differed would be refused rather than
+            // combined.
+            let digest: String = spyd_raft::state_digest(database.engine())
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let peers = (0..count)
+                .filter(|other| *other != index)
+                .map(|other| RaftPeerFiles {
+                    id: other as u64 + 1,
+                    address: addresses[other].clone(),
+                    server_name: format!("node-{}", other + 1),
+                    certificate_pin: leaves[other].2.clone(),
+                })
+                .collect();
+            drop(reservations[index].take());
+            let section = RaftFiles {
+                id: index as u64 + 1,
+                cluster_id: cluster_id.clone(),
+                voters: (1..=count as u64).collect(),
+                peer_bind: addresses[index].clone(),
+                peers,
+                certificate: leaves[index].0.clone(),
+                private_key: leaves[index].1.clone(),
+                client_ca: ca_path.clone(),
+                bootstrap_digest: Some(digest),
+                request_timeout_millis: 3000,
+                tick_millis: 20,
+                groups: Vec::new(),
+            };
+            section.validate().unwrap();
+            let node = section.start(&database).unwrap();
+            databases.push(database);
+            nodes.push(node);
+        }
+        nodes[0].campaign().unwrap();
+
+        // One leader, and every node able to answer a read barrier.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut leader = None;
+        while std::time::Instant::now() < deadline {
+            for (index, node) in nodes.iter().enumerate() {
+                let status = node.status();
+                assert!(
+                    status.failure.is_none(),
+                    "node {} failed: {:?}",
+                    status.id,
+                    status.failure
+                );
+                if status.is_leader && databases[index].engine().replication_read_barrier().is_ok()
+                {
+                    leader = Some(index);
+                }
+            }
+            if leader.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let leader = leader.expect("a leader among three configured nodes");
+
+        // A write on the leader reaches every voter, which is what proves the
+        // configurations describe one cluster rather than three.
+        databases[leader]
+            .execute("create collection replicated { id: u64 primary, note: text }")
+            .unwrap();
+        databases[leader]
+            .execute(r#"replicated | insert { id: 1, note: "one" }"#)
+            .unwrap();
+        // Every voter applies the row. Reads go through the leader, because a
+        // replicated store's read has to prove it is not stale: the follower
+        // answers the applied state, but the *gate* refuses a read on a node that
+        // cannot prove its view is current, and that refusal is the property this
+        // test relies on below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut applied = vec![false; count];
+        while std::time::Instant::now() < deadline {
+            for (index, database) in databases.iter().enumerate() {
+                // The applied index is what a follower can be asked about without a
+                // leadership check: it is the durable state, not a read barrier.
+                let index_applied = database
+                    .engine()
+                    .replica_apply_handle()
+                    .unwrap()
+                    .applied_index()
+                    .unwrap_or(0);
+                applied[index] = index_applied > 0;
+            }
+            if applied.iter().all(|applied| *applied) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            applied.iter().all(|applied| *applied),
+            "every node applied the replicated entry: {applied:?}"
+        );
+        assert_eq!(
+            databases[leader]
+                .execute("replicated | count")
+                .unwrap()
+                .rows,
+            vec![vec![spyd_core::types::datum::Value::U64(1)]],
+            "the leader holds the row"
+        );
+
+        // A follower's *state* holds the row even though a read through the gate is
+        // refused: the row is in the store, which is what replication means.
+        let follower = (leader + 1) % count;
+        let image = databases[follower]
+            .engine()
+            .replica_apply_handle()
+            .unwrap()
+            .application_image()
+            .unwrap();
+        assert!(
+            !image.is_empty(),
+            "the follower's applied state is not empty"
+        );
+        let refused = databases[follower].execute("replicated | count");
+        assert!(
+            refused.is_err(),
+            "a node that cannot prove its view is current refuses the read rather than \
+         answering a stale one"
+        );
+        assert!(
+            refused.unwrap_err().to_string().contains("leader"),
+            "the refusal says the node is not the leader, which is what a client retries around"
+        );
+
+        for node in &mut nodes {
+            node.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_raft_section_that_cannot_work_is_refused_before_anything_is_attached() {
+        let mut section = RaftFiles {
+            id: 1,
+            cluster_id: "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned(),
+            voters: vec![1, 2, 3],
+            peer_bind: "127.0.0.1:0".to_owned(),
+            peers: Vec::new(),
+            certificate: "/nonexistent/cert".into(),
+            private_key: "/nonexistent/key".into(),
+            client_ca: "/nonexistent/ca".into(),
+            bootstrap_digest: None,
+            request_timeout_millis: 2000,
+            tick_millis: 20,
+            groups: Vec::new(),
+        };
+        // Three voters and no peers: the count cannot add up.
+        let error = section.validate().unwrap_err();
+        assert!(error.to_string().contains("peers"), "{error}");
+        // This node must be a voter.
+        section.voters = vec![2, 3];
+        let error = section.validate().unwrap_err();
+        assert!(error.to_string().contains("this node"), "{error}");
+        // A cluster identifier must be sixteen bytes of hexadecimal.
+        section.voters = vec![1];
+        section.cluster_id = "not-hex".to_owned();
+        let error = section.validate().unwrap_err();
+        assert!(error.to_string().contains("hexadecimal"), "{error}");
+        // And a peer's pin must be a SHA-256.
+        section.cluster_id = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a".to_owned();
+        section.voters = vec![1, 2];
+        section.peers = vec![RaftPeerFiles {
+            id: 2,
+            address: "127.0.0.1:7002".to_owned(),
+            server_name: "node-2".to_owned(),
+            certificate_pin: "zz".to_owned(),
+        }];
+        let error = section.validate().unwrap_err();
+        assert!(error.to_string().contains("pin"), "{error}");
+    }
 
     use super::*;
     use tempfile::TempDir;

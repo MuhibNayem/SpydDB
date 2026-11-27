@@ -214,4 +214,3 @@ impl Compact {
         self.last = outer;
     }
 }
-

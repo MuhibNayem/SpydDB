@@ -40,11 +40,8 @@ fn view_build_storage(database: &Database, view: &str, tenant: Option<u64>) -> u
 }
 
 fn build_rows(database: &Database, tenant: Option<u64>, storage: u32) -> usize {
-    let prefix = spyd_query::catalog::index_prefix_for(
-        tenant,
-        storage,
-        spyd_query::catalog::PRIMARY_INDEX,
-    );
+    let prefix =
+        spyd_query::catalog::index_prefix_for(tenant, storage, spyd_query::catalog::PRIMARY_INDEX);
     let end = spyd_query::catalog::prefix_end(&prefix);
     database
         .engine()

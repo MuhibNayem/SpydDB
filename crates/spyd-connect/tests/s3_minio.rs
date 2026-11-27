@@ -17,9 +17,9 @@
 use std::sync::Arc;
 
 use spyd_connect::s3::{S3Config, S3ObjectStore, S3Transport};
+use spyd_connect::sigv4::Credentials;
 use spyd_connect::store::ObjectStore;
 use spyd_connect::transport::{Location, Transport};
-use spyd_connect::sigv4::Credentials;
 
 fn store() -> Option<S3ObjectStore> {
     let config = S3Config::from_env().ok()?;
@@ -59,7 +59,10 @@ fn a_range_read_answers_exactly_that_range() {
     let store = store().unwrap();
     let body: Vec<u8> = (0..1000).map(|value| (value % 251) as u8).collect();
     store.put("tests/range.bin", &body).unwrap();
-    assert_eq!(store.get_range("tests/range.bin", 0, 10).unwrap(), &body[..10]);
+    assert_eq!(
+        store.get_range("tests/range.bin", 0, 10).unwrap(),
+        &body[..10]
+    );
     assert_eq!(
         store.get_range("tests/range.bin", 990, 10).unwrap(),
         &body[990..1000]
@@ -81,7 +84,10 @@ fn a_listing_names_every_object_under_a_prefix() {
     let store = store().unwrap();
     for index in 0..5 {
         store
-            .put(&format!("tests/list/{index}.txt"), format!("{index}").as_bytes())
+            .put(
+                &format!("tests/list/{index}.txt"),
+                format!("{index}").as_bytes(),
+            )
             .unwrap();
     }
     let listed = store.list("tests/list/").unwrap();
@@ -149,7 +155,10 @@ fn a_wrong_secret_is_a_permanent_refusal() {
     config.credentials = Credentials::new(&config.credentials.access_key, "not-the-secret");
     let store = S3ObjectStore::new(config);
     let error = store.get("tests/bytes.bin").unwrap_err();
-    assert!(!error.is_retryable(), "a bad credential is not retryable: {error}");
+    assert!(
+        !error.is_retryable(),
+        "a bad credential is not retryable: {error}"
+    );
     assert!(error.to_string().contains("refused"), "{error}");
 }
 

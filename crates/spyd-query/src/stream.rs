@@ -436,9 +436,7 @@ impl Scheduler {
             Some(handle) => match handle.join() {
                 Ok(result) => result,
                 // A panic inside the thread is reported rather than swallowed.
-                Err(_) => Err(SpydError::Internal(
-                    "the ingest thread panicked".to_owned(),
-                )),
+                Err(_) => Err(SpydError::Internal("the ingest thread panicked".to_owned())),
             },
             None => Ok(self.committed()),
         }

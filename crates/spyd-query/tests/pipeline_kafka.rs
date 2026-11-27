@@ -128,7 +128,9 @@ fn settle_outcome(
 ) -> (String, spyd_query::pipeline::PollOutcome) {
     for _ in 0..100 {
         let outcome = database.run_pipelines(1_700_000_000_000_000).unwrap();
-        if let Some(entry) = outcome.into_iter().find(|(name, _)| name.contains(pipeline))
+        if let Some(entry) = outcome
+            .into_iter()
+            .find(|(name, _)| name.contains(pipeline))
             && (entry.1.failure.is_some() || entry.1.committed)
         {
             return entry;
@@ -187,7 +189,10 @@ fn a_pipeline_transform_reshapes_a_record() {
     }
     let topic = unique("transform");
     assert!(create_topic(&topic, 1));
-    assert!(produce(&topic, &[r#"{"id": 7, "label": "seven", "noise": 1}"#]));
+    assert!(produce(
+        &topic,
+        &[r#"{"id": 7, "label": "seven", "noise": 1}"#]
+    ));
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     install(&database);
@@ -239,10 +244,16 @@ fn the_checkpoint_advances_so_a_second_poll_reads_nothing_new() {
         Value::Text(text) | Value::String(text) => text.to_string(),
         other => other.to_string(),
     };
-    assert!(!checkpoint.is_empty(), "the checkpoint is recorded: {report:?}");
+    assert!(
+        !checkpoint.is_empty(),
+        "the checkpoint is recorded: {report:?}"
+    );
     // And a rerun writes the same row rather than a second copy.
     run(&database, "run pipeline counted");
-    assert_eq!(rows(&database, "orders_raw | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "orders_raw | agg count() as n")[0][0],
+        Value::U64(1)
+    );
 }
 
 #[test]
@@ -269,7 +280,10 @@ fn a_pipeline_over_a_topic_that_does_not_exist_reports_its_failure() {
     assert_eq!(outcome.len(), 1);
     assert!(outcome[0].1.failure.is_some(), "{outcome:?}");
     let report = rows(&database, "system | stats pipelines");
-    assert!(!matches!(report[0][8], Value::Null), "the failure is recorded");
+    assert!(
+        !matches!(report[0][8], Value::Null),
+        "the failure is recorded"
+    );
 }
 
 #[test]
@@ -341,7 +355,10 @@ fn a_pipeline_survives_a_reopen_with_its_checkpoint() {
     let report = rows(&database, "system | stats pipelines");
     assert_eq!(report.len(), 1, "the pipeline survived: {report:?}");
     // And the sink still holds what it wrote.
-    assert_eq!(rows(&database, "orders_raw | agg count() as n")[0][0], Value::U64(1));
+    assert_eq!(
+        rows(&database, "orders_raw | agg count() as n")[0][0],
+        Value::U64(1)
+    );
 }
 
 #[test]
@@ -391,7 +408,10 @@ fn dropping_a_pipeline_leaves_the_sink_and_its_rows() {
     let again = run(&database, "drop pipeline if exists gone");
     assert!(again.message.unwrap_or_default().contains("does not exist"));
     assert!(
-        database.run_pipelines(1_700_000_000_000_000).unwrap().is_empty(),
+        database
+            .run_pipelines(1_700_000_000_000_000)
+            .unwrap()
+            .is_empty(),
         "a dropped pipeline does not run"
     );
 }
@@ -427,9 +447,16 @@ fn a_stop_policy_reports_the_failure_and_leaves_the_checkpoint_alone() {
     assert!(poll.failure.is_some(), "the failure is reported: {poll:?}");
     assert!(!poll.committed, "a stop does not commit: {poll:?}");
     assert_eq!(poll.rows, 0);
-    assert_eq!(poll.checkpoint, Default::default(), "the cursor did not move");
+    assert_eq!(
+        poll.checkpoint,
+        Default::default(),
+        "the cursor did not move"
+    );
     // The row never reached the sink.
-    assert_eq!(rows(&database, "orders_raw | agg count() as n")[0][0], Value::U64(0));
+    assert_eq!(
+        rows(&database, "orders_raw | agg count() as n")[0][0],
+        Value::U64(0)
+    );
 }
 
 #[test]
@@ -461,11 +488,20 @@ fn a_retry_policy_also_leaves_the_checkpoint_so_the_batch_is_read_again() {
     let poll = &outcome.1;
     assert!(poll.failure.is_some(), "{poll:?}");
     assert!(!poll.committed, "a retry does not commit: {poll:?}");
-    assert_eq!(poll.checkpoint, Default::default(), "the cursor did not move");
+    assert_eq!(
+        poll.checkpoint,
+        Default::default(),
+        "the cursor did not move"
+    );
     // A second poll reads the same batch, which is what retrying means.
-    let again = database.run_pipelines(1_700_000_000_000_000 + 2_000_000).unwrap();
+    let again = database
+        .run_pipelines(1_700_000_000_000_000 + 2_000_000)
+        .unwrap();
     assert_eq!(again.len(), 1, "the pipeline is still due: {again:?}");
-    assert_eq!(again[0].1.messages, 1, "the same record was read again: {again:?}");
+    assert_eq!(
+        again[0].1.messages, 1,
+        "the same record was read again: {again:?}"
+    );
 }
 
 #[test]
@@ -498,7 +534,10 @@ fn a_dead_letter_policy_writes_the_record_and_advances_past_it() {
     );
     let outcome = settle_outcome(&database, "salvaging");
     let poll = &outcome.1;
-    assert_eq!(poll.dead_lettered, 1, "the record was dead-lettered: {poll:?}");
+    assert_eq!(
+        poll.dead_lettered, 1,
+        "the record was dead-lettered: {poll:?}"
+    );
     assert!(poll.committed, "a dead letter advances: {poll:?}");
     // The record's text is in the collection, where a person can read it.
     let salvaged = rows(&database, "rejected | pick body");
@@ -512,7 +551,9 @@ fn a_dead_letter_policy_writes_the_record_and_advances_past_it() {
         "the record's own text: {body}"
     );
     // And the checkpoint moved, so the next poll does not read it again.
-    let again = database.run_pipelines(1_700_000_000_000_000 + 2_000_000).unwrap();
+    let again = database
+        .run_pipelines(1_700_000_000_000_000 + 2_000_000)
+        .unwrap();
     let read_again: u64 = again.iter().map(|(_, poll)| poll.messages).sum();
     assert_eq!(read_again, 0, "the record is not read twice: {again:?}");
 }

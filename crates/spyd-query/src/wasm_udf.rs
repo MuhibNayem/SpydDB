@@ -433,14 +433,15 @@ fn decode_base64(input: &str) -> SpydResult<Vec<u8>> {
 
 fn spyd_type_to_wasm(dt: &DataType) -> SpydResult<ValType> {
     match dt {
-        DataType::Bool | DataType::U8 | DataType::U16 | DataType::I8 | DataType::I16 | DataType::I32 => {
-            Ok(ValType::I32)
+        DataType::Bool
+        | DataType::U8
+        | DataType::U16
+        | DataType::I8
+        | DataType::I16
+        | DataType::I32 => Ok(ValType::I32),
+        DataType::U32 | DataType::U64 | DataType::I64 | DataType::Date | DataType::Timestamp => {
+            Ok(ValType::I64)
         }
-        DataType::U32
-        | DataType::U64
-        | DataType::I64
-        | DataType::Date
-        | DataType::Timestamp => Ok(ValType::I64),
         DataType::F32 => Ok(ValType::F32),
         DataType::F64 => Ok(ValType::F64),
         other => Err(ddl_wasm_err(format!(
@@ -491,15 +492,15 @@ fn value_to_wasm(val: &Value, expected: ValType) -> SpydResult<WasmVal> {
 fn wasm_to_value(val: WasmVal, target: &DataType) -> SpydResult<Value> {
     match (val, target) {
         (WasmVal::I32(v), DataType::Bool) => Ok(Value::Bool(v != 0)),
-        (WasmVal::I32(v), DataType::I8) => {
-            i8::try_from(v).map(Value::I8).map_err(|_| wasm_err("i32 out of i8 range"))
-        }
+        (WasmVal::I32(v), DataType::I8) => i8::try_from(v)
+            .map(Value::I8)
+            .map_err(|_| wasm_err("i32 out of i8 range")),
         (WasmVal::I32(v), DataType::I16) => i16::try_from(v)
             .map(Value::I16)
             .map_err(|_| wasm_err("i32 out of i16 range")),
-        (WasmVal::I32(v), DataType::U8) => {
-            u8::try_from(v).map(Value::U8).map_err(|_| wasm_err("i32 out of u8 range"))
-        }
+        (WasmVal::I32(v), DataType::U8) => u8::try_from(v)
+            .map(Value::U8)
+            .map_err(|_| wasm_err("i32 out of u8 range")),
         (WasmVal::I32(v), DataType::U16) => u16::try_from(v)
             .map(Value::U16)
             .map_err(|_| wasm_err("i32 out of u16 range")),
@@ -560,9 +561,10 @@ pub(crate) fn validate_wasm_module(
         )));
     }
     let module = load_cached_module(bytes)?;
-    let func_idx = *module.exports.get(requested_export).ok_or_else(|| {
-        ddl_wasm_err(format!("exported function `{requested_export}` not found"))
-    })?;
+    let func_idx = *module
+        .exports
+        .get(requested_export)
+        .ok_or_else(|| ddl_wasm_err(format!("exported function `{requested_export}` not found")))?;
     let type_idx = *module
         .func_type_indices
         .get(func_idx as usize)
@@ -880,7 +882,9 @@ fn parse_wasm_module(bytes: &[u8]) -> SpydResult<WasmModule> {
                         )));
                     }
                     initial_pages = min;
-                    max_pages = max.unwrap_or(MAX_WASM_MEMORY_PAGES).min(MAX_WASM_MEMORY_PAGES);
+                    max_pages = max
+                        .unwrap_or(MAX_WASM_MEMORY_PAGES)
+                        .min(MAX_WASM_MEMORY_PAGES);
                 }
             }
             6 => {
@@ -1011,9 +1015,16 @@ fn parse_wasm_module(bytes: &[u8]) -> SpydResult<WasmModule> {
 }
 
 enum CtrlBuild {
-    Block { op_idx: usize },
-    Loop { op_idx: usize },
-    If { op_idx: usize, else_idx: Option<usize> },
+    Block {
+        op_idx: usize,
+    },
+    Loop {
+        op_idx: usize,
+    },
+    If {
+        op_idx: usize,
+        else_idx: Option<usize>,
+    },
 }
 
 fn read_memarg(c: &mut Cursor<'_>) -> SpydResult<u32> {
@@ -1431,7 +1442,9 @@ impl<'a> WasmVm<'a> {
 
     fn effective_addr(&self, base: i32, offset: u32, width: usize) -> SpydResult<usize> {
         let addr = (base as u32 as u64) + u64::from(offset);
-        let end = addr.checked_add(width as u64).ok_or_else(|| wasm_err("memory address overflow"))?;
+        let end = addr
+            .checked_add(width as u64)
+            .ok_or_else(|| wasm_err("memory address overflow"))?;
         if end > self.memory.len() as u64 {
             return Err(wasm_err("out of bounds memory access"));
         }
@@ -1445,7 +1458,12 @@ impl<'a> WasmVm<'a> {
         Ok(buf)
     }
 
-    fn write_mem<const N: usize>(&mut self, base: i32, offset: u32, bytes: [u8; N]) -> SpydResult<()> {
+    fn write_mem<const N: usize>(
+        &mut self,
+        base: i32,
+        offset: u32,
+        bytes: [u8; N],
+    ) -> SpydResult<()> {
         let addr = self.effective_addr(base, offset, N)?;
         self.memory[addr..addr + N].copy_from_slice(&bytes);
         Ok(())
@@ -1514,748 +1532,779 @@ impl<'a> WasmVm<'a> {
                 .get(func_idx as usize)
                 .ok_or_else(|| wasm_err("function body missing"))?;
 
-        let push = |stack: &mut Vec<WasmVal>, v: WasmVal| -> SpydResult<()> {
-            if stack.len() >= MAX_STACK_DEPTH {
-                return Err(wasm_err("operand stack overflow"));
-            }
-            stack.push(v);
-            Ok(())
-        };
-        let pop = |stack: &mut Vec<WasmVal>| -> SpydResult<WasmVal> {
-            stack.pop().ok_or_else(|| wasm_err("operand stack underflow"))
-        };
-        let pop_i32 = |stack: &mut Vec<WasmVal>| -> SpydResult<i32> {
-            match pop(stack)? {
-                WasmVal::I32(v) => Ok(v),
-                _ => Err(wasm_err("expected i32 operand")),
-            }
-        };
-        let pop_i64 = |stack: &mut Vec<WasmVal>| -> SpydResult<i64> {
-            match pop(stack)? {
-                WasmVal::I64(v) => Ok(v),
-                _ => Err(wasm_err("expected i64 operand")),
-            }
-        };
-        let pop_f32 = |stack: &mut Vec<WasmVal>| -> SpydResult<f32> {
-            match pop(stack)? {
-                WasmVal::F32(v) => Ok(v),
-                _ => Err(wasm_err("expected f32 operand")),
-            }
-        };
-        let pop_f64 = |stack: &mut Vec<WasmVal>| -> SpydResult<f64> {
-            match pop(stack)? {
-                WasmVal::F64(v) => Ok(v),
-                _ => Err(wasm_err("expected f64 operand")),
-            }
-        };
+            let push = |stack: &mut Vec<WasmVal>, v: WasmVal| -> SpydResult<()> {
+                if stack.len() >= MAX_STACK_DEPTH {
+                    return Err(wasm_err("operand stack overflow"));
+                }
+                stack.push(v);
+                Ok(())
+            };
+            let pop = |stack: &mut Vec<WasmVal>| -> SpydResult<WasmVal> {
+                stack
+                    .pop()
+                    .ok_or_else(|| wasm_err("operand stack underflow"))
+            };
+            let pop_i32 = |stack: &mut Vec<WasmVal>| -> SpydResult<i32> {
+                match pop(stack)? {
+                    WasmVal::I32(v) => Ok(v),
+                    _ => Err(wasm_err("expected i32 operand")),
+                }
+            };
+            let pop_i64 = |stack: &mut Vec<WasmVal>| -> SpydResult<i64> {
+                match pop(stack)? {
+                    WasmVal::I64(v) => Ok(v),
+                    _ => Err(wasm_err("expected i64 operand")),
+                }
+            };
+            let pop_f32 = |stack: &mut Vec<WasmVal>| -> SpydResult<f32> {
+                match pop(stack)? {
+                    WasmVal::F32(v) => Ok(v),
+                    _ => Err(wasm_err("expected f32 operand")),
+                }
+            };
+            let pop_f64 = |stack: &mut Vec<WasmVal>| -> SpydResult<f64> {
+                match pop(stack)? {
+                    WasmVal::F64(v) => Ok(v),
+                    _ => Err(wasm_err("expected f64 operand")),
+                }
+            };
 
-        while pc < body.ops.len() {
-            self.consume_fuel()?;
-            match &body.ops[pc] {
-                Op::Unreachable => return Err(wasm_err("executed unreachable")),
-                Op::Nop => pc += 1,
-                Op::Block { end_pc, arity } => {
-                    labels.push(Label {
-                        kind: LabelKind::Block,
-                        stack_height: stack.len(),
-                        arity: *arity,
-                        target_pc: *end_pc,
-                    });
-                    pc += 1;
-                }
-                Op::Loop { start_pc, .. } => {
-                    labels.push(Label {
-                        kind: LabelKind::Loop,
-                        stack_height: stack.len(),
-                        arity: 0,
-                        target_pc: *start_pc,
-                    });
-                    pc += 1;
-                }
-                Op::If {
-                    else_pc,
-                    end_pc,
-                    arity,
-                } => {
-                    let cond = pop_i32(&mut stack)?;
-                    labels.push(Label {
-                        kind: LabelKind::Block,
-                        stack_height: stack.len(),
-                        arity: *arity,
-                        target_pc: *end_pc,
-                    });
-                    if cond != 0 {
+            while pc < body.ops.len() {
+                self.consume_fuel()?;
+                match &body.ops[pc] {
+                    Op::Unreachable => return Err(wasm_err("executed unreachable")),
+                    Op::Nop => pc += 1,
+                    Op::Block { end_pc, arity } => {
+                        labels.push(Label {
+                            kind: LabelKind::Block,
+                            stack_height: stack.len(),
+                            arity: *arity,
+                            target_pc: *end_pc,
+                        });
                         pc += 1;
-                    } else if *else_pc == *end_pc {
+                    }
+                    Op::Loop { start_pc, .. } => {
+                        labels.push(Label {
+                            kind: LabelKind::Loop,
+                            stack_height: stack.len(),
+                            arity: 0,
+                            target_pc: *start_pc,
+                        });
+                        pc += 1;
+                    }
+                    Op::If {
+                        else_pc,
+                        end_pc,
+                        arity,
+                    } => {
+                        let cond = pop_i32(&mut stack)?;
+                        labels.push(Label {
+                            kind: LabelKind::Block,
+                            stack_height: stack.len(),
+                            arity: *arity,
+                            target_pc: *end_pc,
+                        });
+                        if cond != 0 {
+                            pc += 1;
+                        } else if *else_pc == *end_pc {
+                            labels.pop();
+                            pc = *end_pc;
+                        } else {
+                            pc = *else_pc;
+                        }
+                    }
+                    Op::Else { end_pc } => {
                         labels.pop();
                         pc = *end_pc;
-                    } else {
-                        pc = *else_pc;
                     }
-                }
-                Op::Else { end_pc } => {
-                    labels.pop();
-                    pc = *end_pc;
-                }
-                Op::End => {
-                    labels.pop();
-                    pc += 1;
-                }
-                Op::Br(rel) => {
-                    pc = branch(&mut stack, &mut labels, *rel, &sig.results)?;
-                    if pc == usize::MAX {
-                        break;
+                    Op::End => {
+                        labels.pop();
+                        pc += 1;
                     }
-                }
-                Op::BrIf(rel) => {
-                    let cond = pop_i32(&mut stack)?;
-                    if cond != 0 {
+                    Op::Br(rel) => {
                         pc = branch(&mut stack, &mut labels, *rel, &sig.results)?;
                         if pc == usize::MAX {
                             break;
                         }
-                    } else {
+                    }
+                    Op::BrIf(rel) => {
+                        let cond = pop_i32(&mut stack)?;
+                        if cond != 0 {
+                            pc = branch(&mut stack, &mut labels, *rel, &sig.results)?;
+                            if pc == usize::MAX {
+                                break;
+                            }
+                        } else {
+                            pc += 1;
+                        }
+                    }
+                    Op::BrTable { targets, default } => {
+                        let idx = pop_i32(&mut stack)? as u32 as usize;
+                        let rel = *targets.get(idx).unwrap_or(default);
+                        pc = branch(&mut stack, &mut labels, rel, &sig.results)?;
+                        if pc == usize::MAX {
+                            break;
+                        }
+                    }
+                    Op::Return => break,
+                    Op::Call(callee) => {
+                        if frames.len() + 1 >= MAX_WASM_CALL_DEPTH {
+                            return Err(wasm_err(format!(
+                                "call depth limit ({MAX_WASM_CALL_DEPTH}) exceeded"
+                            )));
+                        }
+                        let callee = *callee;
+                        let callee_type = *self
+                            .module
+                            .func_type_indices
+                            .get(callee as usize)
+                            .ok_or_else(|| wasm_err("callee index out of bounds"))?;
+                        let callee_sig = &self.module.types[callee_type as usize];
+                        let n = callee_sig.params.len();
+                        if stack.len() < n {
+                            return Err(wasm_err("stack underflow before call"));
+                        }
+                        let cargs = stack.split_off(stack.len() - n);
+                        let child = self.make_frame(callee, cargs)?;
+                        frames.push(CallFrame {
+                            func_idx,
+                            locals,
+                            stack,
+                            labels,
+                            pc: pc + 1,
+                        });
+                        frames.push(child);
+                        continue 'outer;
+                    }
+                    Op::CallIndirect(expect_type) => {
+                        if frames.len() + 1 >= MAX_WASM_CALL_DEPTH {
+                            return Err(wasm_err(format!(
+                                "call depth limit ({MAX_WASM_CALL_DEPTH}) exceeded"
+                            )));
+                        }
+                        let slot = pop_i32(&mut stack)? as u32 as usize;
+                        let callee = self
+                            .module
+                            .table
+                            .get(slot)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| wasm_err("uninitialized indirect call element"))?;
+                        let actual_type = self.module.func_type_indices[callee as usize];
+                        if actual_type != *expect_type {
+                            return Err(wasm_err("indirect call signature mismatch"));
+                        }
+                        let callee_sig = &self.module.types[actual_type as usize];
+                        let n = callee_sig.params.len();
+                        if stack.len() < n {
+                            return Err(wasm_err("stack underflow before call_indirect"));
+                        }
+                        let cargs = stack.split_off(stack.len() - n);
+                        let child = self.make_frame(callee, cargs)?;
+                        frames.push(CallFrame {
+                            func_idx,
+                            locals,
+                            stack,
+                            labels,
+                            pc: pc + 1,
+                        });
+                        frames.push(child);
+                        continue 'outer;
+                    }
+                    Op::Drop => {
+                        let _ = pop(&mut stack)?;
+                        pc += 1;
+                    }
+                    Op::Select => {
+                        let c = pop_i32(&mut stack)?;
+                        let v2 = pop(&mut stack)?;
+                        let v1 = pop(&mut stack)?;
+                        push(&mut stack, if c != 0 { v1 } else { v2 })?;
+                        pc += 1;
+                    }
+                    Op::LocalGet(idx) => {
+                        let v = *locals
+                            .get(*idx as usize)
+                            .ok_or_else(|| wasm_err("bad local"))?;
+                        push(&mut stack, v)?;
+                        pc += 1;
+                    }
+                    Op::LocalSet(idx) => {
+                        let v = pop(&mut stack)?;
+                        *locals
+                            .get_mut(*idx as usize)
+                            .ok_or_else(|| wasm_err("bad local"))? = v;
+                        pc += 1;
+                    }
+                    Op::LocalTee(idx) => {
+                        let v = pop(&mut stack)?;
+                        *locals
+                            .get_mut(*idx as usize)
+                            .ok_or_else(|| wasm_err("bad local"))? = v;
+                        push(&mut stack, v)?;
+                        pc += 1;
+                    }
+                    Op::GlobalGet(idx) => {
+                        let v = *self
+                            .globals
+                            .get(*idx as usize)
+                            .ok_or_else(|| wasm_err("bad global"))?;
+                        push(&mut stack, v)?;
+                        pc += 1;
+                    }
+                    Op::GlobalSet(idx) => {
+                        let gdef = self
+                            .module
+                            .globals
+                            .get(*idx as usize)
+                            .ok_or_else(|| wasm_err("bad global"))?;
+                        if !gdef.mutable {
+                            return Err(wasm_err("cannot mutate immutable global"));
+                        }
+                        let v = pop(&mut stack)?;
+                        if v.val_type() != gdef.val_type {
+                            return Err(wasm_err("global type mismatch"));
+                        }
+                        self.globals[*idx as usize] = v;
+                        pc += 1;
+                    }
+                    Op::I32Load { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
+                        push(&mut stack, WasmVal::I32(v))?;
+                        pc += 1;
+                    }
+                    Op::I64Load { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i64::from_le_bytes(self.read_mem::<8>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(v))?;
+                        pc += 1;
+                    }
+                    Op::F32Load { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = f32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
+                        push(&mut stack, WasmVal::F32(v))?;
+                        pc += 1;
+                    }
+                    Op::F64Load { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = f64::from_le_bytes(self.read_mem::<8>(b, *offset)?);
+                        push(&mut stack, WasmVal::F64(v))?;
+                        pc += 1;
+                    }
+                    Op::I32Load8S { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i8::from_le_bytes(self.read_mem::<1>(b, *offset)?);
+                        push(&mut stack, WasmVal::I32(i32::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I32Load8U { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = self.read_mem::<1>(b, *offset)?[0];
+                        push(&mut stack, WasmVal::I32(i32::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I32Load16S { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
+                        push(&mut stack, WasmVal::I32(i32::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I32Load16U { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = u16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
+                        push(&mut stack, WasmVal::I32(i32::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load8S { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i8::from_le_bytes(self.read_mem::<1>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load8U { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = self.read_mem::<1>(b, *offset)?[0];
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load16S { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load16U { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = u16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load32S { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = i32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I64Load32U { offset } => {
+                        let b = pop_i32(&mut stack)?;
+                        let v = u32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
+                        push(&mut stack, WasmVal::I64(i64::from(v)))?;
+                        pc += 1;
+                    }
+                    Op::I32Store { offset } => {
+                        let v = pop_i32(&mut stack)?;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::I64Store { offset } => {
+                        let v = pop_i64(&mut stack)?;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::F32Store { offset } => {
+                        let v = pop_f32(&mut stack)?;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::F64Store { offset } => {
+                        let v = pop_f64(&mut stack)?;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::I32Store8 { offset } => {
+                        let v = pop_i32(&mut stack)? as u8;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, [v])?;
+                        pc += 1;
+                    }
+                    Op::I32Store16 { offset } => {
+                        let v = pop_i32(&mut stack)? as u16;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::I64Store8 { offset } => {
+                        let v = pop_i64(&mut stack)? as u8;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, [v])?;
+                        pc += 1;
+                    }
+                    Op::I64Store16 { offset } => {
+                        let v = pop_i64(&mut stack)? as u16;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::I64Store32 { offset } => {
+                        let v = pop_i64(&mut stack)? as u32;
+                        let b = pop_i32(&mut stack)?;
+                        self.write_mem(b, *offset, v.to_le_bytes())?;
+                        pc += 1;
+                    }
+                    Op::MemorySize => {
+                        let pages = (self.memory.len() / PAGE_BYTES) as i32;
+                        push(&mut stack, WasmVal::I32(pages))?;
+                        pc += 1;
+                    }
+                    Op::MemoryGrow => {
+                        let delta = pop_i32(&mut stack)? as u32;
+                        let cur = (self.memory.len() / PAGE_BYTES) as u32;
+                        let prev = match cur.checked_add(delta) {
+                            Some(new_p) if new_p <= self.module.max_pages => {
+                                self.memory.resize((new_p as usize) * PAGE_BYTES, 0);
+                                cur as i32
+                            }
+                            _ => -1,
+                        };
+                        push(&mut stack, WasmVal::I32(prev))?;
+                        pc += 1;
+                    }
+                    Op::I32Const(v) => {
+                        push(&mut stack, WasmVal::I32(*v))?;
+                        pc += 1;
+                    }
+                    Op::I64Const(v) => {
+                        push(&mut stack, WasmVal::I64(*v))?;
+                        pc += 1;
+                    }
+                    Op::F32Const(v) => {
+                        push(&mut stack, WasmVal::F32(*v))?;
+                        pc += 1;
+                    }
+                    Op::F64Const(v) => {
+                        push(&mut stack, WasmVal::F64(*v))?;
+                        pc += 1;
+                    }
+                    Op::I32Eqz => {
+                        let a = pop_i32(&mut stack)?;
+                        push(&mut stack, WasmVal::I32(i32::from(a == 0)))?;
+                        pc += 1;
+                    }
+                    Op::I32Eq => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a == b))?,
+                    Op::I32Ne => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a != b))?,
+                    Op::I32LtS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a < b))?,
+                    Op::I32LtU => bin_i32(&mut stack, &mut pc, |a, b| {
+                        i32::from((a as u32) < (b as u32))
+                    })?,
+                    Op::I32GtS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a > b))?,
+                    Op::I32GtU => bin_i32(&mut stack, &mut pc, |a, b| {
+                        i32::from((a as u32) > (b as u32))
+                    })?,
+                    Op::I32LeS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a <= b))?,
+                    Op::I32LeU => bin_i32(&mut stack, &mut pc, |a, b| {
+                        i32::from((a as u32) <= (b as u32))
+                    })?,
+                    Op::I32GeS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a >= b))?,
+                    Op::I32GeU => bin_i32(&mut stack, &mut pc, |a, b| {
+                        i32::from((a as u32) >= (b as u32))
+                    })?,
+                    Op::I64Eqz => {
+                        let a = pop_i64(&mut stack)?;
+                        push(&mut stack, WasmVal::I32(i32::from(a == 0)))?;
+                        pc += 1;
+                    }
+                    Op::I64Eq => cmp_i64(&mut stack, &mut pc, |a, b| a == b)?,
+                    Op::I64Ne => cmp_i64(&mut stack, &mut pc, |a, b| a != b)?,
+                    Op::I64LtS => cmp_i64(&mut stack, &mut pc, |a, b| a < b)?,
+                    Op::I64LtU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) < (b as u64))?,
+                    Op::I64GtS => cmp_i64(&mut stack, &mut pc, |a, b| a > b)?,
+                    Op::I64GtU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) > (b as u64))?,
+                    Op::I64LeS => cmp_i64(&mut stack, &mut pc, |a, b| a <= b)?,
+                    Op::I64LeU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) <= (b as u64))?,
+                    Op::I64GeS => cmp_i64(&mut stack, &mut pc, |a, b| a >= b)?,
+                    Op::I64GeU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) >= (b as u64))?,
+                    Op::F32Eq => cmp_f32(&mut stack, &mut pc, |a, b| a == b)?,
+                    Op::F32Ne => cmp_f32(&mut stack, &mut pc, |a, b| a != b)?,
+                    Op::F32Lt => cmp_f32(&mut stack, &mut pc, |a, b| a < b)?,
+                    Op::F32Gt => cmp_f32(&mut stack, &mut pc, |a, b| a > b)?,
+                    Op::F32Le => cmp_f32(&mut stack, &mut pc, |a, b| a <= b)?,
+                    Op::F32Ge => cmp_f32(&mut stack, &mut pc, |a, b| a >= b)?,
+                    Op::F64Eq => cmp_f64(&mut stack, &mut pc, |a, b| a == b)?,
+                    Op::F64Ne => cmp_f64(&mut stack, &mut pc, |a, b| a != b)?,
+                    Op::F64Lt => cmp_f64(&mut stack, &mut pc, |a, b| a < b)?,
+                    Op::F64Gt => cmp_f64(&mut stack, &mut pc, |a, b| a > b)?,
+                    Op::F64Le => cmp_f64(&mut stack, &mut pc, |a, b| a <= b)?,
+                    Op::F64Ge => cmp_f64(&mut stack, &mut pc, |a, b| a >= b)?,
+                    Op::I32Clz => un_i32(&mut stack, &mut pc, |a| a.leading_zeros() as i32)?,
+                    Op::I32Ctz => un_i32(&mut stack, &mut pc, |a| a.trailing_zeros() as i32)?,
+                    Op::I32Popcnt => un_i32(&mut stack, &mut pc, |a| a.count_ones() as i32)?,
+                    Op::I32Add => bin_i32(&mut stack, &mut pc, i32::wrapping_add)?,
+                    Op::I32Sub => bin_i32(&mut stack, &mut pc, i32::wrapping_sub)?,
+                    Op::I32Mul => bin_i32(&mut stack, &mut pc, i32::wrapping_mul)?,
+                    Op::I32DivS => {
+                        let b = pop_i32(&mut stack)?;
+                        let a = pop_i32(&mut stack)?;
+                        if b == 0 {
+                            return Err(wasm_err("integer divide by zero"));
+                        }
+                        let q = a
+                            .checked_div(b)
+                            .ok_or_else(|| wasm_err("integer overflow"))?;
+                        push(&mut stack, WasmVal::I32(q))?;
+                        pc += 1;
+                    }
+                    Op::I32DivU => {
+                        let b = pop_i32(&mut stack)? as u32;
+                        let a = pop_i32(&mut stack)? as u32;
+                        if b == 0 {
+                            return Err(wasm_err("integer divide by zero"));
+                        }
+                        push(&mut stack, WasmVal::I32((a / b) as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32RemS => {
+                        let b = pop_i32(&mut stack)?;
+                        let a = pop_i32(&mut stack)?;
+                        if b == 0 {
+                            return Err(wasm_err("integer remainder by zero"));
+                        }
+                        push(&mut stack, WasmVal::I32(a.wrapping_rem(b)))?;
+                        pc += 1;
+                    }
+                    Op::I32RemU => {
+                        let b = pop_i32(&mut stack)? as u32;
+                        let a = pop_i32(&mut stack)? as u32;
+                        if b == 0 {
+                            return Err(wasm_err("integer remainder by zero"));
+                        }
+                        push(&mut stack, WasmVal::I32((a % b) as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32And => bin_i32(&mut stack, &mut pc, |a, b| a & b)?,
+                    Op::I32Or => bin_i32(&mut stack, &mut pc, |a, b| a | b)?,
+                    Op::I32Xor => bin_i32(&mut stack, &mut pc, |a, b| a ^ b)?,
+                    Op::I32Shl => bin_i32(&mut stack, &mut pc, |a, b| a.wrapping_shl(b as u32))?,
+                    Op::I32ShrS => bin_i32(&mut stack, &mut pc, |a, b| a.wrapping_shr(b as u32))?,
+                    Op::I32ShrU => bin_i32(&mut stack, &mut pc, |a, b| {
+                        ((a as u32).wrapping_shr(b as u32)) as i32
+                    })?,
+                    Op::I32Rotl => bin_i32(&mut stack, &mut pc, |a, b| {
+                        (a as u32).rotate_left(b as u32 & 31) as i32
+                    })?,
+                    Op::I32Rotr => bin_i32(&mut stack, &mut pc, |a, b| {
+                        (a as u32).rotate_right(b as u32 & 31) as i32
+                    })?,
+                    Op::I64Clz => un_i64(&mut stack, &mut pc, |a| i64::from(a.leading_zeros()))?,
+                    Op::I64Ctz => un_i64(&mut stack, &mut pc, |a| i64::from(a.trailing_zeros()))?,
+                    Op::I64Popcnt => un_i64(&mut stack, &mut pc, |a| i64::from(a.count_ones()))?,
+                    Op::I64Add => bin_i64(&mut stack, &mut pc, i64::wrapping_add)?,
+                    Op::I64Sub => bin_i64(&mut stack, &mut pc, i64::wrapping_sub)?,
+                    Op::I64Mul => bin_i64(&mut stack, &mut pc, i64::wrapping_mul)?,
+                    Op::I64DivS => {
+                        let b = pop_i64(&mut stack)?;
+                        let a = pop_i64(&mut stack)?;
+                        if b == 0 {
+                            return Err(wasm_err("integer divide by zero"));
+                        }
+                        let q = a
+                            .checked_div(b)
+                            .ok_or_else(|| wasm_err("integer overflow"))?;
+                        push(&mut stack, WasmVal::I64(q))?;
+                        pc += 1;
+                    }
+                    Op::I64DivU => {
+                        let b = pop_i64(&mut stack)? as u64;
+                        let a = pop_i64(&mut stack)? as u64;
+                        if b == 0 {
+                            return Err(wasm_err("integer divide by zero"));
+                        }
+                        push(&mut stack, WasmVal::I64((a / b) as i64))?;
+                        pc += 1;
+                    }
+                    Op::I64RemS => {
+                        let b = pop_i64(&mut stack)?;
+                        let a = pop_i64(&mut stack)?;
+                        if b == 0 {
+                            return Err(wasm_err("integer remainder by zero"));
+                        }
+                        push(&mut stack, WasmVal::I64(a.wrapping_rem(b)))?;
+                        pc += 1;
+                    }
+                    Op::I64RemU => {
+                        let b = pop_i64(&mut stack)? as u64;
+                        let a = pop_i64(&mut stack)? as u64;
+                        if b == 0 {
+                            return Err(wasm_err("integer remainder by zero"));
+                        }
+                        push(&mut stack, WasmVal::I64((a % b) as i64))?;
+                        pc += 1;
+                    }
+                    Op::I64And => bin_i64(&mut stack, &mut pc, |a, b| a & b)?,
+                    Op::I64Or => bin_i64(&mut stack, &mut pc, |a, b| a | b)?,
+                    Op::I64Xor => bin_i64(&mut stack, &mut pc, |a, b| a ^ b)?,
+                    Op::I64Shl => bin_i64(&mut stack, &mut pc, |a, b| a.wrapping_shl(b as u32))?,
+                    Op::I64ShrS => bin_i64(&mut stack, &mut pc, |a, b| a.wrapping_shr(b as u32))?,
+                    Op::I64ShrU => bin_i64(&mut stack, &mut pc, |a, b| {
+                        ((a as u64).wrapping_shr(b as u32)) as i64
+                    })?,
+                    Op::I64Rotl => bin_i64(&mut stack, &mut pc, |a, b| {
+                        (a as u64).rotate_left(b as u32 & 63) as i64
+                    })?,
+                    Op::I64Rotr => bin_i64(&mut stack, &mut pc, |a, b| {
+                        (a as u64).rotate_right(b as u32 & 63) as i64
+                    })?,
+                    Op::F32Abs => un_f32(&mut stack, &mut pc, f32::abs)?,
+                    Op::F32Neg => un_f32(&mut stack, &mut pc, |a| -a)?,
+                    Op::F32Ceil => un_f32(&mut stack, &mut pc, f32::ceil)?,
+                    Op::F32Floor => un_f32(&mut stack, &mut pc, f32::floor)?,
+                    Op::F32Trunc => un_f32(&mut stack, &mut pc, f32::trunc)?,
+                    Op::F32Nearest => un_f32(&mut stack, &mut pc, f32::round_ties_even)?,
+                    Op::F32Sqrt => un_f32(&mut stack, &mut pc, f32::sqrt)?,
+                    Op::F32Add => bin_f32(&mut stack, &mut pc, |a, b| a + b)?,
+                    Op::F32Sub => bin_f32(&mut stack, &mut pc, |a, b| a - b)?,
+                    Op::F32Mul => bin_f32(&mut stack, &mut pc, |a, b| a * b)?,
+                    Op::F32Div => bin_f32(&mut stack, &mut pc, |a, b| a / b)?,
+                    Op::F32Min => bin_f32(&mut stack, &mut pc, f32::min)?,
+                    Op::F32Max => bin_f32(&mut stack, &mut pc, f32::max)?,
+                    Op::F32Copysign => bin_f32(&mut stack, &mut pc, f32::copysign)?,
+                    Op::F64Abs => un_f64(&mut stack, &mut pc, f64::abs)?,
+                    Op::F64Neg => un_f64(&mut stack, &mut pc, |a| -a)?,
+                    Op::F64Ceil => un_f64(&mut stack, &mut pc, f64::ceil)?,
+                    Op::F64Floor => un_f64(&mut stack, &mut pc, f64::floor)?,
+                    Op::F64Trunc => un_f64(&mut stack, &mut pc, f64::trunc)?,
+                    Op::F64Nearest => un_f64(&mut stack, &mut pc, f64::round_ties_even)?,
+                    Op::F64Sqrt => un_f64(&mut stack, &mut pc, f64::sqrt)?,
+                    Op::F64Add => bin_f64(&mut stack, &mut pc, |a, b| a + b)?,
+                    Op::F64Sub => bin_f64(&mut stack, &mut pc, |a, b| a - b)?,
+                    Op::F64Mul => bin_f64(&mut stack, &mut pc, |a, b| a * b)?,
+                    Op::F64Div => bin_f64(&mut stack, &mut pc, |a, b| a / b)?,
+                    Op::F64Min => bin_f64(&mut stack, &mut pc, f64::min)?,
+                    Op::F64Max => bin_f64(&mut stack, &mut pc, f64::max)?,
+                    Op::F64Copysign => bin_f64(&mut stack, &mut pc, f64::copysign)?,
+                    Op::I32WrapI64 => {
+                        let a = pop_i64(&mut stack)?;
+                        push(&mut stack, WasmVal::I32(a as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32TruncF32S => {
+                        let a = pop_f32(&mut stack)?;
+                        if a.is_nan() || !(-2147483648.0..2147483648.0).contains(&a) {
+                            return Err(wasm_err("invalid f32 to i32 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I32(a as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32TruncF32U => {
+                        let a = pop_f32(&mut stack)?;
+                        if a.is_nan() || a <= -1.0 || a >= 4294967296.0 {
+                            return Err(wasm_err("invalid f32 to u32 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I32((a as u32) as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32TruncF64S => {
+                        let a = pop_f64(&mut stack)?;
+                        if a.is_nan() || a <= -2147483649.0 || a >= 2147483648.0 {
+                            return Err(wasm_err("invalid f64 to i32 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I32(a as i32))?;
+                        pc += 1;
+                    }
+                    Op::I32TruncF64U => {
+                        let a = pop_f64(&mut stack)?;
+                        if a.is_nan() || a <= -1.0 || a >= 4294967296.0 {
+                            return Err(wasm_err("invalid f64 to u32 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I32((a as u32) as i32))?;
+                        pc += 1;
+                    }
+                    Op::I64ExtendI32S => {
+                        let a = pop_i32(&mut stack)?;
+                        push(&mut stack, WasmVal::I64(i64::from(a)))?;
+                        pc += 1;
+                    }
+                    Op::I64ExtendI32U => {
+                        let a = pop_i32(&mut stack)? as u32;
+                        push(&mut stack, WasmVal::I64(i64::from(a)))?;
+                        pc += 1;
+                    }
+                    Op::I64TruncF32S => {
+                        let a = pop_f32(&mut stack)?;
+                        if a.is_nan()
+                            || !(-9223372036854775808.0..9223372036854775808.0).contains(&a)
+                        {
+                            return Err(wasm_err("invalid f32 to i64 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I64(a as i64))?;
+                        pc += 1;
+                    }
+                    Op::I64TruncF32U => {
+                        let a = pop_f32(&mut stack)?;
+                        if a.is_nan() || a <= -1.0 || a >= 18446744073709551616.0 {
+                            return Err(wasm_err("invalid f32 to u64 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I64((a as u64) as i64))?;
+                        pc += 1;
+                    }
+                    Op::I64TruncF64S => {
+                        let a = pop_f64(&mut stack)?;
+                        if a.is_nan()
+                            || !(-9223372036854775808.0..9223372036854775808.0).contains(&a)
+                        {
+                            return Err(wasm_err("invalid f64 to i64 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I64(a as i64))?;
+                        pc += 1;
+                    }
+                    Op::I64TruncF64U => {
+                        let a = pop_f64(&mut stack)?;
+                        if a.is_nan() || a <= -1.0 || a >= 18446744073709551616.0 {
+                            return Err(wasm_err("invalid f64 to u64 truncation"));
+                        }
+                        push(&mut stack, WasmVal::I64((a as u64) as i64))?;
+                        pc += 1;
+                    }
+                    Op::F32ConvertI32S => {
+                        let a = pop_i32(&mut stack)?;
+                        push(&mut stack, WasmVal::F32(a as f32))?;
+                        pc += 1;
+                    }
+                    Op::F32ConvertI32U => {
+                        let a = pop_i32(&mut stack)? as u32;
+                        push(&mut stack, WasmVal::F32(a as f32))?;
+                        pc += 1;
+                    }
+                    Op::F32ConvertI64S => {
+                        let a = pop_i64(&mut stack)?;
+                        push(&mut stack, WasmVal::F32(a as f32))?;
+                        pc += 1;
+                    }
+                    Op::F32ConvertI64U => {
+                        let a = pop_i64(&mut stack)? as u64;
+                        push(&mut stack, WasmVal::F32(a as f32))?;
+                        pc += 1;
+                    }
+                    Op::F32DemoteF64 => {
+                        let a = pop_f64(&mut stack)?;
+                        push(&mut stack, WasmVal::F32(a as f32))?;
+                        pc += 1;
+                    }
+                    Op::F64ConvertI32S => {
+                        let a = pop_i32(&mut stack)?;
+                        push(&mut stack, WasmVal::F64(f64::from(a)))?;
+                        pc += 1;
+                    }
+                    Op::F64ConvertI32U => {
+                        let a = pop_i32(&mut stack)? as u32;
+                        push(&mut stack, WasmVal::F64(f64::from(a)))?;
+                        pc += 1;
+                    }
+                    Op::F64ConvertI64S => {
+                        let a = pop_i64(&mut stack)?;
+                        push(&mut stack, WasmVal::F64(a as f64))?;
+                        pc += 1;
+                    }
+                    Op::F64ConvertI64U => {
+                        let a = pop_i64(&mut stack)? as u64;
+                        push(&mut stack, WasmVal::F64(a as f64))?;
+                        pc += 1;
+                    }
+                    Op::F64PromoteF32 => {
+                        let a = pop_f32(&mut stack)?;
+                        push(&mut stack, WasmVal::F64(f64::from(a)))?;
+                        pc += 1;
+                    }
+                    Op::I32ReinterpretF32 => {
+                        let a = pop_f32(&mut stack)?;
+                        push(&mut stack, WasmVal::I32(a.to_bits() as i32))?;
+                        pc += 1;
+                    }
+                    Op::I64ReinterpretF64 => {
+                        let a = pop_f64(&mut stack)?;
+                        push(&mut stack, WasmVal::I64(a.to_bits() as i64))?;
+                        pc += 1;
+                    }
+                    Op::F32ReinterpretI32 => {
+                        let a = pop_i32(&mut stack)?;
+                        push(&mut stack, WasmVal::F32(f32::from_bits(a as u32)))?;
+                        pc += 1;
+                    }
+                    Op::F64ReinterpretI64 => {
+                        let a = pop_i64(&mut stack)?;
+                        push(&mut stack, WasmVal::F64(f64::from_bits(a as u64)))?;
                         pc += 1;
                     }
                 }
-                Op::BrTable { targets, default } => {
-                    let idx = pop_i32(&mut stack)? as u32 as usize;
-                    let rel = *targets.get(idx).unwrap_or(default);
-                    pc = branch(&mut stack, &mut labels, rel, &sig.results)?;
-                    if pc == usize::MAX {
-                        break;
-                    }
-                }
-                Op::Return => break,
-                Op::Call(callee) => {
-                    if frames.len() + 1 >= MAX_WASM_CALL_DEPTH {
-                        return Err(wasm_err(format!(
-                            "call depth limit ({MAX_WASM_CALL_DEPTH}) exceeded"
-                        )));
-                    }
-                    let callee = *callee;
-                    let callee_type = *self
-                        .module
-                        .func_type_indices
-                        .get(callee as usize)
-                        .ok_or_else(|| wasm_err("callee index out of bounds"))?;
-                    let callee_sig = &self.module.types[callee_type as usize];
-                    let n = callee_sig.params.len();
-                    if stack.len() < n {
-                        return Err(wasm_err("stack underflow before call"));
-                    }
-                    let cargs = stack.split_off(stack.len() - n);
-                    let child = self.make_frame(callee, cargs)?;
-                    frames.push(CallFrame {
-                        func_idx,
-                        locals,
-                        stack,
-                        labels,
-                        pc: pc + 1,
-                    });
-                    frames.push(child);
-                    continue 'outer;
-                }
-                Op::CallIndirect(expect_type) => {
-                    if frames.len() + 1 >= MAX_WASM_CALL_DEPTH {
-                        return Err(wasm_err(format!(
-                            "call depth limit ({MAX_WASM_CALL_DEPTH}) exceeded"
-                        )));
-                    }
-                    let slot = pop_i32(&mut stack)? as u32 as usize;
-                    let callee = self
-                        .module
-                        .table
-                        .get(slot)
-                        .copied()
-                        .flatten()
-                        .ok_or_else(|| wasm_err("uninitialized indirect call element"))?;
-                    let actual_type = self.module.func_type_indices[callee as usize];
-                    if actual_type != *expect_type {
-                        return Err(wasm_err("indirect call signature mismatch"));
-                    }
-                    let callee_sig = &self.module.types[actual_type as usize];
-                    let n = callee_sig.params.len();
-                    if stack.len() < n {
-                        return Err(wasm_err("stack underflow before call_indirect"));
-                    }
-                    let cargs = stack.split_off(stack.len() - n);
-                    let child = self.make_frame(callee, cargs)?;
-                    frames.push(CallFrame {
-                        func_idx,
-                        locals,
-                        stack,
-                        labels,
-                        pc: pc + 1,
-                    });
-                    frames.push(child);
-                    continue 'outer;
-                }
-                Op::Drop => {
-                    let _ = pop(&mut stack)?;
-                    pc += 1;
-                }
-                Op::Select => {
-                    let c = pop_i32(&mut stack)?;
-                    let v2 = pop(&mut stack)?;
-                    let v1 = pop(&mut stack)?;
-                    push(&mut stack, if c != 0 { v1 } else { v2 })?;
-                    pc += 1;
-                }
-                Op::LocalGet(idx) => {
-                    let v = *locals.get(*idx as usize).ok_or_else(|| wasm_err("bad local"))?;
-                    push(&mut stack, v)?;
-                    pc += 1;
-                }
-                Op::LocalSet(idx) => {
-                    let v = pop(&mut stack)?;
-                    *locals.get_mut(*idx as usize).ok_or_else(|| wasm_err("bad local"))? = v;
-                    pc += 1;
-                }
-                Op::LocalTee(idx) => {
-                    let v = pop(&mut stack)?;
-                    *locals.get_mut(*idx as usize).ok_or_else(|| wasm_err("bad local"))? = v;
-                    push(&mut stack, v)?;
-                    pc += 1;
-                }
-                Op::GlobalGet(idx) => {
-                    let v = *self.globals.get(*idx as usize).ok_or_else(|| wasm_err("bad global"))?;
-                    push(&mut stack, v)?;
-                    pc += 1;
-                }
-                Op::GlobalSet(idx) => {
-                    let gdef = self.module.globals.get(*idx as usize).ok_or_else(|| wasm_err("bad global"))?;
-                    if !gdef.mutable {
-                        return Err(wasm_err("cannot mutate immutable global"));
-                    }
-                    let v = pop(&mut stack)?;
-                    if v.val_type() != gdef.val_type {
-                        return Err(wasm_err("global type mismatch"));
-                    }
-                    self.globals[*idx as usize] = v;
-                    pc += 1;
-                }
-                Op::I32Load { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
-                    push(&mut stack, WasmVal::I32(v))?;
-                    pc += 1;
-                }
-                Op::I64Load { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i64::from_le_bytes(self.read_mem::<8>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(v))?;
-                    pc += 1;
-                }
-                Op::F32Load { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = f32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
-                    push(&mut stack, WasmVal::F32(v))?;
-                    pc += 1;
-                }
-                Op::F64Load { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = f64::from_le_bytes(self.read_mem::<8>(b, *offset)?);
-                    push(&mut stack, WasmVal::F64(v))?;
-                    pc += 1;
-                }
-                Op::I32Load8S { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i8::from_le_bytes(self.read_mem::<1>(b, *offset)?);
-                    push(&mut stack, WasmVal::I32(i32::from(v)))?;
-                    pc += 1;
-                }
-                Op::I32Load8U { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = self.read_mem::<1>(b, *offset)?[0];
-                    push(&mut stack, WasmVal::I32(i32::from(v)))?;
-                    pc += 1;
-                }
-                Op::I32Load16S { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
-                    push(&mut stack, WasmVal::I32(i32::from(v)))?;
-                    pc += 1;
-                }
-                Op::I32Load16U { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = u16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
-                    push(&mut stack, WasmVal::I32(i32::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load8S { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i8::from_le_bytes(self.read_mem::<1>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load8U { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = self.read_mem::<1>(b, *offset)?[0];
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load16S { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load16U { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = u16::from_le_bytes(self.read_mem::<2>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load32S { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = i32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I64Load32U { offset } => {
-                    let b = pop_i32(&mut stack)?;
-                    let v = u32::from_le_bytes(self.read_mem::<4>(b, *offset)?);
-                    push(&mut stack, WasmVal::I64(i64::from(v)))?;
-                    pc += 1;
-                }
-                Op::I32Store { offset } => {
-                    let v = pop_i32(&mut stack)?;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::I64Store { offset } => {
-                    let v = pop_i64(&mut stack)?;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::F32Store { offset } => {
-                    let v = pop_f32(&mut stack)?;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::F64Store { offset } => {
-                    let v = pop_f64(&mut stack)?;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::I32Store8 { offset } => {
-                    let v = pop_i32(&mut stack)? as u8;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, [v])?;
-                    pc += 1;
-                }
-                Op::I32Store16 { offset } => {
-                    let v = pop_i32(&mut stack)? as u16;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::I64Store8 { offset } => {
-                    let v = pop_i64(&mut stack)? as u8;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, [v])?;
-                    pc += 1;
-                }
-                Op::I64Store16 { offset } => {
-                    let v = pop_i64(&mut stack)? as u16;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::I64Store32 { offset } => {
-                    let v = pop_i64(&mut stack)? as u32;
-                    let b = pop_i32(&mut stack)?;
-                    self.write_mem(b, *offset, v.to_le_bytes())?;
-                    pc += 1;
-                }
-                Op::MemorySize => {
-                    let pages = (self.memory.len() / PAGE_BYTES) as i32;
-                    push(&mut stack, WasmVal::I32(pages))?;
-                    pc += 1;
-                }
-                Op::MemoryGrow => {
-                    let delta = pop_i32(&mut stack)? as u32;
-                    let cur = (self.memory.len() / PAGE_BYTES) as u32;
-                    let prev = match cur.checked_add(delta) {
-                        Some(new_p) if new_p <= self.module.max_pages => {
-                            self.memory.resize((new_p as usize) * PAGE_BYTES, 0);
-                            cur as i32
-                        }
-                        _ => -1,
-                    };
-                    push(&mut stack, WasmVal::I32(prev))?;
-                    pc += 1;
-                }
-                Op::I32Const(v) => {
-                    push(&mut stack, WasmVal::I32(*v))?;
-                    pc += 1;
-                }
-                Op::I64Const(v) => {
-                    push(&mut stack, WasmVal::I64(*v))?;
-                    pc += 1;
-                }
-                Op::F32Const(v) => {
-                    push(&mut stack, WasmVal::F32(*v))?;
-                    pc += 1;
-                }
-                Op::F64Const(v) => {
-                    push(&mut stack, WasmVal::F64(*v))?;
-                    pc += 1;
-                }
-                Op::I32Eqz => {
-                    let a = pop_i32(&mut stack)?;
-                    push(&mut stack, WasmVal::I32(i32::from(a == 0)))?;
-                    pc += 1;
-                }
-                Op::I32Eq => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a == b))?,
-                Op::I32Ne => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a != b))?,
-                Op::I32LtS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a < b))?,
-                Op::I32LtU => bin_i32(&mut stack, &mut pc, |a, b| i32::from((a as u32) < (b as u32)))?,
-                Op::I32GtS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a > b))?,
-                Op::I32GtU => bin_i32(&mut stack, &mut pc, |a, b| i32::from((a as u32) > (b as u32)))?,
-                Op::I32LeS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a <= b))?,
-                Op::I32LeU => bin_i32(&mut stack, &mut pc, |a, b| i32::from((a as u32) <= (b as u32)))?,
-                Op::I32GeS => bin_i32(&mut stack, &mut pc, |a, b| i32::from(a >= b))?,
-                Op::I32GeU => bin_i32(&mut stack, &mut pc, |a, b| i32::from((a as u32) >= (b as u32)))?,
-                Op::I64Eqz => {
-                    let a = pop_i64(&mut stack)?;
-                    push(&mut stack, WasmVal::I32(i32::from(a == 0)))?;
-                    pc += 1;
-                }
-                Op::I64Eq => cmp_i64(&mut stack, &mut pc, |a, b| a == b)?,
-                Op::I64Ne => cmp_i64(&mut stack, &mut pc, |a, b| a != b)?,
-                Op::I64LtS => cmp_i64(&mut stack, &mut pc, |a, b| a < b)?,
-                Op::I64LtU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) < (b as u64))?,
-                Op::I64GtS => cmp_i64(&mut stack, &mut pc, |a, b| a > b)?,
-                Op::I64GtU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) > (b as u64))?,
-                Op::I64LeS => cmp_i64(&mut stack, &mut pc, |a, b| a <= b)?,
-                Op::I64LeU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) <= (b as u64))?,
-                Op::I64GeS => cmp_i64(&mut stack, &mut pc, |a, b| a >= b)?,
-                Op::I64GeU => cmp_i64(&mut stack, &mut pc, |a, b| (a as u64) >= (b as u64))?,
-                Op::F32Eq => cmp_f32(&mut stack, &mut pc, |a, b| a == b)?,
-                Op::F32Ne => cmp_f32(&mut stack, &mut pc, |a, b| a != b)?,
-                Op::F32Lt => cmp_f32(&mut stack, &mut pc, |a, b| a < b)?,
-                Op::F32Gt => cmp_f32(&mut stack, &mut pc, |a, b| a > b)?,
-                Op::F32Le => cmp_f32(&mut stack, &mut pc, |a, b| a <= b)?,
-                Op::F32Ge => cmp_f32(&mut stack, &mut pc, |a, b| a >= b)?,
-                Op::F64Eq => cmp_f64(&mut stack, &mut pc, |a, b| a == b)?,
-                Op::F64Ne => cmp_f64(&mut stack, &mut pc, |a, b| a != b)?,
-                Op::F64Lt => cmp_f64(&mut stack, &mut pc, |a, b| a < b)?,
-                Op::F64Gt => cmp_f64(&mut stack, &mut pc, |a, b| a > b)?,
-                Op::F64Le => cmp_f64(&mut stack, &mut pc, |a, b| a <= b)?,
-                Op::F64Ge => cmp_f64(&mut stack, &mut pc, |a, b| a >= b)?,
-                Op::I32Clz => un_i32(&mut stack, &mut pc, |a| a.leading_zeros() as i32)?,
-                Op::I32Ctz => un_i32(&mut stack, &mut pc, |a| a.trailing_zeros() as i32)?,
-                Op::I32Popcnt => un_i32(&mut stack, &mut pc, |a| a.count_ones() as i32)?,
-                Op::I32Add => bin_i32(&mut stack, &mut pc, i32::wrapping_add)?,
-                Op::I32Sub => bin_i32(&mut stack, &mut pc, i32::wrapping_sub)?,
-                Op::I32Mul => bin_i32(&mut stack, &mut pc, i32::wrapping_mul)?,
-                Op::I32DivS => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    if b == 0 {
-                        return Err(wasm_err("integer divide by zero"));
-                    }
-                    let q = a.checked_div(b).ok_or_else(|| wasm_err("integer overflow"))?;
-                    push(&mut stack, WasmVal::I32(q))?;
-                    pc += 1;
-                }
-                Op::I32DivU => {
-                    let b = pop_i32(&mut stack)? as u32;
-                    let a = pop_i32(&mut stack)? as u32;
-                    if b == 0 {
-                        return Err(wasm_err("integer divide by zero"));
-                    }
-                    push(&mut stack, WasmVal::I32((a / b) as i32))?;
-                    pc += 1;
-                }
-                Op::I32RemS => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    if b == 0 {
-                        return Err(wasm_err("integer remainder by zero"));
-                    }
-                    push(&mut stack, WasmVal::I32(a.wrapping_rem(b)))?;
-                    pc += 1;
-                }
-                Op::I32RemU => {
-                    let b = pop_i32(&mut stack)? as u32;
-                    let a = pop_i32(&mut stack)? as u32;
-                    if b == 0 {
-                        return Err(wasm_err("integer remainder by zero"));
-                    }
-                    push(&mut stack, WasmVal::I32((a % b) as i32))?;
-                    pc += 1;
-                }
-                Op::I32And => bin_i32(&mut stack, &mut pc, |a, b| a & b)?,
-                Op::I32Or => bin_i32(&mut stack, &mut pc, |a, b| a | b)?,
-                Op::I32Xor => bin_i32(&mut stack, &mut pc, |a, b| a ^ b)?,
-                Op::I32Shl => bin_i32(&mut stack, &mut pc, |a, b| a.wrapping_shl(b as u32))?,
-                Op::I32ShrS => bin_i32(&mut stack, &mut pc, |a, b| a.wrapping_shr(b as u32))?,
-                Op::I32ShrU => bin_i32(&mut stack, &mut pc, |a, b| {
-                    ((a as u32).wrapping_shr(b as u32)) as i32
-                })?,
-                Op::I32Rotl => bin_i32(&mut stack, &mut pc, |a, b| {
-                    (a as u32).rotate_left(b as u32 & 31) as i32
-                })?,
-                Op::I32Rotr => bin_i32(&mut stack, &mut pc, |a, b| {
-                    (a as u32).rotate_right(b as u32 & 31) as i32
-                })?,
-                Op::I64Clz => un_i64(&mut stack, &mut pc, |a| i64::from(a.leading_zeros()))?,
-                Op::I64Ctz => un_i64(&mut stack, &mut pc, |a| i64::from(a.trailing_zeros()))?,
-                Op::I64Popcnt => un_i64(&mut stack, &mut pc, |a| i64::from(a.count_ones()))?,
-                Op::I64Add => bin_i64(&mut stack, &mut pc, i64::wrapping_add)?,
-                Op::I64Sub => bin_i64(&mut stack, &mut pc, i64::wrapping_sub)?,
-                Op::I64Mul => bin_i64(&mut stack, &mut pc, i64::wrapping_mul)?,
-                Op::I64DivS => {
-                    let b = pop_i64(&mut stack)?;
-                    let a = pop_i64(&mut stack)?;
-                    if b == 0 {
-                        return Err(wasm_err("integer divide by zero"));
-                    }
-                    let q = a.checked_div(b).ok_or_else(|| wasm_err("integer overflow"))?;
-                    push(&mut stack, WasmVal::I64(q))?;
-                    pc += 1;
-                }
-                Op::I64DivU => {
-                    let b = pop_i64(&mut stack)? as u64;
-                    let a = pop_i64(&mut stack)? as u64;
-                    if b == 0 {
-                        return Err(wasm_err("integer divide by zero"));
-                    }
-                    push(&mut stack, WasmVal::I64((a / b) as i64))?;
-                    pc += 1;
-                }
-                Op::I64RemS => {
-                    let b = pop_i64(&mut stack)?;
-                    let a = pop_i64(&mut stack)?;
-                    if b == 0 {
-                        return Err(wasm_err("integer remainder by zero"));
-                    }
-                    push(&mut stack, WasmVal::I64(a.wrapping_rem(b)))?;
-                    pc += 1;
-                }
-                Op::I64RemU => {
-                    let b = pop_i64(&mut stack)? as u64;
-                    let a = pop_i64(&mut stack)? as u64;
-                    if b == 0 {
-                        return Err(wasm_err("integer remainder by zero"));
-                    }
-                    push(&mut stack, WasmVal::I64((a % b) as i64))?;
-                    pc += 1;
-                }
-                Op::I64And => bin_i64(&mut stack, &mut pc, |a, b| a & b)?,
-                Op::I64Or => bin_i64(&mut stack, &mut pc, |a, b| a | b)?,
-                Op::I64Xor => bin_i64(&mut stack, &mut pc, |a, b| a ^ b)?,
-                Op::I64Shl => bin_i64(&mut stack, &mut pc, |a, b| a.wrapping_shl(b as u32))?,
-                Op::I64ShrS => bin_i64(&mut stack, &mut pc, |a, b| a.wrapping_shr(b as u32))?,
-                Op::I64ShrU => bin_i64(&mut stack, &mut pc, |a, b| {
-                    ((a as u64).wrapping_shr(b as u32)) as i64
-                })?,
-                Op::I64Rotl => bin_i64(&mut stack, &mut pc, |a, b| {
-                    (a as u64).rotate_left(b as u32 & 63) as i64
-                })?,
-                Op::I64Rotr => bin_i64(&mut stack, &mut pc, |a, b| {
-                    (a as u64).rotate_right(b as u32 & 63) as i64
-                })?,
-                Op::F32Abs => un_f32(&mut stack, &mut pc, f32::abs)?,
-                Op::F32Neg => un_f32(&mut stack, &mut pc, |a| -a)?,
-                Op::F32Ceil => un_f32(&mut stack, &mut pc, f32::ceil)?,
-                Op::F32Floor => un_f32(&mut stack, &mut pc, f32::floor)?,
-                Op::F32Trunc => un_f32(&mut stack, &mut pc, f32::trunc)?,
-                Op::F32Nearest => un_f32(&mut stack, &mut pc, f32::round_ties_even)?,
-                Op::F32Sqrt => un_f32(&mut stack, &mut pc, f32::sqrt)?,
-                Op::F32Add => bin_f32(&mut stack, &mut pc, |a, b| a + b)?,
-                Op::F32Sub => bin_f32(&mut stack, &mut pc, |a, b| a - b)?,
-                Op::F32Mul => bin_f32(&mut stack, &mut pc, |a, b| a * b)?,
-                Op::F32Div => bin_f32(&mut stack, &mut pc, |a, b| a / b)?,
-                Op::F32Min => bin_f32(&mut stack, &mut pc, f32::min)?,
-                Op::F32Max => bin_f32(&mut stack, &mut pc, f32::max)?,
-                Op::F32Copysign => bin_f32(&mut stack, &mut pc, f32::copysign)?,
-                Op::F64Abs => un_f64(&mut stack, &mut pc, f64::abs)?,
-                Op::F64Neg => un_f64(&mut stack, &mut pc, |a| -a)?,
-                Op::F64Ceil => un_f64(&mut stack, &mut pc, f64::ceil)?,
-                Op::F64Floor => un_f64(&mut stack, &mut pc, f64::floor)?,
-                Op::F64Trunc => un_f64(&mut stack, &mut pc, f64::trunc)?,
-                Op::F64Nearest => un_f64(&mut stack, &mut pc, f64::round_ties_even)?,
-                Op::F64Sqrt => un_f64(&mut stack, &mut pc, f64::sqrt)?,
-                Op::F64Add => bin_f64(&mut stack, &mut pc, |a, b| a + b)?,
-                Op::F64Sub => bin_f64(&mut stack, &mut pc, |a, b| a - b)?,
-                Op::F64Mul => bin_f64(&mut stack, &mut pc, |a, b| a * b)?,
-                Op::F64Div => bin_f64(&mut stack, &mut pc, |a, b| a / b)?,
-                Op::F64Min => bin_f64(&mut stack, &mut pc, f64::min)?,
-                Op::F64Max => bin_f64(&mut stack, &mut pc, f64::max)?,
-                Op::F64Copysign => bin_f64(&mut stack, &mut pc, f64::copysign)?,
-                Op::I32WrapI64 => {
-                    let a = pop_i64(&mut stack)?;
-                    push(&mut stack, WasmVal::I32(a as i32))?;
-                    pc += 1;
-                }
-                Op::I32TruncF32S => {
-                    let a = pop_f32(&mut stack)?;
-                    if a.is_nan() || !(-2147483648.0..2147483648.0).contains(&a) {
-                        return Err(wasm_err("invalid f32 to i32 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I32(a as i32))?;
-                    pc += 1;
-                }
-                Op::I32TruncF32U => {
-                    let a = pop_f32(&mut stack)?;
-                    if a.is_nan() || a <= -1.0 || a >= 4294967296.0 {
-                        return Err(wasm_err("invalid f32 to u32 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I32((a as u32) as i32))?;
-                    pc += 1;
-                }
-                Op::I32TruncF64S => {
-                    let a = pop_f64(&mut stack)?;
-                    if a.is_nan() || a <= -2147483649.0 || a >= 2147483648.0 {
-                        return Err(wasm_err("invalid f64 to i32 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I32(a as i32))?;
-                    pc += 1;
-                }
-                Op::I32TruncF64U => {
-                    let a = pop_f64(&mut stack)?;
-                    if a.is_nan() || a <= -1.0 || a >= 4294967296.0 {
-                        return Err(wasm_err("invalid f64 to u32 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I32((a as u32) as i32))?;
-                    pc += 1;
-                }
-                Op::I64ExtendI32S => {
-                    let a = pop_i32(&mut stack)?;
-                    push(&mut stack, WasmVal::I64(i64::from(a)))?;
-                    pc += 1;
-                }
-                Op::I64ExtendI32U => {
-                    let a = pop_i32(&mut stack)? as u32;
-                    push(&mut stack, WasmVal::I64(i64::from(a)))?;
-                    pc += 1;
-                }
-                Op::I64TruncF32S => {
-                    let a = pop_f32(&mut stack)?;
-                    if a.is_nan() || !(-9223372036854775808.0..9223372036854775808.0).contains(&a) {
-                        return Err(wasm_err("invalid f32 to i64 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I64(a as i64))?;
-                    pc += 1;
-                }
-                Op::I64TruncF32U => {
-                    let a = pop_f32(&mut stack)?;
-                    if a.is_nan() || a <= -1.0 || a >= 18446744073709551616.0 {
-                        return Err(wasm_err("invalid f32 to u64 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I64((a as u64) as i64))?;
-                    pc += 1;
-                }
-                Op::I64TruncF64S => {
-                    let a = pop_f64(&mut stack)?;
-                    if a.is_nan() || !(-9223372036854775808.0..9223372036854775808.0).contains(&a) {
-                        return Err(wasm_err("invalid f64 to i64 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I64(a as i64))?;
-                    pc += 1;
-                }
-                Op::I64TruncF64U => {
-                    let a = pop_f64(&mut stack)?;
-                    if a.is_nan() || a <= -1.0 || a >= 18446744073709551616.0 {
-                        return Err(wasm_err("invalid f64 to u64 truncation"));
-                    }
-                    push(&mut stack, WasmVal::I64((a as u64) as i64))?;
-                    pc += 1;
-                }
-                Op::F32ConvertI32S => {
-                    let a = pop_i32(&mut stack)?;
-                    push(&mut stack, WasmVal::F32(a as f32))?;
-                    pc += 1;
-                }
-                Op::F32ConvertI32U => {
-                    let a = pop_i32(&mut stack)? as u32;
-                    push(&mut stack, WasmVal::F32(a as f32))?;
-                    pc += 1;
-                }
-                Op::F32ConvertI64S => {
-                    let a = pop_i64(&mut stack)?;
-                    push(&mut stack, WasmVal::F32(a as f32))?;
-                    pc += 1;
-                }
-                Op::F32ConvertI64U => {
-                    let a = pop_i64(&mut stack)? as u64;
-                    push(&mut stack, WasmVal::F32(a as f32))?;
-                    pc += 1;
-                }
-                Op::F32DemoteF64 => {
-                    let a = pop_f64(&mut stack)?;
-                    push(&mut stack, WasmVal::F32(a as f32))?;
-                    pc += 1;
-                }
-                Op::F64ConvertI32S => {
-                    let a = pop_i32(&mut stack)?;
-                    push(&mut stack, WasmVal::F64(f64::from(a)))?;
-                    pc += 1;
-                }
-                Op::F64ConvertI32U => {
-                    let a = pop_i32(&mut stack)? as u32;
-                    push(&mut stack, WasmVal::F64(f64::from(a)))?;
-                    pc += 1;
-                }
-                Op::F64ConvertI64S => {
-                    let a = pop_i64(&mut stack)?;
-                    push(&mut stack, WasmVal::F64(a as f64))?;
-                    pc += 1;
-                }
-                Op::F64ConvertI64U => {
-                    let a = pop_i64(&mut stack)? as u64;
-                    push(&mut stack, WasmVal::F64(a as f64))?;
-                    pc += 1;
-                }
-                Op::F64PromoteF32 => {
-                    let a = pop_f32(&mut stack)?;
-                    push(&mut stack, WasmVal::F64(f64::from(a)))?;
-                    pc += 1;
-                }
-                Op::I32ReinterpretF32 => {
-                    let a = pop_f32(&mut stack)?;
-                    push(&mut stack, WasmVal::I32(a.to_bits() as i32))?;
-                    pc += 1;
-                }
-                Op::I64ReinterpretF64 => {
-                    let a = pop_f64(&mut stack)?;
-                    push(&mut stack, WasmVal::I64(a.to_bits() as i64))?;
-                    pc += 1;
-                }
-                Op::F32ReinterpretI32 => {
-                    let a = pop_i32(&mut stack)?;
-                    push(&mut stack, WasmVal::F32(f32::from_bits(a as u32)))?;
-                    pc += 1;
-                }
-                Op::F64ReinterpretI64 => {
-                    let a = pop_i64(&mut stack)?;
-                    push(&mut stack, WasmVal::F64(f64::from_bits(a as u64)))?;
-                    pc += 1;
-                }
             }
-        }
 
-        let want = sig.results.len();
-        if stack.len() < want {
-            return Err(wasm_err("missing function return value on stack"));
-        }
-        let results = stack.split_off(stack.len() - want);
-        if let Some(caller) = frames.last_mut() {
-            for r in results {
-                push(&mut caller.stack, r)?;
+            let want = sig.results.len();
+            if stack.len() < want {
+                return Err(wasm_err("missing function return value on stack"));
             }
-            continue 'outer;
+            let results = stack.split_off(stack.len() - want);
+            if let Some(caller) = frames.last_mut() {
+                for r in results {
+                    push(&mut caller.stack, r)?;
+                }
+                continue 'outer;
+            }
+            return Ok(results);
         }
-        return Ok(results);
-    }
     }
 }
 

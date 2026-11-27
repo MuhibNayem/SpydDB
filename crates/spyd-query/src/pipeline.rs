@@ -233,10 +233,7 @@ pub struct Record {
 /// crash between the write and the checkpoint replays a batch rather than
 /// losing it. The position is recorded by the caller once the rows are
 /// committed.
-pub fn read_source(
-    database: &Database,
-    pipeline: &PipelineSchema,
-) -> SpydResult<Vec<Record>> {
+pub fn read_source(database: &Database, pipeline: &PipelineSchema) -> SpydResult<Vec<Record>> {
     match pipeline.source_kind.to_ascii_lowercase().as_str() {
         "kafka" => read_kafka(database, pipeline),
         "http" | "https" => read_http(database, pipeline),
@@ -258,11 +255,7 @@ fn position(pipeline: &PipelineSchema) -> u64 {
 /// that appends produces. A partial last line is **not** consumed — the next
 /// poll reads it once the rest arrives — because a record cut in half is not a
 /// record, and answering it would put half a row in the sink.
-fn records_from_body(
-    body: &str,
-    start: u64,
-    partition: i32,
-) -> (Vec<Record>, u64) {
+fn records_from_body(body: &str, start: u64, partition: i32) -> (Vec<Record>, u64) {
     let start = start as usize;
     if start >= body.len() {
         return (Vec::new(), start as u64);
@@ -315,10 +308,7 @@ fn read_http(_database: &Database, pipeline: &PipelineSchema) -> SpydResult<Vec<
     // A conditional request: when the source is unchanged the server answers
     // 304 and no bytes are transferred at all.
     if start > 0 {
-        headers.push((
-            "Range".to_owned(),
-            format!("bytes={start}-"),
-        ));
+        headers.push(("Range".to_owned(), format!("bytes={start}-")));
     }
     if let Some(token) = &pipeline.source_token {
         headers.push(("If-Range".to_owned(), token.clone()));
@@ -357,9 +347,8 @@ fn read_http(_database: &Database, pipeline: &PipelineSchema) -> SpydResult<Vec<
     if response.status == 200 {
         start = 0;
     }
-    let body = String::from_utf8(response.body).map_err(|error| {
-        SpydError::InvalidArgument(format!("`{url}` is not UTF-8: {error}"))
-    })?;
+    let body = String::from_utf8(response.body)
+        .map_err(|error| SpydError::InvalidArgument(format!("`{url}` is not UTF-8: {error}")))?;
     let (records, _) = records_from_body(&body, start, 0);
     Ok(records)
 }
@@ -409,20 +398,14 @@ fn read_file(pipeline: &PipelineSchema) -> SpydResult<Vec<Record>> {
     for file in &files {
         let length = std::fs::metadata(file)
             .map_err(|error| {
-                SpydError::InvalidArgument(format!(
-                    "`{}` cannot be read: {error}",
-                    file.display()
-                ))
+                SpydError::InvalidArgument(format!("`{}` cannot be read: {error}", file.display()))
             })?
             .len();
         if length < offset {
             offset = 0;
         }
         let body = std::fs::read_to_string(file).map_err(|error| {
-            SpydError::InvalidArgument(format!(
-                "`{}` cannot be read: {error}",
-                file.display()
-            ))
+            SpydError::InvalidArgument(format!("`{}` cannot be read: {error}", file.display()))
         })?;
         let (found, next) = records_from_body(&body, offset, 0);
         records.extend(found);
@@ -541,12 +524,13 @@ pub fn transform(
     let bodies = records
         .iter()
         .map(|record| {
-            let body = serde_json::from_str::<serde_json::Value>(&record.body).map_err(|error| {
-                SpydError::InvalidArgument(format!(
-                    "a record at offset {} is not JSON: {error}",
-                    record.offset
-                ))
-            })?;
+            let body =
+                serde_json::from_str::<serde_json::Value>(&record.body).map_err(|error| {
+                    SpydError::InvalidArgument(format!(
+                        "a record at offset {} is not JSON: {error}",
+                        record.offset
+                    ))
+                })?;
             if !body.is_object() {
                 return Err(SpydError::InvalidArgument(format!(
                     "a record at offset {} is not a JSON object",
@@ -581,8 +565,14 @@ pub fn transform(
                     .to_owned(),
             ));
         };
-        let partition = read.columns.iter().position(|column| column.name == "partition");
-        let offset = read.columns.iter().position(|column| column.name == "offset");
+        let partition = read
+            .columns
+            .iter()
+            .position(|column| column.name == "partition");
+        let offset = read
+            .columns
+            .iter()
+            .position(|column| column.name == "offset");
         let mut out = Vec::with_capacity(read.rows.len());
         for row in &read.rows {
             let index = match row.get(ord) {
@@ -622,11 +612,7 @@ pub fn transform(
 }
 
 /// A result row as the JSON object a sink writes.
-fn row_to_json(
-    columns: &[crate::database::ResultColumn],
-    row: &[Value],
-    skip: &[&str],
-) -> String {
+fn row_to_json(columns: &[crate::database::ResultColumn], row: &[Value], skip: &[&str]) -> String {
     let mut object = serde_json::Map::new();
     for (slot, column) in columns.iter().enumerate() {
         if skip.contains(&column.name.as_str()) {
@@ -759,9 +745,7 @@ fn apply_error_policy(
             let mut write_failure = None;
             for record in records {
                 let cells = match &key {
-                    Some(key) if key != &column => format!(
-                        "{column}: $1, {key}: $2"
-                    ),
+                    Some(key) if key != &column => format!("{column}: $1, {key}: $2"),
                     _ => format!("{column}: $1"),
                 };
                 let values: Vec<Value> = match &key {
@@ -854,14 +838,7 @@ pub fn poll_once(
             // - `stop` reports the failure and does not advance, which is the
             //   default because a pipeline that skips a record it cannot read
             //   has silently lost data.
-            return apply_error_policy(
-                database,
-                session,
-                pipeline,
-                &records,
-                messages,
-                error,
-            );
+            return apply_error_policy(database, session, pipeline, &records, messages, error);
         }
     };
     // The sink is written as an upsert on the declared key, which is what makes
@@ -874,10 +851,7 @@ pub fn poll_once(
         let body: Value = serde_json::from_str::<serde_json::Value>(&record.body)
             .map(Value::Json)
             .unwrap_or_else(|_| Value::Text(record.body.as_str().into()));
-        let statement = format!(
-            "{} | upsert on {} [$1]",
-            pipeline.sink, pipeline.key
-        );
+        let statement = format!("{} | upsert on {} [$1]", pipeline.sink, pipeline.key);
         match database.execute_with_as(session, &statement, &[body]) {
             Ok(result) => rows += result.affected,
             Err(error) => {
@@ -935,8 +909,7 @@ pub fn poll_once(
 
 /// Run every pipeline whose schedule is due.
 pub fn run_due(database: &Database, now: i64) -> SpydResult<Vec<(String, PollOutcome)>> {
-    let mut pipelines: Vec<PipelineSchema> =
-        database.catalog().pipelines().cloned().collect();
+    let mut pipelines: Vec<PipelineSchema> = database.catalog().pipelines().cloned().collect();
     pipelines.sort_by(|left, right| left.name.cmp(&right.name));
     let mut out = Vec::new();
     for pipeline in pipelines {
@@ -962,14 +935,9 @@ pub fn run_due(database: &Database, now: i64) -> SpydResult<Vec<(String, PollOut
             ),
             Err(error) => (pipeline.checkpoint.clone(), 0, Some(error.to_string())),
         };
-        if let Ok(Some(change)) = catalog.mark_pipeline_run(
-            &name,
-            now,
-            &checkpoint,
-            rows,
-            error,
-            "pipeline",
-        ) {
+        if let Ok(Some(change)) =
+            catalog.mark_pipeline_run(&name, now, &checkpoint, rows, error, "pipeline")
+        {
             database.apply(change)?;
         }
         out.push((

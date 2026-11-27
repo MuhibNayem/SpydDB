@@ -172,7 +172,9 @@ pub fn render_sidebar(
                                 }
                                 ui.separator();
                                 if ui.button("Insert Name into Editor").clicked() {
-                                    action = Some(SidebarAction::InsertTextIntoEditor(qualified.clone()));
+                                    action = Some(SidebarAction::InsertTextIntoEditor(
+                                        qualified.clone(),
+                                    ));
                                     ui.close_menu();
                                 }
                             });

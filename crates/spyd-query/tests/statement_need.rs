@@ -9,15 +9,17 @@
 use spyd_query::{StatementNeed, parse_statement, statement_need};
 
 fn need(source: &str) -> StatementNeed {
-    let statement =
-        parse_statement(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    let statement = parse_statement(source).unwrap_or_else(|error| panic!("{source}: {error}"));
     statement_need(&statement)
 }
 
 #[test]
 fn a_plain_read_needs_the_primary() {
     assert_eq!(need("events | pick id"), StatementNeed::CurrentRead);
-    assert_eq!(need("events | where id > 3 | count"), StatementNeed::CurrentRead);
+    assert_eq!(
+        need("events | where id > 3 | count"),
+        StatementNeed::CurrentRead
+    );
     // A read that names a level other than `eventual` still wants the primary.
     assert_eq!(
         need("events | consistency read_your_writes | pick id"),
@@ -37,18 +39,12 @@ fn a_read_that_opted_into_eventual_consistency_is_a_replica_read() {
 fn a_pipeline_that_writes_is_a_write_even_though_it_reads() {
     // These are the ones that would diverge a replica if their `insert` were
     // mistaken for part of a read pipeline.
-    assert_eq!(
-        need("events | insert [{ id: 1 }]"),
-        StatementNeed::Write
-    );
+    assert_eq!(need("events | insert [{ id: 1 }]"), StatementNeed::Write);
     assert_eq!(
         need("events | where id == 1 | delete"),
         StatementNeed::Write
     );
-    assert_eq!(
-        need("events | set { label: \"x\" }"),
-        StatementNeed::Write
-    );
+    assert_eq!(need("events | set { label: \"x\" }"), StatementNeed::Write);
     assert_eq!(
         need("events | upsert on id { id: 1 }"),
         StatementNeed::Write

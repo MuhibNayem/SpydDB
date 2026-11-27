@@ -907,11 +907,11 @@ impl Expr {
                          out, which is not there"
                     ))
                 })?,
-            Expr::Parameter(index) => {
-                context.parameters.get(*index).cloned().ok_or_else(|| {
-                    SpydError::Internal(format!("parameter {index} is not bound"))
-                })?
-            }
+            Expr::Parameter(index) => context
+                .parameters
+                .get(*index)
+                .cloned()
+                .ok_or_else(|| SpydError::Internal(format!("parameter {index} is not bound")))?,
             Expr::Not(operand) => match operand.eval(row, context)? {
                 Value::Bool(value) => Value::Bool(!value),
                 Value::Null => Value::Null,
@@ -2149,9 +2149,7 @@ fn call(
             let slop = match values.get(2) {
                 None => 0u32,
                 Some(v) => match Number::of(v) {
-                    Some(Number::Integer(s)) if s >= 0 => {
-                        u32::try_from(s).unwrap_or(u32::MAX)
-                    }
+                    Some(Number::Integer(s)) if s >= 0 => u32::try_from(s).unwrap_or(u32::MAX),
                     _ => return Err(error("`phrase_match` slop must be a non-negative integer")),
                 },
             };
@@ -2269,13 +2267,17 @@ fn call(
         }
         Function::SnippetNatural => {
             let haystack = string()?;
-            let query = text_of(&values[1])
-                .ok_or_else(|| error("`snippet_natural` needs two strings"))?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`snippet_natural` needs two strings"))?;
             let characters = match Number::of(&values[2]) {
                 Some(Number::Integer(characters)) if characters >= 0 => {
                     usize::try_from(characters).unwrap_or(usize::MAX)
                 }
-                _ => return Err(error("`snippet_natural` needs a whole number of characters")),
+                _ => {
+                    return Err(error(
+                        "`snippet_natural` needs a whole number of characters",
+                    ));
+                }
             };
             text(crate::search::snippet_natural(haystack, query, characters)?)
         }
@@ -2305,13 +2307,17 @@ fn call(
         }
         Function::SnippetPartial => {
             let haystack = string()?;
-            let query = text_of(&values[1])
-                .ok_or_else(|| error("`snippet_partial` needs two strings"))?;
+            let query =
+                text_of(&values[1]).ok_or_else(|| error("`snippet_partial` needs two strings"))?;
             let characters = match Number::of(&values[2]) {
                 Some(Number::Integer(characters)) if characters >= 0 => {
                     usize::try_from(characters).unwrap_or(usize::MAX)
                 }
-                _ => return Err(error("`snippet_partial` needs a whole number of characters")),
+                _ => {
+                    return Err(error(
+                        "`snippet_partial` needs a whole number of characters",
+                    ));
+                }
             };
             text(crate::search::snippet_partial(haystack, query, characters)?)
         }

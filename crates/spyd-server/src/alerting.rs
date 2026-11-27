@@ -379,10 +379,7 @@ fn compare_metric(val: f64, cmp: &str, threshold: f64) -> bool {
     }
 }
 
-fn extract_numeric_column(
-    res: &spyd_query::QueryResult,
-    preferred: Option<&str>,
-) -> Vec<f64> {
+fn extract_numeric_column(res: &spyd_query::QueryResult, preferred: Option<&str>) -> Vec<f64> {
     let col_idx = if let Some(pref) = preferred.filter(|s| !s.is_empty()) {
         res.columns.iter().position(|c| c.name == pref)
     } else {
@@ -429,10 +426,7 @@ fn compute_modified_zscore(series: &[f64]) -> Option<f64> {
         mad_scale
     } else {
         let mean = baseline.iter().sum::<f64>() / baseline.len() as f64;
-        let var = baseline
-            .iter()
-            .map(|v| (v - mean).powi(2))
-            .sum::<f64>()
+        let var = baseline.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
             / (baseline.len().saturating_sub(1).max(1) as f64);
         let std = var.sqrt();
         if std > 1e-12 { std } else { 0.0 }
@@ -451,54 +445,63 @@ fn compute_modified_zscore(series: &[f64]) -> Option<f64> {
 fn eval_scalar_query(database: &Database, session: &Session, query: &str) -> SpydResult<u64> {
     let res = database.execute_as(session, query)?;
     let vals = extract_numeric_column(&res, None);
-    Ok(vals.first().copied().map(|f| f.max(0.0).round() as u64).unwrap_or(0))
+    Ok(vals
+        .first()
+        .copied()
+        .map(|f| f.max(0.0).round() as u64)
+        .unwrap_or(0))
 }
 
-fn compute_slo_status(database: &Database, session: &Session, slo: &SloRow) -> SpydResult<SloStatus> {
+fn compute_slo_status(
+    database: &Database,
+    session: &Session,
+    slo: &SloRow,
+) -> SpydResult<SloStatus> {
     ensure_observability_schema(database, session)?;
     let now = now_micros();
     let long_cutoff = now.saturating_sub((slo.window_secs as i64).saturating_mul(1_000_000));
     let fast_window_secs = (slo.window_secs / 12).clamp(60, 3600);
     let fast_cutoff = now.saturating_sub((fast_window_secs as i64).saturating_mul(1_000_000));
 
-    let (total_events, good_events, fast_total, fast_good) =
-        if let (Some(tq), Some(gq)) = (&slo.total_query, &slo.good_query) {
-            let tot = eval_scalar_query(database, session, tq)?;
-            let good = eval_scalar_query(database, session, gq)?.min(tot);
-            (tot, good, tot, good)
-        } else {
-            let res = database.execute_with_as(
+    let (total_events, good_events, fast_total, fast_good) = if let (Some(tq), Some(gq)) =
+        (&slo.total_query, &slo.good_query)
+    {
+        let tot = eval_scalar_query(database, session, tq)?;
+        let good = eval_scalar_query(database, session, gq)?.min(tot);
+        (tot, good, tot, good)
+    } else {
+        let res = database.execute_with_as(
                 session,
                 "otel_traces | where service == $1 and start_time_us >= $2 | pick status, duration_ms, start_time_us",
                 &[txt(&slo.service), Value::I64(long_cutoff)],
             )?;
-            let mut tot = 0u64;
-            let mut good = 0u64;
-            let mut f_tot = 0u64;
-            let mut f_good = 0u64;
-            let lat_limit = slo.latency_threshold_ms.unwrap_or(500.0);
-            for r in &res.rows {
-                let status = val_str(r.first());
-                let dur = val_opt_f64(r.get(1)).unwrap_or(0.0);
-                let ts = val_i64(r.get(2));
-                let is_good = if slo.sli_kind == "latency" {
-                    status != "ERROR" && dur <= lat_limit
-                } else {
-                    status != "ERROR"
-                };
-                tot += 1;
+        let mut tot = 0u64;
+        let mut good = 0u64;
+        let mut f_tot = 0u64;
+        let mut f_good = 0u64;
+        let lat_limit = slo.latency_threshold_ms.unwrap_or(500.0);
+        for r in &res.rows {
+            let status = val_str(r.first());
+            let dur = val_opt_f64(r.get(1)).unwrap_or(0.0);
+            let ts = val_i64(r.get(2));
+            let is_good = if slo.sli_kind == "latency" {
+                status != "ERROR" && dur <= lat_limit
+            } else {
+                status != "ERROR"
+            };
+            tot += 1;
+            if is_good {
+                good += 1;
+            }
+            if ts >= fast_cutoff {
+                f_tot += 1;
                 if is_good {
-                    good += 1;
-                }
-                if ts >= fast_cutoff {
-                    f_tot += 1;
-                    if is_good {
-                        f_good += 1;
-                    }
+                    f_good += 1;
                 }
             }
-            (tot, good, f_tot, f_good)
-        };
+        }
+        (tot, good, f_tot, f_good)
+    };
 
     let err_budget_frac = ((100.0 - slo.objective_pct) / 100.0).max(1e-6);
     let bad_events = total_events.saturating_sub(good_events);
@@ -558,7 +561,9 @@ fn dispatch_channel(ch: &ChannelRow, ev: DeliveryEvent<'_>) -> String {
 
     let body_json = match ch.kind.as_str() {
         "slack" => {
-            let val_str = ev.value.map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
+            let val_str = ev
+                .value
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
             json!({
                 "text": format!("[{}] {}: {}", ev.state.to_ascii_uppercase(), ev.rule_name, ev.summary),
                 "blocks": [
@@ -588,7 +593,11 @@ fn dispatch_channel(ch: &ChannelRow, ev: DeliveryEvent<'_>) -> String {
             })
         }
         "pagerduty" => {
-            let event_action = if ev.state == "resolved" { "resolve" } else { "trigger" };
+            let event_action = if ev.state == "resolved" {
+                "resolve"
+            } else {
+                "trigger"
+            };
             let pd_sev = match ev.severity {
                 "critical" | "error" | "warning" | "info" => ev.severity,
                 _ => "error",
@@ -636,10 +645,7 @@ fn dispatch_channel(ch: &ChannelRow, ev: DeliveryEvent<'_>) -> String {
     {
         mac.update(&raw_body);
         let sig = hex_lower(&mac.finalize().into_bytes());
-        header_pairs.push((
-            "X-SpydDB-Signature".to_owned(),
-            format!("sha256={sig}"),
-        ));
+        header_pairs.push(("X-SpydDB-Signature".to_owned(), format!("sha256={sig}")));
     }
     if let Some(obj) = ch.headers.as_object() {
         for (k, v) in obj {
@@ -653,7 +659,13 @@ fn dispatch_channel(ch: &ChannelRow, ev: DeliveryEvent<'_>) -> String {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    match send_http(url, "POST", &header_refs, Some(&raw_body), Duration::from_secs(10)) {
+    match send_http(
+        url,
+        "POST",
+        &header_refs,
+        Some(&raw_body),
+        Duration::from_secs(10),
+    ) {
         Ok(resp) if resp.status < 400 => format!("delivered({})", resp.status),
         Ok(resp) => format!("http_error({})", resp.status),
         Err(err) => format!("failed({err})"),
@@ -697,84 +709,87 @@ pub fn evaluate_all_rules(database: &Database, session: &Session) -> SpydResult<
             continue;
         }
 
-        let (measured_val, breached, summary): (Option<f64>, bool, String) =
-            match rule.rule_kind.as_str() {
-                "ml_anomaly" => {
-                    let q = rule.query.as_deref().unwrap_or("");
-                    match database.execute_as(session, q) {
-                        Ok(res) => {
-                            let vals = extract_numeric_column(&res, rule.metric_column.as_deref());
-                            if let Some(z) = compute_modified_zscore(&vals) {
-                                let z_thresh = rule.zscore_threshold.unwrap_or(3.0).abs();
-                                let hit = z.abs() >= z_thresh;
-                                let latest = vals.last().copied().unwrap_or(0.0);
-                                (
-                                    Some(latest),
-                                    hit,
-                                    format!(
-                                        "latest={latest:.3}, modified_z={z:.2} (threshold={z_thresh:.2})"
-                                    ),
-                                )
-                            } else {
-                                (vals.last().copied(), false, "insufficient baseline (<3 samples)".to_owned())
-                            }
+        let (measured_val, breached, summary): (Option<f64>, bool, String) = match rule
+            .rule_kind
+            .as_str()
+        {
+            "ml_anomaly" => {
+                let q = rule.query.as_deref().unwrap_or("");
+                match database.execute_as(session, q) {
+                    Ok(res) => {
+                        let vals = extract_numeric_column(&res, rule.metric_column.as_deref());
+                        if let Some(z) = compute_modified_zscore(&vals) {
+                            let z_thresh = rule.zscore_threshold.unwrap_or(3.0).abs();
+                            let hit = z.abs() >= z_thresh;
+                            let latest = vals.last().copied().unwrap_or(0.0);
+                            (
+                                Some(latest),
+                                hit,
+                                format!(
+                                    "latest={latest:.3}, modified_z={z:.2} (threshold={z_thresh:.2})"
+                                ),
+                            )
+                        } else {
+                            (
+                                vals.last().copied(),
+                                false,
+                                "insufficient baseline (<3 samples)".to_owned(),
+                            )
                         }
-                        Err(err) => (None, false, format!("query error: {err}")),
                     }
+                    Err(err) => (None, false, format!("query error: {err}")),
                 }
-                "slo_burn_rate" => {
-                    if let Some(sid) = rule.slo_id
-                        && let Some(slo) = slos.get(&sid)
-                    {
-                        match compute_slo_status(database, session, slo) {
-                            Ok(st) => {
-                                let max_burn = st.fast_burn_rate.max(st.slow_burn_rate);
-                                let hit = st.fast_burn_rate >= slo.fast_burn_threshold
-                                    || st.slow_burn_rate >= slo.slow_burn_threshold;
-                                (
-                                    Some(max_burn),
-                                    hit,
-                                    format!(
-                                        "SLO `{}` SLI={:.3}%, fast_burn={:.2}x (>{:.1}x), slow_burn={:.2}x (>{:.1}x)",
-                                        slo.name,
-                                        st.sli_pct,
-                                        st.fast_burn_rate,
-                                        slo.fast_burn_threshold,
-                                        st.slow_burn_rate,
-                                        slo.slow_burn_threshold
-                                    ),
-                                )
-                            }
-                            Err(err) => (None, false, format!("SLO compute failed: {err}")),
+            }
+            "slo_burn_rate" => {
+                if let Some(sid) = rule.slo_id
+                    && let Some(slo) = slos.get(&sid)
+                {
+                    match compute_slo_status(database, session, slo) {
+                        Ok(st) => {
+                            let max_burn = st.fast_burn_rate.max(st.slow_burn_rate);
+                            let hit = st.fast_burn_rate >= slo.fast_burn_threshold
+                                || st.slow_burn_rate >= slo.slow_burn_threshold;
+                            (
+                                Some(max_burn),
+                                hit,
+                                format!(
+                                    "SLO `{}` SLI={:.3}%, fast_burn={:.2}x (>{:.1}x), slow_burn={:.2}x (>{:.1}x)",
+                                    slo.name,
+                                    st.sli_pct,
+                                    st.fast_burn_rate,
+                                    slo.fast_burn_threshold,
+                                    st.slow_burn_rate,
+                                    slo.slow_burn_threshold
+                                ),
+                            )
                         }
-                    } else {
-                        (None, false, "referenced slo_id missing".to_owned())
+                        Err(err) => (None, false, format!("SLO compute failed: {err}")),
                     }
+                } else {
+                    (None, false, "referenced slo_id missing".to_owned())
                 }
-                _ => {
-                    // Default: spydql_threshold
-                    let q = rule.query.as_deref().unwrap_or("");
-                    match database.execute_as(session, q) {
-                        Ok(res) => {
-                            let vals = extract_numeric_column(&res, rule.metric_column.as_deref());
-                            if let Some(v) = vals.first().copied() {
-                                let hit = compare_metric(v, &rule.comparator, rule.threshold);
-                                (
-                                    Some(v),
-                                    hit,
-                                    format!(
-                                        "value={v:.3} {} {:.3}",
-                                        rule.comparator, rule.threshold
-                                    ),
-                                )
-                            } else {
-                                (None, false, "no rows/metric column returned".to_owned())
-                            }
+            }
+            _ => {
+                // Default: spydql_threshold
+                let q = rule.query.as_deref().unwrap_or("");
+                match database.execute_as(session, q) {
+                    Ok(res) => {
+                        let vals = extract_numeric_column(&res, rule.metric_column.as_deref());
+                        if let Some(v) = vals.first().copied() {
+                            let hit = compare_metric(v, &rule.comparator, rule.threshold);
+                            (
+                                Some(v),
+                                hit,
+                                format!("value={v:.3} {} {:.3}", rule.comparator, rule.threshold),
+                            )
+                        } else {
+                            (None, false, "no rows/metric column returned".to_owned())
                         }
-                        Err(err) => (None, false, format!("query error: {err}")),
                     }
+                    Err(err) => (None, false, format!("query error: {err}")),
                 }
-            };
+            }
+        };
 
         let mut next_state = rule.state.clone();
         let mut next_pending_since = rule.pending_since_us;
@@ -959,13 +974,23 @@ pub(crate) fn alerts_channels_create(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateChannelInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
-    if input.name.trim().is_empty() || !matches!(input.kind.as_str(), "webhook" | "slack" | "pagerduty") {
+    if input.name.trim().is_empty()
+        || !matches!(input.kind.as_str(), "webhook" | "slack" | "pagerduty")
+    {
         return error_response(
             400,
             "invalid_channel",
@@ -975,7 +1000,13 @@ pub(crate) fn alerts_channels_create(
         );
     }
     if normalize_http_url(&input.target_url).is_err() {
-        return error_response(400, "invalid_url", "target_url must start with http:// or https://", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_url",
+            "target_url must start with http:// or https://",
+            Some(request_id),
+            None,
+        );
     }
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -999,7 +1030,10 @@ pub(crate) fn alerts_channels_create(
         Err(err) => return query_error(&err, request_id, None),
     };
     let id = res.rows.first().map(|r| val_u64(r.first())).unwrap_or(0);
-    HttpResponse::json_value(201, &json!({ "id": id, "name": input.name.trim(), "kind": input.kind }))
+    HttpResponse::json_value(
+        201,
+        &json!({ "id": id, "name": input.name.trim(), "kind": input.kind }),
+    )
 }
 
 /// `DELETE /v1/alerts/channels/{id}`
@@ -1013,7 +1047,13 @@ pub(crate) fn alerts_channels_delete(
         return resp;
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "channel id must be a u64", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "channel id must be a u64",
+            Some(request_id),
+            None,
+        );
     };
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -1039,7 +1079,13 @@ pub(crate) fn alerts_channels_test(
         return resp;
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "channel id must be a u64", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "channel id must be a u64",
+            Some(request_id),
+            None,
+        );
     };
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -1049,7 +1095,13 @@ pub(crate) fn alerts_channels_test(
         Err(err) => return query_error(&err, request_id, None),
     };
     let Some(ch) = channels.into_iter().find(|c| c.id == id) else {
-        return error_response(404, "not_found", "channel not found", Some(request_id), None);
+        return error_response(
+            404,
+            "not_found",
+            "channel not found",
+            Some(request_id),
+            None,
+        );
     };
     let status = dispatch_channel(
         &ch,
@@ -1150,11 +1202,19 @@ pub(crate) fn slos_create(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateSloInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if input.name.trim().is_empty()
         || input.service.trim().is_empty()
@@ -1210,7 +1270,13 @@ pub(crate) fn slos_delete(
         return resp;
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "SLO id must be a u64", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "SLO id must be a u64",
+            Some(request_id),
+            None,
+        );
     };
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -1324,11 +1390,19 @@ pub(crate) fn alerts_rules_create(
         return resp;
     }
     if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let input: CreateRuleInput = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+        Err(e) => {
+            return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+        }
     };
     if input.name.trim().is_empty()
         || !matches!(
@@ -1336,7 +1410,13 @@ pub(crate) fn alerts_rules_create(
             "spydql_threshold" | "ml_anomaly" | "slo_burn_rate"
         )
     {
-        return error_response(400, "invalid_rule", "valid rule name and rule_kind required", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_rule",
+            "valid rule name and rule_kind required",
+            Some(request_id),
+            None,
+        );
     }
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -1371,7 +1451,10 @@ pub(crate) fn alerts_rules_create(
         Err(err) => return query_error(&err, request_id, None),
     };
     let id = res.rows.first().map(|r| val_u64(r.first())).unwrap_or(0);
-    HttpResponse::json_value(201, &json!({ "id": id, "name": input.name.trim(), "state": "ok" }))
+    HttpResponse::json_value(
+        201,
+        &json!({ "id": id, "name": input.name.trim(), "state": "ok" }),
+    )
 }
 
 /// `DELETE /v1/alerts/rules/{id}`
@@ -1385,7 +1468,13 @@ pub(crate) fn alerts_rules_delete(
         return resp;
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "rule id must be a u64", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "rule id must be a u64",
+            Some(request_id),
+            None,
+        );
     };
     if let Err(err) = ensure_alerting_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -1422,18 +1511,32 @@ pub(crate) fn alerts_rules_silence(
         return resp;
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "rule id must be a u64", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "rule id must be a u64",
+            Some(request_id),
+            None,
+        );
     };
     let input: SilenceInput = if request.body.is_empty() {
         SilenceInput {
             duration_secs: default_silence_secs(),
         }
     } else if !is_json(request.header("content-type")) {
-        return error_response(415, "unsupported_media_type", "the body must be application/json", Some(request_id), None);
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     } else {
         match serde_json::from_slice(&request.body) {
             Ok(v) => v,
-            Err(e) => return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None),
+            Err(e) => {
+                return error_response(400, "invalid_json", &e.to_string(), Some(request_id), None);
+            }
         }
     };
     if let Err(err) = ensure_alerting_schema(database, session) {

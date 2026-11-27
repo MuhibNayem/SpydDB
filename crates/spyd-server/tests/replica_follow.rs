@@ -63,7 +63,10 @@ fn query(address: SocketAddr, token: &str, sql: &str) -> Response {
     write_frame(&mut stream, &body).unwrap();
     let body = read_frame(&mut stream, 1024 * 1024).unwrap();
     assert!(
-        matches!(decode_response(&body).unwrap(), Response::Authenticated { .. }),
+        matches!(
+            decode_response(&body).unwrap(),
+            Response::Authenticated { .. }
+        ),
         "the replica refused authentication"
     );
     let body = encode_request(&Request::Query {
@@ -180,7 +183,11 @@ fn a_running_replica_server_answers_a_row_the_primary_wrote_after_it_started() {
     // The already-running server must answer the new row over the socket.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let response = query(address, "replica-token", "live | consistency eventual | pick id");
+        let response = query(
+            address,
+            "replica-token",
+            "live | consistency eventual | pick id",
+        );
         if rows(&response) == 2 {
             break;
         }
@@ -202,7 +209,11 @@ fn a_running_replica_server_answers_a_row_the_primary_wrote_after_it_started() {
         vec![vec![Value::Text(Arc::from("after"))]]
     );
     // The replica still refuses a write, so following did not make it a primary.
-    let refused = match query(address, "replica-token", "live | insert { id: 3, value: \"x\" }") {
+    let refused = match query(
+        address,
+        "replica-token",
+        "live | insert { id: 3, value: \"x\" }",
+    ) {
         Response::Error { message, .. } => message,
         other => panic!("the replica accepted a write: {other:?}"),
     };
@@ -229,7 +240,10 @@ fn a_running_replica_server_answers_a_row_the_primary_wrote_after_it_started() {
     );
     assert!(body.contains("spyd_replica_lag_lsn 0"), "{body}");
     assert!(body.contains("spyd_replica_stalled 0"), "{body}");
-    assert!(body.contains("spyd_replica_full_rebuilds_total 0"), "{body}");
+    assert!(
+        body.contains("spyd_replica_full_rebuilds_total 0"),
+        "{body}"
+    );
     assert!(
         body.contains(&format!(
             "spyd_replica_incremental_records_total {}",

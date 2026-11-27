@@ -220,9 +220,8 @@ fn background_tiering_rotates_collections_and_stops_promptly() {
         // Inspect the physical pointers, not merely an unchanged query answer.
         let mut cold = 0;
         for name in ["events", "second"] {
-            let codec = spyd_query::exec::RowCodec::new(
-                db.catalog().collection_str(name).unwrap().clone(),
-            );
+            let codec =
+                spyd_query::exec::RowCodec::new(db.catalog().collection_str(name).unwrap().clone());
             cold += db
                 .engine()
                 .scan(&codec.row_prefix_all(), None)
@@ -679,7 +678,9 @@ fn an_access_frequency_policy_keeps_a_collection_that_is_read_often() {
     let mut cursor = MigrationCursor::default();
     let mut moved = 0;
     for _ in 0..100 {
-        let batch = db.migrate_storage(None, "events", lenient, &mut cursor).unwrap();
+        let batch = db
+            .migrate_storage(None, "events", lenient, &mut cursor)
+            .unwrap();
         moved += batch.moved;
         if batch.finished {
             break;

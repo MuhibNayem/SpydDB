@@ -44,13 +44,8 @@ pub(crate) fn compile_plpgsql_block(
         }
     }
 
-    let compiled_body = compile_begin_end(
-        begin_part,
-        &mut vars,
-        &mut cursor_counter,
-        catalog,
-        session,
-    )?;
+    let compiled_body =
+        compile_begin_end(begin_part, &mut vars, &mut cursor_counter, catalog, session)?;
     out.push_str(&compiled_body);
     out.push_str(" }");
     Ok(out)
@@ -76,9 +71,16 @@ fn compile_begin_end(
         let catch_stmts = parse_exception_handler(catch_part)?;
         let mut catch_vars = vars.clone();
         catch_vars.insert("sqlerrm".to_owned());
-        let catch_spyd =
-            compile_stmt_list(&catch_stmts, &mut catch_vars, cursor_counter, catalog, session)?;
-        return Ok(format!("try {{ {try_spyd} }} catch sqlerrm {{ {catch_spyd} }}"));
+        let catch_spyd = compile_stmt_list(
+            &catch_stmts,
+            &mut catch_vars,
+            cursor_counter,
+            catalog,
+            session,
+        )?;
+        return Ok(format!(
+            "try {{ {try_spyd} }} catch sqlerrm {{ {catch_spyd} }}"
+        ));
     }
 
     compile_stmt_list(body_after_begin, vars, cursor_counter, catalog, session)
@@ -117,7 +119,10 @@ fn compile_single_stmt(
     catalog: &Catalog,
     session: &Session,
 ) -> Result<String, SqlError> {
-    let s = strip_leading_label(s.trim()).trim().trim_end_matches(';').trim();
+    let s = strip_leading_label(s.trim())
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     if s.is_empty() {
         return Ok(String::new());
     }
@@ -126,7 +131,8 @@ fn compile_single_stmt(
     // Nested DECLARE / BEGIN ... END block
     if starts_with_word(&lower, "declare") || starts_with_word(&lower, "begin") {
         let mut inner_vars = vars.clone();
-        let compiled = compile_plpgsql_inner_block(s, &mut inner_vars, cursor_counter, catalog, session)?;
+        let compiled =
+            compile_plpgsql_inner_block(s, &mut inner_vars, cursor_counter, catalog, session)?;
         return Ok(compiled);
     }
 
@@ -201,11 +207,15 @@ fn compile_single_stmt(
                 .trim();
             return Ok(format!("rollback to savepoint {sp}"));
         }
-        return Err(SqlError::unsupported("ROLLBACK without SAVEPOINT inside PL/pgSQL"));
+        return Err(SqlError::unsupported(
+            "ROLLBACK without SAVEPOINT inside PL/pgSQL",
+        ));
     }
     if starts_with_word(&lower, "release") {
         let rest = s[7..].trim();
-        let sp = strip_keyword_prefix(rest, "savepoint").unwrap_or(rest).trim();
+        let sp = strip_keyword_prefix(rest, "savepoint")
+            .unwrap_or(rest)
+            .trim();
         return Ok(format!("release savepoint {sp}"));
     }
 
@@ -251,7 +261,9 @@ fn compile_single_stmt(
             return translate_call_like(&format!("{fname}({args_str})"), vars);
         }
         let expr_spyd = translate_expr_with_vars(rest, vars)?;
-        return Ok(format!("let _perform_discard: json = cast({expr_spyd} as json)"));
+        return Ok(format!(
+            "let _perform_discard: json = cast({expr_spyd} as json)"
+        ));
     }
 
     // Variable assignment `var := expr` or `var = expr`
@@ -364,8 +376,8 @@ fn compile_if(
     session: &Session,
 ) -> Result<String, SqlError> {
     let body = strip_trailing_keyword_pair(s, "end", "if")?;
-    let rest = strip_keyword_prefix(body, "if")
-        .ok_or_else(|| SqlError::new("42601", "expected IF"))?;
+    let rest =
+        strip_keyword_prefix(body, "if").ok_or_else(|| SqlError::new("42601", "expected IF"))?;
 
     // Scan top-level THEN / ELSIF / ELSE inside IF ... END IF
     let mut out = String::new();
@@ -457,8 +469,13 @@ fn compile_case(
         let next = [next_when, next_else].into_iter().flatten().min();
         let end = next.unwrap_or(rest.len());
         let mut b_vars = vars.clone();
-        let branch =
-            compile_stmt_list(&rest[pos..end], &mut b_vars, cursor_counter, catalog, session)?;
+        let branch = compile_stmt_list(
+            &rest[pos..end],
+            &mut b_vars,
+            cursor_counter,
+            catalog,
+            session,
+        )?;
         out.push_str(&format!("when {when_expr} {{ {branch} }} "));
         match next {
             None => break,
@@ -513,10 +530,10 @@ fn compile_for(
     session: &Session,
 ) -> Result<String, SqlError> {
     let body = strip_trailing_keyword_pair(s, "end", "loop")?;
-    let rest = strip_keyword_prefix(body, "for")
-        .ok_or_else(|| SqlError::new("42601", "expected FOR"))?;
-    let in_pos = find_top_level_keyword(rest, "in")
-        .ok_or_else(|| SqlError::new("42601", "FOR needs IN"))?;
+    let rest =
+        strip_keyword_prefix(body, "for").ok_or_else(|| SqlError::new("42601", "expected FOR"))?;
+    let in_pos =
+        find_top_level_keyword(rest, "in").ok_or_else(|| SqlError::new("42601", "FOR needs IN"))?;
     let var_name = rest[..in_pos].trim();
     let after_in = rest[in_pos + 2..].trim();
     let loop_pos = find_top_level_keyword(after_in, "loop")
@@ -594,7 +611,9 @@ fn compile_raise(s: &str, vars: &HashSet<String>) -> Result<String, SqlError> {
     if is_non_fatal {
         return Ok(String::new());
     }
-    let msg_raw = strip_keyword_prefix(rest, "exception").unwrap_or(rest).trim();
+    let msg_raw = strip_keyword_prefix(rest, "exception")
+        .unwrap_or(rest)
+        .trim();
     let parts = split_top_level_commas(msg_raw);
     if parts.is_empty() || msg_raw.is_empty() {
         return Ok("raise \"PL/pgSQL exception\"".to_owned());
@@ -665,11 +684,7 @@ fn parse_declare_var(
 
 pub(crate) fn pg_type_name_to_spyd(raw: &str) -> Result<String, SqlError> {
     let lower = raw.trim().to_ascii_lowercase();
-    let base = lower
-        .split('(')
-        .next()
-        .unwrap_or(&lower)
-        .trim();
+    let base = lower.split('(').next().unwrap_or(&lower).trim();
     Ok(match base {
         "bool" | "boolean" => "bool".to_owned(),
         "smallint" | "int2" | "i16" => "i16".to_owned(),
@@ -688,9 +703,10 @@ pub(crate) fn pg_type_name_to_spyd(raw: &str) -> Result<String, SqlError> {
         "json" | "jsonb" | "record" => "json".to_owned(),
         "uuid" => "uuid".to_owned(),
         "date" => "date".to_owned(),
-        "timestamp" | "timestamptz" | "timestamp with time zone" | "timestamp without time zone" => {
-            "timestamp".to_owned()
-        }
+        "timestamp"
+        | "timestamptz"
+        | "timestamp with time zone"
+        | "timestamp without time zone" => "timestamp".to_owned(),
         other => return Err(SqlError::unsupported(format!("PL/pgSQL type `{other}`"))),
     })
 }
@@ -1196,7 +1212,10 @@ fn procedure_exists_in_session(catalog: &Catalog, session: &Session, raw_name: &
     let clean = raw_name.trim().trim_matches('"');
     if let Some((schema, name)) = clean.split_once('.') {
         return catalog
-            .procedure_in(schema.trim().trim_matches('"'), name.trim().trim_matches('"'))
+            .procedure_in(
+                schema.trim().trim_matches('"'),
+                name.trim().trim_matches('"'),
+            )
             .is_some();
     }
     for schema in session.search_path() {

@@ -395,16 +395,19 @@ impl EngineInner {
         for (key, value) in buffered {
             merged.insert(key, value);
         }
+        // Only the first `limit` merged keys are complete: each source has
+        // answered at least that far. Tombstones count toward the limit, so a
+        // run of deleted keys still moves the resume point forward.
+        let examined = merged.len().min(limit);
+        let last_examined = merged.keys().nth(examined.saturating_sub(1)).cloned();
         let entries: Vec<(Vec<u8>, Vec<u8>)> = merged
             .into_iter()
+            .take(examined)
             .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .take(limit)
             .collect();
-        // Continue after the last key the batch answered: a key that a memtable
-        // tombstoned is not in `entries`, so the resume point is the greatest
-        // key examined rather than the greatest returned.
-        let resume = if more || entries.len() == limit {
-            entries.last().map(|(key, _)| successor(key))
+        // Continue after the greatest key examined, returned or tombstoned.
+        let resume = if more || examined == limit {
+            last_examined.as_deref().map(successor)
         } else {
             None
         };
@@ -1563,6 +1566,59 @@ impl StorageEngine {
         self.replication_required.store(true, Ordering::Release);
         *installed = Some(replication);
         Ok(())
+    }
+
+    /// Copy the application state of this replicated store into a new
+    /// standalone store opened with `destination`, and return it with the
+    /// consensus index the copy is consistent at.
+    ///
+    /// Committed entries are not applied while the copy runs, so it is the
+    /// state at exactly one applied index. The node-local consensus namespace
+    /// (log, hard state, applied index, cluster binding) is left out, so the
+    /// copy opens without a consensus service, as a backup must. Keys are
+    /// streamed in bounded batches; the image is never held in memory whole.
+    pub fn export_application(&self, destination: &SpydConfig) -> SpydResult<(StorageEngine, u64)> {
+        let _apply = self.inner.replica_apply_lock.lock();
+        let applied = crate::replication::decode_index(
+            self.inner.replica_get(crate::replication::APPLIED_KEY)?,
+        )?;
+        let target = StorageEngine::open(destination)?;
+        if target.replication_required() || target.get(crate::replication::APPLIED_KEY)?.is_some() {
+            return Err(SpydError::InvalidArgument(
+                "an export needs a new, empty destination store".to_owned(),
+            ));
+        }
+        let budget = MAX_BATCH_PAYLOAD / 2;
+        let mut operations = Vec::new();
+        let mut bytes = 4usize;
+        let mut start = Vec::new();
+        loop {
+            let batch = self.inner.replica_scan_batch(&start, None, 256)?;
+            for (key, value) in batch.entries {
+                if key.first() == Some(&crate::replication::LOCAL_NAMESPACE) {
+                    continue;
+                }
+                let operation = BatchOperation::Put { key, value };
+                let size = operation.encoded_len();
+                if bytes + size > budget && !operations.is_empty() {
+                    target.write_batch(&operations)?;
+                    operations.clear();
+                    bytes = 4;
+                }
+                bytes += size;
+                operations.push(operation);
+            }
+            match batch.resume {
+                Some(resume) => start = resume,
+                None => break,
+            }
+        }
+        if !operations.is_empty() {
+            target.write_batch(&operations)?;
+        }
+        target.flush()?;
+        target.sync()?;
+        Ok((target, applied))
     }
 
     /// Trusted state-machine/persistence capability. It bypasses proposal

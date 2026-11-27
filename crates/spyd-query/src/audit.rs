@@ -700,10 +700,11 @@ fn open_segmented(
     let manifest = load_manifest(manifest_path)?;
     validate_manifest(&manifest)?;
     let mut expected_previous = manifest.checkpoint.hash.clone();
-    let mut expected_sequence =
-        manifest.checkpoint.sequence.checked_add(1).ok_or_else(|| {
-            SpydError::Corruption("the audit checkpoint is exhausted".to_owned())
-        })?;
+    let mut expected_sequence = manifest
+        .checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| SpydError::Corruption("the audit checkpoint is exhausted".to_owned()))?;
     for segment in &manifest.segments {
         let path = directory.join(&segment.name);
         let verified = verify_file(
@@ -986,10 +987,11 @@ fn validate_manifest(manifest: &AuditManifest) -> SpydResult<()> {
         ));
     }
     let mut names = HashSet::new();
-    let mut expected_sequence =
-        manifest.checkpoint.sequence.checked_add(1).ok_or_else(|| {
-            SpydError::Corruption("the audit checkpoint is exhausted".to_owned())
-        })?;
+    let mut expected_sequence = manifest
+        .checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| SpydError::Corruption("the audit checkpoint is exhausted".to_owned()))?;
     for segment in &manifest.segments {
         if !valid_segment_name(&segment.name) || !names.insert(segment.name.as_str()) {
             return Err(SpydError::Corruption(
@@ -1047,9 +1049,7 @@ fn verify_file(
     })?;
     let length = file
         .metadata()
-        .map_err(|error| {
-            SpydError::Internal(format!("the audit segment cannot be read: {error}"))
-        })?
+        .map_err(|error| SpydError::Internal(format!("the audit segment cannot be read: {error}")))?
         .len();
     if let Some(expected) = exact_bytes
         && length != expected

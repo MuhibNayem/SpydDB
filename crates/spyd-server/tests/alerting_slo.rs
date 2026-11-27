@@ -87,8 +87,12 @@ fn http_req(
     body: Option<&JsonValue>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
     let mut hdr = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -174,7 +178,11 @@ fn start_mock_receiver() -> (SocketAddr, Arc<Mutex<Vec<CapturedReq>>>) {
             if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head = String::from_utf8_lossy(&buf[..sep]);
                 let first_line = head.lines().next().unwrap_or("");
-                let path = first_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
                 let mut headers = HashMap::new();
                 for line in head.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
@@ -188,7 +196,8 @@ fn start_mock_receiver() -> (SocketAddr, Arc<Mutex<Vec<CapturedReq>>>) {
                     raw_body,
                 });
             }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         }
     });
     (addr, captured)
@@ -324,7 +333,12 @@ fn alerting_threshold_ml_slo_and_signed_connectors() {
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 3);
         let wh = reqs.iter().find(|r| r.path == "/webhook").unwrap();
-        let sig = wh.headers.get("x-spyddb-signature").unwrap().strip_prefix("sha256=").unwrap();
+        let sig = wh
+            .headers
+            .get("x-spyddb-signature")
+            .unwrap()
+            .strip_prefix("sha256=")
+            .unwrap();
         let mut mac = HmacSha256::new_from_slice(b"whsec-test-123").unwrap();
         mac.update(&wh.raw_body);
         let expected_sig: String = mac
@@ -342,7 +356,10 @@ fn alerting_threshold_ml_slo_and_signed_connectors() {
         let pd = reqs.iter().find(|r| r.path == "/pagerduty").unwrap();
         assert_eq!(pd.json()["event_action"], "trigger");
         assert_eq!(pd.json()["routing_key"], "pd-key-999");
-        assert_eq!(pd.json()["dedup_key"], format!("spyddb-rule-{rule_thresh_id}"));
+        assert_eq!(
+            pd.json()["dedup_key"],
+            format!("spyddb-rule-{rule_thresh_id}")
+        );
     }
     captured.lock().unwrap().clear();
 
@@ -429,7 +446,9 @@ fn alerting_threshold_ml_slo_and_signed_connectors() {
                 "POST",
                 "/v1/query",
                 Some("admin-tok"),
-                Some(&json!({ "sql": format!("lat_series | insert {{ ts: {}, val: {v} }}", i + 1) })),
+                Some(
+                    &json!({ "sql": format!("lat_series | insert {{ ts: {}, val: {v} }}", i + 1) })
+                ),
             )
             .status,
             200
@@ -587,5 +606,10 @@ fn alerting_threshold_ml_slo_and_signed_connectors() {
         None,
     );
     assert_eq!(test_ch.status, 200);
-    assert!(test_ch.json()["delivery"].as_str().unwrap().starts_with("delivered("));
+    assert!(
+        test_ch.json()["delivery"]
+            .as_str()
+            .unwrap()
+            .starts_with("delivered(")
+    );
 }

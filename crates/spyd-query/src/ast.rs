@@ -282,6 +282,8 @@ pub enum StatementKind {
     /// Cross-collection autocomplete suggestion:
     /// `suggest <prefix> [in (...)] [take <n>]`.
     Suggest(SuggestStatement),
+    /// Cypher/GQL property-graph pattern query: `[explain] match (...) ... return ...`.
+    GraphMatch(Box<crate::graph_match::GraphMatchStatement>),
     /// `begin`.
     Begin,
     /// `commit`.
@@ -343,13 +345,21 @@ pub struct Query {
 }
 
 impl Query {
-    pub(crate) fn lock_policy(&self) -> Option<crate::LockPolicy> {
+    pub(crate) fn has_row_locks(&self) -> bool {
         self.operations
             .iter()
-            .find_map(|operation| match operation.kind {
-                OperationKind::ForUpdate(policy) => Some(policy),
+            .any(|operation| matches!(operation.kind, OperationKind::LockRows(_)))
+    }
+
+    pub(crate) fn lock_clauses(&self) -> Vec<&RowLockClause> {
+        self.operations
+            .iter()
+            .filter_map(|operation| match &operation.kind {
+                OperationKind::LockRows(clauses) => Some(clauses.iter()),
                 _ => None,
             })
+            .flatten()
+            .collect()
     }
 
     /// A pipeline without common table expressions.
@@ -530,11 +540,20 @@ pub struct Assignment {
     pub value: Expression,
 }
 
+/// One row-locking clause (`update`/`share`, optional target relations, wait policy).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowLockClause {
+    pub mode: crate::LockMode,
+    pub policy: crate::LockPolicy,
+    /// Target relation aliases/names from `of ...`; empty locks every base relation.
+    pub targets: Vec<Name>,
+}
+
 /// What an operation does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperationKind {
     /// Lock selected base rows before applying a result limit.
-    ForUpdate(crate::LockPolicy),
+    LockRows(Vec<RowLockClause>),
     /// `where <predicate>`.
     Where(Expression),
     /// `pick <expr> [as name], ...`: keep only these.
@@ -581,22 +600,29 @@ pub enum OperationKind {
     Window(Vec<Projection>),
     /// `unnest <array> as name`: one row per element.
     Unnest { expression: Expression, alias: Name },
-    /// `walk <from> to <hops> [over <field>, <field>] [weight <field>]`: the
-    /// nodes reachable from the first column's value, one row per node.
-    ///
-    /// This is the traversal of the graph a collection of edges describes. The
-    /// node is a plan node rather than a function so that a statement can walk
-    /// a relation: the walk reads the edges of the nodes it visits through the
-    /// graph index, and every row it produces follows the pipeline.
+    /// `walk [out|in|both] [from <expr>] <hops> over <field>, <field> [weight <field>]`:
+    /// reachable nodes from start node(s) within `hops`.
     Walk {
+        /// Traversal direction (`out`, `in`, or `both`).
+        direction: crate::ml::GraphDirection,
+        /// Optional explicit start expression; defaults to `from` column of input rows.
+        start: Option<Expression>,
         /// The number of hops to follow, which bounds the walk.
         hops: Expression,
-        /// The field naming where an edge starts, in the input row.
+        /// The field naming where an edge starts, in the edge relation.
         from: Name,
-        /// The field naming where an edge ends.
+        /// The field naming where an edge ends, in the edge relation.
         to: Name,
         /// The field holding an edge's weight, when the walk is weighted.
         weight: Option<Name>,
+    },
+    /// Graph algorithms (`shortest_path`, `graph_degree`, `pagerank`, `components`,
+    /// `strongly_connected_components`, `graph_communities`, `graph_betweenness`,
+    /// `graph_closeness`, `graph_triangles`).
+    GraphAlgo {
+        kind: GraphAlgoKind,
+        from: Name,
+        to: Name,
     },
     /// `insert { ... }` or `insert [ { ... }, ... ]`, optionally with
     /// `if not exists` to skip rows whose keys are already present.
@@ -625,6 +651,36 @@ pub enum OperationKind {
     Stats(Vec<Name>),
     /// `queries <state>` on the `system` source.
     Queries(Name),
+}
+
+/// Variant of [`OperationKind::GraphAlgo`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphAlgoKind {
+    ShortestPath {
+        direction: crate::ml::GraphDirection,
+        start: Option<Expression>,
+        target: Expression,
+        max_hops: Option<Expression>,
+        weight: Option<Name>,
+    },
+    Degree {
+        node: Option<Expression>,
+    },
+    PageRank {
+        damping: Option<Expression>,
+        tolerance: Option<Expression>,
+        iterations: Option<Expression>,
+    },
+    Components,
+    StronglyConnectedComponents,
+    Communities {
+        iterations: Option<Expression>,
+    },
+    Betweenness {
+        normalized: Option<Expression>,
+    },
+    Closeness,
+    Triangles,
 }
 
 /// An expression and its span.
@@ -1562,10 +1618,7 @@ impl Expression {
                 children.push(set);
             }
             ExpressionKind::Between {
-                operand,
-                low,
-                high,
-                ..
+                operand, low, high, ..
             } => {
                 children.push(operand);
                 children.push(low);

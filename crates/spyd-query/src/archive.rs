@@ -174,9 +174,8 @@ impl Archive {
                 self.prefix
             ))
         })?;
-        let text = std::str::from_utf8(&body).map_err(|error| {
-            SpydError::Corruption(format!("an archive is not UTF-8: {error}"))
-        })?;
+        let text = std::str::from_utf8(&body)
+            .map_err(|error| SpydError::Corruption(format!("an archive is not UTF-8: {error}")))?;
         let mut out = Vec::with_capacity(self.manifest.rows as usize);
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -196,12 +195,7 @@ impl Archive {
                 .manifest
                 .fields
                 .iter()
-                .map(|field| {
-                    entries
-                        .get(field)
-                        .map(from_json)
-                        .unwrap_or(Value::Null)
-                })
+                .map(|field| entries.get(field).map(from_json).unwrap_or(Value::Null))
                 .collect();
             out.push(row);
         }
@@ -231,7 +225,9 @@ pub fn write(
         for (slot, field) in fields.iter().enumerate() {
             object.insert(
                 field.clone(),
-                row.get(slot).map(to_json).unwrap_or(serde_json::Value::Null),
+                row.get(slot)
+                    .map(to_json)
+                    .unwrap_or(serde_json::Value::Null),
             );
         }
         let line = serde_json::to_string(&serde_json::Value::Object(object))
@@ -293,18 +289,17 @@ fn to_json(value: &Value) -> serde_json::Value {
         Value::F64(value) => serde_json::Number::from_f64(*value)
             .map(serde_json::Value::Number)
             .unwrap_or(serde_json::Value::Null),
-        Value::Text(text) | Value::String(text) => {
-            serde_json::Value::String(text.to_string())
-        }
+        Value::Text(text) | Value::String(text) => serde_json::Value::String(text.to_string()),
         Value::Bytes(bytes) => serde_json::Value::String(
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
         ),
         Value::Timestamp(micros) => serde_json::json!({ "$timestamp": micros }),
         Value::Date(days) => serde_json::json!({ "$date": days }),
         Value::Json(json) => json.clone(),
-        Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(to_json).collect())
-        }
+        Value::Array(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
         other => serde_json::Value::String(other.to_string()),
     }
 }
@@ -324,9 +319,7 @@ fn from_json(json: &serde_json::Value) -> Value {
             }
         }
         serde_json::Value::String(text) => Value::Text(text.as_str().into()),
-        serde_json::Value::Array(items) => {
-            Value::Array(items.iter().map(from_json).collect())
-        }
+        serde_json::Value::Array(items) => Value::Array(items.iter().map(from_json).collect()),
         serde_json::Value::Object(entries) => {
             // The two tagged forms a value JSON cannot hold directly.
             if let Some(micros) = entries.get("$timestamp").and_then(|value| value.as_i64()) {

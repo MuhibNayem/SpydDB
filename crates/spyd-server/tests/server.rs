@@ -276,6 +276,152 @@ fn a_cancel_message_for_an_unknown_query_is_reported() {
 }
 
 #[test]
+fn a_second_connection_of_the_same_user_cancels_a_running_statement() {
+    let directory = TempDir::new().unwrap();
+    let database = Database::open(&configuration(directory.path())).unwrap();
+    database
+        .execute("create role admin { grant all on database(*) }")
+        .unwrap();
+    for collection in ["rows", "more"] {
+        database
+            .execute(&format!(
+                "create collection {collection} {{ id: u64 primary, value: u64 }}"
+            ))
+            .unwrap();
+        let values = (0..5_000u64)
+            .map(|id| format!("{{ id: {id}, value: {id} }}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        database
+            .execute(&format!("{collection} | insert [{values}]"))
+            .unwrap();
+    }
+    let admin = |token: &str, user: &str| ClientIdentity {
+        token: token.to_owned(),
+        user: user.to_owned(),
+        roles: vec!["admin".to_owned()],
+        tenant: None,
+        attributes: Default::default(),
+    };
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![admin("alice-token", "alice"), admin("bob-token", "bob")],
+        ..ServerConfig::default()
+    };
+    let handle =
+        Server::start(Arc::new(database), configuration(directory.path()), config).unwrap();
+    let authenticate = |token: &str| {
+        let mut stream = connect(&handle);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        match send(
+            &mut stream,
+            &Request::Authenticate {
+                token: token.to_owned(),
+            },
+        ) {
+            Response::Authenticated { .. } => stream,
+            other => panic!("expected authentication, got {other:?}"),
+        }
+    };
+    let id = 0x5eed_cafe_f00d;
+    let mut running = authenticate("alice-token");
+    let body = encode_request(&Request::Query {
+        id,
+        sql: "rows | cross_join more | count".to_owned(),
+        parameters: Vec::new(),
+    })
+    .unwrap();
+    write_frame(&mut running, &body).unwrap();
+    thread::sleep(Duration::from_millis(250));
+
+    // Another user cannot stop it, even knowing its id.
+    let mut intruder = authenticate("bob-token");
+    match send(&mut intruder, &Request::Cancel { id }) {
+        Response::Cancelled { found, .. } => assert!(!found, "bob stopped alice's statement"),
+        other => panic!("expected a cancellation response, got {other:?}"),
+    }
+    let mut control = authenticate("alice-token");
+    match send(&mut control, &Request::Cancel { id }) {
+        Response::Cancelled {
+            id: cancelled,
+            found,
+        } => {
+            assert_eq!(cancelled, id);
+            assert!(found, "the registry knows the running statement");
+        }
+        other => panic!("expected a cancellation response, got {other:?}"),
+    }
+    match receive(&mut running) {
+        Response::Error {
+            id: failed, code, ..
+        } => {
+            assert_eq!(failed, Some(id));
+            assert!(
+                code.as_deref().is_some_and(|code| code.contains("cancel")),
+                "{code:?}"
+            );
+        }
+        other => panic!("expected the statement to be cancelled, got {other:?}"),
+    }
+    // The connection is still usable afterwards.
+    match send(&mut running, &Request::Ping) {
+        Response::Pong => {}
+        other => panic!("expected a pong, got {other:?}"),
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn the_catalog_request_shows_only_what_the_session_may_read() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    database
+        .execute("create collection secrets { id: u64 primary, value: text }")
+        .unwrap();
+    let config = ServerConfig {
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        tokens: vec![identity("token")],
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        config,
+    )
+    .unwrap();
+    let mut stream = connect(&handle);
+    let _ = send(
+        &mut stream,
+        &Request::Authenticate {
+            token: "token".to_owned(),
+        },
+    );
+    match send(&mut stream, &Request::Catalog { id: 5 }) {
+        Response::Catalog { id, document } => {
+            assert_eq!(id, 5);
+            let catalog: serde_json::Value = serde_json::from_str(&document).unwrap();
+            let names: Vec<&str> = catalog["collections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|collection| collection["name"].as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["items"],
+                "the reader sees only what it may select"
+            );
+        }
+        other => panic!("expected a catalog, got {other:?}"),
+    }
+    handle.shutdown();
+}
+
+#[test]
 fn plaintext_on_a_non_loopback_address_is_refused() {
     let directory = TempDir::new().unwrap();
     let database = database(directory.path());

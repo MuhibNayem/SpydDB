@@ -50,7 +50,6 @@ impl EventTimeCutoff {
 /// committed row version, never to an arbitrary user timestamp field.
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationPolicy {
-
     pub target: StorageTier,
     /// Only versions committed at or before this UTC microsecond timestamp.
     /// `None` requests a manual migration regardless of age.
@@ -291,12 +290,7 @@ impl Database {
                     // order, so a field id finds the slot.
                     let event = collection
                         .field(field)
-                        .and_then(|schema| {
-                            codec
-                                .fields
-                                .iter()
-                                .position(|(id, _)| *id == schema.id)
-                        })
+                        .and_then(|schema| codec.fields.iter().position(|(id, _)| *id == schema.id))
                         .and_then(|slot| row.get(slot))
                         .and_then(|value| match value {
                             spyd_core::types::datum::Value::Timestamp(micros) => Some(*micros),

@@ -276,10 +276,7 @@ impl<'a> Declaration<'a> {
     /// The names of the declared columns, in the order the declaration wrote
     /// them.
     pub fn column_names(&self) -> Vec<String> {
-        self.columns
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
+        self.columns.iter().map(|(name, _)| name.clone()).collect()
     }
 
     /// The type a column was declared with.

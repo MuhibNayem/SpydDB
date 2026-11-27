@@ -103,7 +103,8 @@ impl S3Config {
                 ConnectError::permanent(format!("`{name}` is not set, and an S3 store needs it"))
             })
         };
-        let mut credentials = Credentials::new(read("SPYDDB_S3_ACCESS_KEY")?, read("SPYDDB_S3_SECRET_KEY")?);
+        let mut credentials =
+            Credentials::new(read("SPYDDB_S3_ACCESS_KEY")?, read("SPYDDB_S3_SECRET_KEY")?);
         if let Ok(token) = std::env::var("SPYDDB_S3_SESSION_TOKEN")
             && !token.is_empty()
         {
@@ -267,9 +268,7 @@ fn status_error(method: &str, path: &str, response: &Response) -> ConnectError {
             "`{method} {path}` answered {}: the store is not able to serve it now{detail}",
             response.status
         )),
-        other => ConnectError::permanent(format!(
-            "`{method} {path}` answered {other}{detail}"
-        )),
+        other => ConnectError::permanent(format!("`{method} {path}` answered {other}{detail}")),
     }
 }
 
@@ -295,9 +294,8 @@ fn parse_listing(body: &[u8]) -> ConnectResult<ListingPage> {
         .map_err(|error| ConnectError::corrupt(format!("a listing is not UTF-8: {error}")))?;
     let mut objects = Vec::new();
     for block in between_all(text, "<Contents>", "</Contents>") {
-        let key = between(block, "<Key>", "</Key>").ok_or_else(|| {
-            ConnectError::corrupt("a listing has an object with no key")
-        })?;
+        let key = between(block, "<Key>", "</Key>")
+            .ok_or_else(|| ConnectError::corrupt("a listing has an object with no key"))?;
         objects.push(ObjectMeta {
             key: xml_unescape(key),
             len: between(block, "<Size>", "</Size>")
@@ -424,7 +422,9 @@ impl ObjectStore for S3ObjectStore {
                     .header("etag")
                     .map(|tag| tag.trim_matches('"').to_owned()),
             })),
-            Err(ConnectError::Permanent { message }) if message.contains("no such object") => Ok(None),
+            Err(ConnectError::Permanent { message }) if message.contains("no such object") => {
+                Ok(None)
+            }
             Err(other) => Err(other),
         }
     }
@@ -564,7 +564,10 @@ mod tests {
             "lake",
             Credentials::new("k", "s"),
         ));
-        assert_eq!(store.object_path("delta/a b.parquet"), "/lake/delta/a b.parquet");
+        assert_eq!(
+            store.object_path("delta/a b.parquet"),
+            "/lake/delta/a b.parquet"
+        );
         assert_eq!(
             sigv4::canonical_uri(&store.object_path("delta/a b.parquet")),
             "/lake/delta/a%20b.parquet"

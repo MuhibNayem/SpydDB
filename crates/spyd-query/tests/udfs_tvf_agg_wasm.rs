@@ -225,7 +225,10 @@ fn parameterized_and_procedural_scalar_udfs_persist_and_reject_writes() {
     let dir = TempDir::new().unwrap();
     {
         let db = open(dir.path());
-        run(&db, "create collection orders { id: i64 primary, customer: text, amount: f64 }");
+        run(
+            &db,
+            "create collection orders { id: i64 primary, customer: text, amount: f64 }",
+        );
         run(
             &db,
             r#"orders | insert [ { id: 1, customer: "alice", amount: 100.0 }, { id: 2, customer: "bob", amount: 250.0 } ]"#,
@@ -236,7 +239,10 @@ fn parameterized_and_procedural_scalar_udfs_persist_and_reject_writes() {
             &db,
             "create function scale_price(price: f64, tax: f64) -> f64 as $price * (1.0 + $tax)",
         );
-        let r = run(&db, "orders | sort id | pick id, scale_price(amount, 0.25) as gross");
+        let r = run(
+            &db,
+            "orders | sort id | pick id, scale_price(amount, 0.25) as gross",
+        );
         assert_eq!(
             r.rows,
             vec![
@@ -249,7 +255,10 @@ fn parameterized_and_procedural_scalar_udfs_persist_and_reject_writes() {
             &db,
             "create or replace function scale_price(price: f64, tax: f64) -> f64 as $price * (1.0 + $tax * 2.0)",
         );
-        let r2 = run(&db, "orders | sort id | pick id, scale_price(amount, 0.25) as gross");
+        let r2 = run(
+            &db,
+            "orders | sort id | pick id, scale_price(amount, 0.25) as gross",
+        );
         assert_eq!(
             r2.rows,
             vec![
@@ -332,7 +341,10 @@ fn parameterized_and_procedural_scalar_udfs_persist_and_reject_writes() {
 
     // Verify full catalog persistence across reopen.
     let reopened = open(dir.path());
-    assert_eq!(sql(&reopened, "SELECT sum_to_n(4)").rows, vec![vec![Value::I64(10)]]);
+    assert_eq!(
+        sql(&reopened, "SELECT sum_to_n(4)").rows,
+        vec![vec![Value::I64(10)]]
+    );
     assert_eq!(
         sql(&reopened, "SELECT calc_discount(200.0, 0.1)").rows,
         vec![vec![Value::F64(180.0)]]
@@ -343,7 +355,10 @@ fn parameterized_and_procedural_scalar_udfs_persist_and_reject_writes() {
 fn table_valued_functions_query_and_procedural_with_joins() {
     let dir = TempDir::new().unwrap();
     let db = open(dir.path());
-    run(&db, "create collection orders { id: i64 primary, customer: text, amount: f64 }");
+    run(
+        &db,
+        "create collection orders { id: i64 primary, customer: text, amount: f64 }",
+    );
     run(
         &db,
         r#"orders | insert [ { id: 1, customer: "alice", amount: 40.0 }, { id: 2, customer: "bob", amount: 120.0 }, { id: 3, customer: "carol", amount: 220.0 } ]"#,
@@ -426,8 +441,16 @@ fn table_valued_functions_query_and_procedural_with_joins() {
     assert_eq!(
         joined_sql.rows,
         vec![
-            vec![Value::I64(2), Value::Text("bob".into()), Value::Text("bob".into())],
-            vec![Value::I64(3), Value::Text("carol".into()), Value::Text("carol".into())],
+            vec![
+                Value::I64(2),
+                Value::Text("bob".into()),
+                Value::Text("bob".into())
+            ],
+            vec![
+                Value::I64(3),
+                Value::Text("carol".into()),
+                Value::Text("carol".into())
+            ],
         ]
     );
 }
@@ -436,7 +459,10 @@ fn table_valued_functions_query_and_procedural_with_joins() {
 fn custom_user_defined_aggregates_in_spydql_and_sql() {
     let dir = TempDir::new().unwrap();
     let db = open(dir.path());
-    run(&db, "create collection nums { id: i64 primary, grp: text, val: i64 }");
+    run(
+        &db,
+        "create collection nums { id: i64 primary, grp: text, val: i64 }",
+    );
     run(
         &db,
         r#"nums | insert [ { id: 1, grp: "a", val: 2 }, { id: 2, grp: "a", val: 3 }, { id: 3, grp: "a", val: null }, { id: 4, grp: "b", val: 5 }, { id: 5, grp: "b", val: 4 } ]"#,
@@ -491,7 +517,10 @@ fn custom_user_defined_aggregates_in_spydql_and_sql() {
     );
 
     // Empty global group runs init + finalize.
-    let empty_global = sql(&db, "SELECT sum_sq_avg(val) AS msq FROM nums WHERE id > 999");
+    let empty_global = sql(
+        &db,
+        "SELECT sum_sq_avg(val) AS msq FROM nums WHERE id > 999",
+    );
     assert_eq!(empty_global.rows, vec![vec![Value::F64(0.0)]]);
 
     // Calling a custom aggregate outside `agg` / GROUP BY gives clear guidance.
@@ -507,7 +536,10 @@ fn custom_user_defined_aggregates_in_spydql_and_sql() {
 fn polymorphic_function_overloading_widening_ambiguity_and_drop() {
     let dir = TempDir::new().unwrap();
     let db = open(dir.path());
-    run(&db, "create collection t { id: i64 primary, small: i8, big: i64, flt: f64, s: text }");
+    run(
+        &db,
+        "create collection t { id: i64 primary, small: i8, big: i64, flt: f64, s: text }",
+    );
     run(
         &db,
         r#"t | insert { id: 1, small: 7, big: 42, flt: 3.5, s: "hi" }"#,
@@ -517,7 +549,10 @@ fn polymorphic_function_overloading_widening_ambiguity_and_drop() {
     run(&db, r#"create function fmt(x: i64) -> text as "i64""#);
     run(&db, r#"create function fmt(x: f64) -> text as "f64""#);
     run(&db, r#"create function fmt(x: text) -> text as "text""#);
-    run(&db, r#"create function fmt(a: i64, b: i64) -> text as "pair_i64""#);
+    run(
+        &db,
+        r#"create function fmt(a: i64, b: i64) -> text as "pair_i64""#,
+    );
 
     let res = run(
         &db,
@@ -534,17 +569,32 @@ fn polymorphic_function_overloading_widening_ambiguity_and_drop() {
     );
 
     // Closest widening wins: i8 picks i32 over i64.
-    run(&db, r#"create function pick_width(x: i32) -> text as "w32""#);
-    run(&db, r#"create function pick_width(x: i64) -> text as "w64""#);
-    let w = run(&db, "t | pick pick_width(small) as small_w, pick_width(big) as big_w");
+    run(
+        &db,
+        r#"create function pick_width(x: i32) -> text as "w32""#,
+    );
+    run(
+        &db,
+        r#"create function pick_width(x: i64) -> text as "w64""#,
+    );
+    let w = run(
+        &db,
+        "t | pick pick_width(small) as small_w, pick_width(big) as big_w",
+    );
     assert_eq!(
         w.rows,
         vec![vec![Value::Text("w32".into()), Value::Text("w64".into())]]
     );
 
     // Tied widening reports ambiguous overload error cleanly.
-    run(&db, r#"create function ambig(a: i64, b: f64) -> text as "first""#);
-    run(&db, r#"create function ambig(a: f64, b: i64) -> text as "second""#);
+    run(
+        &db,
+        r#"create function ambig(a: i64, b: f64) -> text as "first""#,
+    );
+    run(
+        &db,
+        r#"create function ambig(a: f64, b: i64) -> text as "second""#,
+    );
     let ambig_err = error(&db, "t | pick ambig(1, 2)");
     assert!(ambig_err.contains("ambiguous"), "{ambig_err}");
 
@@ -555,7 +605,10 @@ fn polymorphic_function_overloading_widening_ambiguity_and_drop() {
     // Signature-specific DROP removes only the targeted overload.
     sql(&db, "DROP FUNCTION fmt(double precision)");
     assert!(error(&db, "t | pick fmt(flt)").contains("no overload"));
-    assert_eq!(run(&db, "t | pick fmt(big) as a, fmt(s) as b").rows, vec![vec![Value::Text("i64".into()), Value::Text("text".into())]]);
+    assert_eq!(
+        run(&db, "t | pick fmt(big) as a, fmt(s) as b").rows,
+        vec![vec![Value::Text("i64".into()), Value::Text("text".into())]]
+    );
 
     sql(&db, "DROP FUNCTION fmt(bigint)");
     sql(&db, "DROP FUNCTION fmt(bigint, bigint)");
@@ -568,7 +621,10 @@ fn polymorphic_function_overloading_widening_ambiguity_and_drop() {
 fn wasm_udfs_execute_math_loops_memory_and_enforce_sandbox_bounds() {
     let dir = TempDir::new().unwrap();
     let db = open(dir.path());
-    run(&db, "create collection nums { id: i64 primary, x: i64, y: f64 }");
+    run(
+        &db,
+        "create collection nums { id: i64 primary, x: i64, y: f64 }",
+    );
     run(
         &db,
         "nums | insert [ { id: 1, x: 5, y: 2.5 }, { id: 2, x: 6, y: 4.0 } ]",
@@ -638,7 +694,10 @@ fn wasm_udfs_execute_math_loops_memory_and_enforce_sandbox_bounds() {
             "CREATE FUNCTION w_quad(y double precision) RETURNS double precision LANGUAGE wasm AS '{b64_float}'"
         ),
     );
-    assert_eq!(sql(&db, "SELECT w_quad(3.0)").rows, vec![vec![Value::F64(12.0)]]);
+    assert_eq!(
+        sql(&db, "SELECT w_quad(3.0)").rows,
+        vec![vec![Value::F64(12.0)]]
+    );
 
     // 3) Loop computing sum 1..=n (block/loop/br_if)
     let wasm_sum_loop = build_wasm(
@@ -681,7 +740,10 @@ fn wasm_udfs_execute_math_loops_memory_and_enforce_sandbox_bounds() {
             to_hex(&wasm_sum_loop)
         ),
     );
-    assert_eq!(sql(&db, "SELECT w_sum(10)").rows, vec![vec![Value::I64(55)]]);
+    assert_eq!(
+        sql(&db, "SELECT w_sum(10)").rows,
+        vec![vec![Value::I64(55)]]
+    );
 
     // 4) Linear memory store + load + active data segment (data[0] = 100i32, store arg at [16], return data[0] + mem[16])
     let wasm_mem = build_wasm(

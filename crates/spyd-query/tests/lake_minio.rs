@@ -153,7 +153,10 @@ fn a_commit_that_removes_a_file_hides_its_rows_in_the_bucket_too() {
              \"s3://{bucket}/{prefix}\" format \"delta\""
         ))
         .unwrap();
-    assert_eq!(rows(&database, "lake_orders | agg count() as n")[0][0], Value::U64(3));
+    assert_eq!(
+        rows(&database, "lake_orders | agg count() as n")[0][0],
+        Value::U64(3)
+    );
 
     // A third commit removes the second file. The declaration is read when the
     // statement runs, not when it was created, so the next query sees it.

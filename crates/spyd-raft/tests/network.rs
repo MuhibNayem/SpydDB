@@ -236,12 +236,7 @@ fn mtls_cluster_commits_fails_over_and_catches_up_restarted_transport() {
     nodes[old].shutdown();
     drop(stores.remove(old));
     stores.insert(old, engine(&dirs[old]));
-    let node = Node::start(
-        node_config(old as u64 + 1),
-        &stores[old],
-        network.clone(),
-    )
-    .unwrap();
+    let node = Node::start(node_config(old as u64 + 1), &stores[old], network.clone()).unwrap();
     network.attach(node.mailbox()).unwrap();
     nodes[old] = node;
     networks[old] = network;

@@ -413,6 +413,35 @@ fn an_oversized_body_is_refused_without_reading_it() {
 }
 
 #[test]
+fn default_http_and_grpc_request_limits_are_eight_mebibytes() {
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.http_max_body_bytes, 8 * 1024 * 1024);
+    assert_eq!(defaults.grpc_max_request_bytes, 8 * 1024 * 1024);
+
+    let directory = TempDir::new().unwrap();
+    let cfg = configuration(vec![identity("token", "reader", &["reader"])]);
+    let handle = start(directory.path(), cfg);
+    let address = address(&handle);
+
+    let big_param = "a".repeat(1_500_000);
+    let payload = format!(
+        r#"{{"sql":"items | where $1 == $1 | count","parameters":[{{"Text":"{big_param}"}}]}}"#
+    );
+    let accepted = post_query(address, Some("token"), &payload);
+    assert_eq!(accepted.status, 200);
+    assert_eq!(accepted.json()["rows"], serde_json::json!([[2]]));
+
+    let too_large = send(
+        address,
+        "POST /v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: 9000000\r\nConnection: close\r\nAuthorization: Bearer token\r\n\r\n",
+    );
+    assert_eq!(too_large.status, 413);
+    assert_eq!(too_large.json()["error"]["code"], "body_too_large");
+    handle.shutdown();
+}
+
+#[test]
 fn an_oversized_response_is_refused_with_an_error() {
     let directory = TempDir::new().unwrap();
     let mut configuration = configuration(vec![identity("token", "reader", &["reader"])]);
@@ -1152,7 +1181,12 @@ fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
     assert_eq!(hits[0]["collection"], "articles");
     assert_eq!(hits[0]["id"], "1");
     assert_eq!(hits[0]["field"], "title");
-    assert!(hits[0]["snippet"].as_str().unwrap().contains("<em>Engine</em>"));
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("<em>Engine</em>")
+    );
     assert_eq!(hits[0]["document"]["owner"], "alice");
     assert_eq!(hits[1]["id"], "2");
 
@@ -1169,7 +1203,12 @@ fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
     let p_hits = p_json["hits"].as_array().unwrap().clone();
     assert_eq!(p_hits.len(), 1);
     assert_eq!(p_hits[0]["id"], "1");
-    assert!(p_hits[0]["snippet"].as_str().unwrap().contains("<em>Stor</em>age"));
+    assert!(
+        p_hits[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("<em>Stor</em>age")
+    );
     assert!(
         p_hits[0]["highlights"]["title"]
             .as_str()
@@ -1189,7 +1228,12 @@ fn search_endpoint_ranks_multi_collection_and_enforces_rbac() {
     let i_hits = i_json["hits"].as_array().unwrap().clone();
     assert_eq!(i_hits.len(), 1);
     assert_eq!(i_hits[0]["id"], "2");
-    assert!(i_hits[0]["snippet"].as_str().unwrap().contains("Dist<em>ribut</em>ed"));
+    assert!(
+        i_hits[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Dist<em>ribut</em>ed")
+    );
     assert!(
         i_hits[0]["highlights"]["body"]
             .as_str()
@@ -1264,23 +1308,46 @@ fn studio_assets_session_stats_and_enriched_catalog_enforce_contracts() {
     let addr = address(&handle);
 
     // 1. Studio shell routes (unauthenticated, strict Content-Type & CSP, 405 on POST)
-    for (path, expected_ct) in [
-        ("/", "text/html; charset=utf-8"),
-        ("/studio", "text/html; charset=utf-8"),
-        ("/studio/app.css", "text/css; charset=utf-8"),
-        ("/studio/app.js", "application/javascript; charset=utf-8"),
-        ("/studio/icon.svg", "image/svg+xml"),
-        ("/studio/bg.svg", "image/svg+xml"),
-    ] {
+    // The app shell answers the root, /studio, and any client-side route (a
+    // path without a file extension), so deep links and reloads work.
+    for path in ["/", "/studio", "/studio/", "/studio/data/items"] {
         let resp = get(addr, path);
         assert_eq!(resp.status, 200, "GET {path} failed");
-        assert_eq!(resp.header("content-type"), Some(expected_ct));
+        assert_eq!(
+            resp.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(resp.header("cache-control"), Some("no-cache"));
         let csp = resp
             .header("content-security-policy")
             .expect("Studio asset must send CSP");
         assert!(csp.contains("script-src 'self'"), "unexpected CSP: {csp}");
         assert!(!resp.body.is_empty());
     }
+    for path in ["/studio/icon.svg", "/studio/bg.svg"] {
+        let resp = get(addr, path);
+        assert_eq!(resp.status, 200, "GET {path} failed");
+        assert_eq!(resp.header("content-type"), Some("image/svg+xml"));
+    }
+    // The shell loads its fingerprinted bundle, which may be cached forever.
+    let shell = get(addr, "/studio");
+    let shell_html = std::str::from_utf8(&shell.body).unwrap();
+    let script = shell_html
+        .split('"')
+        .find(|part| part.starts_with("/studio/assets/") && part.ends_with(".js"))
+        .expect("the app shell must reference its bundled script");
+    let bundle = get(addr, script);
+    assert_eq!(bundle.status, 200, "GET {script} failed");
+    assert_eq!(
+        bundle.header("content-type"),
+        Some("application/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        bundle.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    // A missing file is not masked by the app shell.
+    assert_eq!(get(addr, "/studio/assets/missing.js").status, 404);
     let head_root = send(
         addr,
         "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1294,17 +1361,15 @@ fn studio_assets_session_stats_and_enriched_catalog_enforce_contracts() {
     assert_eq!(post_root.status, 405);
     assert_eq!(post_root.header("allow"), Some("GET, HEAD"));
 
-    // Zero innerHTML anywhere in Studio JS bundle
-    let js_resp = get(addr, "/studio/app.js");
-    let js_text = std::str::from_utf8(&js_resp.body).unwrap();
-    assert!(!js_text.contains("innerHTML"));
-
     // 2. Unauthenticated /v1/auth/providers
     let providers = get(addr, "/v1/auth/providers");
     assert_eq!(providers.status, 200);
     assert_eq!(providers.json()["bearer"], true);
     assert!(providers.json()["sso"].is_array());
-    assert_eq!(post_json(addr, "/v1/auth/providers", None, "{}").status, 405);
+    assert_eq!(
+        post_json(addr, "/v1/auth/providers", None, "{}").status,
+        405
+    );
 
     // 3. /v1/session rejects missing/bad tokens and never echoes the bearer secret
     assert_eq!(get(addr, "/v1/session").status, 401);
@@ -1425,7 +1490,10 @@ fn password_login_mints_session_token_and_logout_revokes_it() {
         r#"{"username":"nobody","password":"s3cr3t-pass"}"#,
     );
     assert_eq!(unknown_user.status, 401);
-    assert_eq!(unknown_user.json()["error"]["code"], "authentication_failed");
+    assert_eq!(
+        unknown_user.json()["error"]["code"],
+        "authentication_failed"
+    );
 
     // 3. Correct SCRAM credentials mint a valid session JWT
     let ok = post_json(

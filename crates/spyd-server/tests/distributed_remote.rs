@@ -84,14 +84,19 @@ fn start_participant(collection: &str, token: &str) -> Participant {
 /// A statement through a client connection, for the assertions.
 fn query(port: u16, token: &str, sql: &str) -> Response {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let authenticated = send(
         &mut stream,
         &Request::Authenticate {
             token: token.to_owned(),
         },
     );
-    assert!(matches!(authenticated, Response::Authenticated { .. }), "{authenticated:?}");
+    assert!(
+        matches!(authenticated, Response::Authenticated { .. }),
+        "{authenticated:?}"
+    );
     send(
         &mut stream,
         &Request::Query {
@@ -160,8 +165,16 @@ fn one_transaction_commits_on_two_separate_servers() {
     )
     .unwrap();
 
-    assert_eq!(count(left.port, "left-token", "left_rows"), 1, "the left server wrote its row");
-    assert_eq!(count(right.port, "right-token", "right_rows"), 1, "the right server wrote its row");
+    assert_eq!(
+        count(left.port, "left-token", "left_rows"),
+        1,
+        "the left server wrote its row"
+    );
+    assert_eq!(
+        count(right.port, "right-token", "right_rows"),
+        1,
+        "the right server wrote its row"
+    );
     // Neither participant is left holding an intent or a decision: the
     // transaction is finished, not merely written.
     assert!(left.database.prepared_intents().unwrap().is_empty());
@@ -177,10 +190,18 @@ fn a_participant_that_cannot_prepare_is_not_left_holding_an_intent() {
         listener.local_addr().unwrap().port()
     };
     let intents = vec![
-        prepared(&live.database, "live", r#"live_rows | insert { id: 1, note: "one" }"#),
+        prepared(
+            &live.database,
+            "live",
+            r#"live_rows | insert { id: 1, note: "one" }"#,
+        ),
         // The second intent is prepared against the live database so the intent
         // itself is valid; the failure is the socket, not the intent.
-        prepared(&live.database, "dead", r#"live_rows | insert { id: 9, note: "nine" }"#),
+        prepared(
+            &live.database,
+            "dead",
+            r#"live_rows | insert { id: 9, note: "nine" }"#,
+        ),
     ];
     let error = commit_remote(
         &[
@@ -230,7 +251,10 @@ fn an_undecided_intent_stays_locked_until_its_remote_coordinator_decides() {
             intent: base64_encode(&intent.encode()),
         },
     );
-    assert!(matches!(prepared_answer, Response::Prepared { .. }), "{prepared_answer:?}");
+    assert!(
+        matches!(prepared_answer, Response::Prepared { .. }),
+        "{prepared_answer:?}"
+    );
     // ...and then nothing. No `Decide` is sent.
     assert_eq!(
         participant.database.prepared_intents().unwrap().len(),
@@ -251,7 +275,9 @@ fn an_undecided_intent_stays_locked_until_its_remote_coordinator_decides() {
         .execute(r#"orphan_rows | insert { id: 1, note: "other" }"#)
         .unwrap_err();
     assert!(
-        conflict.to_string().contains("prepared distributed transaction 7"),
+        conflict
+            .to_string()
+            .contains("prepared distributed transaction 7"),
         "{conflict}"
     );
 
@@ -271,7 +297,10 @@ fn an_undecided_intent_stays_locked_until_its_remote_coordinator_decides() {
             record: base64_encode(&abort.encode()),
         },
     );
-    assert!(matches!(decided, Response::Decided { transaction: 7 }), "{decided:?}");
+    assert!(
+        matches!(decided, Response::Decided { transaction: 7 }),
+        "{decided:?}"
+    );
     assert!(participant.database.prepared_intents().unwrap().is_empty());
     assert_eq!(
         count(participant.port, "orphan-token", "orphan_rows"),
@@ -320,7 +349,10 @@ fn a_decision_read_back_from_another_server_is_commit() {
             record: base64_encode(&record.encode()),
         },
     );
-    assert!(matches!(decided, Response::Decided { transaction: 3 }), "{decided:?}");
+    assert!(
+        matches!(decided, Response::Decided { transaction: 3 }),
+        "{decided:?}"
+    );
     let asked = send(
         &mut stream,
         &Request::Decide {

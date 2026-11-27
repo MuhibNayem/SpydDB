@@ -180,6 +180,9 @@ impl FreeList {
 }
 
 /// The route taken to reach a leaf, captured before any lock is held.
+/// Leaves a run of deletes left underfull, each once, with a key it held.
+pub type UnderfullLeaves = Vec<(PageId, Vec<u8>)>;
+
 struct Descent {
     /// Identifiers of the interior nodes from the root down to the leaf's parent.
     ancestors: Vec<PageId>,
@@ -814,6 +817,8 @@ impl BTree {
 
     /// Remove a run of keys, in ascending order, without merging.
     ///
+    /// See [`UnderfullLeaves`] for what it hands back.
+    ///
     /// Keys that land in the same leaf are removed from it together, with one
     /// rewrite of the page. It answers how many keys were present and every
     /// non-root leaf the run left underfull, once each, for
@@ -822,7 +827,7 @@ impl BTree {
         &self,
         keys: &[Vec<u8>],
         lsn: LogSequenceNumber,
-    ) -> SpydResult<(usize, Vec<(PageId, Vec<u8>)>)> {
+    ) -> SpydResult<(usize, UnderfullLeaves)> {
         let _structure = self.structure.read();
         let mut removed = 0usize;
         let mut underfull = Vec::new();

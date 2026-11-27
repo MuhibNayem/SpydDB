@@ -72,66 +72,71 @@ pub fn render_connection_modal(
                 });
                 cols[0].separator();
 
-                ScrollArea::vertical().max_height(340.0).show(&mut cols[0], |ui| {
-                    let mut remove_idx = None;
-                    for (idx, prof) in profiles.iter().enumerate() {
-                        let is_sel = idx == *selected_idx;
-                        egui::Frame::new()
-                            .fill(if is_sel {
-                                palette.bg_selected
-                            } else {
-                                palette.bg_elevated
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if is_sel {
-                                    palette.accent
+                ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(&mut cols[0], |ui| {
+                        let mut remove_idx = None;
+                        for (idx, prof) in profiles.iter().enumerate() {
+                            let is_sel = idx == *selected_idx;
+                            egui::Frame::new()
+                                .fill(if is_sel {
+                                    palette.bg_selected
                                 } else {
-                                    palette.border_subtle
-                                },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let env_color = match prof.environment {
-                                        Environment::Local => palette.teal,
-                                        Environment::Development => palette.accent,
-                                        Environment::Staging => palette.warning,
-                                        Environment::Production => palette.danger,
-                                    };
-                                    pill_badge(ui, prof.environment.label(), env_color);
-                                    if ui
-                                        .selectable_label(is_sel, RichText::new(&prof.name).strong())
-                                        .clicked()
-                                    {
-                                        *selected_idx = idx;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if profiles.len() > 1
-                                                && ui.small_button("🗑").clicked()
-                                            {
-                                                remove_idx = Some(idx);
-                                            }
-                                        },
+                                    palette.bg_elevated
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_sel {
+                                        palette.accent
+                                    } else {
+                                        palette.border_subtle
+                                    },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let env_color = match prof.environment {
+                                            Environment::Local => palette.teal,
+                                            Environment::Development => palette.accent,
+                                            Environment::Staging => palette.warning,
+                                            Environment::Production => palette.danger,
+                                        };
+                                        pill_badge(ui, prof.environment.label(), env_color);
+                                        if ui
+                                            .selectable_label(
+                                                is_sel,
+                                                RichText::new(&prof.name).strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            *selected_idx = idx;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if profiles.len() > 1
+                                                    && ui.small_button("🗑").clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(prof.summary())
+                                            .font(FontId::monospace(10.5))
+                                            .color(palette.text_muted),
                                     );
                                 });
-                                ui.label(
-                                    RichText::new(prof.summary())
-                                        .font(FontId::monospace(10.5))
-                                        .color(palette.text_muted),
-                                );
-                            });
-                        ui.add_space(4.0);
-                    }
-                    if let Some(i) = remove_idx {
-                        profiles.remove(i);
-                        *selected_idx = (*selected_idx).min(profiles.len().saturating_sub(1));
-                        action = Some(ModalAction::SaveProfiles);
-                    }
-                });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(i) = remove_idx {
+                            profiles.remove(i);
+                            *selected_idx = (*selected_idx).min(profiles.len().saturating_sub(1));
+                            action = Some(ModalAction::SaveProfiles);
+                        }
+                    });
 
                 // Right: Selected profile editor
                 if let Some(prof) = profiles.get_mut(*selected_idx) {
@@ -153,7 +158,11 @@ pub fn render_connection_modal(
                         egui::ComboBox::from_id_salt("prof_env")
                             .selected_text(prof.environment.label())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut prof.environment, Environment::Local, "LOCAL");
+                                ui.selectable_value(
+                                    &mut prof.environment,
+                                    Environment::Local,
+                                    "LOCAL",
+                                );
                                 ui.selectable_value(
                                     &mut prof.environment,
                                     Environment::Development,
@@ -187,7 +196,9 @@ pub fn render_connection_modal(
                                     *data_dir = PathBuf::from(&path_str);
                                 }
                                 if ui.button("Browse…").clicked()
-                                    && let Some(dir) = crate::file_dialog::pick_folder("Select SpydDB Data Directory")
+                                    && let Some(dir) = crate::file_dialog::pick_folder(
+                                        "Select SpydDB Data Directory",
+                                    )
                                 {
                                     *data_dir = dir;
                                 }
@@ -247,8 +258,7 @@ pub fn render_connection_modal(
                                     cols[1].label("Token (or $ENV_VAR):");
                                     let hide_secret = !token.starts_with('$');
                                     cols[1].add(
-                                        egui::TextEdit::singleline(token)
-                                            .password(hide_secret),
+                                        egui::TextEdit::singleline(token).password(hide_secret),
                                     );
                                 }
                                 WireAuth::Password { user, password } => {
@@ -278,7 +288,8 @@ pub fn render_connection_modal(
                                     };
                                 }
                                 if ui.button("…").clicked()
-                                    && let Some(file) = crate::file_dialog::pick_file("Select TLS CA Certificate")
+                                    && let Some(file) =
+                                        crate::file_dialog::pick_file("Select TLS CA Certificate")
                                 {
                                     *tls_ca_path = Some(file);
                                 }
@@ -303,7 +314,11 @@ pub fn render_connection_modal(
 
                     cols[1].add_space(12.0);
                     if let Err(err) = prof.validate() {
-                        cols[1].label(RichText::new(format!("⚠ {err}")).color(palette.warning).size(11.5));
+                        cols[1].label(
+                            RichText::new(format!("⚠ {err}"))
+                                .color(palette.warning)
+                                .size(11.5),
+                        );
                     }
 
                     cols[1].horizontal(|ui| {
@@ -363,7 +378,12 @@ pub fn render_collection_wizard(
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("FIELDS").size(11.0).strong().color(palette.text_muted));
+                ui.label(
+                    RichText::new("FIELDS")
+                        .size(11.0)
+                        .strong()
+                        .color(palette.text_muted),
+                );
                 if ui.small_button("+ Add Field").clicked() {
                     draft.fields.push(FieldDraft::default());
                 }
@@ -384,7 +404,11 @@ pub fn render_collection_wizard(
                             .selected_text(&field.data_type)
                             .show_ui(ui, |ui| {
                                 for ty in COMMON_TYPES {
-                                    ui.selectable_value(&mut field.data_type, (*ty).to_owned(), *ty);
+                                    ui.selectable_value(
+                                        &mut field.data_type,
+                                        (*ty).to_owned(),
+                                        *ty,
+                                    );
                                 }
                             });
                         ui.checkbox(&mut field.primary, "PK");
@@ -402,7 +426,12 @@ pub fn render_collection_wizard(
             }
 
             ui.add_space(8.0);
-            ui.label(RichText::new("GENERATED SPYDQL DDL").size(11.0).strong().color(palette.text_muted));
+            ui.label(
+                RichText::new("GENERATED SPYDQL DDL")
+                    .size(11.0)
+                    .strong()
+                    .color(palette.text_muted),
+            );
 
             match draft.to_ddl() {
                 Ok(mut ddl) => {
@@ -415,7 +444,11 @@ pub fn render_collection_wizard(
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(RichText::new("✓ Create Collection").strong().color(palette.success))
+                            .button(
+                                RichText::new("✓ Create Collection")
+                                    .strong()
+                                    .color(palette.success),
+                            )
                             .clicked()
                         {
                             action = Some(ModalAction::ExecuteDdl(ddl));

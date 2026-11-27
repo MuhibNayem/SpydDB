@@ -69,8 +69,12 @@ fn http_req(
     body: Option<&JsonValue>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
     let mut hdr = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -162,16 +166,24 @@ fn network_wal_streaming_replicates_writes_without_shared_filesystem() {
             "interval_ms": 25
         })),
     );
-    assert_eq!(follow.status, 200, "{}", String::from_utf8_lossy(&follow.body));
+    assert_eq!(
+        follow.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&follow.body)
+    );
 
-    until("standby replicates DDL + DML + update + delete over HTTP", || {
-        let q = exec_sql(s_addr, "orders | sort id asc");
-        if q.status != 200 {
-            return false;
-        }
-        let rows = q.json()["rows"].as_array().cloned().unwrap_or_default();
-        rows.len() == 2 && rows[0][2] == json!(15) && rows[1][0] == json!(3)
-    });
+    until(
+        "standby replicates DDL + DML + update + delete over HTTP",
+        || {
+            let q = exec_sql(s_addr, "orders | sort id asc");
+            if q.status != 200 {
+                return false;
+            }
+            let rows = q.json()["rows"].as_array().cloned().unwrap_or_default();
+            rows.len() == 2 && rows[0][2] == json!(15) && rows[1][0] == json!(3)
+        },
+    );
 
     // Live incremental streaming after initial catch-up.
     assert_eq!(
@@ -187,7 +199,13 @@ fn network_wal_streaming_replicates_writes_without_shared_filesystem() {
         q.status == 200 && q.json()["rows"].as_array().is_some_and(|r| r.len() == 3)
     });
 
-    let st = http_req(s_addr, "GET", "/v1/replication/status", Some("admin-tok"), None);
+    let st = http_req(
+        s_addr,
+        "GET",
+        "/v1/replication/status",
+        Some("admin-tok"),
+        None,
+    );
     assert_eq!(st.status, 200);
     let st_json = st.json();
     assert_eq!(st_json["fencing"]["role"], "standby");
@@ -356,10 +374,19 @@ fn split_brain_promotion_refused_until_lease_expires() {
 
     until("standby observed active primary lease", || {
         let q = exec_sql(s_addr, "items | count");
-        let st = http_req(s_addr, "GET", "/v1/replication/status", Some("admin-tok"), None);
+        let st = http_req(
+            s_addr,
+            "GET",
+            "/v1/replication/status",
+            Some("admin-tok"),
+            None,
+        );
         q.status == 200
             && q.json()["rows"] == json!([[1]])
-            && st.json()["observed_primary_lease_until_us"].as_i64().unwrap_or(0) > 0
+            && st.json()["observed_primary_lease_until_us"]
+                .as_i64()
+                .unwrap_or(0)
+                > 0
     });
 
     // Partition / kill primary while lease is still active.
@@ -372,7 +399,12 @@ fn split_brain_promotion_refused_until_lease_expires() {
         Some("admin-tok"),
         Some(&json!({ "node_id": "standby-failover", "lease_ttl_ms": 5_000 })),
     );
-    assert_eq!(blocked.status, 409, "{}", String::from_utf8_lossy(&blocked.body));
+    assert_eq!(
+        blocked.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&blocked.body)
+    );
     assert_eq!(blocked.json()["error"]["code"], "split_brain_risk");
 
     // Wait past primary lease TTL, then promotion succeeds safely.

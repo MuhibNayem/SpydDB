@@ -88,13 +88,21 @@ impl Binder {
         }
     }
 
-    pub fn bind_field_value(&mut self, value: Value, field_type: &FieldType) -> Result<String, Error> {
+    pub fn bind_field_value(
+        &mut self,
+        value: Value,
+        field_type: &FieldType,
+    ) -> Result<String, Error> {
         let param = BoundParam::for_field(value, field_type)?;
         Ok(self.bind_param(&param))
     }
 
     /// Substitute `?` placeholders inside `template` with `$1, $2, ...`.
-    pub fn bind_template(&mut self, template: &str, params: &[BoundParam]) -> Result<String, Error> {
+    pub fn bind_template(
+        &mut self,
+        template: &str,
+        params: &[BoundParam],
+    ) -> Result<String, Error> {
         let expected = template.bytes().filter(|&b| b == b'?').count();
         if expected != params.len() {
             return Err(Error::Value(format!(
@@ -185,7 +193,7 @@ impl CompatibleParam<Option<Vec<u8>>> for &[u8] {
 
 impl CompatibleParam<Option<Decimal>> for &str {
     fn into_bound_param(self, field_type: &FieldType) -> Result<BoundParam, Error> {
-        < &str as CompatibleParam<Decimal> >::into_bound_param(self, field_type)
+        <&str as CompatibleParam<Decimal>>::into_bound_param(self, field_type)
     }
 }
 
@@ -331,7 +339,11 @@ pub struct Order {
 }
 
 impl Order {
-    pub fn from_column(name: &str, descending: bool, nulls: Option<NullsOrder>) -> Result<Self, Error> {
+    pub fn from_column(
+        name: &str,
+        descending: bool,
+        nulls: Option<NullsOrder>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             sql: quote_identifier(name)?,
             params: Vec::new(),
@@ -672,11 +684,7 @@ impl From<Expr> for Arg {
 }
 
 fn validated_fn_name(name: &str) -> Result<&str, Error> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(Error::Value(format!("invalid SpydQL function `{name}`")));
     }
     Ok(name)

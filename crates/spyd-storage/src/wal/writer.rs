@@ -1015,12 +1015,17 @@ mod tests {
                 .open(dir.path().join(segment::segment_file_name(0)))
                 .unwrap();
             file.seek(SeekFrom::Start(end_of_b)).unwrap();
-            file.write_all(&[0x2A, 0, 0, 0, 0x99, 0x17, 0, 1, 2, 3]).unwrap();
+            file.write_all(&[0x2A, 0, 0, 0, 0x99, 0x17, 0, 1, 2, 3])
+                .unwrap();
             file.sync_all().unwrap();
         }
         {
             let writer = WalWriter::open(dir.path(), &cfg).unwrap();
-            assert_eq!(writer.repair().discarded_bytes, 10, "only the torn bytes are discarded");
+            assert_eq!(
+                writer.repair().discarded_bytes,
+                10,
+                "only the torn bytes are discarded"
+            );
             assert_eq!(insert(&writer, "c"), 3);
             writer.close().unwrap();
         }

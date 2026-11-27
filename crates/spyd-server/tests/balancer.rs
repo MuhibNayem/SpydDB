@@ -13,7 +13,9 @@ use std::time::Duration;
 use spyd_core::config::{NetworkConfig, SpydConfig};
 use spyd_query::Database;
 use spyd_server::balancer::{BackendConfig, BalancerConfig};
-use spyd_server::protocol::{Request, Response, decode_response, encode_request, read_frame, write_frame};
+use spyd_server::protocol::{
+    Request, Response, decode_response, encode_request, read_frame, write_frame,
+};
 use spyd_server::{ClientIdentity, Server, ServerConfig};
 use tempfile::TempDir;
 
@@ -40,9 +42,7 @@ fn start_server(
         .execute("create collection origin { id: u64 primary, server: text }")
         .unwrap();
     database
-        .execute(&format!(
-            "origin | insert {{ id: 1, server: \"{name}\" }}"
-        ))
+        .execute(&format!("origin | insert {{ id: 1, server: \"{name}\" }}"))
         .unwrap();
     let server_config = ServerConfig {
         bind_address: "127.0.0.1".to_owned(),
@@ -60,8 +60,12 @@ fn start_server(
     database
         .execute("create role reader { grant select on collection(origin) }")
         .unwrap();
-    let handle =
-        Server::start(Arc::clone(&database), configuration(directory), server_config).unwrap();
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory),
+        server_config,
+    )
+    .unwrap();
     let port = handle.address().port();
     // The database must outlive the handle, so it is leaked into the handle's
     // process: a test binary that drops it would close the store underneath.
@@ -71,7 +75,9 @@ fn start_server(
 
 fn query(address: std::net::SocketAddr, token: &str, sql: &str) -> Response {
     let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let authenticated = send(
         &mut stream,
         &Request::Authenticate {
@@ -162,7 +168,11 @@ fn the_balancer_sends_clients_to_both_backends() {
     let state = balancer.state();
     assert_eq!(state.accepted, 6, "the balancer accepted every client");
     assert_eq!(
-        state.backends.iter().map(|backend| backend.chosen).sum::<u64>(),
+        state
+            .backends
+            .iter()
+            .map(|backend| backend.chosen)
+            .sum::<u64>(),
         6,
         "and sent every one to a backend"
     );
@@ -254,7 +264,9 @@ fn a_balancer_with_no_reachable_backend_closes_the_client() {
     })
     .unwrap();
     let mut stream = TcpStream::connect(balancer.address()).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     // The balancer closes the client rather than leaving it waiting, so a read
     // answers end-of-stream instead of a timeout.
     let mut buffer = [0u8; 1];
@@ -302,8 +314,12 @@ fn every_byte_of_a_large_answer_crosses_the_proxy() {
     database
         .execute("create role reader { grant select on collection(payload) }")
         .unwrap();
-    let handle =
-        Server::start(Arc::clone(&database), configuration(directory.path()), server_config).unwrap();
+    let handle = Server::start(
+        Arc::clone(&database),
+        configuration(directory.path()),
+        server_config,
+    )
+    .unwrap();
     let port = handle.address().port();
     std::mem::forget(database);
     let balancer = spyd_server::balancer::start(BalancerConfig::new(
@@ -346,7 +362,9 @@ fn the_metrics_endpoint_reports_every_backend() {
     // Drive one client through the proxy so the counters are not all zero.
     let address = balancer.address();
     let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let authenticated = send(
         &mut stream,
         &Request::Authenticate {
@@ -359,7 +377,8 @@ fn the_metrics_endpoint_reports_every_backend() {
     );
 
     let mut http = TcpStream::connect(metrics).unwrap();
-    http.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     http.write_all(b"GET /metrics HTTP/1.1\r\nhost: localhost\r\n\r\n")
         .unwrap();
     let mut body = String::new();
@@ -386,7 +405,8 @@ fn the_metrics_endpoint_reports_every_backend() {
     // An unknown route is not a 200, so a scrape of a typo does not silently
     // look healthy.
     let mut http = TcpStream::connect(metrics).unwrap();
-    http.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     http.write_all(b"GET /nope HTTP/1.1\r\nhost: localhost\r\n\r\n")
         .unwrap();
     let mut body = String::new();

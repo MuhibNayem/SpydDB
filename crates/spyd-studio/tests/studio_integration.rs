@@ -213,7 +213,11 @@ fn collection_wizard_ddl_parses_as_valid_spydql() {
     };
     let ddl = draft.to_ddl().unwrap();
     let diag = check_syntax(&ddl).unwrap();
-    assert!(diag.is_ok, "generated DDL failed to parse: {ddl}\n{}", diag.message);
+    assert!(
+        diag.is_ok,
+        "generated DDL failed to parse: {ddl}\n{}",
+        diag.message
+    );
 }
 
 #[test]

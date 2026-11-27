@@ -311,10 +311,14 @@ impl ShardCatalog {
 
     pub fn decode_envelope(raw: &[u8]) -> SpydResult<Self> {
         if raw.len() < 16 {
-            return Err(SpydError::Corruption("truncated shard catalog envelope".to_owned()));
+            return Err(SpydError::Corruption(
+                "truncated shard catalog envelope".to_owned(),
+            ));
         }
         if &raw[0..8] != SHARD_MAGIC {
-            return Err(SpydError::Corruption("invalid shard catalog magic header".to_owned()));
+            return Err(SpydError::Corruption(
+                "invalid shard catalog magic header".to_owned(),
+            ));
         }
         let version = u32::from_be_bytes(raw[8..12].try_into().unwrap());
         if version != SHARD_FORMAT_VERSION {
@@ -425,9 +429,7 @@ impl ShardCatalog {
                         (None, None) => Ordering::Equal,
                         (None, Some(_)) => Ordering::Less,
                         (Some(_), None) => Ordering::Greater,
-                        (Some(x), Some(y)) => {
-                            compare_shard_keys(x, y).unwrap_or(Ordering::Equal)
-                        }
+                        (Some(x), Some(y)) => compare_shard_keys(x, y).unwrap_or(Ordering::Equal),
                     });
                     if sorted[0].range_start.is_some() {
                         return Err(SpydError::InvalidArgument(
@@ -435,11 +437,10 @@ impl ShardCatalog {
                         ));
                     }
                     for pair in sorted.windows(2) {
-                        if pair[0].range_end.is_none()
-                            || pair[0].range_end != pair[1].range_start
-                        {
+                        if pair[0].range_end.is_none() || pair[0].range_end != pair[1].range_start {
                             return Err(SpydError::InvalidArgument(
-                                "range shards must be contiguous without gaps or overlaps".to_owned(),
+                                "range shards must be contiguous without gaps or overlaps"
+                                    .to_owned(),
                             ));
                         }
                     }
@@ -641,10 +642,12 @@ impl ShardedCollection {
                     .find(|s| s.hash_start <= h && h <= s.hash_end)
             }
             ShardStrategy::Range => self.shards.iter().find(|s| {
-                let ge_start = s
-                    .range_start
-                    .as_ref()
-                    .is_none_or(|lo| matches!(compare_shard_keys(val, lo), Some(Ordering::Greater | Ordering::Equal)));
+                let ge_start = s.range_start.as_ref().is_none_or(|lo| {
+                    matches!(
+                        compare_shard_keys(val, lo),
+                        Some(Ordering::Greater | Ordering::Equal)
+                    )
+                });
                 let lt_end = s
                     .range_end
                     .as_ref()
@@ -671,11 +674,7 @@ impl ShardedCollection {
 
 /// Parses `sql` and narrows the target shard IDs for `collection` based on `where` predicates.
 /// Always fails safe: returns all shards if any predicate is complex, `!=`, or non-restrictive.
-pub fn prune_shards(
-    collection: &ShardedCollection,
-    sql: &str,
-    params: &[JsonValue],
-) -> Vec<u32> {
+pub fn prune_shards(collection: &ShardedCollection, sql: &str, params: &[JsonValue]) -> Vec<u32> {
     let all: BTreeSet<u32> = collection.shards.iter().map(|s| s.shard_id).collect();
     let Ok(stmt) = parse_statement(sql) else {
         return all.into_iter().collect();
@@ -767,7 +766,11 @@ fn eval_expr_shards(
             }
             let lo = resolve_const_expr(low, params)?;
             let hi = resolve_const_expr(high, params)?;
-            Some(range_overlap_shards(col, Some((&lo, true)), Some((&hi, true))))
+            Some(range_overlap_shards(
+                col,
+                Some((&lo, true)),
+                Some((&hi, true)),
+            ))
         }
         ExpressionKind::Binary {
             operator,
@@ -850,9 +853,9 @@ fn flip_op(op: BinaryOperator) -> BinaryOperator {
 
 fn is_shard_key_field(expr: &Expression, shard_key: &str) -> bool {
     match &expr.kind {
-        ExpressionKind::Field(parts) => {
-            parts.last().is_some_and(|n| n.value.eq_ignore_ascii_case(shard_key))
-        }
+        ExpressionKind::Field(parts) => parts
+            .last()
+            .is_some_and(|n| n.value.eq_ignore_ascii_case(shard_key)),
         _ => false,
     }
 }
@@ -1069,9 +1072,7 @@ impl ShardCatalog {
             .iter()
             .find(|s| s.shard_id == shard_id)
             .cloned()
-            .ok_or_else(|| {
-                SpydError::InvalidArgument(format!("shard {shard_id} not found"))
-            })?;
+            .ok_or_else(|| SpydError::InvalidArgument(format!("shard {shard_id} not found")))?;
         if orig.primary_node == to_node {
             return Err(SpydError::InvalidArgument(format!(
                 "shard {shard_id} is already hosted primarily on `{to_node}`"
@@ -1138,7 +1139,11 @@ mod tests {
         let shards = create_initial_shards(
             strategy,
             3,
-            &["node-1".to_owned(), "node-2".to_owned(), "node-3".to_owned()],
+            &[
+                "node-1".to_owned(),
+                "node-2".to_owned(),
+                "node-3".to_owned(),
+            ],
             split_points,
         )
         .unwrap();
@@ -1191,14 +1196,14 @@ mod tests {
             vec![s1]
         );
         assert_eq!(
-            prune_shards(col, "orders | where tenant_id == $1 | pick id", &[json!(42)]),
+            prune_shards(
+                col,
+                "orders | where tenant_id == $1 | pick id",
+                &[json!(42)]
+            ),
             vec![s1]
         );
-        let in_pruned = prune_shards(
-            col,
-            "orders | where tenant_id in [42, \"acct-99\"]",
-            &[],
-        );
+        let in_pruned = prune_shards(col, "orders | where tenant_id in [42, \"acct-99\"]", &[]);
         assert!(in_pruned.contains(&s1) && in_pruned.contains(&s2));
         // Negation falls back safely to all 3 shards
         assert_eq!(
@@ -1234,11 +1239,17 @@ mod tests {
         assert_eq!(col2.shards.len(), 4);
         assert_eq!(col2.route_value(&json!(1200)).unwrap().shard_id, 1);
         assert_eq!(col2.route_value(&json!(1600)).unwrap().shard_id, 3);
-        assert_eq!(col2.route_value(&json!(1600)).unwrap().primary_node, "node-3");
+        assert_eq!(
+            col2.route_value(&json!(1600)).unwrap().primary_node,
+            "node-3"
+        );
 
         // Rebalance shard 0 from node-1 to node-2
         let rb = cat.plan_rebalance("orders", 0, "node-2").unwrap();
         cat.apply_rebalance_plan("orders", rb).unwrap();
-        assert_eq!(cat.collection("orders").unwrap().shards[0].primary_node, "node-2");
+        assert_eq!(
+            cat.collection("orders").unwrap().shards[0].primary_node,
+            "node-2"
+        );
     }
 }

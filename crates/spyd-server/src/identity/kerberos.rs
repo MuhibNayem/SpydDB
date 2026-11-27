@@ -594,10 +594,7 @@ mod tests {
     fn principals_split_and_compare() {
         assert_eq!(
             split_principal("spyddb/db.example.com@EXAMPLE.COM").unwrap(),
-            (
-                "spyddb/db.example.com".to_owned(),
-                "EXAMPLE.COM".to_owned()
-            )
+            ("spyddb/db.example.com".to_owned(), "EXAMPLE.COM".to_owned())
         );
         assert!(split_principal("no-realm").is_err());
         assert!(principal_matches(

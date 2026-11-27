@@ -96,8 +96,12 @@ fn http_req(
     body: &[u8],
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -156,7 +160,15 @@ fn otlp_http_json_protobuf_gzip_and_guards() {
     let addr = server.http_address().unwrap();
 
     // 1. Unauthenticated rejected with 401
-    let unauth = http_req(addr, "POST", "/v1/traces", None, Some("application/json"), &[], b"{}");
+    let unauth = http_req(
+        addr,
+        "POST",
+        "/v1/traces",
+        None,
+        Some("application/json"),
+        &[],
+        b"{}",
+    );
     assert_eq!(unauth.status, 401);
 
     // 2. Unsupported Content-Type rejected with 415
@@ -418,7 +430,16 @@ fn otlp_http_json_protobuf_gzip_and_guards() {
     assert_eq!(r_resp.status, 200);
 
     // 8. Query APM endpoints & assert waterfall, service map, errors, flamegraph, RUM
-    let svcs = http_req(addr, "GET", "/v1/apm/services", Some("admin-tok"), None, &[], &[]).json();
+    let svcs = http_req(
+        addr,
+        "GET",
+        "/v1/apm/services",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     let svc_names: Vec<&str> = svcs["services"]
         .as_array()
         .unwrap()
@@ -443,7 +464,16 @@ fn otlp_http_json_protobuf_gzip_and_guards() {
     assert_eq!(detail["logs"].as_array().unwrap().len(), 1);
     assert_eq!(detail["profiles"].as_array().unwrap().len(), 1);
 
-    let map = http_req(addr, "GET", "/v1/apm/service-map", Some("admin-tok"), None, &[], &[]).json();
+    let map = http_req(
+        addr,
+        "GET",
+        "/v1/apm/service-map",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     let edge_keys: Vec<&str> = map["edges"]
         .as_array()
         .unwrap()
@@ -451,9 +481,80 @@ fn otlp_http_json_protobuf_gzip_and_guards() {
         .filter_map(|e| e["edge_key"].as_str())
         .collect();
     assert!(edge_keys.contains(&"api-gateway->checkout-svc|service"));
-    assert!(edge_keys.contains(&"api-gateway->postgresql|db") || edge_keys.contains(&"checkout-svc->postgresql|db"));
+    assert!(
+        edge_keys.contains(&"api-gateway->postgresql|db")
+            || edge_keys.contains(&"checkout-svc->postgresql|db")
+    );
 
-    let errs = http_req(addr, "GET", "/v1/apm/errors", Some("admin-tok"), None, &[], &[]).json();
+    // Bucketed RED metrics over a window that ends just after the test spans.
+    let ts = http_req(
+        addr,
+        "GET",
+        "/v1/apm/timeseries?range=15m&end_us=1700000001000000&buckets=10&service=checkout-svc",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
+    assert_eq!(ts["series"].as_array().unwrap().len(), 10);
+    assert_eq!(ts["truncated"], false);
+    assert!(ts["totals"]["requests"].as_u64().unwrap() >= 1);
+    assert!(ts["totals"]["errors"].as_u64().unwrap() >= 1);
+    let hist_total: u64 = ts["histogram"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(hist_total, ts["totals"]["requests"].as_u64().unwrap());
+    assert!(
+        ts["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["operation"] == "SELECT orders")
+    );
+    assert!(
+        ts["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["service"] == "api-gateway")
+    );
+    let windowed = http_req(
+        addr,
+        "GET",
+        "/v1/apm/traces?range=15m&end_us=1700000001000000",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
+    assert!(!windowed["traces"].as_array().unwrap().is_empty());
+    let outside = http_req(
+        addr,
+        "GET",
+        "/v1/apm/traces?range=15m&end_us=1600000000000000",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
+    assert!(outside["traces"].as_array().unwrap().is_empty());
+
+    let errs = http_req(
+        addr,
+        "GET",
+        "/v1/apm/errors",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     let timeout_group = errs["errors"]
         .as_array()
         .unwrap()
@@ -474,12 +575,32 @@ fn otlp_http_json_protobuf_gzip_and_guards() {
     assert_eq!(upd.status, 200);
     assert_eq!(upd.json()["status"], "resolved");
 
-    let profs = http_req(addr, "GET", "/v1/apm/profiles", Some("admin-tok"), None, &[], &[]).json();
+    let profs = http_req(
+        addr,
+        "GET",
+        "/v1/apm/profiles",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     assert_eq!(profs["flamegraph"]["value"], 100);
 
-    let rum = http_req(addr, "GET", "/v1/apm/rum", Some("admin-tok"), None, &[], &[]).json();
+    let rum = http_req(
+        addr,
+        "GET",
+        "/v1/apm/rum",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     assert_eq!(rum["total_beacons"], 1);
     assert_eq!(rum["vitals"]["p75_lcp_ms"], 1450.0);
+    assert_eq!(rum["distribution"]["lcp"]["good"], 1);
+    assert_eq!(rum["distribution"]["lcp"]["poor"], 0);
 }
 
 #[test]
@@ -658,7 +779,16 @@ fn otlp_grpc_tail_sampling_and_synthetics() {
     });
 
     // Verify fast trace `aa...` was dropped, slow `bb...` and error `cc...` were stored
-    let traces = http_req(http_addr, "GET", "/v1/apm/traces", Some("admin-tok"), None, &[], &[]).json();
+    let traces = http_req(
+        http_addr,
+        "GET",
+        "/v1/apm/traces",
+        Some("admin-tok"),
+        None,
+        &[],
+        &[],
+    )
+    .json();
     let tids: Vec<&str> = traces["traces"]
         .as_array()
         .unwrap()
@@ -720,6 +850,12 @@ fn otlp_grpc_tail_sampling_and_synthetics() {
     assert_eq!(run.status, 200);
     let runs = run.json()["runs"].as_array().unwrap().clone();
     assert_eq!(runs.len(), 2);
-    assert!(runs.iter().any(|r| r["monitor_name"] == "Health Probe" && r["status"] == "ok"));
-    assert!(runs.iter().any(|r| r["monitor_name"] == "Missing Route Probe" && r["status"] == "fail"));
+    assert!(
+        runs.iter()
+            .any(|r| r["monitor_name"] == "Health Probe" && r["status"] == "ok")
+    );
+    assert!(
+        runs.iter()
+            .any(|r| r["monitor_name"] == "Missing Route Probe" && r["status"] == "fail")
+    );
 }

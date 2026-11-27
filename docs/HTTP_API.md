@@ -229,6 +229,9 @@ starting with `.`). An endpoint whose root is not configured answers
 
 | Method and path | Body | Does |
 |---|---|---|
+| `GET /v1/admin/databases` | | Lists the databases the server serves, marking the default. |
+| `POST /v1/admin/databases` | `{"name"}` | Creates a database; its roles are copied from the database the request runs against. |
+| `DELETE /v1/admin/databases/{name}` | | Drops a database and its files. The default database and a database in use are refused. |
 | `GET /v1/admin/backups` | | Lists base backups (with their `backup.json`) and WAL archives (with their `wal.json`) in `backup_root`. |
 | `POST /v1/admin/backups` | `{"name"}` | Takes an online base backup into `backup_root/<name>`. An existing name is `409`. |
 | `POST /v1/admin/backups/verify` | `{"name"}` | Opens a temporary copy read-only and decodes every row and segment; answers the sequence, time and row count. |
@@ -248,9 +251,15 @@ marker prevents the server from opening it until the partial directory and
 marker are reviewed and removed. Backup and WAL archive requests
 reserve new directories atomically and remove their partial output on failure.
 
-A base backup of a Raft-replicated database is refused
-(`cluster backups require consensus snapshot coordination`): a consistent
-cluster snapshot is not implemented yet.
+A base backup of a Raft-replicated database runs on the group leader; a
+follower refuses it. The leader passes a quorum read barrier, which proves
+every acknowledged write is applied there. It then copies the application
+state at one Raft index, while committed entries wait to apply. The node's
+Raft log, hard state and cluster binding are left out, so the backup restores
+as a standalone database. `backup.json` records the index as
+`consensus_index`. A group member refuses to archive its WAL: that log holds
+the node's Raft entries, and its positions don't match a cluster backup. So
+point-in-time restore past a base backup is for standalone databases.
 
 ## Errors
 
@@ -291,7 +300,7 @@ error is logged with the request and query identifiers.
 
 | Setting or constant | Default | Bound |
 |---|---|---|
-| `http_max_body_bytes` | 1 MiB | 64 MiB |
+| `http_max_body_bytes` | 8 MiB | 64 MiB |
 | `http_max_response_bytes` | 32 MiB | 256 MiB |
 | `http_request_timeout_secs` | 15 s | 1–3600 s |
 | one statement | — | 1 MiB |

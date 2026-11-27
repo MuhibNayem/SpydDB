@@ -83,9 +83,13 @@ pub fn render_inspector(
             });
 
             ui.label(
-                RichText::new(format!("Row #{} • Column #{}", sel.row_idx + 1, sel.col_idx + 1))
-                    .size(11.0)
-                    .color(palette.text_muted),
+                RichText::new(format!(
+                    "Row #{} • Column #{}",
+                    sel.row_idx + 1,
+                    sel.col_idx + 1
+                ))
+                .size(11.0)
+                .color(palette.text_muted),
             );
             ui.add_space(8.0);
 

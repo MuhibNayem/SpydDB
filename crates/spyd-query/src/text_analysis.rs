@@ -187,9 +187,7 @@ pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<
 
         for j in low..=high {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut d = (prev1[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev1[j - 1] + cost);
+            let mut d = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d = d.min(prev2[j - 2] + 1);
             }
@@ -316,10 +314,7 @@ pub fn stem_english(word: &str) -> String {
         }
     } else if ends_with(&b, b"us") || ends_with(&b, b"ss") {
         // do nothing
-    } else if ends_with(&b, b"s")
-        && b.len() >= 3
-        && b[..b.len() - 2].iter().any(|&c| is_vowel(c))
-    {
+    } else if ends_with(&b, b"s") && b.len() >= 3 && b[..b.len() - 2].iter().any(|&c| is_vowel(c)) {
         b.truncate(b.len() - 1);
     }
     clamp_regions(&b, &mut r1, &mut r2);
@@ -630,7 +625,10 @@ mod tests {
     fn diacritic_folding_handles_precomposed_decomposed_and_ligatures() {
         assert_eq!(fold_diacritics("Café crème"), "cafe creme");
         assert_eq!(fold_diacritics("cafe\u{0301}"), "cafe");
-        assert_eq!(fold_diacritics("Straße Über Æther Œuvre"), "strasse uber aether oeuvre");
+        assert_eq!(
+            fold_diacritics("Straße Über Æther Œuvre"),
+            "strasse uber aether oeuvre"
+        );
         assert_eq!(fold_diacritics("Søren Łódź Dvořák"), "soren lodz dvorak");
         assert_eq!(fold_diacritics("İSTANBUL"), "istanbul");
         // Non-Latin characters stay intact (lowercased).
@@ -639,7 +637,14 @@ mod tests {
 
     #[test]
     fn fold_diacritics_with_offsets_preserves_utf8_and_nfd_spans() {
-        for sample in ["Database", "Café", "Cafe\u{0301}", "Straße", "Æther", "İstan"] {
+        for sample in [
+            "Database",
+            "Café",
+            "Cafe\u{0301}",
+            "Straße",
+            "Æther",
+            "İstan",
+        ] {
             let mapped = fold_diacritics_with_offsets(sample);
             assert_eq!(mapped.folded, fold_diacritics(sample));
             for char_idx in 0..mapped.folded.chars().count() {
@@ -693,11 +698,23 @@ mod tests {
 
     #[test]
     fn bounded_damerau_levenshtein_checks_transpositions_and_bounds() {
-        assert_eq!(damerau_levenshtein_bounded("database", "database", 2), Some(0));
-        assert_eq!(damerau_levenshtein_bounded("databse", "database", 1), Some(1));
+        assert_eq!(
+            damerau_levenshtein_bounded("database", "database", 2),
+            Some(0)
+        );
+        assert_eq!(
+            damerau_levenshtein_bounded("databse", "database", 1),
+            Some(1)
+        );
         assert_eq!(damerau_levenshtein_bounded("engne", "engine", 1), Some(1));
-        assert_eq!(damerau_levenshtein_bounded("algortihm", "algorithm", 2), Some(1));
-        assert_eq!(damerau_levenshtein_bounded("algrithm", "algorithm", 1), Some(1));
+        assert_eq!(
+            damerau_levenshtein_bounded("algortihm", "algorithm", 2),
+            Some(1)
+        );
+        assert_eq!(
+            damerau_levenshtein_bounded("algrithm", "algorithm", 1),
+            Some(1)
+        );
         assert_eq!(damerau_levenshtein_bounded("serch", "search", 2), Some(1));
         assert_eq!(damerau_levenshtein_bounded("xyzabc", "algorithm", 2), None);
         assert_eq!(damerau_levenshtein_bounded("databse", "database", 0), None);

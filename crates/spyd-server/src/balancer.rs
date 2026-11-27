@@ -340,9 +340,7 @@ pub fn start(config: BalancerConfig) -> SpydResult<BalancerHandle> {
         std::thread::Builder::new()
             .name("spyddb-balancer-accept".to_owned())
             .spawn(move || {
-                accept_loop(
-                    listener, backends, stopped, accepted, failed, config,
-                );
+                accept_loop(listener, backends, stopped, accepted, failed, config);
             })
             .map_err(|error| {
                 SpydError::Internal(format!("the balancer acceptor cannot start: {error}"))
@@ -369,9 +367,7 @@ pub fn start(config: BalancerConfig) -> SpydResult<BalancerHandle> {
                     }
                 })
                 .map_err(|error| {
-                    SpydError::Internal(format!(
-                        "the balancer health thread cannot start: {error}"
-                    ))
+                    SpydError::Internal(format!("the balancer health thread cannot start: {error}"))
                 })?,
         )
     };
@@ -473,7 +469,11 @@ fn metrics_loop(
                     accepted: accepted.load(Ordering::Relaxed),
                     failed_connections: failed.load(Ordering::Relaxed),
                 };
-                ("200 OK", "text/plain; version=0.0.4", crate::metrics::balancer_exposition(&state))
+                (
+                    "200 OK",
+                    "text/plain; version=0.0.4",
+                    crate::metrics::balancer_exposition(&state),
+                )
             }
             "/healthz" => ("200 OK", "text/plain", "ok\n".to_owned()),
             _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
@@ -687,7 +687,11 @@ mod tests {
         a.connections.store(3, Ordering::Relaxed);
         b.connections.store(1, Ordering::Relaxed);
         let backends = vec![Arc::clone(&a), Arc::clone(&b)];
-        assert_eq!(choose(&backends, &[], &Rotation::default()), Some(1), "the less busy one");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            Some(1),
+            "the less busy one"
+        );
     }
 
     #[test]
@@ -702,18 +706,30 @@ mod tests {
         let backends = vec![Arc::clone(&heavy), Arc::clone(&light)];
         let mut held = 1u64;
         for _ in 0..3 {
-            assert_eq!(choose(&backends, &[], &Rotation::default()), Some(0), "the weighted one first");
+            assert_eq!(
+                choose(&backends, &[], &Rotation::default()),
+                Some(0),
+                "the weighted one first"
+            );
             held += 1;
             heavy.connections.store(held, Ordering::Relaxed);
         }
         // At four against one, the scores are level at 1.0 and the
         // configuration's order breaks the tie.
         assert_eq!(heavy.connections.load(Ordering::Relaxed), 4);
-        assert_eq!(choose(&backends, &[], &Rotation::default()), Some(0), "a tie keeps the first");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            Some(0),
+            "a tie keeps the first"
+        );
         // One more on the heavy backend and the light one is genuinely idle by
         // comparison, so it is chosen.
         heavy.connections.store(5, Ordering::Relaxed);
-        assert_eq!(choose(&backends, &[], &Rotation::default()), Some(1), "the light one catches up");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            Some(1),
+            "the light one catches up"
+        );
     }
 
     #[test]
@@ -722,12 +738,24 @@ mod tests {
         let b = backend("b", 1);
         a.healthy.store(false, Ordering::Release);
         let backends = vec![Arc::clone(&a), Arc::clone(&b)];
-        assert_eq!(choose(&backends, &[], &Rotation::default()), Some(1), "the healthy one");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            Some(1),
+            "the healthy one"
+        );
         a.healthy.store(true, Ordering::Release);
-        assert_eq!(choose(&backends, &[], &Rotation::default()), Some(0), "the first when both are level");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            Some(0),
+            "the first when both are level"
+        );
         b.healthy.store(false, Ordering::Release);
         a.healthy.store(false, Ordering::Release);
-        assert_eq!(choose(&backends, &[], &Rotation::default()), None, "nothing when all are down");
+        assert_eq!(
+            choose(&backends, &[], &Rotation::default()),
+            None,
+            "nothing when all are down"
+        );
     }
 
     #[test]
@@ -736,8 +764,16 @@ mod tests {
         let b = backend("b", 1);
         let backends = vec![Arc::clone(&a), Arc::clone(&b)];
         assert_eq!(choose(&backends, &[], &Rotation::default()), Some(0));
-        assert_eq!(choose(&backends, &[0], &Rotation::default()), Some(1), "the second attempt");
-        assert_eq!(choose(&backends, &[0, 1], &Rotation::default()), None, "no fourth attempt");
+        assert_eq!(
+            choose(&backends, &[0], &Rotation::default()),
+            Some(1),
+            "the second attempt"
+        );
+        assert_eq!(
+            choose(&backends, &[0, 1], &Rotation::default()),
+            None,
+            "no fourth attempt"
+        );
     }
 
     #[test]

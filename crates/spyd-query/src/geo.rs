@@ -40,6 +40,23 @@
 //! entry value= 0x01 <lat: f64 LE> <lng: f64 LE>
 //! ```
 //!
+//! A `geo_polygon` field is indexed by a cover instead of one point:
+//!
+//! ```text
+//! cover key  = <index prefix> 0x02 <level: u8> <band: u16 BE> <step: u16 BE> <primary key>
+//! cover value= empty
+//! ```
+//!
+//! A cover cell of level `l` spans `2^l` by `2^l` cells of the grid. The
+//! cover of a polygon is at most [`MAX_COVER_CELLS`] cells whose union holds
+//! the polygon: coarse cells inside it, finer cells along its edges. A point
+//! query reads the one cell that holds the point at each level, so it costs
+//! [`MAX_COVER_LEVEL`] + 1 short scans, and a polygon of any size writes a few
+//! hundred entries. The cells are candidates, and the executor applies the
+//! exact polygon test to the rows. Earlier builds wrote one `0x01` entry per
+//! grid cell of a polygon's box. Those entries are still read, and the writer
+//! deletes them when their row is deleted or changed.
+//!
 //! The entries live in the data namespace, so the store versions them with
 //! the rows and the writes of a statement put them in the same batch as the
 //! row. Dropping or truncating a collection frees them with the rows, because
@@ -117,6 +134,8 @@ pub const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 const META_TAG: u8 = 0x00;
 /// The tag of the entries under the prefix of an index.
 const ENTRY_TAG: u8 = 0x01;
+/// The tag of the polygon cover entries under the prefix of an index.
+const COVER_TAG: u8 = 0x02;
 /// Version of the encoding of an entry and of the meta entry.
 const FORMAT: u8 = 1;
 
@@ -303,9 +322,10 @@ impl Polygon {
             .any(|hole| ring_contains(hole, point))
     }
 
-    /// The cells whose boxes intersect the polygon's bounding box. They are
-    /// candidates only; [`Polygon::contains`] decides the exact answer.
-    pub fn cells(&self) -> SpydResult<Vec<Cell>> {
+    /// The cells of the bounding box at the finest level: the entries that
+    /// format-1 polygon indexes wrote, one per cell. They are read only to
+    /// delete those entries; new entries are the [`Polygon::cover`].
+    pub(crate) fn legacy_cells(&self) -> SpydResult<Vec<Cell>> {
         let first_band = band_of(self.bounds.lat_min);
         let last_band = band_of(self.bounds.lat_max);
         let mut cells = Vec::new();
@@ -327,6 +347,253 @@ impl Polygon {
 }
 
 const MAX_POLYGON_CELLS: usize = 1_000_000;
+
+/// Most cells in one polygon's cover, so a polygon of any size writes a few
+/// hundred entries at most and fits one write.
+pub const MAX_COVER_CELLS: usize = 256;
+
+/// The coarsest cover level. A cell of level `l` spans `2^l` bands and
+/// `2^l` steps of the finest grid, so at this level two cells hold the globe.
+pub const MAX_COVER_LEVEL: u8 = 13;
+
+/// A cell of the cover of a polygon, at one level of the quadtree over the
+/// grid: level 0 is a cell of the grid, and each level above it merges two by
+/// two cells of the level below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CoverCell {
+    pub level: u8,
+    pub band: u16,
+    pub step: u16,
+}
+
+impl CoverCell {
+    /// The cell of `level` that holds `point`.
+    pub fn of(point: Point, level: u8) -> CoverCell {
+        let cell = Cell::of(point);
+        CoverCell {
+            level,
+            band: cell.band >> level,
+            step: cell.step >> level,
+        }
+    }
+
+    /// The degrees the cell covers: `(lat_min, lng_min, lat_max, lng_max)`.
+    fn extent(self) -> (f64, f64, f64, f64) {
+        let level = u32::from(self.level);
+        let band = u32::from(self.band) << level;
+        let step = u32::from(self.step) << level;
+        let band_end = ((u32::from(self.band) + 1) << level).min(LAT_BANDS);
+        let step_end = ((u32::from(self.step) + 1) << level).min(LNG_STEPS);
+        let lat = |band: u32| -90.0 + f64::from(band) * 180.0 / f64::from(LAT_BANDS);
+        let lng = |step: u32| -180.0 + f64::from(step) * 360.0 / f64::from(LNG_STEPS);
+        (lat(band), lng(step), lat(band_end), lng(step_end))
+    }
+
+    /// The cells of the level below that lie on the grid.
+    fn children(self) -> Vec<CoverCell> {
+        let level = self.level - 1;
+        let mut children = Vec::with_capacity(4);
+        for band in [self.band * 2, self.band * 2 + 1] {
+            for step in [self.step * 2, self.step * 2 + 1] {
+                let child = CoverCell { level, band, step };
+                if (u32::from(band) << level) < LAT_BANDS && (u32::from(step) << level) < LNG_STEPS
+                {
+                    children.push(child);
+                }
+            }
+        }
+        children
+    }
+
+    /// The five bytes of the cell that a key holds: level, band, step.
+    fn bytes(self) -> [u8; 5] {
+        let mut bytes = [0u8; 5];
+        bytes[0] = self.level;
+        bytes[1..3].copy_from_slice(&self.band.to_be_bytes());
+        bytes[3..].copy_from_slice(&self.step.to_be_bytes());
+        bytes
+    }
+}
+
+/// How a cover cell relates to a polygon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// The cell holds no point of the polygon.
+    Outside,
+    /// Every point of the cell is in the polygon.
+    Inside,
+    /// The cell holds part of the polygon's boundary.
+    Partial,
+}
+
+/// Widen boxes by this many degrees in the geometry tests, so a rounding step
+/// can only add a candidate cell and never drop one.
+const COVER_SLACK: f64 = 1e-9;
+
+impl Polygon {
+    /// The cells, at mixed levels, whose union holds the polygon: large cells
+    /// inside it and finer cells along its edges, at most
+    /// [`MAX_COVER_CELLS`] of them.
+    ///
+    /// A point of the polygon is always in a cell of the cover, which is what
+    /// the index needs. A cell may hold points outside the polygon as well;
+    /// the cells are candidates, and [`Polygon::contains`] decides the exact
+    /// answer. Cells are refined coarsest first while the budget allows, so a
+    /// small polygon is covered by grid cells and a large one by fewer, coarser
+    /// cells along its edges. A polygon whose box crosses the antimeridian is
+    /// covered by the cells of its box.
+    pub fn cover(&self) -> Vec<CoverCell> {
+        let bounds = self.bounds;
+        let first_band = u32::from(band_of(bounds.lat_min));
+        let last_band = u32::from(band_of(bounds.lat_max));
+        let first_step = u32::from(step_of(bounds.lng_min));
+        let last_step = u32::from(step_of(bounds.lng_max));
+        let intervals = if bounds.lng_min <= bounds.lng_max {
+            vec![(first_step, last_step)]
+        } else {
+            vec![(first_step, LNG_STEPS - 1), (0, last_step)]
+        };
+        let mut covered = Vec::new();
+        let mut pending: BinaryHeap<(u8, CoverCell)> = BinaryHeap::new();
+        for (step_from, step_to) in intervals {
+            // The finest level at which the box spans at most two by two
+            // cells, so the refinement starts from a handful of cells.
+            let level = (0..=MAX_COVER_LEVEL)
+                .find(|level| {
+                    let bands = (last_band >> level) - (first_band >> level) + 1;
+                    let steps = (step_to >> level) - (step_from >> level) + 1;
+                    bands * steps <= 4
+                })
+                .unwrap_or(MAX_COVER_LEVEL);
+            for band in (first_band >> level)..=(last_band >> level) {
+                for step in (step_from >> level)..=(step_to >> level) {
+                    let cell = CoverCell {
+                        level,
+                        band: band as u16,
+                        step: step as u16,
+                    };
+                    match self.coverage(cell) {
+                        Coverage::Outside => {}
+                        Coverage::Inside => covered.push(cell),
+                        Coverage::Partial => pending.push((cell.level, cell)),
+                    }
+                }
+            }
+        }
+        while let Some((_, cell)) = pending.pop() {
+            if cell.level == 0 {
+                covered.push(cell);
+                continue;
+            }
+            let children: Vec<(CoverCell, Coverage)> = cell
+                .children()
+                .into_iter()
+                .map(|child| (child, self.coverage(child)))
+                .filter(|(_, coverage)| *coverage != Coverage::Outside)
+                .collect();
+            // Every pending cell ends as at least one covered cell, so this
+            // bounds the cover.
+            if covered.len() + pending.len() + children.len() > MAX_COVER_CELLS {
+                covered.push(cell);
+                continue;
+            }
+            for (child, coverage) in children {
+                match coverage {
+                    Coverage::Inside => covered.push(child),
+                    Coverage::Partial => pending.push((child.level, child)),
+                    Coverage::Outside => {}
+                }
+            }
+        }
+        covered.sort_unstable();
+        covered.dedup();
+        covered
+    }
+
+    /// How `cell` relates to the polygon, erring toward `Partial`.
+    fn coverage(&self, cell: CoverCell) -> Coverage {
+        let (lat_min, lng_min, lat_max, lng_max) = cell.extent();
+        let (lat_min, lng_min) = (lat_min - COVER_SLACK, lng_min - COVER_SLACK);
+        let (lat_max, lng_max) = (lat_max + COVER_SLACK, lng_max + COVER_SLACK);
+        let bounds = self.bounds;
+        let lat_overlap = lat_min <= bounds.lat_max && lat_max >= bounds.lat_min;
+        if bounds.lng_min > bounds.lng_max {
+            // Ring geometry in raw longitudes does not hold across the
+            // antimeridian; the box of the polygon is the cover.
+            let east = lng_max >= bounds.lng_min;
+            let west = lng_min <= bounds.lng_max;
+            if !lat_overlap || !(east || west) {
+                return Coverage::Outside;
+            }
+            let inside_lat = lat_min >= bounds.lat_min && lat_max <= bounds.lat_max;
+            let inside_lng = lng_min >= bounds.lng_min || lng_max <= bounds.lng_max;
+            return if inside_lat && inside_lng {
+                Coverage::Inside
+            } else {
+                Coverage::Partial
+            };
+        }
+        if !lat_overlap || lng_min > bounds.lng_max || lng_max < bounds.lng_min {
+            return Coverage::Outside;
+        }
+        let crosses = self.rings.iter().any(|ring| {
+            ring.windows(2)
+                .any(|edge| segment_meets_box(edge[0], edge[1], lat_min, lng_min, lat_max, lng_max))
+        });
+        if crosses {
+            return Coverage::Partial;
+        }
+        // No edge reaches the cell, so the cell is wholly inside or wholly
+        // outside the polygon, and its centre says which.
+        let centre = Point {
+            lat: (lat_min + lat_max) / 2.0,
+            lng: (lng_min + lng_max) / 2.0,
+        };
+        if self.contains(centre) {
+            Coverage::Inside
+        } else {
+            Coverage::Outside
+        }
+    }
+}
+
+/// Whether the segment from `a` to `b` touches the closed box (Liang-Barsky
+/// clipping in longitude/latitude space).
+fn segment_meets_box(
+    a: Point,
+    b: Point,
+    lat_min: f64,
+    lng_min: f64,
+    lat_max: f64,
+    lng_max: f64,
+) -> bool {
+    let (dx, dy) = (b.lng - a.lng, b.lat - a.lat);
+    let mut low = 0.0f64;
+    let mut high = 1.0f64;
+    for (p, q) in [
+        (-dx, a.lng - lng_min),
+        (dx, lng_max - a.lng),
+        (-dy, a.lat - lat_min),
+        (dy, lat_max - a.lat),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                low = low.max(t);
+            } else {
+                high = high.min(t);
+            }
+            if low > high {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 fn polygon_bounds(rings: &[Vec<Point>]) -> Option<Bounds> {
     let mut lat_min = f64::INFINITY;
@@ -497,6 +764,23 @@ pub fn entries_prefix(codec: &RowCodec, index: &IndexSchema) -> Vec<u8> {
     let mut prefix = codec.index_prefix_of(index.id);
     prefix.push(ENTRY_TAG);
     prefix
+}
+
+/// The prefix that every polygon cover entry of `index` starts with.
+pub fn cover_prefix(codec: &RowCodec, index: &IndexSchema) -> Vec<u8> {
+    let mut prefix = codec.index_prefix_of(index.id);
+    prefix.push(COVER_TAG);
+    prefix
+}
+
+/// The key of the cover entry of `cell` for the row whose encoded primary
+/// key is `primary`.
+pub fn cover_key(prefix: &[u8], cell: CoverCell, primary: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(prefix.len() + 5 + primary.len());
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(&cell.bytes());
+    key.extend_from_slice(primary);
+    key
 }
 
 /// The key of the meta entry of `index`.
@@ -733,11 +1017,12 @@ pub fn entries_for_row(
                 lat: (bounds.lat_min + bounds.lat_max) / 2.0,
                 lng: (bounds.lng_min + bounds.lng_max) / 2.0,
             };
+            let cover = cover_prefix(codec, index);
             Ok(polygon
-                .cells()?
+                .cover()
                 .into_iter()
                 .map(|cell| Entry {
-                    key: entry_key(&prefix, cell, &primary),
+                    key: cover_key(&cover, cell, &primary),
                     value: Vec::new(),
                     point,
                 })
@@ -749,6 +1034,52 @@ pub fn entries_for_row(
         ))
         .into()),
     }
+}
+
+/// The format-1 entries of a polygon row, one per cell of its box, when the
+/// store still holds them; empty otherwise.
+///
+/// Earlier builds indexed a polygon by every grid cell of its box. A row they
+/// wrote keeps those entries until it is deleted or changed, so the writer
+/// removes them then. Whether a row has them is told by its first such entry,
+/// which every one of those builds wrote.
+pub fn legacy_polygon_keys(
+    store: &dyn Store,
+    codec: &RowCodec,
+    index: &IndexSchema,
+    row: &[Value],
+) -> SpydResult<Vec<Vec<u8>>> {
+    let [field] = index.fields.as_slice() else {
+        return Ok(Vec::new());
+    };
+    let is_polygon = codec
+        .collection
+        .field_by_id(*field)
+        .is_some_and(|field| field.data_type == spyd_core::types::datum::DataType::GeoPolygon);
+    let Value::Json(document) = &row[codec.position(*field)] else {
+        return Ok(Vec::new());
+    };
+    let Some(polygon) = is_polygon.then(|| Polygon::from_json(document)).flatten() else {
+        return Ok(Vec::new());
+    };
+    let mut primary = Vec::new();
+    codec.encode_primary(&mut primary, row)?;
+    let prefix = entries_prefix(codec, index);
+    // The first cell those builds wrote: the south-west cell of the box. A
+    // polygon too large for them has none, and its cells are never listed.
+    let bounds = polygon.bounds();
+    let first = Cell {
+        band: band_of(bounds.lat_min),
+        step: step_of(bounds.lng_min),
+    };
+    if store.get(&entry_key(&prefix, first, &primary))?.is_none() {
+        return Ok(Vec::new());
+    }
+    let cells = polygon.legacy_cells()?;
+    Ok(cells
+        .into_iter()
+        .map(|cell| entry_key(&prefix, cell, &primary))
+        .collect())
 }
 
 // ------------------------------------------------------------------- ranges
@@ -896,6 +1227,36 @@ pub fn contains_rows(
     point: Point,
     budget: &Budget,
 ) -> SpydResult<Vec<Vec<u8>>> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut read = 0usize;
+    let mut add = |primary: &[u8]| {
+        if primary.is_empty() {
+            return Err(damaged("an entry of a geo index names no row"));
+        }
+        if seen.insert(primary.to_vec()) {
+            rows.push(primary.to_vec());
+        }
+        Ok(())
+    };
+    // The cell that holds the point at every level of the cover.
+    let cover = cover_prefix(codec, index);
+    for level in 0..=MAX_COVER_LEVEL {
+        let mut start = cover.clone();
+        start.extend_from_slice(&CoverCell::of(point, level).bytes());
+        let end = crate::catalog::prefix_end(&start);
+        let mut next = Some(start.clone());
+        while let Some(at) = next {
+            budget.check_deadline()?;
+            let batch = store.scan_batch(&at, end.as_deref(), SCAN_BATCH)?;
+            next = batch.resume;
+            for (key, _) in &batch.entries {
+                count_entry(&mut read)?;
+                add(&key[start.len()..])?;
+            }
+        }
+    }
+    // Rows that earlier builds indexed by every cell of their box.
     let prefix = entries_prefix(codec, index);
     let (start, end) = band_range(
         &prefix,
@@ -903,9 +1264,6 @@ pub fn contains_rows(
         step_of(point.lng),
         step_of(point.lng),
     );
-    let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut read = 0usize;
     let mut next = Some(start);
     while let Some(at) = next {
         budget.check_deadline()?;
@@ -914,9 +1272,7 @@ pub fn contains_rows(
         for (key, _) in &batch.entries {
             count_entry(&mut read)?;
             let (_, primary) = entry_parts(key, &prefix)?;
-            if seen.insert(primary.to_vec()) {
-                rows.push(primary.to_vec());
-            }
+            add(primary)?;
         }
     }
     finish_keys(&mut rows, budget)
@@ -1323,5 +1679,101 @@ mod tests {
         let mut invalid = entry_key(&prefix, cell, &[9]);
         invalid[prefix.len()..prefix.len() + 2].copy_from_slice(&u16::MAX.to_be_bytes());
         assert!(entry_parts(&invalid, &prefix).is_err());
+    }
+
+    fn polygon(rings: serde_json::Value) -> Polygon {
+        Polygon::from_json(&serde_json::json!({"type": "Polygon", "coordinates": rings})).unwrap()
+    }
+
+    /// Whether some cell of `cover` holds `point`.
+    fn covered(cover: &[CoverCell], point: Point) -> bool {
+        cover
+            .iter()
+            .any(|cell| CoverCell::of(point, cell.level) == *cell)
+    }
+
+    #[test]
+    fn a_cover_holds_every_point_of_its_polygon_within_its_budget() {
+        let shapes = [
+            // A grid-sized square, a continent with a lake, a long thin
+            // diagonal triangle, and a concave L.
+            polygon(serde_json::json!([[
+                [0.0, 0.0],
+                [0.03, 0.0],
+                [0.03, 0.03],
+                [0.0, 0.03],
+                [0.0, 0.0]
+            ]])),
+            polygon(serde_json::json!([
+                [
+                    [-20.0, -30.0],
+                    [80.0, -30.0],
+                    [80.0, 40.0],
+                    [-20.0, 40.0],
+                    [-20.0, -30.0]
+                ],
+                [
+                    [10.0, 0.0],
+                    [30.0, 0.0],
+                    [30.0, 20.0],
+                    [10.0, 20.0],
+                    [10.0, 0.0]
+                ]
+            ])),
+            polygon(serde_json::json!([[
+                [-70.0, -80.0],
+                [70.0, 80.0],
+                [68.0, 80.0],
+                [-70.0, -80.0]
+            ]])),
+            polygon(serde_json::json!([[
+                [0.0, 0.0],
+                [40.0, 0.0],
+                [40.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 40.0],
+                [0.0, 40.0],
+                [0.0, 0.0]
+            ]])),
+        ];
+        for shape in &shapes {
+            let cover = shape.cover();
+            assert!(!cover.is_empty());
+            assert!(cover.len() <= MAX_COVER_CELLS, "{} cells", cover.len());
+            let bounds = shape.bounds();
+            let samples = 160;
+            for row in 0..=samples {
+                for column in 0..=samples {
+                    let point = Point {
+                        lat: bounds.lat_min
+                            + (bounds.lat_max - bounds.lat_min) * f64::from(row)
+                                / f64::from(samples),
+                        lng: bounds.lng_min
+                            + (bounds.lng_max - bounds.lng_min) * f64::from(column)
+                                / f64::from(samples),
+                    };
+                    if shape.contains(point) {
+                        assert!(covered(&cover, point), "{point:?} is not covered");
+                    }
+                }
+            }
+        }
+        // The lake is left out of the cover: a point deep inside it is in no
+        // cell, so the index does not even name the row for it.
+        let lake = shapes[1].cover();
+        assert!(!covered(&lake, point(10.0, 20.0)));
+        // A small polygon is covered by cells of the grid.
+        assert!(shapes[0].cover().iter().all(|cell| cell.level == 0));
+    }
+
+    #[test]
+    fn a_segment_meets_a_box_only_when_it_touches_it() {
+        let box_ = (0.0, 0.0, 1.0, 1.0);
+        let meets = |a: Point, b: Point| segment_meets_box(a, b, box_.0, box_.1, box_.2, box_.3);
+        assert!(meets(point(-1.0, 0.5), point(2.0, 0.5)));
+        assert!(meets(point(0.5, 0.5), point(0.6, 0.6)));
+        assert!(meets(point(1.0, 1.0), point(2.0, 2.0)));
+        assert!(!meets(point(2.0, 0.0), point(0.0, 2.5)));
+        assert!(!meets(point(-1.0, -1.0), point(-1.0, 3.0)));
     }
 }

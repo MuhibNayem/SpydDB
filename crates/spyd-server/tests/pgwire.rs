@@ -906,9 +906,7 @@ fn pgwire_copies_the_columnar_and_binary_formats_by_their_own_readers() {
     let large = "18446744073709551000";
     assert_no_error(&simple(
         &mut writer,
-        &format!(
-            "INSERT INTO sales.orders (id, value) VALUES (2, {large})"
-        ),
+        &format!("INSERT INTO sales.orders (id, value) VALUES (2, {large})"),
     ));
 
     for format in ["parquet", "arrow", "orc", "avro", "protobuf"] {
@@ -1355,5 +1353,319 @@ fn pgwire_balance_delta_applies_one_bounded_update() {
         "{applied:?}"
     );
     drop(admin);
+    server.shutdown();
+}
+
+fn has_sqlstate(messages: &[(u8, Vec<u8>)], code: &str) -> bool {
+    let needle = format!("C{code}\0");
+    messages.iter().any(|(kind, bytes)| {
+        *kind == b'E'
+            && bytes
+                .windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+    })
+}
+
+#[test]
+fn pgwire_for_share_key_share_no_key_update_permissions_deadlock_and_savepoint() {
+    let directory = TempDir::new().unwrap();
+    let (server, port) = start(directory.path());
+    let mut reader1 = connect(port);
+    let mut reader2 = connect(port);
+    let mut admin = connect_as(port, "admin", "admin-secret");
+
+    // SELECT-only role can take FOR SHARE / FOR KEY SHARE, but not FOR UPDATE / FOR NO KEY UPDATE.
+    assert_no_error(&simple(&mut reader1, "BEGIN"));
+    let r1_share = simple(&mut reader1, "SELECT id FROM items WHERE id = 1 FOR SHARE");
+    assert_eq!(
+        data_rows(&r1_share),
+        vec![vec![Some("1".into())]],
+        "{r1_share:?}"
+    );
+
+    assert_no_error(&simple(&mut reader2, "BEGIN"));
+    let r2_share = simple(
+        &mut reader2,
+        "SELECT id FROM items WHERE id = 1 FOR KEY SHARE NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&r2_share),
+        vec![vec![Some("1".into())]],
+        "{r2_share:?}"
+    );
+
+    let denied_nku = simple(
+        &mut reader2,
+        "SELECT id FROM items WHERE id = 1 FOR NO KEY UPDATE",
+    );
+    assert!(has_sqlstate(&denied_nku, "42501"), "{denied_nku:?}");
+    simple(&mut reader2, "ROLLBACK");
+
+    // Concurrent writer is blocked while reader1 still holds FOR SHARE.
+    let blocked = simple(
+        &mut admin,
+        "SELECT id FROM items WHERE id = 1 FOR NO KEY UPDATE NOWAIT",
+    );
+    assert!(has_sqlstate(&blocked, "55P03"), "{blocked:?}");
+
+    assert_no_error(&simple(&mut reader1, "COMMIT"));
+    let acquired = simple(
+        &mut admin,
+        "SELECT id FROM items WHERE id = 1 FOR NO KEY UPDATE NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&acquired),
+        vec![vec![Some("1".into())]],
+        "{acquired:?}"
+    );
+
+    // Savepoint rollback downgrades Shared -> Exclusive back to Shared.
+    let mut a = connect_as(port, "admin", "admin-secret");
+    let mut b = connect_as(port, "admin", "admin-secret");
+    assert_no_error(&simple(&mut a, "BEGIN"));
+    assert_no_error(&simple(
+        &mut a,
+        "SELECT id FROM items WHERE id = 1 FOR SHARE",
+    ));
+    assert_no_error(&simple(&mut a, "SAVEPOINT before_upgrade"));
+    assert_no_error(&simple(
+        &mut a,
+        "SELECT id FROM items WHERE id = 1 FOR UPDATE",
+    ));
+
+    let b_share_blocked = simple(&mut b, "SELECT id FROM items WHERE id = 1 FOR SHARE NOWAIT");
+    assert!(
+        has_sqlstate(&b_share_blocked, "55P03"),
+        "{b_share_blocked:?}"
+    );
+
+    assert_no_error(&simple(&mut a, "ROLLBACK TO SAVEPOINT before_upgrade"));
+    let b_share_ok = simple(&mut b, "SELECT id FROM items WHERE id = 1 FOR SHARE NOWAIT");
+    assert_eq!(
+        data_rows(&b_share_ok),
+        vec![vec![Some("1".into())]],
+        "{b_share_ok:?}"
+    );
+    let b_excl_blocked = simple(
+        &mut b,
+        "SELECT id FROM items WHERE id = 1 FOR UPDATE NOWAIT",
+    );
+    assert!(has_sqlstate(&b_excl_blocked, "55P03"), "{b_excl_blocked:?}");
+    assert_no_error(&simple(&mut a, "ROLLBACK"));
+
+    // Dual Shared -> Exclusive upgrade detects deadlock (40P01).
+    let mut tx_a = connect_as(port, "admin", "admin-secret");
+    let mut tx_b = connect_as(port, "admin", "admin-secret");
+    assert_no_error(&simple(&mut tx_a, "BEGIN"));
+    assert_no_error(&simple(&mut tx_b, "BEGIN"));
+    assert_no_error(&simple(
+        &mut tx_a,
+        "SELECT id FROM items WHERE id = 1 FOR SHARE",
+    ));
+    assert_no_error(&simple(
+        &mut tx_b,
+        "SELECT id FROM items WHERE id = 1 FOR SHARE",
+    ));
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let b1 = barrier.clone();
+        let h1 = scope.spawn(move || {
+            b1.wait();
+            let res = simple(&mut tx_a, "SELECT id FROM items WHERE id = 1 FOR UPDATE");
+            let _ = simple(&mut tx_a, "ROLLBACK");
+            res
+        });
+        let b2 = barrier;
+        let h2 = scope.spawn(move || {
+            b2.wait();
+            let res = simple(&mut tx_b, "SELECT id FROM items WHERE id = 1 FOR UPDATE");
+            let _ = simple(&mut tx_b, "ROLLBACK");
+            res
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    let a_deadlock = has_sqlstate(&res_a, "40P01");
+    let b_deadlock = has_sqlstate(&res_b, "40P01");
+    assert!(
+        a_deadlock ^ b_deadlock,
+        "exactly one concurrent upgrader must hit 40P01: a={res_a:?}, b={res_b:?}"
+    );
+    let survivor = if a_deadlock { &res_b } else { &res_a };
+    assert_eq!(
+        data_rows(survivor),
+        vec![vec![Some("1".into())]],
+        "{survivor:?}"
+    );
+
+    drop((reader1, reader2, admin, a, b));
+    server.shutdown();
+}
+
+#[test]
+fn pgwire_join_of_multi_clause_skip_locked_self_join_and_outer_join_rules() {
+    let directory = TempDir::new().unwrap();
+    let (server, port) = start(directory.path());
+    let mut admin = connect_as(port, "admin", "admin-secret");
+    let mut worker = connect_as(port, "admin", "admin-secret");
+    let mut probe = connect_as(port, "admin", "admin-secret");
+
+    assert_no_error(&simple(
+        &mut admin,
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)",
+    ));
+    assert_no_error(&simple(
+        &mut admin,
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT, amount BIGINT)",
+    ));
+    assert_no_error(&simple(
+        &mut admin,
+        "INSERT INTO customers (id, name) VALUES (1, 'alice'), (2, 'bob')",
+    ));
+    assert_no_error(&simple(
+        &mut admin,
+        "INSERT INTO orders (id, customer_id, amount) VALUES (10, 1, 100), (20, 2, 200), (30, 99, 300)",
+    ));
+
+    // Multi-clause join locking: FOR UPDATE OF o FOR SHARE OF c.
+    assert_no_error(&simple(&mut admin, "BEGIN"));
+    let joined = simple(
+        &mut admin,
+        "SELECT o.id AS oid, c.id AS cid FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.id = 10 FOR UPDATE OF o FOR SHARE OF c",
+    );
+    assert_eq!(
+        data_rows(&joined),
+        vec![vec![Some("10".into()), Some("1".into())]],
+        "{joined:?}"
+    );
+
+    let o_locked = simple(
+        &mut probe,
+        "SELECT id FROM orders WHERE id = 10 FOR SHARE NOWAIT",
+    );
+    assert!(has_sqlstate(&o_locked, "55P03"), "{o_locked:?}");
+
+    let c_share_ok = simple(
+        &mut probe,
+        "SELECT id FROM customers WHERE id = 1 FOR SHARE NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&c_share_ok),
+        vec![vec![Some("1".into())]],
+        "{c_share_ok:?}"
+    );
+
+    let c_excl_blocked = simple(
+        &mut probe,
+        "SELECT id FROM customers WHERE id = 1 FOR UPDATE NOWAIT",
+    );
+    assert!(has_sqlstate(&c_excl_blocked, "55P03"), "{c_excl_blocked:?}");
+    assert_no_error(&simple(&mut admin, "ROLLBACK"));
+
+    // Multi-table OF o, c with SKIP LOCKED: atomic rollback on skipped joined row.
+    assert_no_error(&simple(&mut admin, "BEGIN"));
+    assert_no_error(&simple(
+        &mut admin,
+        "SELECT id FROM customers WHERE id = 1 FOR UPDATE",
+    ));
+
+    assert_no_error(&simple(&mut worker, "BEGIN"));
+    let claimed = simple(
+        &mut worker,
+        "SELECT o.id AS oid, c.id AS cid FROM orders o JOIN customers c ON o.customer_id = c.id ORDER BY o.id LIMIT 1 FOR UPDATE OF o, c SKIP LOCKED",
+    );
+    assert_eq!(
+        data_rows(&claimed),
+        vec![vec![Some("20".into()), Some("2".into())]],
+        "{claimed:?}"
+    );
+    // orders(10) must not remain locked after (10, 1) was skipped.
+    let order10_free = simple(
+        &mut probe,
+        "SELECT id FROM orders WHERE id = 10 FOR UPDATE NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&order10_free),
+        vec![vec![Some("10".into())]],
+        "{order10_free:?}"
+    );
+    assert_no_error(&simple(&mut worker, "ROLLBACK"));
+    assert_no_error(&simple(&mut admin, "ROLLBACK"));
+
+    // Self-join with OF a locks only the first alias.
+    assert_no_error(&simple(&mut admin, "BEGIN"));
+    let self_join = simple(
+        &mut admin,
+        "SELECT a.id AS aid, b.id AS bid FROM items a JOIN items b ON a.id < b.id FOR UPDATE OF a NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&self_join),
+        vec![vec![Some("1".into()), Some("2".into())]],
+        "{self_join:?}"
+    );
+    assert!(
+        has_sqlstate(
+            &simple(
+                &mut probe,
+                "SELECT id FROM items WHERE id = 1 FOR UPDATE NOWAIT"
+            ),
+            "55P03",
+        ),
+        "row 1 from alias `a` must be locked"
+    );
+    let row2_free = simple(
+        &mut probe,
+        "SELECT id FROM items WHERE id = 2 FOR UPDATE NOWAIT",
+    );
+    assert_eq!(
+        data_rows(&row2_free),
+        vec![vec![Some("2".into())]],
+        "{row2_free:?}"
+    );
+    assert_no_error(&simple(&mut admin, "ROLLBACK"));
+
+    // Outer join nullability and invalid OF targets fail closed with standard SQLSTATEs.
+    let left_all = simple(
+        &mut admin,
+        "SELECT o.id FROM orders o LEFT JOIN customers c ON o.customer_id = c.id FOR UPDATE",
+    );
+    assert!(has_sqlstate(&left_all, "0A000"), "{left_all:?}");
+
+    let left_nullable = simple(
+        &mut admin,
+        "SELECT o.id FROM orders o LEFT JOIN customers c ON o.customer_id = c.id FOR UPDATE OF c",
+    );
+    assert!(has_sqlstate(&left_nullable, "0A000"), "{left_nullable:?}");
+
+    let full_outer = simple(
+        &mut admin,
+        "SELECT o.id FROM orders o FULL OUTER JOIN customers c ON o.customer_id = c.id FOR UPDATE OF o",
+    );
+    assert!(has_sqlstate(&full_outer, "0A000"), "{full_outer:?}");
+
+    let left_non_nullable = simple(
+        &mut admin,
+        "SELECT o.id FROM orders o LEFT JOIN customers c ON o.customer_id = c.id ORDER BY o.id FOR UPDATE OF o",
+    );
+    assert_eq!(
+        data_rows(&left_non_nullable),
+        vec![
+            vec![Some("10".into())],
+            vec![Some("20".into())],
+            vec![Some("30".into())],
+        ],
+        "{left_non_nullable:?}"
+    );
+
+    let missing_target = simple(
+        &mut admin,
+        "SELECT o.id FROM orders o FOR UPDATE OF missing_tbl",
+    );
+    assert!(has_sqlstate(&missing_target, "42P01"), "{missing_target:?}");
+
+    let shadowed_name = simple(&mut admin, "SELECT o.id FROM orders o FOR UPDATE OF orders");
+    assert!(has_sqlstate(&shadowed_name, "42P01"), "{shadowed_name:?}");
+
+    drop((admin, worker, probe));
     server.shutdown();
 }

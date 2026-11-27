@@ -134,7 +134,8 @@ fn a_torn_batch_is_dropped_whole() {
     let bytes = std::fs::read(&segment).unwrap();
     let mut end = spyd_storage::wal::segment::SEGMENT_HEADER_SIZE;
     let mut reader = spyd_storage::wal::segment::SegmentReader::open(&segment).unwrap();
-    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap() {
+    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap()
+    {
         end += frame.len();
     }
     for cut in [1usize, 24, 500, 10_000] {

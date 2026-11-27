@@ -68,7 +68,10 @@ fn a_bulk_delete_reclaims_leaves_and_leaves_a_usable_tree() {
         engine.put(&key(index), b"again").unwrap();
     }
     engine.flush().unwrap();
-    assert_eq!(engine.get(&key(20_500)).unwrap().as_deref(), Some(&b"again"[..]));
+    assert_eq!(
+        engine.get(&key(20_500)).unwrap().as_deref(),
+        Some(&b"again"[..])
+    );
     assert!(engine.get(&key(1)).unwrap().is_none());
 
     // And it reopens to the same state.
@@ -99,11 +102,13 @@ fn remove_and_delete_agree_on_the_outcome() {
 fn delete_timings() {
     for (label, use_remove) in [("delete (reads first)", false), ("remove (no read)", true)] {
         let directory = TempDir::new().unwrap();
-        let engine =
-            StorageEngine::open(&config(directory.path(), WalDurability::Async)).unwrap();
+        let engine = StorageEngine::open(&config(directory.path(), WalDurability::Async)).unwrap();
         let load_started = Instant::now();
         load(&engine, 200_000);
-        println!("{label}: load + flush of 200k puts {:?}", load_started.elapsed());
+        println!(
+            "{label}: load + flush of 200k puts {:?}",
+            load_started.elapsed()
+        );
         let started = Instant::now();
         for index in 0..200_000 {
             if use_remove {
@@ -158,7 +163,9 @@ fn durable_concurrent_writer_throughput() {
             let engine = std::sync::Arc::clone(&engine);
             std::thread::spawn(move || {
                 for index in 0..per_writer {
-                    engine.put(&key(writer * per_writer + index), b"durable").unwrap();
+                    engine
+                        .put(&key(writer * per_writer + index), b"durable")
+                        .unwrap();
                 }
             })
         })

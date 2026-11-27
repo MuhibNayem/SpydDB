@@ -109,9 +109,16 @@ pub enum Request {
     /// Roll back the active transaction on the connection.
     RollbackTransaction { id: u64 },
     /// Ask the server to stop the query with this identifier.
+    ///
+    /// A connection reads its next request only after a statement finishes,
+    /// so a client stops a running statement from a second connection of the
+    /// same user and tenant, naming the statement by a random id.
     Cancel { id: u64 },
     /// A liveness check that needs no SQL.
     Ping,
+    /// The catalog this session may see: the JSON document that
+    /// `GET /v1/catalog` returns, filtered by the session's privileges.
+    Catalog { id: u64 },
     /// Prepare a participant in a distributed transaction.
     ///
     /// `transaction` is the coordinator's identifier, and `intent` is the
@@ -184,10 +191,7 @@ pub enum Response {
     /// Acknowledgement of [`Request::UseDatabase`].
     DatabaseSelected { id: u64, database: String },
     /// Acknowledgement of transaction lifecycle transitions.
-    TransactionState {
-        id: u64,
-        state: TransactionStatus,
-    },
+    TransactionState { id: u64, state: TransactionStatus },
     /// The statement failed. `message` is deliberately bounded by the caller
     /// and never includes the client's token.
     Error {
@@ -198,6 +202,8 @@ pub enum Response {
     },
     /// The cancellation registry knows the identifier.
     Cancelled { id: u64, found: bool },
+    /// The catalog this session may see, as a JSON document.
+    Catalog { id: u64, document: String },
     /// The server is alive.
     Pong,
     /// The participant holds the intent durably and is ready to commit.
@@ -265,7 +271,10 @@ pub fn finalize_frame_in_place(format: WireFormat, frame_buf: &mut [u8]) -> io::
     }
     let body = &frame_buf[HEADER_BYTES..];
     let body_len = u32::try_from(body.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "a frame body is larger than a u32")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a frame body is larger than a u32",
+        )
     })?;
     let crc = crc32c::crc32c(body);
     let magic = format.magic();
@@ -413,11 +422,16 @@ mod tests {
         let body = encode_request_v2(&req).unwrap();
         write_frame_v2(&mut wire, &body).unwrap();
 
-        let (format, decoded_body) = read_frame_versioned(&mut wire.as_slice(), 1024 * 1024).unwrap();
+        let (format, decoded_body) =
+            read_frame_versioned(&mut wire.as_slice(), 1024 * 1024).unwrap();
         assert_eq!(format, WireFormat::Binary);
         let decoded = decode_request_v2(&decoded_body).unwrap();
         match decoded {
-            Request::Query { id, sql, parameters } => {
+            Request::Query {
+                id,
+                sql,
+                parameters,
+            } => {
                 assert_eq!(id, 42);
                 assert_eq!(sql, "items | where id == $1");
                 assert_eq!(
@@ -452,6 +466,7 @@ mod tests {
             },
             Request::Ping,
             Request::Cancel { id: 99 },
+            Request::Catalog { id: 98 },
             Request::PrepareStatement {
                 id: 7,
                 sql: "items | get id=$1".into(),
@@ -526,9 +541,7 @@ mod tests {
         }
 
         let responses = vec![
-            Response::Authenticated {
-                user: "app".into(),
-            },
+            Response::Authenticated { user: "app".into() },
             Response::ScramChallenge {
                 server_first: "r=1,s=2,i=4096".into(),
             },
@@ -537,10 +550,11 @@ mod tests {
                 server_final: "v=sig".into(),
             },
             Response::Pong,
-            Response::Cancelled {
-                id: 9,
-                found: true,
+            Response::Catalog {
+                id: 98,
+                document: "{\"collections\":[]}".into(),
             },
+            Response::Cancelled { id: 9, found: true },
             Response::Error {
                 id: Some(10),
                 code: Some("query_error".into()),

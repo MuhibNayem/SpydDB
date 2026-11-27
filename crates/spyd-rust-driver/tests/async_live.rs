@@ -149,7 +149,10 @@ async fn async_driver_pool_and_orm_end_to_end_over_tls() {
         let pool = raw_pool.clone();
         raw_handles.push(tokio::spawn(async move {
             let rows = pool
-                .query("rust_async_raw | where id == $1 | pick id", &[Value::U64(i)])
+                .query(
+                    "rust_async_raw | where id == $1 | pick id",
+                    &[Value::U64(i)],
+                )
                 .await
                 .unwrap();
             assert_eq!(rows, vec![vec![Value::U64(i)]]);
@@ -233,13 +236,10 @@ async fn async_driver_pool_and_orm_end_to_end_over_tls() {
 
     // 3. AsyncPreparedQuery + DDL invalidation auto-reprepare via additive sync
     let mut exec = &db;
-    let mut prep = AsyncPreparedQuery::<RustAsyncUser>::prepare_filtered(
-        &mut exec,
-        "`email` == $1",
-        None,
-    )
-    .await
-    .expect("prepare");
+    let mut prep =
+        AsyncPreparedQuery::<RustAsyncUser>::prepare_filtered(&mut exec, "`email` == $1", None)
+            .await
+            .expect("prepare");
 
     let changes = db
         .sync(&[RustAsyncUserV2::schema()], SyncOptions::default())

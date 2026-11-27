@@ -144,7 +144,9 @@ pub fn send(request: &Request<'_>, timeouts: Timeouts) -> ConnectResult<Response
     stream
         .set_read_timeout(Some(timeouts.read))
         .and_then(|()| stream.set_write_timeout(Some(timeouts.write)))
-        .map_err(|error| ConnectError::permanent(format!("cannot configure the socket: {error}")))?;
+        .map_err(|error| {
+            ConnectError::permanent(format!("cannot configure the socket: {error}"))
+        })?;
     let _ = stream.set_nodelay(true);
 
     let head = request_head(request, &target);
@@ -198,7 +200,10 @@ fn request_head(request: &Request<'_>, target: &Endpoint) -> Vec<u8> {
 }
 
 /// Wrap a socket in TLS, verifying the chain and the host name.
-fn tls_stream(host: &str, stream: TcpStream) -> ConnectResult<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+fn tls_stream(
+    host: &str,
+    stream: TcpStream,
+) -> ConnectResult<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
@@ -250,10 +255,7 @@ fn read_response(stream: &mut dyn Read, method: &str) -> ConnectResult<Response>
             continue;
         }
         if let Some((name, value)) = line.split_once(':') {
-            headers.push((
-                name.trim().to_ascii_lowercase(),
-                value.trim().to_owned(),
-            ));
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
         }
     }
 
@@ -333,9 +335,8 @@ fn decode_chunked(encoded: &[u8]) -> ConnectResult<Vec<u8>> {
         let size_text = String::from_utf8_lossy(&encoded[at..line_end]);
         // A chunk size may carry extensions after `;`.
         let size_text = size_text.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
-            ConnectError::permanent(format!("`{size_text}` is not a chunk size"))
-        })?;
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| ConnectError::permanent(format!("`{size_text}` is not a chunk size")))?;
         at = line_end + 2;
         if size == 0 {
             // The trailer, if any, ends at a blank line.

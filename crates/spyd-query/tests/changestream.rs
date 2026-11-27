@@ -61,7 +61,11 @@ fn a_stream_answers_the_changes_committed_after_it_was_created() {
     run(&database, "users | insert [{ id: 2, name: \"after\" }]");
 
     let read = rows(&database, "read change stream every");
-    assert_eq!(read.len(), 1, "exactly the change since the stream: {read:?}");
+    assert_eq!(
+        read.len(),
+        1,
+        "exactly the change since the stream: {read:?}"
+    );
     // The fixed shape a consumer reads by name.
     assert_eq!(read[0][2], Value::Text("insert".into()), "kind");
     assert_eq!(read[0][3], Value::Text("users".into()), "collection");
@@ -126,7 +130,11 @@ fn an_acknowledgment_moves_the_cursor_so_the_next_read_starts_after_it() {
     );
     run(&database, "users | insert [{ id: 4, name: \"user4\" }]");
     let after = rows(&database, "read change stream every");
-    assert_eq!(after.len(), 1, "only the change after the cursor: {after:?}");
+    assert_eq!(
+        after.len(),
+        1,
+        "only the change after the cursor: {after:?}"
+    );
     let Value::Json(row) = &after[0][7] else {
         panic!("no after")
     };
@@ -152,7 +160,10 @@ fn a_stream_narrowed_to_one_kind_answers_only_that_kind() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
     setup(&database);
-    run(&database, "create change stream inserts_only kinds (insert)");
+    run(
+        &database,
+        "create change stream inserts_only kinds (insert)",
+    );
     run(&database, "users | insert [{ id: 1, name: \"a\" }]");
     run(&database, "users | where id == 1 | set { name: \"b\" }");
     run(&database, "users | where id == 1 | delete");
@@ -257,9 +268,7 @@ fn an_acknowledgment_behind_the_cursor_is_refused() {
     run(&database, &format!("ack change stream ordered {reached}"));
     // Going backwards would replay changes the consumer already applied, which
     // is the one thing an at-least-once consumer cannot tolerate by accident.
-    let error = database
-        .execute("ack change stream ordered 1")
-        .unwrap_err();
+    let error = database.execute("ack change stream ordered 1").unwrap_err();
     assert!(
         error.to_string().contains("behind"),
         "a backward ack must be refused: {error}"
@@ -280,7 +289,10 @@ fn a_dropped_stream_is_gone_and_if_exists_says_so_twice() {
     // `if exists` is the form a script uses when it does not care.
     let dropped = run(&database, "drop change stream if exists temp");
     assert!(
-        dropped.message.unwrap_or_default().contains("does not exist"),
+        dropped
+            .message
+            .unwrap_or_default()
+            .contains("does not exist"),
         "a second drop says it was already gone"
     );
     // And the name is free again.

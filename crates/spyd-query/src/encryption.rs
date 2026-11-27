@@ -166,9 +166,7 @@ impl Keyring {
             ),
         };
         let ciphertext = std::fs::read(&file).map_err(|error| {
-            SpydError::InvalidArgument(format!(
-                "the wrapped key `{file}` cannot be read: {error}"
-            ))
+            SpydError::InvalidArgument(format!("the wrapped key `{file}` cannot be read: {error}"))
         })?;
         let mut config = spyd_connect::kms::KmsConfig::new(key_id, region);
         if let (Some(access), Some(secret)) = (
@@ -586,8 +584,7 @@ mod tests {
                     let (code, text) = if status == 200 {
                         (
                             200,
-                            serde_json::json!({ "Plaintext": BASE64.encode(&answer) })
-                                .to_string(),
+                            serde_json::json!({ "Plaintext": BASE64.encode(&answer) }).to_string(),
                         )
                     } else {
                         (
@@ -631,7 +628,11 @@ mod tests {
             }
         };
         let keyring = Keyring::load_from_kms_with(&reference, &environment).expect("unwrapped");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the service was asked once");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the service was asked once"
+        );
         // The unwrapped key is the key: a value it seals opens with it, and a
         // keyring built from the same bytes opens what the other sealed.
         let sealed = keyring.encrypt(b"a secret value", b"users.name").unwrap();

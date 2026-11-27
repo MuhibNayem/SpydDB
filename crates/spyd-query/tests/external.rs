@@ -414,9 +414,9 @@ fn a_streaming_or_remote_declaration_is_refused_when_nothing_can_read_it() {
 
 #[test]
 fn an_installed_broker_makes_a_kafka_table_readable() {
-    use std::sync::Arc;
     use spyd_connect::kafka_connector::KafkaConnector;
     use spyd_connect::stream::InMemoryBroker;
+    use std::sync::Arc;
 
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -458,9 +458,9 @@ fn an_installed_broker_makes_a_kafka_table_readable() {
 
 #[test]
 fn a_kafka_declaration_with_an_option_no_broker_reads_is_refused() {
-    use std::sync::Arc;
     use spyd_connect::kafka_connector::KafkaConnector;
     use spyd_connect::stream::InMemoryBroker;
+    use std::sync::Arc;
 
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -497,8 +497,13 @@ fn the_type_list_a_driver_browses_is_the_one_result_columns_carry() {
         };
         names.push(name.to_string());
     }
-    for expected in ["boolean", "bigint", "text", "real", "numeric", "date", "uuid"] {
-        assert!(names.iter().any(|name| name == expected), "{expected} is missing");
+    for expected in [
+        "boolean", "bigint", "text", "real", "numeric", "date", "uuid",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} is missing"
+        );
     }
 
     // The one a driver is most likely to mis-map: an integer column carries
@@ -512,9 +517,9 @@ fn the_type_list_a_driver_browses_is_the_one_result_columns_carry() {
 
 #[test]
 fn an_installed_transport_makes_an_object_declaration_readable() {
-    use std::sync::Arc;
     use spyd_connect::error::{ConnectError, ConnectResult};
     use spyd_connect::transport::{Fetched, Location, Transport};
+    use std::sync::Arc;
 
     /// A transport over one object, which is all an S3 client is from the
     /// reader's side: it resolves a bucket and a key to bytes.

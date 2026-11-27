@@ -203,7 +203,11 @@ impl CollectionStatistics {
                     };
                     kept += self.range_fraction(field, CompareOp::Equal, value);
                 }
-                if *negated { (1.0 - kept).max(0.0) } else { kept.min(1.0) }
+                if *negated {
+                    (1.0 - kept).max(0.0)
+                } else {
+                    kept.min(1.0)
+                }
             }
             Expr::Between {
                 operand,
@@ -221,13 +225,18 @@ impl CollectionStatistics {
                 let kept = self
                     .range_fraction(field, CompareOp::GreaterEqual, low)
                     .min(self.range_fraction(field, CompareOp::LessEqual, high));
-                if *negated { (1.0 - kept).max(0.0) } else { kept }
+                if *negated {
+                    (1.0 - kept).max(0.0)
+                } else {
+                    kept
+                }
             }
             // A `like` with a literal prefix is a range over the text.
             Expr::Like {
                 operand, pattern, ..
             } => {
-                let (Some(field), Some(pattern)) = (column_of(operand, fields), literal_of(pattern))
+                let (Some(field), Some(pattern)) =
+                    (column_of(operand, fields), literal_of(pattern))
                 else {
                     return unknown();
                 };
@@ -449,9 +458,18 @@ pub(crate) fn gather(
     let total = keys.keys.len();
     let sampling = total > MAX_SEGMENTS_READ;
     let count = if sampling { MAX_SEGMENTS_READ } else { total };
-    let stride = if sampling { total.div_ceil(count.max(1)) } else { 1 }.max(1);
+    let stride = if sampling {
+        total.div_ceil(count.max(1))
+    } else {
+        1
+    }
+    .max(1);
     let mut out = CollectionStatistics {
-        segments_total: if sampling { total.saturating_mul(stride) } else { total },
+        segments_total: if sampling {
+            total.saturating_mul(stride)
+        } else {
+            total
+        },
         ..CollectionStatistics::default()
     };
     for key in keys.keys.iter().take(count).step_by(stride) {
@@ -499,7 +517,10 @@ pub fn explain_estimates(plan: &Plan, statistics: &Statistics) -> Vec<String> {
             chosen.work,
             full.work,
             if stats.sampled() < 1.0 {
-                format!(" (sampled {} of {} segments)", stats.segments_read, stats.segments_total)
+                format!(
+                    " (sampled {} of {} segments)",
+                    stats.segments_read, stats.segments_total
+                )
             } else {
                 String::new()
             }
@@ -649,10 +670,7 @@ fn within(min: &Value, max: &Value, value: &Value) -> bool {
     matches!(
         compare(value, min),
         Some(Ordering::Greater | Ordering::Equal)
-    ) && matches!(
-        compare(value, max),
-        Some(Ordering::Less | Ordering::Equal)
-    )
+    ) && matches!(compare(value, max), Some(Ordering::Less | Ordering::Equal))
 }
 
 /// How far `value` lies between `min` and `max`, from 0.0 to 1.0.

@@ -28,6 +28,10 @@ service Spyddb {
 
   // Ask the server to stop a statement that this credential started.
   rpc Cancel(CancelRequest) returns (CancelResponse);
+
+  // The catalog this credential may see: the JSON document that
+  // `GET /v1/catalog` returns, filtered by the credential's privileges.
+  rpc Catalog(CatalogRequest) returns (CatalogResponse);
 }
 
 message ExecuteRequest {
@@ -200,4 +204,14 @@ message CancelResponse {
   uint64 query_id = 1;
   // True when a live statement owned by this credential was stopped.
   bool cancelled = 2;
+}
+
+message CatalogRequest {
+  // The database to describe. Empty selects the server's default database.
+  string database = 1;
+}
+
+message CatalogResponse {
+  // The catalog as JSON, the same document as `GET /v1/catalog`.
+  string document = 1;
 }

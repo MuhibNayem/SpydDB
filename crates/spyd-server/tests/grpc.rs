@@ -910,3 +910,64 @@ fn the_grpc_listener_shares_the_server_tls_policy() {
     });
     handle.shutdown();
 }
+
+#[test]
+fn the_catalog_call_shows_only_what_the_credential_may_read() {
+    let directory = TempDir::new().unwrap();
+    let database = database(directory.path());
+    database
+        .execute("create collection secrets { id: u64 primary, value: text }")
+        .unwrap();
+    let handle = Server::start(
+        database,
+        engine(directory.path()),
+        configuration(vec![
+            identity("reader-token", "reader", &["reader"]),
+            identity("admin-token", "admin", &["admin"]),
+        ]),
+    )
+    .unwrap();
+    let runtime = runtime();
+    runtime.block_on(async {
+        let mut client = connect(&handle).await;
+        let names = |document: &str| -> Vec<String> {
+            let catalog: serde_json::Value = serde_json::from_str(document).unwrap();
+            let mut names: Vec<String> = catalog["collections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|collection| collection["name"].as_str().map(str::to_owned))
+                .collect();
+            names.sort();
+            names
+        };
+        let reader = client
+            .catalog(authorized(pb::CatalogRequest::default(), "reader-token"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(names(&reader.document), vec!["items"]);
+        let admin = client
+            .catalog(authorized(pb::CatalogRequest::default(), "admin-token"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(names(&admin.document), vec!["items", "secrets"]);
+        let anonymous = client
+            .catalog(Request::new(pb::CatalogRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.code(), Code::Unauthenticated);
+        let missing = client
+            .catalog(authorized(
+                pb::CatalogRequest {
+                    database: "nowhere".to_owned(),
+                },
+                "admin-token",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+    });
+    handle.shutdown();
+}

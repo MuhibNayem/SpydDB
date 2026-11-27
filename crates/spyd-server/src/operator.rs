@@ -134,7 +134,8 @@ impl SpydDbClusterSpec {
         }
         if self.token.len() < 16 {
             return Err(
-                "the client token must be at least 16 characters; a short one is guessed".to_owned(),
+                "the client token must be at least 16 characters; a short one is guessed"
+                    .to_owned(),
             );
         }
         Ok(())
@@ -228,7 +229,10 @@ pub fn labels(name: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("app.kubernetes.io/name".to_owned(), "spyddb".to_owned()),
         ("app.kubernetes.io/instance".to_owned(), name.to_owned()),
-        ("app.kubernetes.io/managed-by".to_owned(), "spyddb-operator".to_owned()),
+        (
+            "app.kubernetes.io/managed-by".to_owned(),
+            "spyddb-operator".to_owned(),
+        ),
     ])
 }
 
@@ -294,9 +298,9 @@ pub fn plan(cluster: &SpydDbCluster) -> Result<Planned, String> {
             ports: Some(vec![ServicePort {
                 name: Some("spydwire".to_owned()),
                 port: SPYDWIRE_PORT,
-                target_port: Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(
-                    SPYDWIRE_PORT,
-                )),
+                target_port: Some(
+                    k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(SPYDWIRE_PORT),
+                ),
                 protocol: Some("TCP".to_owned()),
                 ..Default::default()
             }]),
@@ -512,8 +516,9 @@ fn resource_requirements(
 /// An owned object is deleted when the resource is, and replaced when it is
 /// deleted on its own: that is what makes the controller a controller rather
 /// than a one-time renderer.
-fn owner_reference(cluster: &SpydDbCluster) -> k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference
-{
+fn owner_reference(
+    cluster: &SpydDbCluster,
+) -> k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
     k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
         api_version: "spyddb.dev/v1".to_owned(),
         kind: "SpydDbCluster".to_owned(),
@@ -539,8 +544,8 @@ fn owner_reference(cluster: &SpydDbCluster) -> k8s_openapi::apimachinery::pkg::a
 /// which of those the code could and could not do.
 pub async fn run(client: kube::Client) -> Result<(), String> {
     use futures::StreamExt;
-    use kube::runtime::controller::Action;
     use kube::runtime::Controller;
+    use kube::runtime::controller::Action;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -613,7 +618,9 @@ impl Operator {
 }
 
 /// Reconcile every cluster once, in the order the API server lists them.
-pub async fn reconcile_all(client: &kube::Client) -> Result<Vec<(String, SpydDbClusterStatus)>, String> {
+pub async fn reconcile_all(
+    client: &kube::Client,
+) -> Result<Vec<(String, SpydDbClusterStatus)>, String> {
     use kube::Api;
 
     let clusters = Api::<SpydDbCluster>::all(client.clone())
@@ -643,9 +650,7 @@ pub async fn reconcile_all(client: &kube::Client) -> Result<Vec<(String, SpydDbC
                 &kube::api::Patch::Merge(&patch),
             )
             .await
-            .map_err(|error| {
-                format!("the status of `{name}` cannot be written: {error}")
-            })?;
+            .map_err(|error| format!("the status of `{name}` cannot be written: {error}"))?;
         out.push((name, status));
     }
     Ok(out)
@@ -656,8 +661,8 @@ pub async fn reconcile(
     client: &kube::Client,
     cluster: &SpydDbCluster,
 ) -> Result<SpydDbClusterStatus, String> {
-    use kube::api::{Patch, PatchParams, PostParams};
     use kube::Api;
+    use kube::api::{Patch, PatchParams, PostParams};
 
     let planned = match plan(cluster) {
         Ok(planned) => planned,
@@ -678,7 +683,10 @@ pub async fn reconcile(
     // being refused because the object already exists.
     Api::<Secret>::namespaced(client.clone(), namespace)
         .patch(
-            &format!("{}-config", cluster.metadata.name.as_deref().unwrap_or_default()),
+            &format!(
+                "{}-config",
+                cluster.metadata.name.as_deref().unwrap_or_default()
+            ),
             &params,
             &Patch::Apply(&planned.secret),
         )
@@ -753,12 +761,12 @@ mod tests {
     #[test]
     fn a_resource_becomes_a_secret_a_service_and_a_stateful_set() {
         let planned = plan(&cluster(3)).unwrap();
-        assert_eq!(planned.secret.metadata.name.as_deref(), Some("bench-config"));
-        assert_eq!(planned.service.metadata.name.as_deref(), Some("bench"));
         assert_eq!(
-            planned.stateful_set.metadata.name.as_deref(),
-            Some("bench")
+            planned.secret.metadata.name.as_deref(),
+            Some("bench-config")
         );
+        assert_eq!(planned.service.metadata.name.as_deref(), Some("bench"));
+        assert_eq!(planned.stateful_set.metadata.name.as_deref(), Some("bench"));
         // Every object is in the resource's namespace and owned by it, so a
         // deletion cascades and a deleted object is replaced.
         for owner in [
@@ -802,10 +810,7 @@ mod tests {
         );
         assert_eq!(
             container.args.as_ref().unwrap(),
-            &vec![
-                "--config".to_owned(),
-                "/etc/spyddb/server.json".to_owned()
-            ]
+            &vec!["--config".to_owned(), "/etc/spyddb/server.json".to_owned()]
         );
         let container_security = container.security_context.as_ref().unwrap();
         assert_eq!(container_security.allow_privilege_escalation, Some(false));
@@ -835,12 +840,7 @@ mod tests {
             .find(|volume| volume.name == "tls")
             .unwrap();
         assert_eq!(
-            tls_volume
-                .secret
-                .as_ref()
-                .unwrap()
-                .secret_name
-                .as_deref(),
+            tls_volume.secret.as_ref().unwrap().secret_name.as_deref(),
             Some("bench-tls")
         );
         // The volume claim is a template, so each pod gets its own.
@@ -890,10 +890,10 @@ mod tests {
     #[test]
     fn the_secret_holds_the_configuration_the_server_reads_with_the_operator_fields() {
         let mut resource = cluster(1);
-        resource.spec.config.insert(
-            "max_connections".to_owned(),
-            serde_json::Value::from(64),
-        );
+        resource
+            .spec
+            .config
+            .insert("max_connections".to_owned(), serde_json::Value::from(64));
         let planned = plan(&resource).unwrap();
         let text = &planned.secret.string_data.as_ref().unwrap()["server.json"];
         let document: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -904,15 +904,31 @@ mod tests {
         assert_eq!(document["data_dir"], "/var/lib/spyddb");
         assert_eq!(document["bind_address"], "0.0.0.0");
         assert_eq!(document["port"], SPYDWIRE_PORT);
-        assert_eq!(document["tokens"][0]["token"], "a-token-long-enough-to-keep");
+        assert_eq!(
+            document["tokens"][0]["token"],
+            "a-token-long-enough-to-keep"
+        );
         assert_eq!(document["tokens"][0]["user"], "admin");
         // The token is in the Secret, which is where a secret belongs, and not
         // in the pod's arguments where any process in the namespace could read
         // it from the API server.
-        let container = &planned.stateful_set.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+        let container = &planned
+            .stateful_set
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
             .containers[0];
         assert!(
-            !container.args.as_ref().unwrap().iter().any(|argument| argument.contains(&resource.spec.token)),
+            !container
+                .args
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|argument| argument.contains(&resource.spec.token)),
             "the token is not on the command line"
         );
     }
@@ -944,19 +960,28 @@ mod tests {
         let second = plan(&second).unwrap();
         assert_eq!(first.secret.metadata.name.as_deref(), Some("bench-config"));
         assert_eq!(second.secret.metadata.name.as_deref(), Some("other-config"));
-        assert_eq!(
-            first.stateful_set.metadata.name.as_deref(),
-            Some("bench")
-        );
+        assert_eq!(first.stateful_set.metadata.name.as_deref(), Some("bench"));
         assert_eq!(second.stateful_set.metadata.name.as_deref(), Some("other"));
         assert_eq!(
-            first.service.spec.as_ref().unwrap().selector.as_ref().unwrap()
-                ["app.kubernetes.io/instance"],
+            first
+                .service
+                .spec
+                .as_ref()
+                .unwrap()
+                .selector
+                .as_ref()
+                .unwrap()["app.kubernetes.io/instance"],
             "bench"
         );
         assert_eq!(
-            second.service.spec.as_ref().unwrap().selector.as_ref().unwrap()
-                ["app.kubernetes.io/instance"],
+            second
+                .service
+                .spec
+                .as_ref()
+                .unwrap()
+                .selector
+                .as_ref()
+                .unwrap()["app.kubernetes.io/instance"],
             "other"
         );
     }
@@ -1070,11 +1095,31 @@ mod tests {
             ),
         ]);
         let planned = plan(&resource).unwrap();
-        let container = &planned.stateful_set.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+        let container = &planned
+            .stateful_set
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
             .containers[0];
-        let limits = container.resources.as_ref().unwrap().limits.as_ref().unwrap();
+        let limits = container
+            .resources
+            .as_ref()
+            .unwrap()
+            .limits
+            .as_ref()
+            .unwrap();
         assert_eq!(limits["memory"].0, "1Gi");
-        let requests = container.resources.as_ref().unwrap().requests.as_ref().unwrap();
+        let requests = container
+            .resources
+            .as_ref()
+            .unwrap()
+            .requests
+            .as_ref()
+            .unwrap();
         assert_eq!(requests["cpu"].0, "250m");
     }
 
@@ -1109,15 +1154,17 @@ mod example_tests {
             planned.stateful_set.spec.as_ref().unwrap().replicas,
             Some(3)
         );
-        let document: serde_json::Value = serde_json::from_str(
-            &planned.secret.string_data.as_ref().unwrap()["server.json"],
-        )
-        .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&planned.secret.string_data.as_ref().unwrap()["server.json"])
+                .unwrap();
         // The example's own configuration survives, and the operator's fields
         // are the ones it wrote rather than the example's.
         assert_eq!(document["max_connections"], 256);
         assert_eq!(document["data_dir"], "/var/lib/spyddb");
-        assert_eq!(document["tokens"][0]["token"], "change-this-token-before-deploying");
+        assert_eq!(
+            document["tokens"][0]["token"],
+            "change-this-token-before-deploying"
+        );
     }
 
     /// The CRD that ships is the one the code describes. A struct and a YAML
@@ -1127,8 +1174,8 @@ mod example_tests {
     #[test]
     fn the_shipped_crd_matches_the_resource() {
         use kube::CustomResourceExt;
-        let generated = serde_yaml::to_string(&SpydDbCluster::crd())
-            .expect("the CRD can be written as YAML");
+        let generated =
+            serde_yaml::to_string(&SpydDbCluster::crd()).expect("the CRD can be written as YAML");
         let shipped = include_str!("../../../deploy/kubernetes/crd.yaml");
         assert_eq!(
             generated.trim(),

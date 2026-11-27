@@ -175,9 +175,7 @@ fn memtable(c: &mut Criterion) {
 
     group.bench_function("insert", |b| {
         b.iter(|| {
-            let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(
-                1024 * 1024,
-            )));
+            let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(1024 * 1024)));
             for index in 0..1_000u32 {
                 table
                     .put(&index.to_be_bytes(), &value(index), index as u64 + 1)
@@ -193,9 +191,7 @@ fn memtable(c: &mut Criterion) {
 /// Measure the value path of the memtable, which is the part that runs on
 /// every read that is served from memory.
 fn memtable_value(c: &mut Criterion) {
-    let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(
-        1024 * 1024,
-    )));
+    let table = MemTable::new(Arc::new(spyd_storage::buffer_pool::Arena::new(1024 * 1024)));
     for index in 0..1_000u32 {
         table
             .put(&index.to_be_bytes(), &value(index), index as u64 + 1)

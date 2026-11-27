@@ -289,16 +289,23 @@ fn the_capacity_endpoint_reports_what_a_scaler_decides_from() {
     )
     .unwrap();
     let address = handle.metrics_address().expect("the ops endpoint is bound");
-    let report = std::net::TcpStream::connect(address).and_then(|mut stream| {
-        use std::io::{Read, Write};
-        stream.write_all(b"GET /capacity HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
-        let mut body = String::new();
-        stream.read_to_string(&mut body)?;
-        Ok(body)
-    })
-    .expect("the endpoint answers");
+    let report = std::net::TcpStream::connect(address)
+        .and_then(|mut stream| {
+            use std::io::{Read, Write};
+            stream.write_all(b"GET /capacity HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+            let mut body = String::new();
+            stream.read_to_string(&mut body)?;
+            Ok(body)
+        })
+        .expect("the endpoint answers");
     assert!(report.contains("200 OK"), "{report}");
-    for key in ["in_flight=", "limit=", "utilisation=", "databases=", "suspended="] {
+    for key in [
+        "in_flight=",
+        "limit=",
+        "utilisation=",
+        "databases=",
+        "suspended=",
+    ] {
         assert!(report.contains(key), "the report has no `{key}`: {report}");
     }
     // A limit the deployment set is reported, not zero.

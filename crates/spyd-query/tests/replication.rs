@@ -499,7 +499,10 @@ fn readonly_replica_falls_back_to_bounded_rebuild_when_budget_allows() {
     }
 
     let status = follower.status();
-    assert!(status.full_rebuilds >= 1, "expected fallback rebuild: {status:?}");
+    assert!(
+        status.full_rebuilds >= 1,
+        "expected fallback rebuild: {status:?}"
+    );
     assert!(!status.stalled);
     assert_eq!(count(&follower.database(), "fallback | count"), 2);
     follower.shutdown();
@@ -524,7 +527,10 @@ fn restarted_replica_resumes_from_persisted_primary_lsn_without_replaying_histor
         "create collection items { id: u64 primary, value: text }",
     );
     for id in 1..=25u64 {
-        run(&database, &format!("items | insert {{ id: {id}, value: \"seed\" }}"));
+        run(
+            &database,
+            &format!("items | insert {{ id: {id}, value: \"seed\" }}"),
+        );
     }
     let first = database.last_lsn();
     wait_for_archive(&database, standby.path(), first);
@@ -556,10 +562,17 @@ fn restarted_replica_resumes_from_persisted_primary_lsn_without_replaying_histor
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while follower.applied_lsn() < second {
-        assert!(Instant::now() < deadline, "did not reach {second}: {:?}", follower.status());
+        assert!(
+            Instant::now() < deadline,
+            "did not reach {second}: {:?}",
+            follower.status()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(follower.status().incremental_records_applied, second - first);
+    assert_eq!(
+        follower.status().incremental_records_applied,
+        second - first
+    );
     follower.shutdown();
     drop(replica);
 
@@ -584,7 +597,11 @@ fn restarted_replica_resumes_from_persisted_primary_lsn_without_replaying_histor
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while follower2.applied_lsn() < third {
-        assert!(Instant::now() < deadline, "did not reach {third}: {:?}", follower2.status());
+        assert!(
+            Instant::now() < deadline,
+            "did not reach {third}: {:?}",
+            follower2.status()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let status2 = follower2.status();
@@ -644,12 +661,18 @@ fn pruned_wal_gap_triggers_fallback_rebuild_and_recovers() {
     // the new base backup while segment 0 (holding `first + 1`) is pruned.
     let pad = "p".repeat(512);
     for id in 2..=20u64 {
-        run(&database, &format!("gapped | insert {{ id: {id}, payload: \"{pad}\" }}"));
+        run(
+            &database,
+            &format!("gapped | insert {{ id: {id}, payload: \"{pad}\" }}"),
+        );
     }
     let fresh_base = TempDir::new().unwrap();
     database.backup_to(fresh_base.path()).unwrap();
     for id in 21..=30u64 {
-        run(&database, &format!("gapped | insert {{ id: {id}, payload: \"{pad}\" }}"));
+        run(
+            &database,
+            &format!("gapped | insert {{ id: {id}, payload: \"{pad}\" }}"),
+        );
     }
     let second = database.last_lsn();
     wait_for_archive(&database, standby.path(), second);
@@ -700,8 +723,14 @@ fn pruned_wal_gap_triggers_fallback_rebuild_and_recovers() {
     }
 
     let status = follower.status();
-    assert_eq!(status.full_rebuilds, 1, "expected 1 fallback rebuild: {status:?}");
-    assert_eq!(status.incremental_applies, 0, "expected 0 incremental applies: {status:?}");
+    assert_eq!(
+        status.full_rebuilds, 1,
+        "expected 1 fallback rebuild: {status:?}"
+    );
+    assert_eq!(
+        status.incremental_applies, 0,
+        "expected 0 incremental applies: {status:?}"
+    );
     assert!(!status.stalled);
     assert_eq!(count(&follower.database(), "gapped | count"), 30);
     follower.shutdown();
@@ -765,13 +794,15 @@ fn truncated_wal_archive_fails_without_mutating_live_replica() {
     let mut bytes = std::fs::read(last_seg).unwrap();
     let mut end = spyd_storage::wal::segment::SEGMENT_HEADER_SIZE;
     let mut reader = spyd_storage::wal::segment::SegmentReader::open(last_seg).unwrap();
-    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap() {
+    while let spyd_storage::wal::segment::SegmentRead::Record(frame) = reader.read_record().unwrap()
+    {
         end += frame.len();
     }
     bytes[end - 8..end].fill(0);
     std::fs::write(last_seg, &bytes).unwrap();
 
-    let result = replica.apply_wal_archive(&wal_dir, first, second, &config(replica_directory.path()));
+    let result =
+        replica.apply_wal_archive(&wal_dir, first, second, &config(replica_directory.path()));
     assert!(
         result.is_err(),
         "truncated WAL archive must be rejected, got {result:?}"

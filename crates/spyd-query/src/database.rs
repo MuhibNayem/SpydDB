@@ -171,6 +171,10 @@ pub struct Limits {
     /// How many times an autocommit statement may retry after a serialization
     /// conflict. Zero is treated as one attempt.
     pub retry_attempts: usize,
+    /// Maximum hops permitted in a graph traversal or shortest-path search.
+    pub max_graph_hops: usize,
+    /// Maximum distinct nodes visited by one graph traversal or shortest-path search.
+    pub max_graph_visited: usize,
 }
 
 impl Default for Limits {
@@ -181,6 +185,8 @@ impl Default for Limits {
             max_write_rows: 1_000_000,
             max_query_time: None,
             retry_attempts: 64,
+            max_graph_hops: 64,
+            max_graph_visited: 1_000_000,
         }
     }
 }
@@ -215,6 +221,22 @@ struct BackupManifest {
     storage_encrypted: bool,
     #[serde(default)]
     column_encrypted: bool,
+    /// The Raft index a cluster backup is consistent at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consensus_index: Option<u64>,
+}
+
+fn write_backup_manifest(destination: &Path, manifest: &BackupManifest) -> SpydResult<()> {
+    let mut manifest_file =
+        spyd_storage::security::open_private_file(&destination.join("backup.json"))?;
+    manifest_file
+        .write_all(&serde_json::to_vec(manifest).map_err(|error| {
+            SpydError::Internal(format!("the backup manifest cannot be written: {error}"))
+        })?)
+        .and_then(|()| manifest_file.sync_all())
+        .map_err(|error| {
+            SpydError::Internal(format!("the backup manifest cannot be written: {error}"))
+        })
 }
 
 /// Persistent metadata key storing the last primary WAL LSN applied to a
@@ -616,6 +638,10 @@ pub struct Database {
     wal_directory: PathBuf,
     /// Whether the storage pages and log are encrypted at rest.
     storage_encrypted: bool,
+    /// The configuration the store was opened with. A cluster backup opens
+    /// its destination with it, so the copy has the same storage settings
+    /// and encryption key.
+    open_config: SpydConfig,
     keyring: RwLock<Option<Arc<Keyring>>>,
     /// Where the durable keyring lives, when column encryption is enabled.
     keyring_path: Option<PathBuf>,
@@ -757,6 +783,7 @@ impl Database {
                 .clone()
                 .unwrap_or_else(|| config.storage.data_dir.join("wal")),
             storage_encrypted: config.storage.encryption_key_path.is_some(),
+            open_config: config.clone(),
             keyring: RwLock::new(keyring),
             keyring_path: config
                 .security
@@ -851,9 +878,9 @@ impl Database {
     pub fn install_transport(&self, transport: Arc<dyn spyd_connect::Transport>) {
         let mut transports = vec![transport];
         transports.push(Arc::new(spyd_connect::transport::LocalTransport::new(0)));
-        *self.transports.write() = Some(Arc::new(
-            spyd_connect::transport::TransportChain::new(transports),
-        ));
+        *self.transports.write() = Some(Arc::new(spyd_connect::transport::TransportChain::new(
+            transports,
+        )));
     }
 
     /// Configure the Kafka cluster that `USING kafka` declarations read.
@@ -861,15 +888,18 @@ impl Database {
     /// This installs the connector, so one call makes a Kafka external table
     /// readable; the declaration's options name the topic and the group, and
     /// the configuration names the brokers.
-    pub fn install_kafka(&self, config: spyd_connect::kafka_client::KafkaConfig) -> spyd_core::SpydResult<()> {
+    pub fn install_kafka(
+        &self,
+        config: spyd_connect::kafka_client::KafkaConfig,
+    ) -> spyd_core::SpydResult<()> {
         let broker = Arc::new(
             spyd_connect::kafka_client::KafkaBroker::connect(config)
                 .map_err(|error| SpydError::InvalidArgument(error.to_string()))?,
         );
         let as_broker: Arc<dyn spyd_connect::stream::Broker> = broker.clone();
-        self.install_connector(Arc::new(spyd_connect::kafka_connector::KafkaConnector::new(
-            as_broker,
-        )));
+        self.install_connector(Arc::new(
+            spyd_connect::kafka_connector::KafkaConnector::new(as_broker),
+        ));
         *self.kafka.write() = Some(broker);
         Ok(())
     }
@@ -886,9 +916,9 @@ impl Database {
             Arc::new(spyd_connect::s3::S3Transport::new(config.clone())),
             Arc::new(spyd_connect::transport::LocalTransport::new(0)),
         ];
-        *self.transports.write() = Some(Arc::new(
-            spyd_connect::transport::TransportChain::new(transports),
-        ));
+        *self.transports.write() = Some(Arc::new(spyd_connect::transport::TransportChain::new(
+            transports,
+        )));
         *self.s3.write() = Some(config);
     }
 
@@ -929,11 +959,11 @@ impl Database {
         if let Some(store) = self.object_store.read().clone() {
             return Some(store);
         }
-        self.s3_config()
-            .map(|config| {
-                Arc::new(spyd_connect::s3::S3ObjectStore::new(config.for_bucket(bucket)))
-                    as Arc<dyn spyd_connect::ObjectStore>
-            })
+        self.s3_config().map(|config| {
+            Arc::new(spyd_connect::s3::S3ObjectStore::new(
+                config.for_bucket(bucket),
+            )) as Arc<dyn spyd_connect::ObjectStore>
+        })
     }
 
     /// The Kafka broker a pipeline reads through, when one was installed.
@@ -951,9 +981,10 @@ impl Database {
     /// A deployment that installed none gets the local one, which is what makes
     /// a `file://` external table work in a binary that has no network at all.
     pub(crate) fn transports(&self) -> Arc<spyd_connect::transport::TransportChain> {
-        self.transports.read().clone().unwrap_or_else(|| {
-            Arc::new(spyd_connect::transport::TransportChain::local(0))
-        })
+        self.transports
+            .read()
+            .clone()
+            .unwrap_or_else(|| Arc::new(spyd_connect::transport::TransportChain::local(0)))
     }
 
     /// Turn off the choice of indexes and key ranges, so that every scan
@@ -1212,6 +1243,13 @@ impl Database {
             },
             base.2.min(rows),
         )
+    }
+
+    fn graph_limits(&self) -> crate::ml::GraphLimits {
+        crate::ml::GraphLimits {
+            max_hops: self.limits.max_graph_hops,
+            max_visited: self.limits.max_graph_visited,
+        }
     }
 
     fn query_limits_of(&self, session: &Session) -> QueryLimits {
@@ -1521,10 +1559,11 @@ impl Database {
             | Bound::Explain { .. }
             | Bound::System(_)
             | Bound::GlobalSearch(_)
-            | Bound::Suggest(_) => true,
+            | Bound::Suggest(_)
+            | Bound::GraphMatch(_) => true,
             _ => false,
         } && written_collection(&statement).is_none()
-            && !matches!(&statement.kind, StatementKind::Query(query) if query.lock_policy().is_some());
+            && !matches!(&statement.kind, StatementKind::Query(query) if query.has_row_locks());
         self.finish_replica(
             &replica,
             Ok(PreparedStatement {
@@ -1737,6 +1776,7 @@ impl Database {
             transports: Some(&transports),
             s3: s3.as_ref(),
             object_store: object_store.as_ref(),
+            graph_limits: self.graph_limits(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -1886,9 +1926,7 @@ impl Database {
         parameters: &[Value],
     ) -> SpydResult<QueryResult> {
         match command {
-            crate::sql::Command::Spyd(source) => {
-                self.execute_with_as(session, &source, parameters)
-            }
+            crate::sql::Command::Spyd(source) => self.execute_with_as(session, &source, parameters),
             crate::sql::Command::Catalog(sql) => {
                 match crate::sql::catalog_rows(self, session, &sql, parameters)
                     .map_err(|error| QueryError::TypeError(error.message))?
@@ -2373,9 +2411,7 @@ impl Database {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
-        .map_err(|error| {
-            SpydError::Internal(format!("the backup manifest is damaged: {error}"))
-        })?;
+        .map_err(|error| SpydError::Internal(format!("the backup manifest is damaged: {error}")))?;
         if manifest.format != 1 && manifest.format != 2 {
             return Err(SpydError::Internal(format!(
                 "the backup format {} is not supported",
@@ -2466,13 +2502,85 @@ impl Database {
     /// the write-ahead log and the row store, and then copies the data,
     /// staging, log, and audit files. The destination must be new or empty;
     /// an existing store is never overwritten.
+    ///
+    /// On a member of a Raft group the backup runs on the leader. A quorum
+    /// read barrier first proves every acknowledged write applied here; the
+    /// application state is then copied at one applied index, without the
+    /// node's consensus log, so the backup restores as a standalone store.
     pub fn backup_to(&self, destination: &Path) -> SpydResult<()> {
         if self.engine.replication_required() {
-            return Err(SpydError::InvalidArgument(
-                "cluster backups require consensus snapshot coordination".to_owned(),
-            ));
+            return self.backup_replicated(destination);
         }
         let _backup = self.backup_lock.write();
+        self.check_backup_destination(destination)?;
+        self.engine.flush()?;
+        self.engine.sync()?;
+        spyd_storage::security::create_private_directory(destination)?;
+        copy_store_tree(&self.data_directory, destination)?;
+        let manifest = BackupManifest {
+            format: 2,
+            sequence: self.clock.current(),
+            time: now_micros(),
+            floor: self.clock.floor(),
+            lsn: self.engine.stats().last_lsn,
+            storage_encrypted: self.storage_encrypted,
+            column_encrypted: self.keyring().is_some(),
+            consensus_index: None,
+        };
+        write_backup_manifest(destination, &manifest)?;
+        write_backup_checksum(destination)
+    }
+
+    /// A Raft member's log holds its consensus entries and binding, and its
+    /// positions are not those of a cluster backup, so it is not archived;
+    /// the Raft log itself is the group's history.
+    fn refuse_cluster_wal_archive(&self) -> SpydResult<()> {
+        if self.engine.replication_required() {
+            return Err(SpydError::InvalidArgument(
+                "a Raft group member's WAL is not archived; take base backups on the leader"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The backup of a Raft group member, taken on the leader.
+    fn backup_replicated(&self, destination: &Path) -> SpydResult<()> {
+        self.engine.replication_read_barrier().map_err(|error| {
+            SpydError::InvalidArgument(format!(
+                "a cluster backup runs on the group leader, after a quorum read barrier: {error}"
+            ))
+        })?;
+        let _backup = self.backup_lock.write();
+        self.check_backup_destination(destination)?;
+        spyd_storage::security::create_private_directory(destination)?;
+        let mut config = self.open_config.clone();
+        config.storage.data_dir = destination.to_path_buf();
+        config.storage.read_only = false;
+        config.wal.wal_dir = None;
+        let (mut copy, consensus_index) = self.engine.export_application(&config)?;
+        let clock = CommitClock::load(&copy)?;
+        let manifest = BackupManifest {
+            format: 2,
+            sequence: clock.current(),
+            time: now_micros(),
+            floor: clock.floor(),
+            lsn: copy.stats().last_lsn,
+            storage_encrypted: self.storage_encrypted,
+            column_encrypted: self.keyring().is_some(),
+            consensus_index: Some(consensus_index),
+        };
+        copy.close()?;
+        drop(copy);
+        let _ = std::fs::remove_file(destination.join("LOCK"));
+        // The audit chain is this node's, as in a standalone backup.
+        copy_audit_files(&self.data_directory, destination)?;
+        write_backup_manifest(destination, &manifest)?;
+        write_backup_checksum(destination)
+    }
+
+    /// A backup destination must be new or empty, and outside the store.
+    fn check_backup_destination(&self, destination: &Path) -> SpydResult<()> {
         if paths_overlap(destination, &self.data_directory)? {
             return Err(SpydError::Internal(
                 "a backup destination cannot contain or be inside the store".to_owned(),
@@ -2494,30 +2602,7 @@ impl Database {
                 ));
             }
         }
-        self.engine.flush()?;
-        self.engine.sync()?;
-        spyd_storage::security::create_private_directory(destination)?;
-        copy_store_tree(&self.data_directory, destination)?;
-        let manifest = BackupManifest {
-            format: 2,
-            sequence: self.clock.current(),
-            time: now_micros(),
-            floor: self.clock.floor(),
-            lsn: self.engine.stats().last_lsn,
-            storage_encrypted: self.storage_encrypted,
-            column_encrypted: self.keyring().is_some(),
-        };
-        let mut manifest_file =
-            spyd_storage::security::open_private_file(&destination.join("backup.json"))?;
-        manifest_file
-            .write_all(&serde_json::to_vec(&manifest).map_err(|error| {
-                SpydError::Internal(format!("the backup manifest cannot be written: {error}"))
-            })?)
-            .and_then(|()| manifest_file.sync_all())
-            .map_err(|error| {
-                SpydError::Internal(format!("the backup manifest cannot be written: {error}"))
-            })?;
-        write_backup_checksum(destination)
+        Ok(())
     }
 
     /// Verify the tamper-evident audit chain of this database, read-only.
@@ -2771,6 +2856,7 @@ impl Database {
     }
 
     fn archive_wal_snapshot(&self, destination: &Path, refresh: bool) -> SpydResult<u64> {
+        self.refuse_cluster_wal_archive()?;
         let _backup = self.backup_lock.write();
         if paths_overlap(destination, &self.data_directory)? {
             return Err(SpydError::Internal(
@@ -2839,6 +2925,7 @@ impl Database {
                 "the WAL archive interval must be positive".to_owned(),
             ));
         }
+        self.refuse_cluster_wal_archive()?;
         let database = SharedArc::clone(self);
         let stop = SharedArc::new(AtomicBool::new(false));
         let thread_stop = SharedArc::clone(&stop);
@@ -3020,7 +3107,10 @@ impl Database {
     }
 
     /// Run every stream job whose schedule is due.
-    pub fn run_stream_jobs(&self, now: i64) -> SpydResult<Vec<(String, crate::streamjob::RunOutcome)>> {
+    pub fn run_stream_jobs(
+        &self,
+        now: i64,
+    ) -> SpydResult<Vec<(String, crate::streamjob::RunOutcome)>> {
         crate::streamjob::run_due(self, now)
     }
 
@@ -3093,7 +3183,10 @@ impl Database {
     }
 
     /// Run every pipeline whose schedule is due.
-    pub fn run_pipelines(&self, now: i64) -> SpydResult<Vec<(String, crate::pipeline::PollOutcome)>> {
+    pub fn run_pipelines(
+        &self,
+        now: i64,
+    ) -> SpydResult<Vec<(String, crate::pipeline::PollOutcome)>> {
         crate::pipeline::run_due(self, now)
     }
 
@@ -3135,7 +3228,10 @@ impl Database {
     }
 
     /// Run every transform whose schedule is due.
-    pub fn run_transforms(&self, now: i64) -> SpydResult<Vec<(String, crate::transform::RunOutcome)>> {
+    pub fn run_transforms(
+        &self,
+        now: i64,
+    ) -> SpydResult<Vec<(String, crate::transform::RunOutcome)>> {
         crate::transform::run_due(self, now)
     }
 
@@ -3282,9 +3378,7 @@ impl Database {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
-        .map_err(|error| {
-            SpydError::Internal(format!("the backup manifest is damaged: {error}"))
-        })?;
+        .map_err(|error| SpydError::Internal(format!("the backup manifest is damaged: {error}")))?;
         require_backup_keys(&base, config)?;
         verify_backup_checksum(base_backup, &base)?;
         let archive: WalArchiveManifest = serde_json::from_slice(
@@ -3422,8 +3516,12 @@ impl Database {
         max_frames: usize,
         max_bytes: usize,
     ) -> SpydResult<spyd_storage::WalStreamBatch> {
-        self.engine
-            .read_wal_frames(&self.wal_directory, from_lsn_exclusive, max_frames, max_bytes)
+        self.engine.read_wal_frames(
+            &self.wal_directory,
+            from_lsn_exclusive,
+            max_frames,
+            max_bytes,
+        )
     }
 
     /// Incrementally apply network-streamed WAL frames to this replica database
@@ -3498,9 +3596,7 @@ impl Database {
                 SpydError::Internal(format!("the backup manifest cannot be read: {error}"))
             })?,
         )
-        .map_err(|error| {
-            SpydError::Internal(format!("the backup manifest is damaged: {error}"))
-        })?;
+        .map_err(|error| SpydError::Internal(format!("the backup manifest is damaged: {error}")))?;
         if destination.exists()
             && std::fs::read_dir(destination)
                 .map_err(|error| SpydError::Internal(error.to_string()))?
@@ -3615,7 +3711,7 @@ impl Database {
         named: &HashMap<String, Value>,
         cancellation: Option<&crate::CancellationToken>,
     ) -> SpydResult<QueryResult> {
-        if matches!(&statement.kind, StatementKind::Query(query) if query.lock_policy().is_some()) {
+        if matches!(&statement.kind, StatementKind::Query(query) if query.has_row_locks()) {
             let mut transaction = self.begin();
             let result = transaction.execute_locking(
                 session,
@@ -3639,7 +3735,10 @@ impl Database {
         let _backup = (!maintenance).then(|| self.backup_lock.read_recursive());
         let is_read_only = matches!(
             statement.kind,
-            StatementKind::Query(_) | StatementKind::GlobalSearch(_) | StatementKind::Suggest(_)
+            StatementKind::Query(_)
+                | StatementKind::GlobalSearch(_)
+                | StatementKind::Suggest(_)
+                | StatementKind::GraphMatch(_)
         ) && written_collection(statement).is_none();
         let replica = if is_read_only {
             self.enter_replica_read()?
@@ -3892,6 +3991,7 @@ impl Database {
                 self.serialization.row_locks.acquire(
                     id,
                     key,
+                    crate::LockMode::Exclusive,
                     crate::LockPolicy::default(),
                     cancellation,
                 )?;
@@ -4092,6 +4192,7 @@ impl Database {
                     | StatementKind::CallProcedure { .. }
                     | StatementKind::GlobalSearch(_)
                     | StatementKind::Suggest(_)
+                    | StatementKind::GraphMatch(_)
             );
         if let Err(error) = self.audit(session, action, &text, "started", durable) {
             self.active.lock().remove(&id);
@@ -4835,15 +4936,15 @@ impl Database {
                 // filter is the engine's own and a row it excludes is never
                 // copied.
                 let source_text = match &definition.filter {
-                    Some(filter) => format!(
-                        "{} | where {}",
-                        definition.collection.value, filter
-                    ),
+                    Some(filter) => format!("{} | where {}", definition.collection.value, filter),
                     None => definition.collection.value.clone(),
                 };
                 let read = self.execute_as(session, &source_text)?;
-                let fields: Vec<String> =
-                    read.columns.iter().map(|column| column.name.clone()).collect();
+                let fields: Vec<String> = read
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
                 let location = spyd_connect::transport::Location::parse(&definition.location)
                     .map_err(|error| SpydError::InvalidArgument(error.to_string()))?;
                 let (bucket, prefix) = match &location {
@@ -4857,13 +4958,11 @@ impl Database {
                         )));
                     }
                 };
-                let store = self
-                    .archive_store(&bucket)
-                    .ok_or_else(|| {
-                        SpydError::InvalidArgument(
-                            "an archive needs an object store, and none is configured".to_owned(),
-                        )
-                    })?;
+                let store = self.archive_store(&bucket).ok_or_else(|| {
+                    SpydError::InvalidArgument(
+                        "an archive needs an object store, and none is configured".to_owned(),
+                    )
+                })?;
                 // The archive records the key range it covers, so a later
                 // reader can tell which part of the collection is in it without
                 // reading every row. The collection's primary key decides it.
@@ -4973,13 +5072,9 @@ impl Database {
                     })?;
                 let outcome = crate::transform::run_transform(self, session, &transform)?;
                 let _catalog = self.catalog_lock.write();
-                if let Some(change) = catalog.mark_transform_run(
-                    name,
-                    now_micros(),
-                    outcome.rows,
-                    None,
-                    source,
-                )? {
+                if let Some(change) =
+                    catalog.mark_transform_run(name, now_micros(), outcome.rows, None, source)?
+                {
                     self.apply(change)?;
                 }
                 Ok(QueryResult::of_message(format!(
@@ -5484,6 +5579,7 @@ impl Database {
                     | Bound::CallProcedure { .. }
                     | Bound::GlobalSearch(_)
                     | Bound::Suggest(_)
+                    | Bound::GraphMatch(_)
             )
             && session.tenant().is_none()
         {
@@ -5530,6 +5626,7 @@ impl Database {
             transports: Some(&transports),
             s3: s3.as_ref(),
             object_store: object_store.as_ref(),
+            graph_limits: self.graph_limits(),
         };
         let subqueries = crate::subquery::Engine::new(runtime);
         let runtime = subqueries.statement_runtime();
@@ -5691,7 +5788,7 @@ impl Database {
                         runtime.budget.check_deadline()?;
                         let statement_result = match statement {
                             crate::analyzer::ProcedureTransactionStatement::Query(plan) => {
-                                let bound = Bound::Query(plan.clone());
+                                let bound = Bound::Query(plan.as_ref().clone());
                                 self.execute_bound_at(
                                     &bound,
                                     catalog,
@@ -6254,11 +6351,19 @@ impl Database {
                 Ok(result)
             }
             Bound::System(report) => self.report(report, catalog, session),
-            Bound::GlobalSearch(search) => {
-                self.execute_global_search(search, catalog, session, source, &runtime, max_result_rows)
-            }
+            Bound::GlobalSearch(search) => self.execute_global_search(
+                search,
+                catalog,
+                session,
+                source,
+                &runtime,
+                max_result_rows,
+            ),
             Bound::Suggest(suggest) => {
                 self.execute_suggest(suggest, catalog, session, source, &runtime)
+            }
+            Bound::GraphMatch(m) => {
+                crate::graph_match::execute_graph_match(m, &runtime, max_result_rows)
             }
             Bound::CreateCollection(_)
             | Bound::DropCollection { .. }
@@ -7408,6 +7513,7 @@ impl Database {
             transports: Some(&transports),
             s3: s3.as_ref(),
             object_store: object_store.as_ref(),
+            graph_limits: self.graph_limits(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -7468,6 +7574,7 @@ impl Database {
             transports: Some(&transports),
             s3: s3.as_ref(),
             object_store: object_store.as_ref(),
+            graph_limits: self.graph_limits(),
         };
         let plan = self.optimize(plan);
         let plan = crate::subquery::resolve(plan, &runtime)?;
@@ -7519,6 +7626,7 @@ impl Database {
             transports: Some(&transports),
             s3: s3.as_ref(),
             object_store: object_store.as_ref(),
+            graph_limits: self.graph_limits(),
         };
         crate::logical::export_snapshot(
             destination,
@@ -7583,6 +7691,7 @@ impl Database {
             self.serialization.row_locks.acquire(
                 id,
                 key,
+                crate::LockMode::Exclusive,
                 if catalog_changed {
                     crate::LockPolicy::NoWait
                 } else {
@@ -8409,7 +8518,13 @@ impl Database {
         let row_locks = &self.serialization.row_locks;
         let _reservation = row_locks.reserve(owner);
         for key in &footprint.writes {
-            row_locks.acquire(owner, key, crate::LockPolicy::NoWait, None)?;
+            row_locks.acquire(
+                owner,
+                key,
+                crate::LockMode::Exclusive,
+                crate::LockPolicy::NoWait,
+                None,
+            )?;
         }
         let view = VersionedStore::latest(&self.engine, &self.clock);
         if intent.catalog_changed {
@@ -8640,7 +8755,8 @@ impl Database {
 
     /// One prepared intent, by its transaction.
     pub fn prepared_intent(&self, transaction: u64) -> SpydResult<Option<Vec<u8>>> {
-        self.engine.get(&crate::distributed::intent_key(transaction))
+        self.engine
+            .get(&crate::distributed::intent_key(transaction))
     }
 
     /// The decision a distributed transaction was settled with, if one exists.
@@ -8648,7 +8764,10 @@ impl Database {
         &self,
         transaction: u64,
     ) -> SpydResult<Option<crate::distributed::DecisionRecord>> {
-        let Some(bytes) = self.engine.get(&crate::distributed::decision_key(transaction))? else {
+        let Some(bytes) = self
+            .engine
+            .get(&crate::distributed::decision_key(transaction))?
+        else {
             return Ok(None);
         };
         crate::distributed::DecisionRecord::decode(&bytes).map(Some)
@@ -8668,8 +8787,7 @@ impl Database {
                 let Some(at) = key.len().checked_sub(8) else {
                     continue;
                 };
-                let transaction =
-                    u64::from_be_bytes(key[at..].try_into().expect("eight bytes"));
+                let transaction = u64::from_be_bytes(key[at..].try_into().expect("eight bytes"));
                 out.push((transaction, value));
             }
         }
@@ -9612,6 +9730,23 @@ impl Database {
                     }
                     continue;
                 }
+                if index.kind.is_graph() {
+                    for (key, value) in crate::graph_index::entries_for_row(codec, index, &row)? {
+                        crate::write::check_entry(
+                            &key,
+                            &value,
+                            &format!("an entry of the graph index `{}`", index.name),
+                        )?;
+                        used += key.len() + value.len() + 9;
+                        batch.push(BatchOperation::Put { key, value });
+                        if used > spyd_storage::MAX_BATCH_PAYLOAD / 2 {
+                            store.write_batch(&batch)?;
+                            batch.clear();
+                            used = 0;
+                        }
+                    }
+                    continue;
+                }
                 if index.kind.is_fulltext() {
                     let (entries, analyses) =
                         crate::fulltext::postings_and_analyses(codec, index, &row)?;
@@ -9943,9 +10078,7 @@ impl Database {
                 let collection = catalog
                     .collection_in(schema, name)
                     .cloned()
-                    .ok_or_else(|| {
-                        SpydError::from(QueryError::CollectionNotFound(name.clone()))
-                    })?;
+                    .ok_or_else(|| SpydError::from(QueryError::CollectionNotFound(name.clone())))?;
                 let codec = RowCodec::new(Arc::clone(&collection)).with_keyring(self.keyring());
                 let prefix = codec.row_prefix();
                 let end = prefix_end(&prefix);
@@ -9989,10 +10122,9 @@ impl Database {
                                 // A session's gap is its length and it has no
                                 // slide, so reporting one would be a number the
                                 // declaration never had.
-                                crate::streamjob::WindowKind::Session => format!(
-                                    "session {}s",
-                                    job.window_micros / 1_000_000
-                                ),
+                                crate::streamjob::WindowKind::Session => {
+                                    format!("session {}s", job.window_micros / 1_000_000)
+                                }
                                 _ => format!(
                                     "{} {}s/{}s",
                                     job.window.as_str(),
@@ -10014,10 +10146,7 @@ impl Database {
                                 Value::Timestamp(job.last_run_micros)
                             },
                             Value::U64(job.last_rows),
-                            job.last_error
-                                .as_deref()
-                                .map(text)
-                                .unwrap_or(Value::Null),
+                            job.last_error.as_deref().map(text).unwrap_or(Value::Null),
                         ]
                     })
                     .collect();
@@ -10134,15 +10263,11 @@ impl Database {
                                 &stream
                                     .stages
                                     .iter()
-                                    .map(|stage| {
-                                        match stage.after_micros {
-                                            Some(after) => format!(
-                                                "{} after {}s",
-                                                stage.name,
-                                                after / 1_000_000
-                                            ),
-                                            None => stage.name.clone(),
+                                    .map(|stage| match stage.after_micros {
+                                        Some(after) => {
+                                            format!("{} after {}s", stage.name, after / 1_000_000)
                                         }
+                                        None => stage.name.clone(),
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", "),
@@ -10590,10 +10715,38 @@ fn copy_wal_archive(source: &Path, destination: &Path) -> SpydResult<()> {
         std::fs::File::open(destination)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| {
-                SpydError::Internal(format!("the WAL archive directory cannot be synced: {error}"))
+                SpydError::Internal(format!(
+                    "the WAL archive directory cannot be synced: {error}"
+                ))
             })?;
     }
     let _ = copied_any;
+    Ok(())
+}
+
+/// Copy the audit manifest and segments (`audit*` files) of a store.
+fn copy_audit_files(source: &Path, destination: &Path) -> SpydResult<()> {
+    for entry in std::fs::read_dir(source)
+        .map_err(|error| SpydError::Internal(format!("the store cannot be read: {error}")))?
+    {
+        let entry = entry
+            .map_err(|error| SpydError::Internal(format!("the store cannot be read: {error}")))?;
+        let is_audit = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("audit"));
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if is_audit && is_file {
+            copy_private_file(&entry.path(), &destination.join(entry.file_name())).map_err(
+                |error| {
+                    SpydError::Internal(format!(
+                        "the audit file {} cannot be copied: {error}",
+                        entry.path().display()
+                    ))
+                },
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -10719,6 +10872,7 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::Audit(_) => "audit",
         StatementKind::GlobalSearch(_) => "global_search",
         StatementKind::Suggest(_) => "suggest",
+        StatementKind::GraphMatch(_) => "graph_match",
         StatementKind::Begin => "begin",
         StatementKind::Commit => "commit",
         StatementKind::Rollback => "rollback",
@@ -10885,10 +11039,8 @@ impl Database {
             }
             let mut narrowed_pks: Option<Vec<Vec<u8>>> = None;
             if all_indexed {
-                let slot_refs: Vec<(&crate::catalog::IndexSchema, Option<u8>)> = indexed_slots
-                    .iter()
-                    .map(|(idx, ord)| (idx, *ord))
-                    .collect();
+                let slot_refs: Vec<(&crate::catalog::IndexSchema, Option<u8>)> =
+                    indexed_slots.iter().map(|(idx, ord)| (idx, *ord)).collect();
                 let codec = crate::exec::RowCodec::new(Arc::clone(&entry.scan.collection))
                     .with_keyring(runtime.keyring.clone())
                     .with_tenant(runtime.tenant);
@@ -11017,7 +11169,9 @@ impl Database {
             return Ok(QueryResult::of_rows(&columns, Vec::new()));
         }
         let Some(raw_prefix) = crate::fulltext::text_of(&prefix_val) else {
-            return Err(QueryError::TypeError("the `suggest` prefix must be text".to_owned()).into());
+            return Err(
+                QueryError::TypeError("the `suggest` prefix must be text".to_owned()).into(),
+            );
         };
         let folded_prefix = crate::text_analysis::normalize_folded(raw_prefix);
         if folded_prefix.is_empty() {
@@ -11261,6 +11415,7 @@ pub fn statement_need(statement: &crate::ast::Statement) -> StatementNeed {
             StatementKind::Explain { .. } => StatementNeed::CurrentRead,
             StatementKind::GlobalSearch(_) => StatementNeed::CurrentRead,
             StatementKind::Suggest(_) => StatementNeed::CurrentRead,
+            StatementKind::GraphMatch(_) => StatementNeed::CurrentRead,
             _ => StatementNeed::Write,
         };
     };
@@ -11272,7 +11427,7 @@ pub fn statement_need(statement: &crate::ast::Statement) -> StatementNeed {
                 | OperationKind::Upsert { .. }
                 | OperationKind::Set(_)
                 | OperationKind::Delete
-                | OperationKind::ForUpdate(_)
+                | OperationKind::LockRows(_)
         )
     });
     if writes {
@@ -11315,4 +11470,147 @@ fn await_capture(
     capture: &Option<Arc<crate::logical::ChangeLog>>,
 ) -> SpydResult<Option<Arc<crate::logical::ChangeLog>>> {
     Ok(capture.clone())
+}
+
+#[cfg(test)]
+mod geo_legacy_tests {
+    //! Rows that earlier builds indexed by every grid cell of a polygon's box.
+    use super::*;
+    use crate::exec::RowCodec;
+
+    const SQUARE: &str = r#"{"type":"Polygon","coordinates":[[[10.0,10.0],[12.0,10.0],[12.0,12.0],[10.0,12.0],[10.0,10.0]]]}"#;
+
+    fn count(database: &Database, query: &str) -> u64 {
+        match database.execute(query).unwrap().rows[0][0] {
+            Value::U64(count) => count,
+            ref other => panic!("{query}: {other:?}"),
+        }
+    }
+
+    /// Turn the row `id` into one that an earlier build wrote: its cover
+    /// entries replaced by one entry per grid cell of its box. Returns how
+    /// many entries that is.
+    fn make_legacy(database: &Database, id: u64) -> usize {
+        let catalog = database.catalog();
+        let collection = catalog
+            .collections()
+            .find(|collection| collection.name == "places")
+            .unwrap();
+        let codec = RowCodec::new(Arc::clone(collection));
+        let index = &collection.indexes[0];
+        let mut row = vec![Value::Null; collection.fields.len()];
+        for field in &collection.fields {
+            row[codec.position(field.id)] = match field.name.as_str() {
+                "id" => Value::U64(id),
+                _ => Value::Json(serde_json::from_str(SQUARE).unwrap()),
+            };
+        }
+        let polygon =
+            crate::geo::Polygon::from_json(&serde_json::from_str(SQUARE).unwrap()).unwrap();
+        let mut primary = Vec::new();
+        codec.encode_primary(&mut primary, &row).unwrap();
+        let mut operations: Vec<BatchOperation> = crate::geo::entries_for_row(&codec, index, &row)
+            .unwrap()
+            .into_iter()
+            .map(|entry| BatchOperation::Delete { key: entry.key })
+            .collect();
+        let prefix = crate::geo::entries_prefix(&codec, index);
+        let cells = polygon.legacy_cells().unwrap();
+        operations.extend(cells.iter().map(|cell| BatchOperation::Put {
+            key: crate::geo::entry_key(&prefix, *cell, &primary),
+            value: Vec::new(),
+        }));
+        VersionedStore::latest(&database.engine, &database.clock)
+            .commit(&operations, None)
+            .unwrap();
+        cells.len()
+    }
+
+    /// Every key of `index` under the format-1 tag.
+    fn legacy_entries(database: &Database) -> usize {
+        let catalog = database.catalog();
+        let collection = catalog
+            .collections()
+            .find(|collection| collection.name == "places")
+            .unwrap();
+        let codec = RowCodec::new(Arc::clone(collection));
+        let prefix = crate::geo::entries_prefix(&codec, &collection.indexes[0]);
+        let end = prefix_end(&prefix);
+        let view = VersionedStore::latest(&database.engine, &database.clock);
+        let mut found = 0;
+        let mut next = Some(prefix);
+        while let Some(at) = next {
+            let batch = view.scan_batch(&at, end.as_deref(), 1_024).unwrap();
+            found += batch.entries.len();
+            next = batch.resume;
+        }
+        found
+    }
+
+    #[test]
+    fn rows_of_the_cell_format_are_found_and_their_entries_removed() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = SpydConfig::default();
+        config.storage.data_dir = directory.path().to_path_buf();
+        let database = Database::open(&config).unwrap();
+        database
+            .execute(
+                "create collection places { id: u64 primary, area: geo_polygon, \
+                 index by_area on area using rtree }",
+            )
+            .unwrap();
+        for id in 1..=3u64 {
+            database
+                .execute_with(
+                    "places | insert { id: $1, area: $2 }",
+                    &[
+                        Value::U64(id),
+                        Value::Json(serde_json::from_str(SQUARE).unwrap()),
+                    ],
+                )
+                .unwrap();
+        }
+        let per_row = make_legacy(&database, 2);
+        make_legacy(&database, 3);
+        assert!(per_row > 1_000, "a 2 by 2 degree box is thousands of cells");
+        assert_eq!(legacy_entries(&database), 2 * per_row);
+
+        // A legacy row is found through its cell entries, a new one through
+        // its cover.
+        assert_eq!(
+            count(
+                &database,
+                "places | where geo_contains(area, 11, 11) | count"
+            ),
+            3
+        );
+
+        // Deleting and changing a legacy row remove its cell entries.
+        database.execute("places | where id == 2 | delete").unwrap();
+        assert_eq!(legacy_entries(&database), per_row);
+        database
+            .execute_with(
+                "places | where id == 3 | set { area: $1 }",
+                &[Value::Json(serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[40.0, 40.0], [41.0, 40.0], [41.0, 41.0], [40.0, 41.0], [40.0, 40.0]]]
+                }))],
+            )
+            .unwrap();
+        assert_eq!(legacy_entries(&database), 0);
+        assert_eq!(
+            count(
+                &database,
+                "places | where geo_contains(area, 11, 11) | count"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &database,
+                "places | where geo_contains(area, 40.5, 40.5) | count"
+            ),
+            1
+        );
+    }
 }

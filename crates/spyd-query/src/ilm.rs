@@ -166,7 +166,12 @@ impl LifecyclePolicy {
                 }
             }
             if stage.action == StageAction::Delete
-                && self.stages.iter().filter(|other| other.action == StageAction::Delete).count() > 1
+                && self
+                    .stages
+                    .iter()
+                    .filter(|other| other.action == StageAction::Delete)
+                    .count()
+                    > 1
             {
                 return Err("a lifecycle policy deletes once".to_owned());
             }
@@ -207,12 +212,7 @@ impl TickOutcome {
 /// A row whose field is null or not a timestamp has no age, and a stage does
 /// not apply to it: deleting a row because its time is missing would remove
 /// data the policy never described.
-pub fn age_of(
-    row: &[Value],
-    field: &str,
-    columns: &[String],
-    now: i64,
-) -> Option<i64> {
+pub fn age_of(row: &[Value], field: &str, columns: &[String], now: i64) -> Option<i64> {
     let slot = columns.iter().position(|column| column == field)?;
     match row.get(slot)? {
         Value::Timestamp(micros) => Some(now - micros),
@@ -269,15 +269,13 @@ pub fn run_policy(
         return Ok(outcome);
     }
     // The field must be a timestamp, or "age" means nothing.
-    let is_time = schema
-        .live_fields()
-        .any(|field| {
-            field.name == policy.time_field
-                && matches!(
-                    field.data_type,
-                    spyd_core::types::datum::DataType::Timestamp
-                )
-        });
+    let is_time = schema.live_fields().any(|field| {
+        field.name == policy.time_field
+            && matches!(
+                field.data_type,
+                spyd_core::types::datum::DataType::Timestamp
+            )
+    });
     if !is_time {
         outcome.failures.push(format!(
             "the field `{}` of `{collection}` is not a timestamp, so a row's age is not defined",
@@ -308,10 +306,7 @@ pub fn run_policy(
                     target: crate::StorageTier::Cold,
                     older_than_micros: None,
                     batch_rows: 128,
-                    event_time: Some(crate::EventTimeCutoff::new(
-                        &policy.time_field,
-                        at,
-                    )),
+                    event_time: Some(crate::EventTimeCutoff::new(&policy.time_field, at)),
                     // A lifecycle stage is a declaration about data the
                     // application has stopped needing, so it is not gated by
                     // how often the collection is read.
@@ -360,10 +355,13 @@ pub fn run_policy(
                     }
                 };
                 if due.rows.is_empty() {
-                        continue;
+                    continue;
                 }
-                let fields: Vec<String> =
-                    due.columns.iter().map(|column| column.name.clone()).collect();
+                let fields: Vec<String> = due
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
                 // The bucket comes from the S3 configuration when there is
                 // one, and a store installed directly is used as it is — the
                 // same seam an archive declaration uses, so a test proves the
@@ -376,8 +374,7 @@ pub fn run_policy(
                 // a fast schedule can run two ticks within the same
                 // microsecond and the second would overwrite the first's
                 // archive.
-                static NEXT: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let prefix = format!(
                     "ilm/{}/{}-{now}-{sequence}",

@@ -61,15 +61,23 @@ fn until(label: &str, mut check: impl FnMut() -> bool) {
     }
     panic!("timed out: {label}");
 }
+/// Each test runs a durable three-node cluster with short consensus timeouts
+/// (700 ms per request, 160 ms elections). Several at once share one disk's
+/// syncs and time out for that reason alone, so they run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 struct Cluster {
     network: Arc<Network>,
     nodes: Vec<Node>,
     databases: Vec<Database>,
     _dirs: Vec<TempDir>,
     settings: Vec<NodeConfig>,
+    /// Held for the cluster's life; dropped last, after the nodes stop.
+    _serial: parking_lot::MutexGuard<'static, ()>,
 }
 impl Cluster {
     fn new() -> Self {
+        let serial = SERIAL.lock();
         let seed = TempDir::new().unwrap();
         let backup = TempDir::new().unwrap();
         let db = Database::open(&config(seed.path())).unwrap();
@@ -121,6 +129,7 @@ impl Cluster {
             databases,
             _dirs: dirs,
             settings: all_settings,
+            _serial: serial,
         };
         cluster.leader(None);
         cluster
@@ -514,13 +523,13 @@ fn cluster_maintenance_is_leader_fenced_and_preserves_query_state() {
         run(db, "maintenance | pick value").rows,
         vec![vec![Value::I64(20)]]
     );
+    // The leader takes a consistent cluster backup (see
+    // `the_leader_backs_up_a_raft_group_that_restores_standalone`), but a
+    // member's WAL is not archived and key rotation needs coordination.
     let backup = TempDir::new().unwrap();
-    assert!(
-        db.backup_to(backup.path())
-            .unwrap_err()
-            .to_string()
-            .contains("snapshot coordination")
-    );
+    db.backup_to(&backup.path().join("copy")).unwrap();
+    assert!(backup.path().join("copy").join("backup.json").exists());
+    assert!(db.archive_wal_to(&backup.path().join("wal")).is_err());
     assert!(db.rotate_keyring().is_err());
     assert!(db.retire_old_keys().is_err());
 }
@@ -565,4 +574,64 @@ fn role_permissions_row_policies_and_masks_survive_leader_refresh() {
             .is_err()
     );
     assert!(db.execute_as(&reader, query).is_err());
+}
+
+#[test]
+fn the_leader_backs_up_a_raft_group_that_restores_standalone() {
+    let cluster = Cluster::new();
+    let leader = cluster.leader(None);
+    let db = &cluster.databases[leader];
+    run(
+        db,
+        "create collection ledger { id: u64 primary, note: text, index by_note on note }",
+    );
+    // One consensus write for all rows, so the test does not load the disk
+    // that the other clusters of this binary share.
+    let rows = (0..300u64)
+        .map(|id| format!("{{ id: {id}, note: \"n{id}\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(db, &format!("ledger | insert [{rows}]"));
+    run(db, "ledger | where id < 100 | delete");
+    run(db, "ledger | where id == 150 | set { note: \"changed\" }");
+    let sequence = db.commit_sequence();
+
+    // A follower cannot prove it holds every acknowledged write.
+    let follower = (0..3).find(|index| *index != leader).unwrap();
+    let refused = TempDir::new().unwrap();
+    let error = cluster.databases[follower]
+        .backup_to(&refused.path().join("copy"))
+        .unwrap_err();
+    assert!(error.to_string().contains("leader"), "{error}");
+
+    let backup = TempDir::new().unwrap();
+    let target = backup.path().join("copy");
+    db.backup_to(&target).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(target.join("backup.json")).unwrap()).unwrap();
+    assert!(manifest["consensus_index"].as_u64().unwrap() > 0);
+    assert!(manifest["sequence"].as_u64().unwrap() >= sequence);
+
+    let restore = TempDir::new().unwrap();
+    let restored = Database::restore_to(
+        &target,
+        restore.path(),
+        RestorePoint::Sequence(manifest["sequence"].as_u64().unwrap()),
+        &config(restore.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&restored, "ledger | count").rows,
+        vec![vec![Value::U64(200)]]
+    );
+    assert_eq!(
+        run(&restored, "ledger | where note == \"changed\" | pick id").rows,
+        vec![vec![Value::U64(150)]]
+    );
+    // The copy is standalone: it accepts writes without a consensus node.
+    run(&restored, "ledger | insert { id: 1000, note: \"after\" }");
+    assert_eq!(
+        run(&restored, "ledger | count").rows,
+        vec![vec![Value::U64(201)]]
+    );
 }

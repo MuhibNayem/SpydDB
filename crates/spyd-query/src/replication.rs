@@ -366,10 +366,7 @@ impl ReplicaFollower {
         let thread = std::thread::Builder::new()
             .name("spyddb-replica-follower".to_owned())
             .spawn(move || {
-                let base_directory = thread_current
-                    .lock()
-                    .data_directory()
-                    .to_path_buf();
+                let base_directory = thread_current.lock().data_directory().to_path_buf();
                 let mut from = initial_lsn;
                 let mut consecutive_failures = 0u32;
                 let mut next_wait = interval;
@@ -399,12 +396,9 @@ impl ReplicaFollower {
 
                     let current_db = Arc::clone(&thread_current.lock());
                     let wal_dir = archive.join("wal");
-                    let step_result = match current_db.apply_wal_archive(
-                        &wal_dir,
-                        from,
-                        target,
-                        &config,
-                    ) {
+                    let step_result = match current_db
+                        .apply_wal_archive(&wal_dir, from, target, &config)
+                    {
                         Ok(spyd_storage::WalReplayOutcome::Applied {
                             records_applied, ..
                         }) => {
@@ -552,8 +546,7 @@ impl ReplicaFollower {
 
     /// Stop following. The database stays at the sequence it reached.
     pub fn shutdown(mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -563,8 +556,7 @@ impl ReplicaFollower {
 
 impl Drop for ReplicaFollower {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -655,10 +647,7 @@ fn directory_size_bytes(path: &Path, skip_restore_ignored: bool) -> SpydResult<u
             let len = entry
                 .metadata()
                 .map_err(|error| {
-                    SpydError::Internal(format!(
-                        "cannot stat {}: {error}",
-                        entry.path().display()
-                    ))
+                    SpydError::Internal(format!("cannot stat {}: {error}", entry.path().display()))
                 })?
                 .len();
             total = total.saturating_add(len);

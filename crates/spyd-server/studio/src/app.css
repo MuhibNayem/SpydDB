@@ -1,0 +1,260 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn-svelte/tailwind.css";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * SpydDB Studio design tokens.
+ *
+ * Cool neutral surfaces in three steps (plain, subdued, recessed), three border
+ * strengths, one brand blue for primary actions, and status colours that always
+ * travel with an icon or a word. The scale follows a 4px grid; controls are
+ * compact (32px) by default because the studio is a dense working tool.
+ */
+:root {
+  /* Calm sea-glass neutrals: a faint blue-green tint, never stark white-on-grey. */
+  --background: #f3f6f7;
+  --foreground: #1b2a33;
+  --card: #fdfefe;
+  --card-foreground: #1b2a33;
+  --popover: #ffffff;
+  --popover-foreground: #1b2a33;
+  --primary: #3a6ea8;
+  --primary-foreground: #ffffff;
+  --secondary: #e9eff1;
+  --secondary-foreground: #26404d;
+  --muted: #edf2f3;
+  --muted-foreground: #5d7380;
+  --accent: #e4eef4;
+  --accent-foreground: #2c5684;
+  --destructive: #b94a52;
+  --border: #dde6e9;
+  --input: #cad6db;
+  --ring: #3a6ea8;
+  --subtle: #8a9ea8;
+  --recessed: #e9eff1;
+
+  /* Muted status colours: sage, amber, rose. */
+  --success: #3d8064;
+  --success-soft: #e5f1eb;
+  --warning: #a26c1f;
+  --warning-soft: #f8f0e0;
+  --danger-soft: #f8e9ea;
+  --info: #3a6ea8;
+  --info-soft: #e4eef4;
+
+  --tone-blue: #4f7fc0;
+  --tone-sage: #4f9474;
+  --tone-violet: #8673c4;
+  --tone-sand: #c08a3e;
+  --tone-rose: #c26a7e;
+  --tone-teal: #3f9aa0;
+  --tone-sky: #4b96c8;
+  --tone-coral: #d07a5c;
+
+  --chart-1: #5b88bd;
+  --chart-2: #5fa38f;
+  --chart-3: #8f84c4;
+  --chart-4: #d0a05a;
+  --chart-5: #c7808f;
+
+  --radius: 0.5rem;
+  --shadow-panel: 0 1px 2px rgb(27 42 51 / 0.04), 0 1px 1px rgb(27 42 51 / 0.03);
+  --shadow-float: 0 12px 32px rgb(27 42 51 / 0.1), 0 2px 6px rgb(27 42 51 / 0.05);
+
+  --sidebar: #eaf0f1;
+  --sidebar-foreground: #26404d;
+  --sidebar-primary: #3a6ea8;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #dbe6ea;
+  --sidebar-accent-foreground: #1b2a33;
+  --sidebar-border: #d9e3e6;
+  --sidebar-ring: #3a6ea8;
+
+  /* Sign-in screen */
+  --auth-bg: #f7faff;
+  --auth-hero-bg: linear-gradient(
+    155deg,
+    rgb(255 255 255 / 0.92),
+    rgb(240 247 255 / 0.88) 55%,
+    rgb(240 253 250 / 0.86)
+  );
+  --auth-shell-border: rgb(148 163 184 / 0.28);
+  --auth-shell-shadow: 0 24px 60px rgb(30 58 138 / 0.09), 0 2px 8px rgb(30 58 138 / 0.04);
+  --topo-canvas: rgb(255 255 255 / 0.82);
+  --topo-canvas-border: rgb(148 163 184 / 0.24);
+  --topo-card-bg: #ffffff;
+  --topo-card-border: rgb(148 163 184 / 0.34);
+  --topo-ink: #1e293b;
+  --topo-orbit: rgb(59 130 246 / 0.24);
+}
+
+.dark {
+  /* Deep slate-teal, low glare. */
+  --background: #111a1f;
+  --foreground: #dfe8ec;
+  --card: #16222a;
+  --card-foreground: #dfe8ec;
+  --popover: #1a2730;
+  --popover-foreground: #dfe8ec;
+  --primary: #7fa9d6;
+  --primary-foreground: #0f1a22;
+  --secondary: #1d2b33;
+  --secondary-foreground: #cfdde4;
+  --muted: #1a272e;
+  --muted-foreground: #92a7b2;
+  --accent: #1d2f3c;
+  --accent-foreground: #b4cfe9;
+  --destructive: #e08a90;
+  --border: #23343d;
+  --input: #2e434d;
+  --ring: #7fa9d6;
+  --subtle: #6d8591;
+  --recessed: #131e24;
+
+  --success: #7fc3a5;
+  --success-soft: rgb(127 195 165 / 0.13);
+  --warning: #e2b46a;
+  --warning-soft: rgb(226 180 106 / 0.13);
+  --danger-soft: rgb(224 138 144 / 0.13);
+  --info: #7fa9d6;
+  --info-soft: rgb(127 169 214 / 0.13);
+
+  --tone-blue: #86aee0;
+  --tone-sage: #86c4a6;
+  --tone-violet: #b0a2e4;
+  --tone-sand: #e0b878;
+  --tone-rose: #e39fb0;
+  --tone-teal: #7cc6c9;
+  --tone-sky: #86c0e6;
+  --tone-coral: #eca389;
+
+  --chart-1: #7fa9d6;
+  --chart-2: #7fc3a5;
+  --chart-3: #ab9fdc;
+  --chart-4: #e2b46a;
+  --chart-5: #e09aa8;
+
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.25);
+  --shadow-float: 0 16px 40px rgb(0 0 0 / 0.4), 0 2px 6px rgb(0 0 0 / 0.25);
+
+  --sidebar: #131f25;
+  --sidebar-foreground: #cfdde4;
+  --sidebar-primary: #7fa9d6;
+  --sidebar-primary-foreground: #0f1a22;
+  --sidebar-accent: #1c2b33;
+  --sidebar-accent-foreground: #eef4f6;
+  --sidebar-border: #1f2f37;
+  --sidebar-ring: #7fa9d6;
+
+  --auth-bg: #111a1f;
+  --auth-hero-bg: linear-gradient(155deg, rgb(26 39 48 / 0.96), rgb(20 31 38 / 0.94));
+  --auth-shell-border: rgb(148 163 184 / 0.26);
+  --auth-shell-shadow: 0 24px 60px rgb(30 41 59 / 0.32);
+  --topo-canvas: rgb(17 26 31 / 0.6);
+  --topo-canvas-border: rgb(148 163 184 / 0.24);
+  --topo-card-bg: #1d2f3a;
+  --topo-card-border: rgb(148 163 184 / 0.32);
+  --topo-ink: #f1f5f9;
+  --topo-orbit: rgb(125 211 252 / 0.28);
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "SFMono-Regular", monospace;
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-subtle: var(--subtle);
+  --color-recessed: var(--recessed);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-tone-blue: var(--tone-blue);
+  --color-tone-sage: var(--tone-sage);
+  --color-tone-violet: var(--tone-violet);
+  --color-tone-sand: var(--tone-sand);
+  --color-tone-rose: var(--tone-rose);
+  --color-tone-teal: var(--tone-teal);
+  --color-tone-sky: var(--tone-sky);
+  --color-tone-coral: var(--tone-coral);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+
+  --shadow-panel: var(--shadow-panel);
+  --shadow-float: var(--shadow-float);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans antialiased;
+    font-size: 14px;
+    font-feature-settings: "cv11", "ss01";
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  /* Code reads character by character: no ligatures turning == into one glyph. */
+  .font-mono,
+  code,
+  pre {
+    font-variant-ligatures: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

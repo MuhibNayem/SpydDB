@@ -2304,6 +2304,7 @@ fn a_join_that_holds_many_pending_rows_is_stopped_by_the_memory_budget() {
         transports: None,
         s3: None,
         object_store: None,
+        graph_limits: spyd_query::ml::GraphLimits::production(),
     };
 
     let error = spyd_query::exec::collect(&joined, &runtime, 1_000_000).unwrap_err();
@@ -2787,10 +2788,7 @@ fn a_streaming_query_does_not_materialize_all_rows() {
     }
 
     impl QueryStreamSink for Rows {
-        fn columns(
-            &mut self,
-            columns: &[spyd_query::ResultColumn],
-        ) -> spyd_core::SpydResult<()> {
+        fn columns(&mut self, columns: &[spyd_query::ResultColumn]) -> spyd_core::SpydResult<()> {
             self.columns = columns.len();
             Ok(())
         }
@@ -4716,8 +4714,7 @@ fn a_failed_materialized_view_refresh_keeps_the_old_rows_and_frees_the_new_build
     run(&database, "mv_numbers | insert { id: 3, n: 30 }");
     // The refresh allocates `old + 1` for the build it is about to write.
     // Seed an entry there so that a reclaim that does nothing cannot pass.
-    let mut orphan =
-        spyd_query::catalog::index_prefix(old + 1, spyd_query::catalog::PRIMARY_INDEX);
+    let mut orphan = spyd_query::catalog::index_prefix(old + 1, spyd_query::catalog::PRIMARY_INDEX);
     orphan.extend_from_slice(b"orphan");
     database
         .engine()
@@ -5956,6 +5953,73 @@ fn hnsw_vector_index_returns_nearest_rows_and_maintains_entries() {
 }
 
 #[test]
+fn a_continent_sized_polygon_with_a_lake_is_indexed_queried_and_removed() {
+    let directory = TempDir::new().unwrap();
+    let database = open(directory.path());
+    run(
+        &database,
+        "create collection regions { id: u64 primary, area: geo_polygon, \
+         index by_area on area using rtree }",
+    );
+    // About 100 by 70 degrees: millions of grid cells, which the cell format
+    // refused and which no single write could hold.
+    let continent = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[-20.0, -30.0], [80.0, -30.0], [80.0, 40.0], [-20.0, 40.0], [-20.0, -30.0]],
+            [[10.0, 0.0], [30.0, 0.0], [30.0, 20.0], [10.0, 20.0], [10.0, 0.0]]
+        ]
+    });
+    let island = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[15.0, 5.0], [16.0, 5.0], [16.0, 6.0], [15.0, 6.0], [15.0, 5.0]]]
+    });
+    for (id, area) in [(1u64, continent), (2, island)] {
+        database
+            .execute_with(
+                "regions | insert { id: $1, area: $2 }",
+                &[Value::U64(id), Value::Json(area)],
+            )
+            .unwrap();
+    }
+    let ids = |lat: f64, lng: f64| {
+        let rows = database
+            .execute_with(
+                "regions | where geo_contains(area, $1, $2) | sort id | pick id",
+                &[Value::F64(lat), Value::F64(lng)],
+            )
+            .unwrap()
+            .rows;
+        rows.into_iter()
+            .map(|row| match row[0] {
+                Value::U64(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(-25.0, 70.0), vec![1], "inside the continent");
+    assert_eq!(ids(10.0, 20.0), Vec::<u64>::new(), "in the lake");
+    assert_eq!(ids(5.5, 15.5), vec![2], "on the island in the lake");
+    assert_eq!(ids(50.0, 0.0), Vec::<u64>::new(), "outside both");
+    // The planner reads the index for it.
+    let plan = run(
+        &database,
+        "explain regions | where geo_contains(area, -25, 70) | pick id",
+    );
+    assert!(
+        strings(&plan, "plan")
+            .iter()
+            .any(|line| line.contains("by_area")),
+        "{:?}",
+        strings(&plan, "plan")
+    );
+
+    run(&database, "regions | where id == 1 | delete");
+    assert_eq!(ids(-25.0, 70.0), Vec::<u64>::new());
+    assert_eq!(ids(5.5, 15.5), vec![2]);
+}
+
+#[test]
 fn polygon_index_answers_contains_queries() {
     let directory = TempDir::new().unwrap();
     let database = open(directory.path());
@@ -6953,7 +7017,10 @@ fn a_schemaless_collection_keeps_the_fields_it_does_not_declare() {
         "create collection typed_docs { id: u64 primary, title: text }",
     );
     let refused = database.execute(r#"typed_docs | insert { id: 1, author: "ada" }"#);
-    assert!(refused.is_err(), "a typed collection refuses an unknown field");
+    assert!(
+        refused.is_err(),
+        "a typed collection refuses an unknown field"
+    );
     assert!(
         refused.unwrap_err().to_string().contains("author"),
         "the refusal names the field"

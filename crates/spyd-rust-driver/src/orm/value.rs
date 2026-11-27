@@ -315,7 +315,9 @@ impl_int_conv!(
 impl IntoSpydValue for f32 {
     fn into_spyd_value(self) -> Result<Value, Error> {
         if !self.is_finite() {
-            return Err(Error::Value("SpydDB cannot store NaN or infinity".to_owned()));
+            return Err(Error::Value(
+                "SpydDB cannot store NaN or infinity".to_owned(),
+            ));
         }
         Ok(Value::F32(self))
     }
@@ -341,7 +343,9 @@ impl FromSpydValue for f32 {
 impl IntoSpydValue for f64 {
     fn into_spyd_value(self) -> Result<Value, Error> {
         if !self.is_finite() {
-            return Err(Error::Value("SpydDB cannot store NaN or infinity".to_owned()));
+            return Err(Error::Value(
+                "SpydDB cannot store NaN or infinity".to_owned(),
+            ));
         }
         Ok(Value::F64(self))
     }
@@ -460,7 +464,9 @@ impl FromSpydValue for Date {
 impl IntoSpydValue for Vector {
     fn into_spyd_value(self) -> Result<Value, Error> {
         if self.0.iter().any(|x| !x.is_finite()) {
-            return Err(Error::Value("vector cannot contain NaN or infinity".to_owned()));
+            return Err(Error::Value(
+                "vector cannot contain NaN or infinity".to_owned(),
+            ));
         }
         Ok(Value::Vector(Arc::<[f32]>::from(self.0)))
     }
@@ -478,7 +484,9 @@ impl FromSpydValue for Vector {
 impl IntoSpydValue for GeoPoint {
     fn into_spyd_value(self) -> Result<Value, Error> {
         if !self.lat.is_finite() || !self.lng.is_finite() {
-            return Err(Error::Value("geo_point cannot contain NaN or infinity".to_owned()));
+            return Err(Error::Value(
+                "geo_point cannot contain NaN or infinity".to_owned(),
+            ));
         }
         if !(-90.0..=90.0).contains(&self.lat) || !(-180.0..=180.0).contains(&self.lng) {
             return Err(Error::Value(format!(
@@ -600,7 +608,13 @@ mod tests {
         assert_eq!(tiny.to_string(), "0.0042");
 
         assert!(Decimal::new(1, 39).is_err());
-        assert!("12.345".parse::<Decimal>().unwrap().validate(10, 2).is_err());
+        assert!(
+            "12.345"
+                .parse::<Decimal>()
+                .unwrap()
+                .validate(10, 2)
+                .is_err()
+        );
     }
 
     #[test]
@@ -608,7 +622,11 @@ mod tests {
         assert!(f64::NAN.into_spyd_value().is_err());
         assert!(f32::INFINITY.into_spyd_value().is_err());
         assert!(u64::from_spyd_value(&Value::Null).is_err());
-        assert!(Option::<u64>::from_spyd_value(&Value::Null).unwrap().is_none());
+        assert!(
+            Option::<u64>::from_spyd_value(&Value::Null)
+                .unwrap()
+                .is_none()
+        );
         assert!(u8::from_spyd_value(&Value::U64(300)).is_err());
         assert_eq!(u64::from_spyd_value(&Value::I64(42)).unwrap(), 42);
         assert!(

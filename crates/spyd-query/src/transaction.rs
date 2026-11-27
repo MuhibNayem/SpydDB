@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::{Mutex, RwLockReadGuard};
 use spyd_core::SpydResult;
@@ -55,7 +55,8 @@ pub(crate) struct Overlay<'a> {
     max_bytes: usize,
     row_locks: &'a crate::row_lock::RowLocks,
     id: u64,
-    skip_locked_collection: AtomicU32,
+    has_skip_locked: AtomicBool,
+    skip_locked_collections: Mutex<HashSet<u32>>,
 }
 
 /// Extracted write/read sets ready for atomic commit-time SSI validation.
@@ -120,7 +121,8 @@ impl<'a> Overlay<'a> {
             max_bytes,
             row_locks: &serialization.row_locks,
             id,
-            skip_locked_collection: AtomicU32::new(0),
+            has_skip_locked: AtomicBool::new(false),
+            skip_locked_collections: Mutex::new(HashSet::new()),
         }
     }
 
@@ -194,22 +196,41 @@ impl<'a> Overlay<'a> {
         (operations, state.reads.into_iter().collect(), state.ranges)
     }
 
+    fn set_skip_locked_collections(&self, ids: HashSet<u32>) {
+        let non_empty = !ids.is_empty();
+        *self.skip_locked_collections.lock() = ids;
+        self.has_skip_locked.store(non_empty, Ordering::Release);
+    }
+
+    fn clear_skip_locked_collections(&self) {
+        self.has_skip_locked.store(false, Ordering::Release);
+        self.skip_locked_collections.lock().clear();
+    }
+
     fn track_read(&self, key: &[u8]) -> bool {
         if key.first() != Some(&DATA_NAMESPACE) {
             return false;
         }
-        let skipped = self.skip_locked_collection.load(Ordering::Relaxed);
-        if skipped == 0 {
+        if !self.has_skip_locked.load(Ordering::Acquire) {
             return true;
         }
-        let collection = if key.get(1..5) == Some(&[0; 4])
+        let collection_bytes = if key.get(1..5) == Some(&[0; 4])
             && key.get(5) == Some(&crate::catalog::TENANT_ROW_MARKER)
         {
             key.get(14..18)
         } else {
             key.get(1..5)
         };
-        collection != Some(skipped.to_be_bytes().as_slice())
+        let Some(bytes) = collection_bytes else {
+            return true;
+        };
+        let Ok(arr): Result<[u8; 4], _> = bytes.try_into() else {
+            return true;
+        };
+        !self
+            .skip_locked_collections
+            .lock()
+            .contains(&u32::from_be_bytes(arr))
     }
 
     fn read_view(&self) -> VersionedStore<'a> {
@@ -289,13 +310,14 @@ impl Store for Overlay<'_> {
     fn lock_row(
         &self,
         key: &[u8],
+        mode: crate::LockMode,
         policy: crate::LockPolicy,
         check: &dyn Fn() -> SpydResult<()>,
     ) -> SpydResult<bool> {
         let marker = self.row_locks.marker(self.id);
         if !self
             .row_locks
-            .acquire_checked(self.id, key, policy, check)?
+            .acquire_checked(self.id, key, mode, policy, check)?
         {
             return Ok(false);
         }
@@ -323,6 +345,14 @@ impl Store for Overlay<'_> {
         }
         self.state.lock().reads.insert(key.to_vec());
         Ok(true)
+    }
+
+    fn lock_marker(&self) -> usize {
+        self.row_locks.marker(self.id)
+    }
+
+    fn release_locks_after(&self, marker: usize) {
+        self.row_locks.release_after(self.id, marker);
     }
 
     fn write_batch(&self, operations: &[BatchOperation]) -> SpydResult<()> {
@@ -467,10 +497,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    pub(crate) fn with_replica_begin_error(
-        mut self,
-        error: Option<spyd_core::SpydError>,
-    ) -> Self {
+    pub(crate) fn with_replica_begin_error(mut self, error: Option<spyd_core::SpydError>) -> Self {
         self.replica_begin_error = error;
         self
     }
@@ -504,7 +531,7 @@ impl<'a> Transaction<'a> {
             crate::statement_need(statement) != crate::StatementNeed::Write
                 || matches!(&statement.kind, crate::ast::StatementKind::Query(query)
                     if matches!(query.source, crate::ast::Source::Collection(_))
-                        && query.lock_policy().is_none())
+                        && !query.has_row_locks())
         });
         let replica = if overlay_only {
             database.enter_replica_read()
@@ -543,6 +570,7 @@ impl<'a> Transaction<'a> {
                 | crate::ast::StatementKind::CallProcedure { .. }
                 | crate::ast::StatementKind::GlobalSearch(_)
                 | crate::ast::StatementKind::Suggest(_)
+                | crate::ast::StatementKind::GraphMatch(_)
         ) {
             return self.database.run_on_store(Execution {
                 session,
@@ -602,7 +630,7 @@ impl<'a> Transaction<'a> {
             );
         }
         let result = match &statement.kind {
-            crate::ast::StatementKind::Query(query) if query.lock_policy().is_some() => self
+            crate::ast::StatementKind::Query(query) if query.has_row_locks() => self
                 .execute_locking(
                     session,
                     &statement,
@@ -706,7 +734,7 @@ impl<'a> Transaction<'a> {
         }
         self.check_replica_epoch()?;
         let statement = self.statement(source)?;
-        if !matches!(&statement.kind, crate::ast::StatementKind::Query(query) if query.lock_policy().is_none())
+        if !matches!(&statement.kind, crate::ast::StatementKind::Query(query) if !query.has_row_locks())
             || crate::statement_need(&statement) == crate::StatementNeed::Write
         {
             return Ok(None);
@@ -762,21 +790,52 @@ impl<'a> Transaction<'a> {
         let crate::ast::StatementKind::Query(query) = &statement.kind else {
             unreachable!("locking query")
         };
-        // Ignore candidate scans of this table, but keep dependencies on
-        // other tables read by predicates and row policies.
-        let skipped = match &query.source {
-            crate::ast::Source::Collection(name)
-                if query.lock_policy() == Some(crate::LockPolicy::SkipLocked) =>
+        // Ignore candidate scans of collections targeted by SKIP LOCKED, while
+        // keeping dependencies on other tables read by predicates and policies.
+        let mut query_sources: Vec<(String, String, u32)> = Vec::new();
+        if let crate::ast::Source::Collection(name) = &query.source
+            && let Some(collection) = self.catalog.collection(name)
+        {
+            query_sources.push((
+                collection.name.clone(),
+                collection.name.clone(),
+                collection.id,
+            ));
+        }
+        for op in &query.operations {
+            if let crate::ast::OperationKind::Join {
+                source: crate::ast::Source::Collection(name),
+                alias,
+                ..
+            } = &op.kind
+                && let Some(collection) = self.catalog.collection(name)
             {
-                self.catalog
-                    .collection(name)
-                    .map_or(0, |collection| collection.id)
+                let qualifier = alias
+                    .as_ref()
+                    .map_or_else(|| collection.name.clone(), |a| a.value.clone());
+                query_sources.push((qualifier, collection.name.clone(), collection.id));
             }
-            _ => 0,
-        };
-        self.overlay
-            .skip_locked_collection
-            .store(skipped, Ordering::Relaxed);
+        }
+        let mut skipped = HashSet::new();
+        for clause in query.lock_clauses() {
+            if clause.policy != crate::LockPolicy::SkipLocked {
+                continue;
+            }
+            if clause.targets.is_empty() {
+                for (_, _, id) in &query_sources {
+                    skipped.insert(*id);
+                }
+            } else {
+                for target in &clause.targets {
+                    for (qualifier, col_name, id) in &query_sources {
+                        if qualifier == &target.value || col_name == &target.value {
+                            skipped.insert(*id);
+                        }
+                    }
+                }
+            }
+        }
+        self.overlay.set_skip_locked_collections(skipped);
         let result = self.database.run_on_store(Execution {
             session,
             statement,
@@ -789,22 +848,39 @@ impl<'a> Transaction<'a> {
             collection_locked: false,
             cache_context: None,
         });
-        self.overlay
-            .skip_locked_collection
-            .store(0, Ordering::Relaxed);
+        self.overlay.clear_skip_locked_collections();
         result
     }
 
-    /// Lock a complete primary key until commit, rollback, drop, or rollback
-    /// past the acquiring savepoint. This is a trusted embedded primitive,
-    /// like `Database::engine`; it does not authorize an untrusted session.
-    /// A first locking read establishes its snapshot after waiting, eliminating
-    /// hot-row retries. A transaction that already observed data keeps its
-    /// original snapshot and may still fail serializable validation.
+    /// Lock a complete primary key exclusively until commit, rollback, drop, or
+    /// rollback past the acquiring savepoint. This is a trusted embedded
+    /// primitive, like `Database::engine`; it does not authorize an untrusted
+    /// session. A first locking read establishes its snapshot after waiting,
+    /// eliminating hot-row retries. A transaction that already observed data
+    /// keeps its original snapshot and may still fail serializable validation.
     pub fn lock_primary(
         &mut self,
         collection: &str,
         primary: &[Value],
+        policy: crate::LockPolicy,
+        cancellation: Option<&CancellationToken>,
+    ) -> SpydResult<bool> {
+        self.lock_primary_with_mode(
+            collection,
+            primary,
+            crate::LockMode::Exclusive,
+            policy,
+            cancellation,
+        )
+    }
+
+    /// Lock a complete primary key in `mode` (`Shared` or `Exclusive`) until
+    /// commit, rollback, drop, or rollback past the acquiring savepoint.
+    pub fn lock_primary_with_mode(
+        &mut self,
+        collection: &str,
+        primary: &[Value],
+        mode: crate::LockMode,
         policy: crate::LockPolicy,
         cancellation: Option<&CancellationToken>,
     ) -> SpydResult<bool> {
@@ -848,7 +924,7 @@ impl<'a> Transaction<'a> {
         let locked = self
             .overlay
             .row_locks
-            .acquire(self.graph.id, &key, policy, cancellation)
+            .acquire(self.graph.id, &key, mode, policy, cancellation)
             .inspect_err(|_| self.failed = true)?;
         if locked && self.overlay.clock.prepared_write_holder(&key).is_some() {
             self.overlay.row_locks.release_after(self.graph.id, marker);

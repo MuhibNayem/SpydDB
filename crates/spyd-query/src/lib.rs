@@ -10,15 +10,15 @@ pub mod analyzer;
 pub mod archive;
 pub mod ast;
 pub mod audit;
-mod cancel;
 pub mod bulk;
+mod cancel;
 pub mod catalog;
-pub mod changestream;
 mod catalog_image;
+pub mod changestream;
 pub mod collation;
 mod columnar;
-pub mod cost;
 pub mod compile;
+pub mod cost;
 mod jit;
 
 mod columnar_aggregate;
@@ -28,15 +28,16 @@ pub mod distributed;
 mod encryption;
 mod exclusion;
 pub mod exec;
-pub mod ilm;
 pub mod expr;
 mod failpoints;
 mod foreign;
 pub mod fulltext;
 pub mod geo;
 pub mod graph_index;
+pub mod graph_match;
 mod group_by;
 pub mod hnsw;
+pub mod ilm;
 pub mod keys;
 pub mod lexer;
 pub mod logical;
@@ -44,17 +45,17 @@ mod materialized;
 pub mod ml;
 pub mod parser;
 pub mod partition;
-pub mod pool;
 pub mod pipeline;
 pub mod plan;
 mod plpgsql;
+pub mod pool;
 mod procedure_exec;
 pub mod replication;
 pub mod row;
 pub mod search;
 pub mod security;
-pub mod sharding;
 mod serialization;
+pub mod sharding;
 mod simd;
 pub mod sql;
 pub mod store;
@@ -64,16 +65,16 @@ mod subquery;
 pub mod text_analysis;
 pub mod token;
 mod transaction;
-pub mod type_catalog;
 pub mod transform;
+pub mod type_catalog;
 pub mod types;
 pub mod udf_exec;
 mod vector;
 pub mod vector_index;
 mod versioned;
 mod wasm_udf;
-mod wire_client;
 mod window;
+mod wire_client;
 pub mod write;
 mod zonemap;
 
@@ -85,9 +86,8 @@ pub(crate) fn now_micros() -> i64 {
 }
 pub use database::{
     Database, EventTimeCutoff, Limits, MigrationBatch, MigrationCursor, MigrationPolicy,
-    PreparedStatement,
-    QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StatementNeed, StorageTier,
-    StorageTieringHandle, VersionGcHandle, WalArchiveHandle, statement_need,
+    PreparedStatement, QueryResult, QueryStreamSink, RestorePoint, ResultColumn, StatementNeed,
+    StorageTier, StorageTieringHandle, VersionGcHandle, WalArchiveHandle, statement_need,
 };
 pub use encryption::Keyring;
 pub use lexer::{MAX_IDENTIFIER_BYTES, MAX_QUERY_BYTES, MAX_TOKENS, tokenize};
@@ -104,6 +104,6 @@ pub use token::{DurationUnit, Keyword, Parameter, Span, Token, TokenKind};
 pub use transaction::Transaction;
 
 mod row_lock;
-pub use row_lock::LockPolicy;
+pub use row_lock::{LockMode, LockPolicy};
 
 mod delta;

@@ -55,6 +55,7 @@ and byte slices are length-prefixed as `u32` length followed by UTF-8/raw bytes.
 | `0x17` | `BeginTransaction` | `u64 id` |
 | `0x18` | `CommitTransaction` | `u64 id` |
 | `0x19` | `RollbackTransaction` | `u64 id` |
+| `0x1A` | `Catalog` | `u64 id` |
 | `0x20` | `Prepare` (2PC) | `u64 transaction`, `str participant`, `str intent` |
 | `0x21` | `Decide` (2PC) | `u64 transaction`, `str record` |
 | `0x22` | `ApplyPrepared` (2PC) | `u64 transaction` |
@@ -75,6 +76,7 @@ and byte slices are length-prefixed as `u32` length followed by UTF-8/raw bytes.
 | `0x89` | `StatementClosed` | `u64 id`, `bool closed` |
 | `0x8A` | `DatabaseSelected` | `u64 id`, `str database` |
 | `0x8B` | `TransactionState` | `u64 id`, `u8 state` (`1` = Begun, `2` = Committed, `3` = RolledBack) |
+| `0x8C` | `Catalog` | `u64 id`, `str document` (the JSON of `GET /v1/catalog`) |
 | `0x90` | `Prepared` (2PC) | `u64 transaction` |
 | `0x91` | `Decided` (2PC) | `u64 transaction` |
 | `0x92` | `Applied` (2PC) | `u64 transaction` |
@@ -145,6 +147,7 @@ transactions, or cancellation.
 {"type":"commit_transaction","id":48}
 {"type":"rollback_transaction","id":49}
 {"type":"cancel","id":42}
+{"type":"catalog","id":50}
 {"type":"ping"}
 ```
 
@@ -161,8 +164,26 @@ Responses:
 {"type":"transaction_state","id":47,"state":"begun"}
 {"type":"error","id":42,"code":"query_error","message":"..."}
 {"type":"cancelled","id":42,"found":true}
+{"type":"catalog","id":50,"document":"{\"collections\":[...]}"}
 {"type":"pong"}
 ```
+
+### Cancelling a running statement
+
+A connection reads its next request only after the statement it runs has
+finished, so a `Cancel` on that connection arrives too late to stop it. Send
+the `Cancel` on a second connection, authenticated as the same user and
+tenant. The server first looks for the id among the second connection's own
+statements. Otherwise it stops the one statement with that id that the same
+user and tenant runs on another connection. An id that matches statements on
+several connections stops none of them, and another user's statement is never
+found. Choose a random 63-bit id for each statement you may cancel.
+
+### Catalog
+
+`Catalog` returns the collections, views, roles, policies and streams the
+session may see. This is the document `GET /v1/catalog` returns, with the same
+privilege filtering.
 
 `SPD1` values use tagged JSON representations (`"Null"`, `{"Bool":true}`,
 `{"U8":1}` .. `{"I64":-1}`, `{"F64":1.5}`, `{"Decimal":{"mantissa":1234,"scale":2}}`,

@@ -150,7 +150,10 @@ fn procedural_try_catch_and_explicit_savepoints_isolate_partial_failures() {
     run(&db, "call test_try_savepoints()");
     let rows = run(&db, "ledger | pick id, tag | sort id").rows;
     assert_eq!(rows.len(), 3, "unexpected ledger rows: {rows:?}");
-    assert_eq!(rows[0], vec![Value::I64(1), Value::Text("outer_before".into())]);
+    assert_eq!(
+        rows[0],
+        vec![Value::I64(1), Value::Text("outer_before".into())]
+    );
     assert_eq!(rows[1], vec![Value::I64(2), Value::Text("sp1_kept".into())]);
     assert_eq!(rows[2][0], Value::I64(6));
     assert!(
@@ -225,10 +228,7 @@ fn in_out_inout_params_omitted_trailing_out_and_nested_writeback() {
         }",
     );
     // stats(5, 3, s, d, 10) => s=80, d=20, k=11 => 111
-    assert_eq!(
-        run(&db, "call caller(5)").rows,
-        vec![vec![Value::I64(111)]]
-    );
+    assert_eq!(run(&db, "call caller(5)").rows, vec![vec![Value::I64(111)]]);
 }
 
 #[test]
@@ -291,10 +291,7 @@ fn bounded_recursion_select_into_and_create_or_replace() {
             set res = $n * $sub;
         }",
     );
-    assert_eq!(
-        run(&db, "call fact(6)").rows,
-        vec![vec![Value::I64(720)]]
-    );
+    assert_eq!(run(&db, "call fact(6)").rows, vec![vec![Value::I64(720)]]);
 
     let overflow_err = error(&db, "call fact(80)");
     assert!(
@@ -309,10 +306,7 @@ fn bounded_recursion_select_into_and_create_or_replace() {
             set res = $n + 100;
         }",
     );
-    assert_eq!(
-        run(&db, "call fact(6)").rows,
-        vec![vec![Value::I64(106)]]
-    );
+    assert_eq!(run(&db, "call fact(6)").rows, vec![vec![Value::I64(106)]]);
 
     // SELECT INTO [STRICT]
     run(&db, "create collection cfg { k: text primary, v: i64 }");
@@ -356,10 +350,7 @@ fn postgresql_plpgsql_and_sql_procedures_end_to_end() {
         &db,
         "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT)",
     );
-    sql(
-        &db,
-        "INSERT INTO accounts VALUES (1, 100), (2, 50)",
-    );
+    sql(&db, "INSERT INTO accounts VALUES (1, 100), (2, 50)");
 
     sql(
         &db,
@@ -401,7 +392,9 @@ fn postgresql_plpgsql_and_sql_procedures_end_to_end() {
     // Trigger EXCEPTION branch -> rolls back sub-block writes cleanly, returns sqlerrm
     let fail_res = sql(&db, "CALL transfer_funds(1, 2, 500, 'pending')");
     assert!(
-        fail_res.rows[0][0].to_string().contains("insufficient funds"),
+        fail_res.rows[0][0]
+            .to_string()
+            .contains("insufficient funds"),
         "expected caught exception message, got {:?}",
         fail_res.rows
     );

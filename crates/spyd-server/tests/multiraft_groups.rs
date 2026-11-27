@@ -7,7 +7,12 @@ use raft_cluster::{GroupSpec, RaftTestCluster, request, sql, until};
 use serde_json::json;
 
 fn count(reply: &raft_cluster::Reply) -> u64 {
-    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
     reply.json()["rows"][0][0].as_u64().unwrap()
 }
 
@@ -31,7 +36,14 @@ fn each_database_is_its_own_raft_group_with_its_own_leader_and_quorum() {
     cluster.elect(2, 1);
 
     // Every node reports exactly the groups it votes in, with real status.
-    let node1 = request(cluster.node(1).http, "GET", "/v1/cluster/raft/groups", None, None).json();
+    let node1 = request(
+        cluster.node(1).http,
+        "GET",
+        "/v1/cluster/raft/groups",
+        None,
+        None,
+    )
+    .json();
     assert_eq!(node1["replicated"], true);
     let ids: Vec<u64> = node1["groups"]
         .as_array()
@@ -40,7 +52,14 @@ fn each_database_is_its_own_raft_group_with_its_own_leader_and_quorum() {
         .map(|group| group["group_id"].as_u64().unwrap())
         .collect();
     assert_eq!(ids, vec![0, 1, 2]);
-    let node3 = request(cluster.node(3).http, "GET", "/v1/cluster/raft/groups", None, None).json();
+    let node3 = request(
+        cluster.node(3).http,
+        "GET",
+        "/v1/cluster/raft/groups",
+        None,
+        None,
+    )
+    .json();
     let ids: Vec<u64> = node3["groups"]
         .as_array()
         .unwrap()
@@ -52,20 +71,45 @@ fn each_database_is_its_own_raft_group_with_its_own_leader_and_quorum() {
     // Writes to each group go to that group's leader and commit by its quorum.
     let orders_leader = cluster.node(2).http;
     assert_eq!(
-        sql(orders_leader, Some("orders"), "create collection o { id: u64 primary, v: i64 }").status,
+        sql(
+            orders_leader,
+            Some("orders"),
+            "create collection o { id: u64 primary, v: i64 }"
+        )
+        .status,
         200
     );
-    assert_eq!(sql(orders_leader, Some("orders"), "o | insert { id: 1, v: 10 }").status, 200);
+    assert_eq!(
+        sql(orders_leader, Some("orders"), "o | insert { id: 1, v: 10 }").status,
+        200
+    );
     let audit_leader = cluster.node(1).http;
     assert_eq!(
-        sql(audit_leader, Some("audit"), "create collection a { id: u64 primary }").status,
+        sql(
+            audit_leader,
+            Some("audit"),
+            "create collection a { id: u64 primary }"
+        )
+        .status,
         200
     );
-    assert_eq!(sql(audit_leader, Some("audit"), "a | insert { id: 1 }").status, 200);
+    assert_eq!(
+        sql(audit_leader, Some("audit"), "a | insert { id: 1 }").status,
+        200
+    );
 
     // A follower of a group refuses the group's writes rather than diverging.
-    let refused = sql(cluster.node(3).http, Some("orders"), "o | insert { id: 2, v: 20 }");
-    assert_eq!(refused.status, 503, "{}", String::from_utf8_lossy(&refused.body));
+    let refused = sql(
+        cluster.node(3).http,
+        Some("orders"),
+        "o | insert { id: 2, v: 20 }",
+    );
+    assert_eq!(
+        refused.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
 
     // Stopping the `orders` leader moves only `orders`: a new leader is elected
     // from the survivors and takes writes, with the row the old leader
@@ -82,7 +126,12 @@ fn each_database_is_its_own_raft_group_with_its_own_leader_and_quorum() {
     // `audit` has voters {1, 2}: with node 2 gone it has no quorum, so it
     // refuses writes instead of accepting ones a quorum never saw.
     let no_quorum = sql(cluster.node(1).http, Some("audit"), "a | insert { id: 2 }");
-    assert_eq!(no_quorum.status, 503, "{}", String::from_utf8_lossy(&no_quorum.body));
+    assert_eq!(
+        no_quorum.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&no_quorum.body)
+    );
 
     // The main database (group 0, voters {1, 2, 3}) still has a quorum.
     let main_leader = cluster.await_leader(0);
@@ -108,7 +157,12 @@ fn membership_and_leadership_change_through_the_api() {
         None,
         Some(&json!({ "action": "transfer_leadership", "group_id": 1, "node_id": 3 })),
     );
-    assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
+    assert_eq!(
+        moved.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&moved.body)
+    );
     until("node 3 leads orders", || cluster.node(3).leads(1));
 
     let removed = request(
@@ -118,7 +172,12 @@ fn membership_and_leadership_change_through_the_api() {
         None,
         Some(&json!({ "action": "remove_voter", "group_id": 1, "node_id": 2 })),
     );
-    assert_eq!(removed.status, 200, "{}", String::from_utf8_lossy(&removed.body));
+    assert_eq!(
+        removed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&removed.body)
+    );
     until("the removal commits", || {
         cluster
             .node(3)
@@ -135,7 +194,10 @@ fn membership_and_leadership_change_through_the_api() {
         None,
         Some(&json!({ "action": "campaign", "group_id": 9 })),
     );
-    assert!(unknown.status >= 400, "a group this server is not in is refused");
+    assert!(
+        unknown.status >= 400,
+        "a group this server is not in is refused"
+    );
 }
 
 #[test]

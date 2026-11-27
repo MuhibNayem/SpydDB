@@ -227,14 +227,20 @@ fn fuzzy_prefix_boolean_boost_and_should_match() {
     // Damerau-Levenshtein transposition / edit distance 1 & 2 via skip-seek index
     assert_eq!(
         u64_col(
-            &run(&db, r#"docs | where match(body, "asynchronuos~1") | pick id"#),
+            &run(
+                &db,
+                r#"docs | where match(body, "asynchronuos~1") | pick id"#
+            ),
             "id"
         ),
         vec![1]
     );
     assert_eq!(
         u64_col(
-            &run(&db, r#"docs | where match(body, "asynchronuos~") | sort id | pick id"#),
+            &run(
+                &db,
+                r#"docs | where match(body, "asynchronuos~") | sort id | pick id"#
+            ),
             "id"
         ),
         vec![1, 2]
@@ -379,7 +385,10 @@ fn multi_field_fulltext_index_mutations_and_nullable_fields() {
 fn highlights_synonyms_rrf_and_hybrid_score_work_in_spydql_and_sql() {
     let dir = TempDir::new().unwrap();
     let db = open(dir.path());
-    run(&db, "create collection items { id: u64 primary, body: text }");
+    run(
+        &db,
+        "create collection items { id: u64 primary, body: text }",
+    );
     run(
         &db,
         r#"items | insert [
@@ -574,7 +583,10 @@ fn global_search_and_suggest_enforce_rbac_field_grants_rls_masks_encryption_and_
     // 2. Unprivileged user with zero readable collections fails closed
     let denied_global = db.execute_as(&unpriv, r#"search "rocket""#).unwrap_err();
     assert!(
-        matches!(denied_global, SpydError::Query(QueryError::PermissionDenied(_))),
+        matches!(
+            denied_global,
+            SpydError::Query(QueryError::PermissionDenied(_))
+        ),
         "expected PermissionDenied, got: {denied_global:?}"
     );
 
@@ -724,7 +736,7 @@ fn differential_2000_docs_indexed_equals_unindexed_scan() {
         r#"match(body, "cafe OR strasse")"#,
         r#"match(body, "databse~1")"#,
         r#"match(body, "analyt*")"#,
-        r#"match(body, "\"distributed indexing\"")"# ,
+        r#"match(body, "\"distributed indexing\"")"#,
         r#"match(body, "\"special pipeline\"~4")"#,
         r#"match(body, "(storage OR vector) -snapshot")"#,
         r#"should_match(body, "database engine storage vector", 2)"#,
@@ -826,7 +838,10 @@ fn partial_match_tiers_and_infix_substrings_indexed_and_scanned() {
         ),
         "s",
     );
-    assert!(s1[0] > s1[1] && s1[1] > s1[2], "expected tier decay exact > prefix > infix: {s1:?}");
+    assert!(
+        s1[0] > s1[1] && s1[1] > s1[2],
+        "expected tier decay exact > prefix > infix: {s1:?}"
+    );
 
     // Prefix ("chronicle") outranks infix ("asynchronous").
     let idx_chron = u64_col(
@@ -849,14 +864,20 @@ fn partial_match_tiers_and_infix_substrings_indexed_and_scanned() {
     // 1-char plain token matches exact only ("a"); explicit "a*" matches prefix.
     assert_eq!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "a") | sort id | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "a") | sort id | pick id"#
+            ),
             "id",
         ),
         vec![5, 7]
     );
     assert_eq!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "a*") | sort id | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "a*") | sort id | pick id"#
+            ),
             "id",
         ),
         vec![4, 5, 7, 8]
@@ -865,14 +886,20 @@ fn partial_match_tiers_and_infix_substrings_indexed_and_scanned() {
     // 2-char partial matches prefix ("asynchronous") and not infix ("database").
     assert_eq!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "as") | sort id | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "as") | sort id | pick id"#
+            ),
             "id",
         ),
         vec![4]
     );
     assert_eq!(
         u64_col(
-            &run(&db, r#"raw_docs | where partial_match(body, "as") | sort id | pick id"#),
+            &run(
+                &db,
+                r#"raw_docs | where partial_match(body, "as") | sort id | pick id"#
+            ),
             "id",
         ),
         vec![4]
@@ -902,26 +929,41 @@ fn partial_match_tiers_and_infix_substrings_indexed_and_scanned() {
     );
 
     // Trigram index maintenance across update + delete.
-    run(&db, r#"idx_docs | where id == 4 | set { body: "synchronous worker" }"#);
+    run(
+        &db,
+        r#"idx_docs | where id == 4 | set { body: "synchronous worker" }"#,
+    );
     run(&db, r#"idx_docs | where id == 6 | delete"#);
     assert_eq!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "chron") | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "chron") | pick id"#
+            ),
             "id",
         ),
         vec![4]
     );
-    run(&db, r#"idx_docs | where id == 4 | set { body: "parallel worker" }"#);
+    run(
+        &db,
+        r#"idx_docs | where id == 4 | set { body: "parallel worker" }"#,
+    );
     assert!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "chron") | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "chron") | pick id"#
+            ),
             "id",
         )
         .is_empty()
     );
     assert_eq!(
         u64_col(
-            &run(&db, r#"idx_docs | where partial_match(body, "rall") | pick id"#),
+            &run(
+                &db,
+                r#"idx_docs | where partial_match(body, "rall") | pick id"#
+            ),
             "id",
         ),
         vec![4]
@@ -959,8 +1001,14 @@ fn full_wildcards_leading_infix_question_mark_indexed_and_scanned() {
         (r#"match(body, "(r?st OR *engine) -legacy")"#, vec![1, 2, 3]),
     ];
     for (pred, expected) in queries {
-        let a = u64_col(&run(&db, &format!("idx_docs | where {pred} | sort id | pick id")), "id");
-        let b = u64_col(&run(&db, &format!("raw_docs | where {pred} | sort id | pick id")), "id");
+        let a = u64_col(
+            &run(&db, &format!("idx_docs | where {pred} | sort id | pick id")),
+            "id",
+        );
+        let b = u64_col(
+            &run(&db, &format!("raw_docs | where {pred} | sort id | pick id")),
+            "id",
+        );
         assert_eq!(a, expected, "idx mismatch on `{pred}`");
         assert_eq!(b, expected, "raw mismatch on `{pred}`");
     }
@@ -1022,10 +1070,7 @@ fn global_search_supports_partial_cross_field_wildcards_and_rls() {
     );
 
     // Cross-field AND + negation (`Rust` in title, `chron` in body, excluding `Legacy` in title).
-    let res_cross = run(
-        &db,
-        r#"search "rust chron -legacy" in (idx_articles)"#,
-    );
+    let res_cross = run(&db, r#"search "rust chron -legacy" in (idx_articles)"#);
     assert_eq!(str_col(&res_cross, "id"), vec!["1"]);
 
     // Infix trigram filter rejects "cabas laser" false positive.

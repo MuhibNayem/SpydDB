@@ -2265,7 +2265,10 @@ fn an_ordered_columnar_join_merges_instead_of_building_a_table() {
          | pick mleft.id as lid, mright.id as rid | sort lid, rid",
     );
     assert!(!merged.rows.is_empty(), "the join matches rows");
-    assert_eq!(merged.rows, hashed.rows, "the two plans answer the same rows");
+    assert_eq!(
+        merged.rows, hashed.rows,
+        "the two plans answer the same rows"
+    );
     let unordered = run(
         &database,
         "explain mleft | join mright on mleft.k == mright.k | count",

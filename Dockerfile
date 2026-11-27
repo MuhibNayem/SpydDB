@@ -9,6 +9,20 @@
 # lockfile pins requires it (`wasmtime-internal-core` and its neighbour both
 # declare 1.97.0), so a 1.89 image fails at `cargo build` with an MSRV error
 # before it reaches any of this repository's code.
+#
+# The Web Studio is a Svelte app embedded in the binary. It is built once in its
+# own Node stage and handed to Cargo through `SPYD_STUDIO_DIST`, so the Rust
+# stage needs no Node toolchain.
+FROM node:22-bookworm-slim AS studio
+
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
+WORKDIR /studio
+COPY crates/spyd-server/studio/package.json crates/spyd-server/studio/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY crates/spyd-server/studio/ ./
+RUN SPYD_STUDIO_OUT=/studio/dist pnpm run build
+
 FROM rust:1.97-bookworm AS build
 
 RUN apt-get update \
@@ -19,6 +33,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY benches ./benches
 COPY crates ./crates
+COPY --from=studio /studio/dist /src/studio-dist
+ENV SPYD_STUDIO_DIST=/src/studio-dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p spyd-server --bin spyd-server --bin spyddb-operator \

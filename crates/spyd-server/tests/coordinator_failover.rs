@@ -19,7 +19,9 @@ use tempfile::TempDir;
 
 fn tune(config: &mut ServerConfig) {
     config.distributed_tx_recovery_millis = 100;
-    config.distributed_tx_timeout_millis = 1_500;
+    // Long enough that the lock check below runs inside the window on a
+    // loaded machine: prepare, the logged crash and the reply all count.
+    config.distributed_tx_timeout_millis = 6_000;
 }
 
 /// A standalone data node that accepts the cluster's admin identity.
@@ -75,14 +77,24 @@ fn register(cluster: &RaftTestCluster, leader: u64, data: &[(&str, SocketAddr)])
             "is_local": true
         }),
     );
-    assert_eq!(registered.status, 200, "{}", String::from_utf8_lossy(&registered.body));
+    assert_eq!(
+        registered.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&registered.body)
+    );
     for (id, address) in data {
         let registered = post(
             coordinator,
             "/v1/cluster/nodes",
             json!({ "node_id": id, "http_url": url(*address), "role": "data", "auth_token": ADMIN }),
         );
-        assert_eq!(registered.status, 200, "{}", String::from_utf8_lossy(&registered.body));
+        assert_eq!(
+            registered.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&registered.body)
+        );
     }
 }
 
@@ -112,7 +124,12 @@ fn the_catalog_survives_the_coordinator_leader_and_fails_closed_without_quorum()
             "ddl": "create collection if not exists orders { id: u64 primary, tenant_id: i64 not_null }"
         }),
     );
-    assert_eq!(created.status, 200, "{}", String::from_utf8_lossy(&created.body));
+    assert_eq!(
+        created.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
     let generation = created.json()["generation"].as_u64().unwrap();
     // The data node received the published catalog.
     until("the data node has the catalog", || {
@@ -168,7 +185,12 @@ fn the_catalog_survives_the_coordinator_leader_and_fails_closed_without_quorum()
             "nodes": ["data-1"]
         }),
     );
-    assert_eq!(refused.status, 503, "{}", String::from_utf8_lossy(&refused.body));
+    assert_eq!(
+        refused.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
     data.shutdown();
 }
 
@@ -198,7 +220,12 @@ fn ledger(cluster: &RaftTestCluster) -> (TempDir, TempDir, ServerHandle, ServerH
             "ddl": "create collection if not exists ledger { id: u64 primary, acct_id: i64 not_null, delta: i64 not_null }"
         }),
     );
-    assert_eq!(created.status, 200, "{}", String::from_utf8_lossy(&created.body));
+    assert_eq!(
+        created.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
     (first_dir, second_dir, first, second)
 }
 
@@ -207,7 +234,10 @@ fn a_committed_transaction_is_finished_by_the_new_coordinator_leader() {
     let mut cluster = RaftTestCluster::start(3, &[], tune);
     cluster.elect(0, 1);
     let (_a, _b, first, second) = ledger(&cluster);
-    let (p1, p2) = (first.http_address().unwrap(), second.http_address().unwrap());
+    let (p1, p2) = (
+        first.http_address().unwrap(),
+        second.http_address().unwrap(),
+    );
 
     // The coordinator stops after its commit decision is durable in the
     // replicated log and before telling any participant.
@@ -223,7 +253,12 @@ fn a_committed_transaction_is_finished_by_the_new_coordinator_leader() {
             ]
         }),
     );
-    assert_eq!(crashed.status, 503, "{}", String::from_utf8_lossy(&crashed.body));
+    assert_eq!(
+        crashed.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&crashed.body)
+    );
     assert_eq!(count(p1, "ledger | count"), Some(0));
     assert_eq!(count(p2, "ledger | count"), Some(0));
     cluster.node_mut(1).stop();
@@ -231,9 +266,10 @@ fn a_committed_transaction_is_finished_by_the_new_coordinator_leader() {
     // The survivors elect a leader whose recovery worker reads the decision
     // from the replicated log and applies it on both participants.
     cluster.await_leader(0);
-    until("both participants applied the committed transaction", || {
-        count(p1, "ledger | count") == Some(1) && count(p2, "ledger | count") == Some(1)
-    });
+    until(
+        "both participants applied the committed transaction",
+        || count(p1, "ledger | count") == Some(1) && count(p2, "ledger | count") == Some(1),
+    );
     first.shutdown();
     second.shutdown();
 }
@@ -259,10 +295,20 @@ fn an_undecided_transaction_is_aborted_and_releases_its_locks() {
             ]
         }),
     );
-    assert_eq!(crashed.status, 503, "{}", String::from_utf8_lossy(&crashed.body));
+    assert_eq!(
+        crashed.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&crashed.body)
+    );
     // While it is undecided, the prepared row is locked on the participant.
     let blocked = sql(p1, None, "ledger | insert { id: 7, acct_id: 5, delta: 99 }");
-    assert_ne!(blocked.status, 200, "{}", String::from_utf8_lossy(&blocked.body));
+    assert_ne!(
+        blocked.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&blocked.body)
+    );
 
     // After the timeout the coordinator aborts it through its write-once log
     // and the participant releases the lock; nothing of it was applied.

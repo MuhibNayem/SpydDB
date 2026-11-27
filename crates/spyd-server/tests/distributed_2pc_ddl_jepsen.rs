@@ -77,10 +77,16 @@ fn http_req(
     body: Option<&JsonValue>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
 
-    let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
     let mut hdr = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -114,7 +120,13 @@ fn http_req(
 }
 
 fn sql(addr: SocketAddr, token: &str, q: &str) -> HttpResp {
-    http_req(addr, "POST", "/v1/query", Some(token), Some(&json!({ "sql": q })))
+    http_req(
+        addr,
+        "POST",
+        "/v1/query",
+        Some(token),
+        Some(&json!({ "sql": q })),
+    )
 }
 
 #[test]
@@ -136,7 +148,11 @@ fn distributed_2pc_transactional_ddl_commit_abort_and_failover_recovery() {
         json!({ "node_id": "node-2", "http_url": format!("http://{a2}"), "auth_token": "tok-2" }),
         json!({ "node_id": "node-3", "http_url": format!("http://{a3}"), "auth_token": "tok-3" }),
     ];
-    for (addr, tok, self_id) in [(a1, "tok-1", "node-1"), (a2, "tok-2", "node-2"), (a3, "tok-3", "node-3")] {
+    for (addr, tok, self_id) in [
+        (a1, "tok-1", "node-1"),
+        (a2, "tok-2", "node-2"),
+        (a3, "tok-3", "node-3"),
+    ] {
         for n in &cluster_nodes {
             assert_eq!(
                 http_req(addr, "POST", "/v1/cluster/nodes", Some(tok), Some(n)).status,
@@ -170,10 +186,21 @@ fn distributed_2pc_transactional_ddl_commit_abort_and_failover_recovery() {
             ]
         })),
     );
-    assert_eq!(tx_ok.status, 200, "{}", String::from_utf8_lossy(&tx_ok.body));
+    assert_eq!(
+        tx_ok.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&tx_ok.body)
+    );
     assert_eq!(tx_ok.json()["committed"], true);
-    assert_eq!(sql(a2, "tok-2", "invoices | pick amt").json()["rows"][0][0], 250);
-    assert_eq!(sql(a3, "tok-3", "invoices | pick amt").json()["rows"][0][0], 350);
+    assert_eq!(
+        sql(a2, "tok-2", "invoices | pick amt").json()["rows"][0][0],
+        250
+    );
+    assert_eq!(
+        sql(a3, "tok-3", "invoices | pick amt").json()["rows"][0][0],
+        350
+    );
 
     // 2. Clean 2PC abort when node-3 rejects invalid DDL statement -> node-2 must NOT create `ghost_tbl`.
     let tx_abort = http_req(
@@ -188,7 +215,12 @@ fn distributed_2pc_transactional_ddl_commit_abort_and_failover_recovery() {
             ]
         })),
     );
-    assert_eq!(tx_abort.status, 409, "{}", String::from_utf8_lossy(&tx_abort.body));
+    assert_eq!(
+        tx_abort.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&tx_abort.body)
+    );
     assert_ne!(sql(a2, "tok-2", "ghost_tbl | count").status, 200);
 
     // 3. Coordinator crash AFTER persisting & replicating Committed decision BEFORE Phase 2 commit for DDL + DML!
@@ -231,8 +263,14 @@ fn distributed_2pc_transactional_ddl_commit_abort_and_failover_recovery() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = tx_id;
-    assert_eq!(sql(a2, "tok-2", "contracts | pick tag").json()["rows"][0][0], "alpha");
-    assert_eq!(sql(a3, "tok-3", "contracts | pick tag").json()["rows"][0][0], "beta");
+    assert_eq!(
+        sql(a2, "tok-2", "contracts | pick tag").json()["rows"][0][0],
+        "alpha"
+    );
+    assert_eq!(
+        sql(a3, "tok-3", "contracts | pick tag").json()["rows"][0][0],
+        "beta"
+    );
 
     n1.shutdown();
     n2.shutdown();

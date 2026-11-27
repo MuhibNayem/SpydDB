@@ -155,12 +155,8 @@ impl Cluster {
         for index in 0..3 {
             let engine = StorageEngine::open(&config(self.dirs[index].path())).unwrap();
             assert!(engine.put(b"must-not-be-standalone", b"x").is_err());
-            let node = Node::start(
-                node_config(index as u64 + 1),
-                &engine,
-                self.network.clone(),
-            )
-            .unwrap();
+            let node =
+                Node::start(node_config(index as u64 + 1), &engine, self.network.clone()).unwrap();
             self.network
                 .endpoints
                 .lock()
@@ -572,7 +568,13 @@ fn a_membership_change_commits_and_the_durable_configuration_keeps_it() {
             .enumerate()
             .filter(|(index, _)| *index != removed)
             .all(|(_, engine)| {
-                engine.as_ref().unwrap().get(b"after-removal").unwrap().as_deref() == Some(b"kept")
+                engine
+                    .as_ref()
+                    .unwrap()
+                    .get(b"after-removal")
+                    .unwrap()
+                    .as_deref()
+                    == Some(b"kept")
             })
     });
 
@@ -583,8 +585,12 @@ fn a_membership_change_commits_and_the_durable_configuration_keeps_it() {
     cluster.nodes[leader].take();
     cluster.engines[leader].take();
     let engine = StorageEngine::open(&config(cluster.dirs[leader].path())).unwrap();
-    let node = Node::start(leader_id_config(leader_id), &engine, cluster.network.clone())
-        .unwrap();
+    let node = Node::start(
+        leader_id_config(leader_id),
+        &engine,
+        cluster.network.clone(),
+    )
+    .unwrap();
     assert_eq!(
         node.voters(),
         expected,

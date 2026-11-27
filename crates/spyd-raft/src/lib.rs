@@ -352,7 +352,9 @@ impl Node {
         // committed change added or removed must read correctly after a restart,
         // which is the whole point of dynamic membership.
         let configured = raw.store().voters();
-        let voters = Arc::new(RwLock::new(configured.into_iter().collect::<HashSet<u64>>()));
+        let voters = Arc::new(RwLock::new(
+            configured.into_iter().collect::<HashSet<u64>>(),
+        ));
         let mailbox = Mailbox {
             sender,
             voters: Arc::clone(&voters),
@@ -445,9 +447,10 @@ impl Node {
             .map_err(|_| error("consensus mailbox unavailable"))?;
         match receiver.recv_timeout(self.gate.timeout) {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err((unknown, reason))) => {
-                Err(replication_error(&format!("the membership change: {reason}"), unknown))
-            }
+            Ok(Err((unknown, reason))) => Err(replication_error(
+                &format!("the membership change: {reason}"),
+                unknown,
+            )),
             Err(_) => Err(replication_error(
                 "the membership change timed out; its outcome is unknown",
                 true,
@@ -525,11 +528,7 @@ struct Worker {
 const PIPELINE_DRAIN_LIMIT: usize = 64;
 
 impl Worker {
-    fn handle_event(
-        &mut self,
-        event: Event,
-        queued_propose_bytes: &mut usize,
-    ) -> SpydResult<bool> {
+    fn handle_event(&mut self, event: Event, queued_propose_bytes: &mut usize) -> SpydResult<bool> {
         match event {
             Event::Message(message, _budget) => {
                 if let Err(e) = self.raw.step(message) {
@@ -792,7 +791,9 @@ impl Worker {
                 self.apply
                     .install_image(index, &image)
                     .map_err(|e| error(&format!("a snapshot could not be installed: {e}")))?;
-                self.raw.mut_store().install_snapshot_state(index, term, &conf)?;
+                self.raw
+                    .mut_store()
+                    .install_snapshot_state(index, term, &conf)?;
                 *self.voters.write() = conf.get_voters().iter().copied().collect();
             }
             self.raw.mut_store().persist(ready.entries(), ready.hs())?;

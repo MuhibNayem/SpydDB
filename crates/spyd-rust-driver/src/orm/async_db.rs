@@ -10,11 +10,13 @@ use spyd_core::types::datum::Value;
 use spyd_wire::{Column, Response};
 
 use crate::async_client::finish_pooled;
-use crate::{AsyncClient, AsyncPool, Error, Options, PooledAsyncClient, PreparedStatement, is_transport_error};
+use crate::{
+    AsyncClient, AsyncPool, Error, Options, PooledAsyncClient, PreparedStatement,
+    is_transport_error,
+};
 
 use super::database::{
-    build_delete_sql, build_get_by_pk_sql, build_insert_chunk_sql, build_save_sql,
-    build_upsert_sql,
+    build_delete_sql, build_get_by_pk_sql, build_insert_chunk_sql, build_save_sql, build_upsert_sql,
 };
 use super::expr::{Aggregate, Assignment, Expr, Order};
 use super::migrations::{
@@ -22,12 +24,10 @@ use super::migrations::{
     insert_migration_sql, parse_applied_migrations_rows, select_applied_migrations_sql,
 };
 use super::model::Model;
-use super::query::{
-    Query, build_prepared_filtered_sql, is_prepared_expired, rows_from_columns,
-};
+use super::query::{Query, build_prepared_filtered_sql, is_prepared_expired, rows_from_columns};
 use super::schema::{
-    ModelSchema, SCHEMA_COLLECTION, SchemaChange, SyncOptions, destructive_sync_error,
-    diff_schema, drop_schema_record_sql, ensure_schema_metadata_sql, get_schema_record_sql,
+    ModelSchema, SCHEMA_COLLECTION, SchemaChange, SyncOptions, destructive_sync_error, diff_schema,
+    drop_schema_record_sql, ensure_schema_metadata_sql, get_schema_record_sql,
     is_idempotent_index_exists, parse_schema_record_row, upsert_schema_record_sql,
 };
 use super::value::{FromSpydValue, Timestamp, quote_identifier, spyd_str};
@@ -326,8 +326,8 @@ impl AsyncDatabase {
     pub async fn transaction<T, F>(&self, f: F) -> Result<T, Error>
     where
         F: for<'a> FnOnce(
-                &'a mut AsyncTransaction,
-            ) -> Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>,
+            &'a mut AsyncTransaction,
+        ) -> Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>,
     {
         let mut tx = self.begin().await?;
         let outcome = f(&mut tx).await;
@@ -362,7 +362,9 @@ impl AsyncDatabase {
         options: SyncOptions,
     ) -> Result<Vec<SchemaChange>, Error> {
         let mut exec = self;
-        AsyncSchemaManager::new(&mut exec).sync(schemas, options).await
+        AsyncSchemaManager::new(&mut exec)
+            .sync(schemas, options)
+            .await
     }
 
     pub async fn drop_all(&self, schemas: &[ModelSchema]) -> Result<Vec<SchemaChange>, Error> {
@@ -456,14 +458,19 @@ impl AsyncTransaction {
         AsyncMigrator::new(self)
     }
 
-    pub async fn create_all(&mut self, schemas: &[ModelSchema]) -> Result<Vec<SchemaChange>, Error> {
+    pub async fn create_all(
+        &mut self,
+        schemas: &[ModelSchema],
+    ) -> Result<Vec<SchemaChange>, Error> {
         AsyncSchemaManager::new(self).create_all(schemas).await
     }
 
     /// Commit this transaction and return the underlying connection to the pool.
     pub async fn commit(&mut self) -> Result<(), Error> {
         let Some(client) = self.client.as_mut() else {
-            return Err(Error::Protocol("transaction is already finished".to_owned()));
+            return Err(Error::Protocol(
+                "transaction is already finished".to_owned(),
+            ));
         };
         self.active = false;
         let res = client.commit().await;
@@ -810,7 +817,10 @@ impl<E: AsyncExecutor> AsyncSchemaManager<E> {
         Ok(())
     }
 
-    async fn record(&mut self, collection: &str) -> Result<Option<(u64, serde_json::Value)>, Error> {
+    async fn record(
+        &mut self,
+        collection: &str,
+    ) -> Result<Option<(u64, serde_json::Value)>, Error> {
         let sql = get_schema_record_sql()?;
         let params = [spyd_str(collection)];
         let (_, rows) = self.executor.query_with_columns(&sql, &params).await?;
@@ -820,7 +830,11 @@ impl<E: AsyncExecutor> AsyncSchemaManager<E> {
         Ok(Some(parse_schema_record_row(row)?))
     }
 
-    async fn store(&mut self, schema: &ModelSchema, definition: serde_json::Value) -> Result<(), Error> {
+    async fn store(
+        &mut self,
+        schema: &ModelSchema,
+        definition: serde_json::Value,
+    ) -> Result<(), Error> {
         let revision = match self.record(schema.collection).await? {
             Some((rev, _)) => rev + 1,
             None => 1,
@@ -836,7 +850,10 @@ impl<E: AsyncExecutor> AsyncSchemaManager<E> {
         Ok(())
     }
 
-    pub async fn create_all(&mut self, schemas: &[ModelSchema]) -> Result<Vec<SchemaChange>, Error> {
+    pub async fn create_all(
+        &mut self,
+        schemas: &[ModelSchema],
+    ) -> Result<Vec<SchemaChange>, Error> {
         self.ensure_metadata().await?;
         let mut applied = Vec::new();
         for schema in schemas {
@@ -946,7 +963,10 @@ impl<E: AsyncExecutor> AsyncMigrator<E> {
         parse_applied_migrations_rows(&rows)
     }
 
-    pub async fn status(&mut self, migrations: &[Migration]) -> Result<Vec<MigrationStatus>, Error> {
+    pub async fn status(
+        &mut self,
+        migrations: &[Migration],
+    ) -> Result<Vec<MigrationStatus>, Error> {
         check_duplicates(migrations)?;
         let applied = self.applied().await?;
         Ok(migrations
@@ -1006,7 +1026,11 @@ impl<E: AsyncExecutor> AsyncMigrator<E> {
         Ok(ran)
     }
 
-    pub async fn down(&mut self, migrations: &[Migration], steps: usize) -> Result<Vec<String>, Error> {
+    pub async fn down(
+        &mut self,
+        migrations: &[Migration],
+        steps: usize,
+    ) -> Result<Vec<String>, Error> {
         if steps == 0 {
             return Ok(Vec::new());
         }

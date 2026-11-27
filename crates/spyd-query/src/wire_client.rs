@@ -63,7 +63,10 @@ impl WireClient {
         match response {
             Response::Decided { .. } => Ok(()),
             Response::Error { message, .. } => Err(SpydError::Replication {
-                message: format!("`{}` could not record the decision: {message}", participant.name),
+                message: format!(
+                    "`{}` could not record the decision: {message}",
+                    participant.name
+                ),
                 outcome_unknown: true,
             }),
             other => Err(unexpected(participant, "decided", &other)),
@@ -88,23 +91,33 @@ impl WireClient {
         match response {
             Response::Decided { .. } => Ok(None),
             Response::Result { rows, .. } => {
-                let answer = rows.first().and_then(|row| row.first()).map(ToString::to_string);
+                let answer = rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(ToString::to_string);
                 match answer.as_deref() {
                     Some("commit") => Ok(Some(crate::distributed::Decision::Commit)),
                     Some("abort") => Ok(Some(crate::distributed::Decision::Abort {
                         reason: format!("`{}` holds an abort decision", participant.name),
                     })),
-                    _ => Err(unexpected(participant, "a decision", &Response::Result {
-                        id: 0,
-                        columns: Vec::new(),
-                        rows,
-                        affected: 0,
-                        message: None,
-                    })),
+                    _ => Err(unexpected(
+                        participant,
+                        "a decision",
+                        &Response::Result {
+                            id: 0,
+                            columns: Vec::new(),
+                            rows,
+                            affected: 0,
+                            message: None,
+                        },
+                    )),
                 }
             }
             Response::Error { message, .. } => Err(SpydError::Replication {
-                message: format!("`{}` could not report the decision: {message}", participant.name),
+                message: format!(
+                    "`{}` could not report the decision: {message}",
+                    participant.name
+                ),
                 outcome_unknown: true,
             }),
             other => Err(unexpected(participant, "a decision", &other)),
@@ -136,7 +149,10 @@ impl WireClient {
         match response {
             Response::Applied { .. } => Ok(()),
             Response::Error { message, .. } => Err(SpydError::Replication {
-                message: format!("`{}` could not apply the intent: {message}", participant.name),
+                message: format!(
+                    "`{}` could not apply the intent: {message}",
+                    participant.name
+                ),
                 outcome_unknown: true,
             }),
             other => Err(unexpected(participant, "applied", &other)),
@@ -156,14 +172,20 @@ fn unexpected(participant: &RemoteParticipant, expected: &str, response: &Respon
 
 /// One request and one answer, on a connection of its own.
 fn exchange(participant: &RemoteParticipant, request: &Request) -> SpydResult<Response> {
-    let mut stream = TcpStream::connect(&participant.address).map_err(|error| {
-        SpydError::Replication {
-            message: format!("`{}` at {} is unreachable: {error}", participant.name, participant.address),
+    let mut stream =
+        TcpStream::connect(&participant.address).map_err(|error| SpydError::Replication {
+            message: format!(
+                "`{}` at {} is unreachable: {error}",
+                participant.name, participant.address
+            ),
             outcome_unknown: false,
-        }
-    })?;
-    stream.set_read_timeout(Some(TIMEOUT)).map_err(SpydError::Io)?;
-    stream.set_write_timeout(Some(TIMEOUT)).map_err(SpydError::Io)?;
+        })?;
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .map_err(SpydError::Io)?;
+    stream
+        .set_write_timeout(Some(TIMEOUT))
+        .map_err(SpydError::Io)?;
     stream.set_nodelay(true).map_err(SpydError::Io)?;
     let authenticated = round_trip(
         &mut stream,
@@ -195,4 +217,3 @@ fn round_trip(stream: &mut TcpStream, request: &Request) -> SpydResult<Response>
     decode_response(&body)
         .map_err(|error| SpydError::Internal(format!("a response cannot be read: {error}")))
 }
-

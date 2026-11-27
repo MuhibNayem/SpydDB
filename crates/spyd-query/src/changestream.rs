@@ -77,7 +77,14 @@ pub fn columns() -> Vec<crate::database::ResultColumn> {
 
 /// The column names, in order.
 pub const COLUMNS: [&str; 8] = [
-    "sequence", "time", "kind", "collection", "tenant", "key", "before", "after",
+    "sequence",
+    "time",
+    "kind",
+    "collection",
+    "tenant",
+    "key",
+    "before",
+    "after",
 ];
 
 /// One change, as the row a stream answers.
@@ -148,16 +155,15 @@ fn json_scalar(value: &Value) -> serde_json::Value {
         Value::F64(value) => serde_json::Number::from_f64(*value)
             .map(serde_json::Value::Number)
             .unwrap_or(serde_json::Value::Null),
-        Value::Text(text) | Value::String(text) => {
-            serde_json::Value::String(text.to_string())
-        }
+        Value::Text(text) | Value::String(text) => serde_json::Value::String(text.to_string()),
         Value::Bytes(bytes) => serde_json::Value::String(
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
         ),
         Value::Json(json) => json.clone(),
-        Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(json_scalar).collect())
-        }
+        Value::Array(items) => serde_json::Value::Array(items.iter().map(json_scalar).collect()),
         other => serde_json::Value::String(other.to_string()),
     }
 }

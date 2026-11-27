@@ -14,8 +14,7 @@ const DOCKER_SERVER_JSON: &str = include_str!("../../../docker/server.json.examp
 const K8S_SERVER_JSON: &str = include_str!("../../../deploy/kubernetes/server.json.example");
 const K8S_EXAMPLE_CLUSTER: &str = include_str!("../../../deploy/kubernetes/example-cluster.yaml");
 const K8S_CRD: &str = include_str!("../../../deploy/kubernetes/crd.yaml");
-const K8S_BASE_STATEFULSET: &str =
-    include_str!("../../../deploy/kubernetes/base/statefulset.yaml");
+const K8S_BASE_STATEFULSET: &str = include_str!("../../../deploy/kubernetes/base/statefulset.yaml");
 const HELM_VALUES: &str = include_str!("../../../deploy/kubernetes/helm/spyddb/values.yaml");
 const DOCKERFILE: &str = include_str!("../../../Dockerfile");
 
@@ -211,22 +210,28 @@ fn static_validation_rejects_non_loopback_metrics_and_plaintext_non_loopback_bin
 fn static_validation_accepts_unmounted_identity_files_but_rejects_empty_paths() {
     let mut config: ServerFileConfig =
         serde_json::from_str(EXAMPLES_SERVER_JSON).expect("example config parses");
-    config.identity.jwt = Some(serde_json::from_value(serde_json::json!({
-        "issuer": "https://issuer.example.com",
-        "audience": "spyddb",
-        "algorithms": ["RS256"],
-        "jwks_file": "/etc/spyd/jwt/jwks.json"
-    })).expect("jwt config deserializes"));
+    config.identity.jwt = Some(
+        serde_json::from_value(serde_json::json!({
+            "issuer": "https://issuer.example.com",
+            "audience": "spyddb",
+            "algorithms": ["RS256"],
+            "jwks_file": "/etc/spyd/jwt/jwks.json"
+        }))
+        .expect("jwt config deserializes"),
+    );
     config
         .validate_static()
         .expect("static validation must not require container identity files on the host");
 
-    config.identity.jwt = Some(serde_json::from_value(serde_json::json!({
-        "issuer": "https://issuer.example.com",
-        "audience": "spyddb",
-        "algorithms": ["RS256"],
-        "jwks_file": ""
-    })).expect("jwt config deserializes"));
+    config.identity.jwt = Some(
+        serde_json::from_value(serde_json::json!({
+            "issuer": "https://issuer.example.com",
+            "audience": "spyddb",
+            "algorithms": ["RS256"],
+            "jwks_file": ""
+        }))
+        .expect("jwt config deserializes"),
+    );
     let err = config
         .validate_static()
         .expect_err("empty identity file path must still be rejected");

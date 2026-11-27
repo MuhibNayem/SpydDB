@@ -11,9 +11,7 @@ use spyd_core::types::datum::Value;
 use spyd_query::security::Session;
 use spyd_query::{Database, QueryResult};
 
-use crate::http::{
-    HttpContext, HttpRequest, HttpResponse, error_response, is_json, query_error,
-};
+use crate::http::{HttpContext, HttpRequest, HttpResponse, error_response, is_json, query_error};
 use crate::identity::httpclient::query_pairs;
 use crate::otlp_ingest::{
     OtlpFormat, ProfileIngestInput, RumBeaconInput, TailSamplingPolicy, decode_log_request,
@@ -77,17 +75,15 @@ fn decode_otlp_body<'a>(
         .header("content-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     if is_gzip {
-        let decompressed =
-            decompress_gzip_bounded(&request.body, MAX_OTLP_UNCOMPRESSED_BYTES).map_err(
-                |(status, msg)| {
-                    let code = if status == 413 {
-                        "payload_too_large"
-                    } else {
-                        "invalid_gzip"
-                    };
-                    error_response(status, code, &msg, Some(request_id), None)
-                },
-            )?;
+        let decompressed = decompress_gzip_bounded(&request.body, MAX_OTLP_UNCOMPRESSED_BYTES)
+            .map_err(|(status, msg)| {
+                let code = if status == 413 {
+                    "payload_too_large"
+                } else {
+                    "invalid_gzip"
+                };
+                error_response(status, code, &msg, Some(request_id), None)
+            })?;
         Ok((format, std::borrow::Cow::Owned(decompressed)))
     } else {
         Ok((format, std::borrow::Cow::Borrowed(&request.body)))
@@ -222,7 +218,9 @@ pub(crate) fn apm_ingest_profile(
         }
     };
     match ingest_profile(database, session, input) {
-        Ok(total_value) => HttpResponse::json_value(200, &json!({ "ok": true, "total_value": total_value })),
+        Ok(total_value) => {
+            HttpResponse::json_value(200, &json!({ "ok": true, "total_value": total_value }))
+        }
         Err(err) => query_error(&err, request_id, None),
     }
 }
@@ -326,7 +324,11 @@ pub(crate) fn apm_services(
         .map(|(service, mut acc)| {
             acc.durations.sort_by(|a, b| a.total_cmp(b));
             let sum: f64 = acc.durations.iter().sum();
-            let avg_ms = if acc.requests > 0 { sum / acc.requests as f64 } else { 0.0 };
+            let avg_ms = if acc.requests > 0 {
+                sum / acc.requests as f64
+            } else {
+                0.0
+            };
             let error_rate_pct = if acc.requests > 0 {
                 (acc.errors as f64 / acc.requests as f64) * 100.0
             } else {
@@ -345,8 +347,261 @@ pub(crate) fn apm_services(
             }
         })
         .collect();
-    services.sort_by(|a, b| b.requests.cmp(&a.requests).then_with(|| a.service.cmp(&b.service)));
+    services.sort_by(|a, b| {
+        b.requests
+            .cmp(&a.requests)
+            .then_with(|| a.service.cmp(&b.service))
+    });
     HttpResponse::json_value(200, &json!({ "services": services }))
+}
+
+/// Resolves the `range` (15m, 1h, 4h, 24h, 7d) and optional `end_us` query
+/// parameters into a half-open `[start_us, end_us)` window ending now by default.
+fn range_window(params: &HashMap<String, String>) -> (i64, i64) {
+    let span_secs: i64 = match params.get("range").map(String::as_str) {
+        Some("15m") => 15 * 60,
+        Some("4h") => 4 * 3600,
+        Some("24h") => 24 * 3600,
+        Some("7d") => 7 * 24 * 3600,
+        _ => 3600,
+    };
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let end_us = params
+        .get("end_us")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(now_us);
+    (end_us.saturating_sub(span_secs * 1_000_000), end_us)
+}
+
+/// Upper bounds (ms) of the latency histogram buckets; the last bucket is open.
+const LATENCY_EDGES_MS: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
+];
+
+#[derive(Default)]
+struct BucketAcc {
+    requests: u64,
+    errors: u64,
+    durations: Vec<f64>,
+}
+
+impl BucketAcc {
+    fn push(&mut self, dur: f64, is_err: bool) {
+        self.requests += 1;
+        if is_err {
+            self.errors += 1;
+        }
+        self.durations.push(dur);
+    }
+
+    fn percentiles(&mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        if self.durations.is_empty() {
+            return (None, None, None);
+        }
+        self.durations.sort_by(|a, b| a.total_cmp(b));
+        (
+            Some(percentile_sorted(&self.durations, 0.50)),
+            Some(percentile_sorted(&self.durations, 0.95)),
+            Some(percentile_sorted(&self.durations, 0.99)),
+        )
+    }
+}
+
+/// Bucketed RED metrics (rate, errors, duration) over a time window, plus a
+/// latency histogram, per-service sparklines and per-operation breakdown. Every
+/// value is computed from stored spans; empty buckets stay empty.
+pub(crate) fn apm_timeseries(
+    request: &HttpRequest,
+    session: &Session,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(err) = ensure_observability_schema(database, session) {
+        return query_error(&err, request_id, None);
+    }
+    let params = parse_query_map(&request.query);
+    let (start_us, end_us) = range_window(&params);
+    let bucket_count = params
+        .get("buckets")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(6, 240);
+    let filter_svc = params
+        .get("service")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let filter_op = params
+        .get("operation")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let bucket_us = ((end_us - start_us) / bucket_count as i64).max(1);
+
+    let res = match database.execute_with_as(
+        session,
+        "otel_traces | where start_time_us >= $1 and start_time_us < $2 | pick service, operation, duration_ms, status, start_time_us, kind | take 200001",
+        &[Value::I64(start_us), Value::I64(end_us)],
+    ) {
+        Ok(r) => r,
+        Err(err) => return query_error(&err, request_id, None),
+    };
+
+    // One extra row tells us the window held more spans than we aggregate.
+    const MAX_SPANS: usize = 200_000;
+    let truncated = res.rows.len() > MAX_SPANS;
+    let mut buckets: Vec<BucketAcc> = (0..bucket_count).map(|_| BucketAcc::default()).collect();
+    let mut histogram: Vec<(u64, u64)> = vec![(0, 0); LATENCY_EDGES_MS.len() + 1];
+    let mut per_service: BTreeMap<String, (Vec<BucketAcc>, BucketAcc)> = BTreeMap::new();
+    let mut per_op: BTreeMap<String, (BucketAcc, f64, String)> = BTreeMap::new();
+    let mut total = BucketAcc::default();
+
+    for row in res.rows.iter().take(MAX_SPANS) {
+        let svc = value_str(row.first()).unwrap_or_else(|| "unknown".to_owned());
+        let op = value_str(row.get(1)).unwrap_or_else(|| "unnamed".to_owned());
+        let dur = value_f64(row.get(2));
+        let is_err = value_str(row.get(3)).as_deref() == Some("ERROR");
+        let ts = value_i64(row.get(4));
+        let kind = value_str(row.get(5)).unwrap_or_default();
+        let idx = usize::try_from((ts - start_us) / bucket_us)
+            .unwrap_or(0)
+            .min(bucket_count - 1);
+
+        // Sparklines cover every service, regardless of the service filter.
+        let (svc_buckets, svc_total) = per_service.entry(svc.clone()).or_insert_with(|| {
+            (
+                (0..bucket_count).map(|_| BucketAcc::default()).collect(),
+                BucketAcc::default(),
+            )
+        });
+        svc_buckets[idx].push(dur, is_err);
+        svc_total.push(dur, is_err);
+
+        if filter_svc.is_some_and(|s| s != svc) {
+            continue;
+        }
+        if filter_svc.is_some() {
+            let entry = per_op
+                .entry(op.clone())
+                .or_insert_with(|| (BucketAcc::default(), 0.0, kind.clone()));
+            entry.0.push(dur, is_err);
+            entry.1 += dur;
+        }
+        if filter_op.is_some_and(|o| o != op) {
+            continue;
+        }
+        buckets[idx].push(dur, is_err);
+        total.push(dur, is_err);
+        let slot = LATENCY_EDGES_MS
+            .iter()
+            .position(|edge| dur <= *edge)
+            .unwrap_or(LATENCY_EDGES_MS.len());
+        histogram[slot].0 += 1;
+        if is_err {
+            histogram[slot].1 += 1;
+        }
+    }
+
+    let series: Vec<JsonValue> = buckets
+        .iter_mut()
+        .enumerate()
+        .map(|(i, b)| {
+            let (p50, p95, p99) = b.percentiles();
+            json!({
+                "t_us": start_us + i as i64 * bucket_us,
+                "requests": b.requests,
+                "errors": b.errors,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "p99_ms": p99,
+            })
+        })
+        .collect();
+
+    let hist: Vec<JsonValue> = histogram
+        .iter()
+        .enumerate()
+        .map(|(i, (count, errors))| {
+            json!({
+                "lo_ms": if i == 0 { 0.0 } else { LATENCY_EDGES_MS[i - 1] },
+                "hi_ms": LATENCY_EDGES_MS.get(i).copied(),
+                "count": count,
+                "errors": errors,
+            })
+        })
+        .collect();
+
+    let sparks: Vec<JsonValue> = per_service
+        .into_iter()
+        .map(|(service, (mut bs, mut total))| {
+            let requests: Vec<u64> = bs.iter().map(|b| b.requests).collect();
+            let errors: Vec<u64> = bs.iter().map(|b| b.errors).collect();
+            let p95: Vec<Option<f64>> = bs.iter_mut().map(|b| b.percentiles().1).collect();
+            let (t50, t95, t99) = total.percentiles();
+            json!({
+                "service": service,
+                "requests": requests,
+                "errors": errors,
+                "p95_ms": p95,
+                "totals": {
+                    "requests": total.requests,
+                    "errors": total.errors,
+                    "p50_ms": t50,
+                    "p95_ms": t95,
+                    "p99_ms": t99,
+                },
+            })
+        })
+        .collect();
+
+    let total_time: f64 = per_op.values().map(|(_, t, _)| *t).sum();
+    let mut ops: Vec<JsonValue> = per_op
+        .into_iter()
+        .map(|(operation, (mut acc, time_ms, kind))| {
+            let (p50, p95, p99) = acc.percentiles();
+            json!({
+                "operation": operation,
+                "kind": kind,
+                "requests": acc.requests,
+                "errors": acc.errors,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "p99_ms": p99,
+                "total_ms": time_ms,
+                "time_share_pct": if total_time > 0.0 { time_ms / total_time * 100.0 } else { 0.0 },
+            })
+        })
+        .collect();
+    ops.sort_by(|a, b| {
+        b["total_ms"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&a["total_ms"].as_f64().unwrap_or(0.0))
+    });
+
+    let (p50, p95, p99) = total.percentiles();
+    HttpResponse::json_value(
+        200,
+        &json!({
+            "start_us": start_us,
+            "end_us": end_us,
+            "bucket_us": bucket_us,
+            "truncated": truncated,
+            "totals": {
+                "requests": total.requests,
+                "errors": total.errors,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "p99_ms": p99,
+            },
+            "series": series,
+            "histogram": hist,
+            "services": sparks,
+            "operations": ops,
+        }),
+    )
 }
 
 pub(crate) fn parse_query_map(query: &str) -> HashMap<String, String> {
@@ -369,8 +624,14 @@ pub(crate) fn apm_traces(
         return query_error(&err, request_id, None);
     }
     let params = parse_query_map(&request.query);
-    let filter_svc = params.get("service").map(String::as_str).filter(|s| !s.is_empty());
-    let filter_status = params.get("status").map(String::as_str).filter(|s| !s.is_empty());
+    let filter_svc = params
+        .get("service")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let filter_status = params
+        .get("status")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
     let min_ms = params
         .get("min_ms")
         .and_then(|s| s.parse::<f64>().ok())
@@ -379,12 +640,23 @@ pub(crate) fn apm_traces(
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50)
-        .clamp(1, 200);
+        .clamp(1, 1000);
 
-    let res = match database.execute_as(
-        session,
-        "otel_traces | sort start_time_us desc | pick trace_id, span_id, parent_span_id, service, operation, start_time_us, end_time_us, duration_ms, status | take 5000",
-    ) {
+    // With `range`, only spans that started inside the window are grouped.
+    let res = if params.contains_key("range") {
+        let (start_us, end_us) = range_window(&params);
+        database.execute_with_as(
+            session,
+            "otel_traces | where start_time_us >= $1 and start_time_us < $2 | sort start_time_us desc | pick trace_id, span_id, parent_span_id, service, operation, start_time_us, end_time_us, duration_ms, status | take 20000",
+            &[Value::I64(start_us), Value::I64(end_us)],
+        )
+    } else {
+        database.execute_as(
+            session,
+            "otel_traces | sort start_time_us desc | pick trace_id, span_id, parent_span_id, service, operation, start_time_us, end_time_us, duration_ms, status | take 5000",
+        )
+    };
+    let res = match res {
         Ok(r) => r,
         Err(err) => return query_error(&err, request_id, None),
     };
@@ -419,18 +691,20 @@ pub(crate) fn apm_traces(
         let status = value_str(row.get(8)).unwrap_or_else(|| "UNSET".to_owned());
         let is_err = status == "ERROR";
 
-        let summary = groups.entry(trace_id.clone()).or_insert_with(|| TraceSummary {
-            trace_id: trace_id.clone(),
-            root_service: svc.clone(),
-            root_operation: op.clone(),
-            start_time_us: start_us,
-            end_time_us: end_us,
-            duration_ms: dur_ms,
-            span_count: 0,
-            error_count: 0,
-            status: "OK".to_owned(),
-            services: BTreeSet::new(),
-        });
+        let summary = groups
+            .entry(trace_id.clone())
+            .or_insert_with(|| TraceSummary {
+                trace_id: trace_id.clone(),
+                root_service: svc.clone(),
+                root_operation: op.clone(),
+                start_time_us: start_us,
+                end_time_us: end_us,
+                duration_ms: dur_ms,
+                span_count: 0,
+                error_count: 0,
+                status: "OK".to_owned(),
+                services: BTreeSet::new(),
+            });
         summary.span_count += 1;
         if is_err {
             summary.error_count += 1;
@@ -470,7 +744,13 @@ pub(crate) fn apm_trace_detail(
     request_id: &str,
 ) -> HttpResponse {
     if trace_id.is_empty() || trace_id.len() > 64 {
-        return error_response(400, "invalid_trace_id", "invalid trace_id", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_trace_id",
+            "invalid trace_id",
+            Some(request_id),
+            None,
+        );
     }
     if let Err(err) = ensure_observability_schema(database, session) {
         return query_error(&err, request_id, None);
@@ -506,8 +786,16 @@ pub(crate) fn apm_trace_detail(
     let mut min_start = i64::MAX;
     let mut max_end = i64::MIN;
     for sp in &span_objs {
-        let sid = sp.get("span_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        let pid = sp.get("parent_span_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let sid = sp
+            .get("span_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let pid = sp
+            .get("parent_span_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
         if !sid.is_empty() {
             parent_of.insert(sid, pid);
         }
@@ -530,7 +818,10 @@ pub(crate) fn apm_trace_detail(
             depth += 1;
             cur = parent_of.get(&cur).cloned().unwrap_or_default();
         }
-        let st = sp.get("start_time_us").and_then(|v| v.as_i64()).unwrap_or(0);
+        let st = sp
+            .get("start_time_us")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         let rel_ms = if min_start != i64::MAX {
             ((st - min_start).max(0) as f64) / 1000.0
         } else {
@@ -719,8 +1010,16 @@ pub(crate) fn apm_update_error_status(
         "otel_error_groups | where fingerprint == $1 | set { status: $2 }",
         &[txt(fingerprint), txt(&status)],
     ) {
-        Ok(res) if res.affected > 0 => HttpResponse::json_value(200, &json!({ "ok": true, "status": status })),
-        Ok(_) => error_response(404, "not_found", "error group not found", Some(request_id), None),
+        Ok(res) if res.affected > 0 => {
+            HttpResponse::json_value(200, &json!({ "ok": true, "status": status }))
+        }
+        Ok(_) => error_response(
+            404,
+            "not_found",
+            "error group not found",
+            Some(request_id),
+            None,
+        ),
         Err(err) => query_error(&err, request_id, None),
     }
 }
@@ -902,7 +1201,11 @@ pub(crate) fn apm_rum(
         if let Some(v) = b.get("ttfb_ms").and_then(|v| v.as_f64()) {
             ttfb.push(v);
         }
-        if let Some(err_msg) = b.get("error_message").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(err_msg) = b
+            .get("error_message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             total_errors += 1;
             pa.errors += 1;
             if recent_errors.len() < 50 {
@@ -932,9 +1235,28 @@ pub(crate) fn apm_rum(
         })
         .collect();
 
+    // Share of samples in Google's good / needs-improvement / poor bands.
+    fn bands(values: &[f64], good: f64, poor: f64) -> JsonValue {
+        let good_n = values.iter().filter(|v| **v <= good).count();
+        let poor_n = values.iter().filter(|v| **v > poor).count();
+        json!({
+            "good": good_n,
+            "needs_improvement": values.len() - good_n - poor_n,
+            "poor": poor_n,
+        })
+    }
+    let distribution = json!({
+        "lcp": bands(&lcp, 2500.0, 4000.0),
+        "inp": bands(&inp, 200.0, 500.0),
+        "cls": bands(&cls, 0.1, 0.25),
+        "fcp": bands(&fcp, 1800.0, 3000.0),
+        "ttfb": bands(&ttfb, 800.0, 1800.0),
+    });
+
     HttpResponse::json_value(
         200,
         &json!({
+            "distribution": distribution,
             "total_beacons": beacons.len(),
             "total_errors": total_errors,
             "vitals": {
@@ -1051,11 +1373,23 @@ pub(crate) fn apm_synthetics_delete(
     request_id: &str,
 ) -> HttpResponse {
     let Ok(id) = id_str.parse::<u64>() else {
-        return error_response(400, "invalid_id", "invalid monitor id", Some(request_id), None);
+        return error_response(
+            400,
+            "invalid_id",
+            "invalid monitor id",
+            Some(request_id),
+            None,
+        );
     };
     match delete_monitor(database, session, id) {
         Ok(true) => HttpResponse::json_value(200, &json!({ "deleted": true })),
-        Ok(false) => error_response(404, "not_found", "monitor not found", Some(request_id), None),
+        Ok(false) => error_response(
+            404,
+            "not_found",
+            "monitor not found",
+            Some(request_id),
+            None,
+        ),
         Err(err) => query_error(&err, request_id, None),
     }
 }
