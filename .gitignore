@@ -20,8 +20,34 @@ benches/target/criterion/
 .vscode/
 *.swp
 
-# Local agent tool configuration
+# Local AI / agent tool configuration and instructions
+/.claude/
+/.gemini/
+/.cursor/
+/.codex/
+/.windsurf/
 /.commandcode/
+/.antigravity/
+/.continue/
+/.roo/
+/.kilocode/
+/.aider*
+.cursorrules
+.windsurfrules
+AGENTS.md
+AGENTS.local.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+
+# Internal planning, tracking, and assessment docs
+/docs/internal/
+/docs/*_PLAN.md
+/docs/ASSESSMENT.md
+/docs/SECURITY_ASSESSMENT.md
+/docs/IMPLEMENTATION_COMPLETION.md
+/docs/OMNI_FEATURE_MATRIX.md
+/docs/UNIQUENESS.md
 
 # Python bytecode
 __pycache__/
