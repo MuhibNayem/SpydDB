@@ -18,7 +18,7 @@
 //! * At most `max_cluster_proxy_requests` run at once; more get `503`.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use spyd_query::security::Session;
@@ -31,6 +31,7 @@ pub(crate) const CLUSTER_HEADER: &str = "x-spyd-cluster";
 pub(crate) const HOP_HEADER: &str = "X-Spyd-Proxy-Hop";
 
 /// Routes a Studio may reach on a linked cluster, as (method, path, prefix?).
+/// Every prefix entry ends with `/` so it cannot match sibling path segments.
 const ALLOWED: &[(&str, &str, bool)] = &[
     ("GET", "/v1/session", false),
     ("GET", "/v1/catalog", false),
@@ -41,13 +42,15 @@ const ALLOWED: &[(&str, &str, bool)] = &[
     ("POST", "/v1/cancel/", true),
     ("GET", "/v1/apm/", true),
     ("POST", "/v1/apm/errors/", true),
-    ("POST", "/v1/apm/synthetics", true),
+    ("POST", "/v1/apm/synthetics", false),
+    ("POST", "/v1/apm/synthetics/", true),
     ("DELETE", "/v1/apm/synthetics/", true),
     ("GET", "/v1/alerts/", true),
     ("POST", "/v1/alerts/", true),
     ("PUT", "/v1/alerts/", true),
     ("DELETE", "/v1/alerts/", true),
-    ("GET", "/v1/slos", true),
+    ("GET", "/v1/slos", false),
+    ("GET", "/v1/slos/", true),
     ("GET", "/v1/replication/status", false),
     ("GET", "/v1/admin/databases", false),
     ("GET", "/v1/admin/backups", false),
@@ -63,9 +66,23 @@ const ALLOWED: &[(&str, &str, bool)] = &[
 ];
 
 fn allowed(method: &str, path: &str) -> bool {
-    // A path with a dot segment or a doubled slash is never forwarded, so the
-    // allowlist cannot be stepped around.
-    if path.contains("/../") || path.contains("/./") || path.contains("//") || path.ends_with("/..")
+    // A path with a dot segment, a doubled slash, a backslash, or encoded
+    // dot/slash/NUL escapes is never forwarded, so the allowlist cannot be
+    // stepped around even if an upstream normalizes percent-encoding.
+    if path.contains("/../")
+        || path.contains("/./")
+        || path.contains("//")
+        || path.contains('\\')
+        || path.ends_with("/..")
+        || path.ends_with("/.")
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
     {
         return false;
     }
@@ -150,6 +167,15 @@ pub(crate) fn forward(
                     None,
                 );
             }
+            if link.auth_token.is_empty() {
+                return error_response(
+                    502,
+                    "link_misconfigured",
+                    "this link uses link_token mode but has no auth_token configured",
+                    Some(request_id),
+                    None,
+                );
+            }
             link.auth_token.clone()
         }
     };
@@ -200,6 +226,7 @@ pub(crate) fn forward(
         .read()
         .http_request_timeout
         .min(Duration::from_secs(120));
+    let deadline = Instant::now() + timeout;
     let seeds = context
         .cluster_runtime
         .seed_health
@@ -207,13 +234,18 @@ pub(crate) fn forward(
         .ordered_seeds(link);
     let mut last = String::from("the link has no seeds");
     for seed in seeds {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last = "timed out reaching linked cluster".to_owned();
+            break;
+        }
         let url = format!("{}{}", seed.trim_end_matches('/'), target);
         match crate::outbound::send_http_with(
             &url,
             &request.method,
             &headers,
             body,
-            timeout,
+            remaining,
             &options,
         ) {
             Ok(response) => {
@@ -243,10 +275,13 @@ pub(crate) fn forward(
                         }),
                     );
                 }
+                if response.status == 204 {
+                    return HttpResponse::json(204, Vec::new());
+                }
                 let json = response
                     .content_type
                     .as_deref()
-                    .is_none_or(|kind| kind.starts_with("application/json"));
+                    .is_none_or(|kind| kind.to_ascii_lowercase().starts_with("application/json"));
                 if !json {
                     return error_response(
                         502,
@@ -286,6 +321,10 @@ mod tests {
         assert!(allowed("POST", "/v1/query"));
         assert!(allowed("GET", "/v1/apm/services"));
         assert!(allowed("POST", "/v1/cancel/12"));
+        assert!(allowed("GET", "/v1/slos"));
+        assert!(allowed("GET", "/v1/slos/checkout"));
+        assert!(allowed("POST", "/v1/apm/synthetics"));
+        assert!(allowed("POST", "/v1/apm/synthetics/42/run"));
         for (method, path) in [
             ("POST", "/v1/auth/login"),
             ("GET", "/v1/health"),
@@ -295,7 +334,15 @@ mod tests {
             ("GET", "/v1/cluster/fleet"),
             ("DELETE", "/v1/query"),
             ("GET", "/v1/apm/../cluster/catalog/sync"),
+            ("GET", "/v1/apm/%2e%2e/cluster/catalog/sync"),
+            ("GET", "/v1/apm/%2E%2E/cluster/catalog/sync"),
+            ("GET", "/v1/apm/services%2f..%2fhealth"),
+            ("GET", "/v1/apm/services%5c.."),
+            ("GET", "/v1/apm/services\\.."),
+            ("GET", "/v1/apm/."),
             ("GET", "/v1/apm//x"),
+            ("GET", "/v1/slos-admin"),
+            ("POST", "/v1/apm/synthetics-evil"),
             ("POST", "/v1/cluster/links"),
         ] {
             assert!(!allowed(method, path), "{method} {path}");

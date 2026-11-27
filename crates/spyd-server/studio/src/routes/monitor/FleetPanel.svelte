@@ -46,6 +46,7 @@
         name: cluster.is_local ? `${cluster.name} (this server)` : cluster.name,
         key: cluster.name,
         local: cluster.is_local,
+        dial_in: cluster.dial_in,
         status: STATUS[cluster.status],
         environment: ENVIRONMENT_LABEL[cluster.environment],
         nodes: topology ? `${topology.healthy_nodes ?? 0} of ${topology.nodes ?? 0}` : null,
@@ -69,6 +70,7 @@
   const connected = $derived(fleet.clusters.filter((c) => c.status === "connected").length);
 
   async function open(row: GridRow): Promise<void> {
+    if (row["dial_in"]) return;
     try {
       await auth.switchCluster(row["local"] ? "" : String(row["key"]));
     } catch (error) {
@@ -81,7 +83,7 @@
   interface SyncView {
     state: { version: number; fingerprint: string; sync_enabled: boolean; local_node_id: string };
     nodes: { node_id: string; is_local: boolean; enabled: boolean; reachable: boolean }[];
-    links: { name: string; enabled: boolean }[];
+    links: { name: string; enabled: boolean; dial_in?: boolean }[];
     peers: { peer: string; kind: string; ok: boolean; at_us: number; error: string | null }[];
   }
 
@@ -101,7 +103,7 @@
   });
 
   async function setSharing(target: { node_id?: string; link?: string }, enabled: boolean) {
-    saving = target.node_id ?? target.link ?? "";
+    saving = target.node_id ? `node:${target.node_id}` : `link:${target.link ?? ""}`;
     try {
       sync = await api<SyncView>("/v1/cluster/security/sync", {
         method: "PUT",
@@ -116,8 +118,8 @@
     }
   }
 
-  function peer(name: string) {
-    return sync?.peers.find((entry) => entry.peer === name) ?? null;
+  function peer(kind: "node" | "link", name: string) {
+    return sync?.peers.find((entry) => entry.kind === kind && entry.peer === name) ?? null;
   }
 </script>
 
@@ -136,14 +138,23 @@
   <div class="flex min-h-72 flex-col">
     <LocalGrid label="Fleet" {columns} {rows} rowKey={(row) => String(row["key"])} onRowOpen={open}>
       {#snippet rowActions(row)}
-        <Button
-          variant="ghost"
-          size="sm"
-          class="h-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
-          onclick={() => open(row)}
-        >
-          Open
-        </Button>
+        {#if row["dial_in"]}
+          <span
+            class="px-2 text-xs text-muted-foreground"
+            title="This cluster dials in to publish telemetry and cannot be browsed from the hub"
+          >
+            Dial-in
+          </span>
+        {:else}
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+            onclick={() => open(row)}
+          >
+            Open
+          </Button>
+        {/if}
       {/snippet}
       {#snippet empty()}
         <EmptyState
@@ -171,7 +182,7 @@
       </header>
       <ul class="divide-y">
         {#each sync.nodes as node (node.node_id)}
-          {@const outcome = peer(node.node_id)}
+          {@const outcome = peer("node", node.node_id)}
           <li class="flex items-center gap-3 px-4 py-2.5 text-[0.8125rem]">
             <span class="min-w-0 flex-1">
               <span class="font-medium">{node.node_id}</span>
@@ -191,18 +202,20 @@
             </span>
             <Switch
               checked={node.enabled}
-              disabled={saving === node.node_id}
+              disabled={saving === `node:${node.node_id}`}
               aria-label={`Share security with ${node.node_id}`}
               onCheckedChange={(enabled) => setSharing({ node_id: node.node_id }, enabled)}
             />
           </li>
         {/each}
         {#each sync.links as link (link.name)}
-          {@const outcome = peer(link.name)}
+          {@const outcome = peer("link", link.name)}
           <li class="flex items-center gap-3 px-4 py-2.5 text-[0.8125rem]">
             <span class="min-w-0 flex-1">
               <span class="font-medium">{link.name}</span>
-              <span class="text-xs text-muted-foreground">linked cluster</span>
+              <span class="text-xs text-muted-foreground">
+                {link.dial_in ? "dial-in cluster · push unavailable" : "linked cluster"}
+              </span>
               {#if outcome}
                 <span
                   class={[
@@ -216,7 +229,7 @@
             </span>
             <Switch
               checked={link.enabled}
-              disabled={saving === link.name}
+              disabled={Boolean(link.dial_in) || saving === `link:${link.name}`}
               aria-label={`Share security with ${link.name}`}
               onCheckedChange={(enabled) => setSharing({ link: link.name }, enabled)}
             />

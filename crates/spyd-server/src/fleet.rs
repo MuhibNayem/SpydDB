@@ -45,6 +45,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Longest event line accepted from a peer.
 const MAX_LINE: usize = 1024 * 1024;
+/// Largest total `data:` payload accepted for one SSE event.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// Longest SSE `event:` name accepted from a peer.
+const MAX_EVENT_NAME: usize = 256;
+/// Most HTTP response header lines accepted when opening a peer stream.
+const MAX_HEADERS: usize = 64;
 /// Most links watched at once.
 const MAX_LINKS: usize = 10_000;
 /// Removed clusters remembered for deltas.
@@ -242,12 +248,22 @@ pub(crate) struct FleetCluster {
     revision: u64,
 }
 
+/// Why [`FleetHub::inbound_accept`] refused a dial-in publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundAcceptError {
+    NotReady,
+    AtCapacity,
+}
+
 pub(crate) struct FleetHub {
     local: Arc<LocalTelemetry>,
     databases: Arc<crate::Databases>,
     runtime: Arc<ClusterRuntimeState>,
     clusters: RwLock<BTreeMap<String, FleetCluster>>,
     removed: Mutex<Vec<(u64, String)>>,
+    /// Highest revision whose removal record was evicted from `removed`.
+    /// Any delta request with `since < removed_floor` gets a full snapshot.
+    removed_floor: AtomicU64,
     revision: AtomicU64,
     local_revision: AtomicU64,
     tokio: OnceLock<tokio::runtime::Runtime>,
@@ -255,8 +271,10 @@ pub(crate) struct FleetHub {
     /// Clusters that dial in: link name to the generation of the one
     /// publisher connection currently accepted for it.
     inbound: Mutex<HashMap<String, u64>>,
+    /// Async reader tasks currently reading dial-in publishers.
+    inbound_tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     inbound_seq: AtomicU64,
-    /// Publisher reader threads alive, including replaced ones winding down.
+    /// Publisher reader tasks alive, including replaced ones winding down.
     inbound_readers: AtomicUsize,
 }
 
@@ -272,13 +290,26 @@ impl FleetHub {
             runtime,
             clusters: RwLock::new(BTreeMap::new()),
             removed: Mutex::new(Vec::new()),
+            removed_floor: AtomicU64::new(0),
             revision: AtomicU64::new(1),
             local_revision: AtomicU64::new(u64::MAX),
             tokio: OnceLock::new(),
             tasks: Mutex::new(HashMap::new()),
             inbound: Mutex::new(HashMap::new()),
+            inbound_tasks: Mutex::new(HashMap::new()),
             inbound_seq: AtomicU64::new(0),
             inbound_readers: AtomicUsize::new(0),
+        })
+    }
+
+    fn fleet_runtime(&self) -> &tokio::runtime::Runtime {
+        self.tokio.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("spyd-fleet")
+                .enable_all()
+                .build()
+                .expect("the fleet runtime starts")
         })
     }
 
@@ -374,11 +405,16 @@ impl FleetHub {
                     removed.push((revision, name));
                 }
                 let excess = removed.len().saturating_sub(MAX_REMOVED);
-                removed.drain(..excess);
+                if excess > 0 {
+                    if let Some((evicted_rev, _)) = removed.get(excess - 1) {
+                        self.removed_floor.fetch_max(*evicted_rev, Ordering::AcqRel);
+                    }
+                    removed.drain(..excess);
+                }
             }
         }
         // A publisher whose link was removed or stopped dialling in loses its
-        // place; its reader notices within one read timeout and exits.
+        // place; its reader notices within one poll step and exits.
         let inbound_names: Vec<&str> = links
             .iter()
             .filter(|link| is_inbound(link))
@@ -412,14 +448,7 @@ impl FleetHub {
         if links.is_empty() {
             return;
         }
-        let runtime = self.tokio.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("spyd-fleet")
-                .enable_all()
-                .build()
-                .expect("the fleet runtime starts")
-        });
+        let runtime = self.fleet_runtime();
         let total = links.len();
         for link in links {
             if tasks.contains_key(&link.name) {
@@ -455,30 +484,58 @@ impl FleetHub {
     }
 
     /// Accept a publisher for the inbound link `name`, replacing any earlier
-    /// connection for it. Returns the generation the reader must present, or
-    /// `None` when the link does not dial in.
-    pub(crate) fn inbound_accept(&self, name: &str) -> Option<u64> {
+    /// connection for it. Atomically enforces `dial_in` and `MAX_PUBLISHERS`.
+    pub(crate) fn inbound_accept(&self, name: &str) -> Result<u64, InboundAcceptError> {
         if !self
             .clusters
             .read()
             .get(name)
-            .is_some_and(|cluster| !cluster.is_local)
+            .is_some_and(|cluster| !cluster.is_local && cluster.dial_in)
         {
-            return None;
+            return Err(InboundAcceptError::NotReady);
         }
-        self.inbound_readers.fetch_add(1, Ordering::AcqRel);
+        let mut current = self.inbound_readers.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_PUBLISHERS {
+                return Err(InboundAcceptError::AtCapacity);
+            }
+            match self.inbound_readers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
         let generation = self.inbound_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.inbound.lock().insert(name.to_owned(), generation);
         self.update(name, |cluster| {
             cluster.status = "connected";
             cluster.last_error = None;
         });
-        Some(generation)
+        Ok(generation)
     }
 
-    /// Whether another publisher may connect.
-    pub(crate) fn inbound_has_room(&self) -> bool {
-        self.inbound_readers.load(Ordering::Acquire) < MAX_PUBLISHERS
+    /// Hand an accepted dial-in publisher socket to the shared async fleet
+    /// runtime instead of spawning an OS thread per publisher.
+    pub(crate) fn spawn_inbound_reader(
+        self: &Arc<Self>,
+        name: String,
+        generation: u64,
+        stream: crate::fleet_publish::InboundStream,
+        buffered: Vec<u8>,
+    ) {
+        let hub = Arc::clone(self);
+        let handle = self
+            .fleet_runtime()
+            .spawn(async move {
+                crate::fleet_publish::read_publisher_async(hub, name, generation, stream, buffered)
+                    .await;
+            })
+            .abort_handle();
+        self.inbound_tasks.lock().insert(generation, handle);
     }
 
     /// Whether the reader holding `generation` is still the accepted one.
@@ -504,6 +561,7 @@ impl FleetHub {
     /// The publisher holding `generation` went away. Called exactly once
     /// for every generation `inbound_accept` returned.
     pub(crate) fn inbound_disconnected(&self, name: &str, generation: u64, reason: String) {
+        self.inbound_tasks.lock().remove(&generation);
         self.inbound_readers.fetch_sub(1, Ordering::AcqRel);
         {
             let mut inbound = self.inbound.lock();
@@ -531,8 +589,11 @@ impl FleetHub {
         for (_, (_, handle)) in self.tasks.lock().drain() {
             handle.abort();
         }
-        // Publisher readers see they are no longer wanted and exit.
+        // Publisher readers see they are no longer wanted and are aborted.
         self.inbound.lock().clear();
+        for (_, handle) in self.inbound_tasks.lock().drain() {
+            handle.abort();
+        }
     }
 
     /// Follow one link's telemetry stream for as long as the link exists.
@@ -686,9 +747,16 @@ impl FleetHub {
                 "the stream answered HTTP {status}"
             )));
         }
+        let mut headers = 0usize;
         loop {
             if read_line(&mut reader).await?.is_empty() {
                 break; // end of headers
+            }
+            headers += 1;
+            if headers > MAX_HEADERS {
+                return Err(StreamError::Other(
+                    "the stream answered with too many headers".to_owned(),
+                ));
             }
         }
         let rtt = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -717,8 +785,20 @@ impl FleetHub {
                 name.clear();
                 data.clear();
             } else if let Some(value) = line.strip_prefix("event: ") {
+                if value.len() > MAX_EVENT_NAME {
+                    return Err(StreamError::Other("an event name is too long".to_owned()));
+                }
                 name = value.to_owned();
             } else if let Some(value) = line.strip_prefix("data: ") {
+                let extra = value.len().saturating_add(usize::from(!data.is_empty()));
+                if data.len().saturating_add(extra) > MAX_EVENT_BYTES {
+                    return Err(StreamError::Other(
+                        "an event payload is too large".to_owned(),
+                    ));
+                }
+                if !data.is_empty() {
+                    data.push('\n');
+                }
                 data.push_str(value);
             }
         }
@@ -802,6 +882,12 @@ impl FrameSource for FleetHub {
     }
 
     fn delta(&self, since: u64) -> Option<Vec<u8>> {
+        // If older removals were evicted past `since`, resynchronize the
+        // lagging subscriber with a full snapshot so it never retains a
+        // deleted cluster indefinitely.
+        if since < self.removed_floor.load(Ordering::Acquire) {
+            return Some(self.snapshot());
+        }
         let clusters: Vec<FleetCluster> = self
             .clusters
             .read()
@@ -932,5 +1018,86 @@ mod tests {
         // built once, not once per viewer.
         assert!(snapshot_tick < Duration::from_secs(2), "{snapshot_tick:?}");
         assert!(delta_tick < Duration::from_millis(500), "{delta_tick:?}");
+    }
+
+    #[test]
+    fn lagging_viewer_gets_snapshot_when_removed_log_wraps() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = spyd_core::config::SpydConfig::default();
+        config.storage.data_dir = directory.path().join("store");
+        let database = Arc::new(spyd_query::Database::open(&config).unwrap());
+        let databases = Arc::new(crate::Databases::new("spyddb", database));
+        let local = LocalTelemetry::new(
+            Arc::clone(&databases),
+            Arc::new(Metrics::default()),
+            spyd_query::pool::StatementPool::new(spyd_query::pool::PoolConfig::new(1, 1)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let hub = FleetHub::new(local, databases, Arc::new(ClusterRuntimeState::default()));
+        // Simulate evicted removal records past revision 50.
+        hub.removed_floor.store(50, Ordering::Release);
+        let frame = hub.delta(10).expect("lagging cursor triggers resync");
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("event: snapshot"), "{text}");
+    }
+
+    #[test]
+    fn inbound_accept_requires_dial_in_and_enforces_capacity() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = spyd_core::config::SpydConfig::default();
+        config.storage.data_dir = directory.path().join("store");
+        let database = Arc::new(spyd_query::Database::open(&config).unwrap());
+        let databases = Arc::new(crate::Databases::new("spyddb", database));
+        let local = LocalTelemetry::new(
+            Arc::clone(&databases),
+            Arc::new(Metrics::default()),
+            spyd_query::pool::StatementPool::new(spyd_query::pool::PoolConfig::new(1, 1)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let hub = FleetHub::new(local, databases, Arc::new(ClusterRuntimeState::default()));
+        hub.clusters.write().insert(
+            "pulled".to_owned(),
+            FleetCluster {
+                name: "pulled".to_owned(),
+                is_local: false,
+                environment: ClusterEnvironment::Staging,
+                status: "connecting",
+                rtt_ms: None,
+                last_event_us: 0,
+                last_error: None,
+                summary: None,
+                dial_in: false,
+                revision: 2,
+            },
+        );
+        hub.clusters.write().insert(
+            "edge".to_owned(),
+            FleetCluster {
+                name: "edge".to_owned(),
+                is_local: false,
+                environment: ClusterEnvironment::Staging,
+                status: "waiting",
+                rtt_ms: None,
+                last_event_us: 0,
+                last_error: None,
+                summary: None,
+                dial_in: true,
+                revision: 3,
+            },
+        );
+        assert_eq!(
+            hub.inbound_accept("pulled"),
+            Err(InboundAcceptError::NotReady)
+        );
+        hub.inbound_readers.store(MAX_PUBLISHERS, Ordering::Release);
+        assert_eq!(
+            hub.inbound_accept("edge"),
+            Err(InboundAcceptError::AtCapacity)
+        );
+        hub.inbound_readers.store(0, Ordering::Release);
+        let generation = hub.inbound_accept("edge").expect("dial-in accepted");
+        assert!(hub.inbound_current("edge", generation));
+        hub.inbound_disconnected("edge", generation, "done".to_owned());
+        assert_eq!(hub.inbound_readers.load(Ordering::Acquire), 0);
     }
 }

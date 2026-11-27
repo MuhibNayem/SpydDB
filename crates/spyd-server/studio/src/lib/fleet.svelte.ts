@@ -6,7 +6,9 @@
 // it and closes when the last one goes away. A dropped stream reconnects with
 // jittered backoff and starts again from a fresh snapshot.
 
-import { authHeaders } from "$lib/api";
+import { authHeaders, notifyUnauthorized } from "$lib/api";
+
+const MAX_SSE_EVENT_BYTES = 2 * 1024 * 1024;
 
 export type ClusterStatus =
   "connected" | "connecting" | "waiting" | "reconnecting" | "unreachable" | "auth_failed";
@@ -86,10 +88,12 @@ class FleetStore {
   }
 
   #apply(event: string, data: string): void {
-    const body = JSON.parse(data) as {
-      clusters: FleetCluster[];
-      removed?: string[];
-    };
+    let body: { clusters: FleetCluster[]; removed?: string[] };
+    try {
+      body = JSON.parse(data) as { clusters: FleetCluster[]; removed?: string[] };
+    } catch {
+      return;
+    }
     if (event === "snapshot") {
       this.clusters = body.clusters;
       return;
@@ -113,6 +117,12 @@ class FleetStore {
         headers: { ...authHeaders(), Accept: "text/event-stream" },
         signal: abort.signal,
       });
+      if (response.status === 401) {
+        this.live = false;
+        this.problem = "";
+        notifyUnauthorized("Your session ended. Sign in again to continue.");
+        return;
+      }
       if (response.status === 403) {
         this.problem = "Fleet monitoring needs cluster administration or the monitor role.";
         this.live = false;
@@ -130,6 +140,9 @@ class FleetStore {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += value;
+        if (buffer.length > MAX_SSE_EVENT_BYTES) {
+          throw new Error("The fleet stream event exceeded the size limit.");
+        }
         let newline = buffer.indexOf("\n");
         while (newline >= 0) {
           const line = buffer.slice(0, newline).replace(/\r$/, "");
@@ -141,7 +154,11 @@ class FleetStore {
           } else if (line.startsWith("event: ")) {
             event = line.slice(7);
           } else if (line.startsWith("data: ")) {
-            data += line.slice(6);
+            const piece = line.slice(6);
+            if (data.length + piece.length + 1 > MAX_SSE_EVENT_BYTES) {
+              throw new Error("The fleet stream event exceeded the size limit.");
+            }
+            data = data ? `${data}\n${piece}` : piece;
           }
           newline = buffer.indexOf("\n");
         }

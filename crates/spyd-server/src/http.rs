@@ -249,12 +249,19 @@ fn serve(
                 return;
             };
             let stream = rustls::StreamOwned::new(connection, stream);
-            let (mut stream, upgrade) = serve_connection(stream, peer, context, busy, true);
+            let (mut stream, buffered, upgrade) = serve_connection(stream, peer, context, busy, true);
             match upgrade {
-                Some(Upgrade::Stream(kind)) => context.streams.adopt(kind, Box::new(stream)),
+                Some(Upgrade::Stream(kind, permit)) => {
+                    let _ = stream.sock.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+                    context.streams.adopt_reserved(kind, Box::new(stream), permit);
+                }
                 Some(Upgrade::Publisher(name, generation)) => {
-                    let _ = stream.sock.set_read_timeout(Some(PUBLISHER_READ_TIMEOUT));
-                    spawn_publisher_reader(context, name, generation, Box::new(stream));
+                    context.fleet.spawn_inbound_reader(
+                        name,
+                        generation,
+                        crate::fleet_publish::InboundStream::Tls(Box::new(stream)),
+                        buffered,
+                    );
                 }
                 None => {
                     stream.conn.send_close_notify();
@@ -263,12 +270,19 @@ fn serve(
             }
         }
         None => {
-            let (stream, upgrade) = serve_connection(stream, peer, context, busy, false);
+            let (stream, buffered, upgrade) = serve_connection(stream, peer, context, busy, false);
             match upgrade {
-                Some(Upgrade::Stream(kind)) => context.streams.adopt(kind, Box::new(stream)),
+                Some(Upgrade::Stream(kind, permit)) => {
+                    let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+                    context.streams.adopt_reserved(kind, Box::new(stream), permit);
+                }
                 Some(Upgrade::Publisher(name, generation)) => {
-                    let _ = stream.set_read_timeout(Some(PUBLISHER_READ_TIMEOUT));
-                    spawn_publisher_reader(context, name, generation, Box::new(stream));
+                    context.fleet.spawn_inbound_reader(
+                        name,
+                        generation,
+                        crate::fleet_publish::InboundStream::Plain(stream),
+                        buffered,
+                    );
                 }
                 None => {}
             }
@@ -276,38 +290,19 @@ fn serve(
     }
 }
 
+/// Short write timeout applied to SSE viewer sockets handed to `StreamHub`,
+/// so a stalled browser fails fast instead of blocking healthy viewers.
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// What a connection becomes after its last response, instead of closing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Upgrade {
-    /// A server-sent event stream, served by the stream hub.
-    Stream(crate::stream_hub::StreamKind),
+    /// A server-sent event stream, served by the stream hub, carrying its
+    /// reserved capacity slot.
+    Stream(crate::stream_hub::StreamKind, crate::stream_hub::StreamPermit),
     /// A cluster publishing its telemetry to this hub: the link name and the
     /// generation the hub accepted it under.
     Publisher(String, u64),
-}
-
-/// How long a publisher reader waits on one read before checking whether
-/// it is still wanted.
-const PUBLISHER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn spawn_publisher_reader(
-    context: &HttpContext,
-    name: String,
-    generation: u64,
-    stream: Box<dyn Read + Send>,
-) {
-    let hub = Arc::clone(&context.fleet);
-    let thread_hub = Arc::clone(&hub);
-    let thread_name = name.clone();
-    let spawned = std::thread::Builder::new()
-        .name("spyd-fleet-in".to_owned())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            crate::fleet_publish::read_publisher(thread_hub, thread_name, generation, stream);
-        });
-    if spawned.is_err() {
-        hub.inbound_disconnected(&name, generation, "the hub is out of threads".to_owned());
-    }
 }
 
 /// One request as it was received, before any of it is trusted.
@@ -860,21 +855,22 @@ fn flush_deadline<W: Write>(writer: &mut W, deadline: Instant) -> io::Result<()>
     }
 }
 
-/// Serve requests on `stream` until it closes. Returns the stream, and the
-/// stream kind when the last response opened an event stream (the caller
-/// hands the socket to the hub).
+/// Serve requests on `stream` until it closes. Returns the stream, any
+/// unread bytes buffered after the upgraded request, and the upgrade when the
+/// last response opened a stream or publisher connection.
 fn serve_connection<S: Read + Write>(
     stream: S,
     peer: IpAddr,
     context: &HttpContext,
     busy: &Arc<AtomicBool>,
     secure: bool,
-) -> (S, Option<Upgrade>) {
+) -> (S, Vec<u8>, Option<Upgrade>) {
     let mut connection = Connection::new(stream);
     let upgrade = serve_requests(&mut connection, peer, context, busy, secure)
         .ok()
         .flatten();
-    (connection.reader.into_inner(), upgrade)
+    let buffered = connection.reader.buffer().to_vec();
+    (connection.reader.into_inner(), buffered, upgrade)
 }
 
 fn serve_requests<S: Read + Write>(
@@ -913,7 +909,7 @@ fn serve_requests<S: Read + Write>(
             ReadOutcome::Request(request) => request,
         };
         let keep_alive = request.keep_alive && served + 1 < MAX_REQUESTS_PER_CONNECTION;
-        let response = match catch_unwind(AssertUnwindSafe(|| handle(&request, peer, context))) {
+        let mut response = match catch_unwind(AssertUnwindSafe(|| handle(&request, peer, context))) {
             Ok(response) => response,
             Err(_) => {
                 tracing::error!(path = %request.path, "the HTTP handler panicked");
@@ -927,10 +923,9 @@ fn serve_requests<S: Read + Write>(
             }
         };
         let head_only = request.method == "HEAD";
-        if let Some(upgrade) = response
-            .stream
-            .clone()
-            .filter(|_| response.status == 200 && !head_only)
+        if response.status == 200
+            && !head_only
+            && let Some(upgrade) = response.stream.take()
         {
             if let Err(error) =
                 connection.write_stream_head(&response, secure, Instant::now() + request_timeout)
@@ -2582,7 +2577,7 @@ fn open_stream(
     if let Err(response) = require_fleet_reader(session, request_id) {
         return response;
     }
-    if !context.streams.has_room() {
+    let Some(permit) = context.streams.try_reserve() else {
         return error_response(
             503,
             "too_many_streams",
@@ -2590,8 +2585,8 @@ fn open_stream(
             Some(request_id),
             None,
         );
-    }
-    HttpResponse::event_stream(kind)
+    };
+    HttpResponse::event_stream(kind, permit)
 }
 
 /// `GET /v1/cluster/fleet/publish`: a cluster that cannot be dialled opens
@@ -2635,22 +2630,20 @@ fn accept_publisher(
     if context.draining.load(Ordering::Acquire) {
         return refuse(503, "unavailable", "the hub is shutting down");
     }
-    if !context.fleet.inbound_has_room() {
-        return refuse(
-            503,
-            "too_many_publishers",
-            "this hub is already reading its limit of publishing clusters",
-        );
-    }
     match context.fleet.inbound_accept(name) {
-        Some(generation) => {
+        Ok(generation) => {
             let mut response = HttpResponse::json(200, Vec::new());
             response.content_type = "text/event-stream; charset=utf-8";
             response.stream = Some(Box::new(Upgrade::Publisher(name.to_owned(), generation)));
             response.with_header("Cache-Control", "no-cache")
         }
+        Err(crate::fleet::InboundAcceptError::AtCapacity) => refuse(
+            503,
+            "too_many_publishers",
+            "this hub is already reading its limit of publishing clusters",
+        ),
         // The link was created a moment ago and the hub has not picked it up.
-        None => refuse(
+        Err(crate::fleet::InboundAcceptError::NotReady) => refuse(
             503,
             "unavailable",
             "the hub is not ready for this cluster yet; retry",
@@ -4095,6 +4088,10 @@ fn single_valued_header(name: &str) -> bool {
         "origin",
         "expect",
         "x-request-id",
+        "x-spyd-cluster",
+        "x-spyd-database",
+        "x-spyd-security",
+        "x-spyd-cluster-name",
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
@@ -4140,10 +4137,13 @@ pub(crate) struct HttpResponse {
 
 impl HttpResponse {
     /// An event stream of `kind`; the connection is handed to the hub.
-    pub(crate) fn event_stream(kind: crate::stream_hub::StreamKind) -> HttpResponse {
+    pub(crate) fn event_stream(
+        kind: crate::stream_hub::StreamKind,
+        permit: crate::stream_hub::StreamPermit,
+    ) -> HttpResponse {
         let mut response = HttpResponse::json(200, Vec::new());
         response.content_type = "text/event-stream; charset=utf-8";
-        response.stream = Some(Box::new(Upgrade::Stream(kind)));
+        response.stream = Some(Box::new(Upgrade::Stream(kind, permit)));
         response
             .with_header("Cache-Control", "no-cache")
             .with_header("X-Accel-Buffering", "no")

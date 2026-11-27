@@ -108,9 +108,10 @@ class SessionStore {
 
   async switchDatabase(database: string): Promise<void> {
     if (database === this.database) return;
-    setCredentials({ token: this.token, database, cluster: this.cluster });
-    this.session = await api<Session>("/v1/session");
-    this.database = this.session.database;
+    const next = await api<Session>("/v1/session", { database });
+    this.session = next;
+    this.database = next.database;
+    setCredentials({ token: this.token, database: this.database, cluster: this.cluster });
     write(sessionStorage, DATABASE_KEY, this.database);
     if (read(localStorage, DATABASE_KEY)) write(localStorage, DATABASE_KEY, this.database);
     await this.refreshCatalog();

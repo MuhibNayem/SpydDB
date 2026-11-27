@@ -216,6 +216,18 @@ pub(crate) fn link_outbound_options(
     })
 }
 
+/// The address and TLS policy for calls to intra-cluster peers: blocks
+/// metadata/link-local/reserved ranges and honors `cluster_allowed_networks`.
+pub(crate) fn peer_outbound_options(runtime: Option<&ClusterRuntimeState>) -> OutboundOptions {
+    let allow = runtime
+        .map(|rt| rt.allowed_networks.read().clone())
+        .unwrap_or_default();
+    OutboundOptions {
+        tls: OutboundTls::default(),
+        addresses: AddressPolicy::peers(allow),
+    }
+}
+
 pub(crate) fn call_cluster_link(
     runtime: Option<&ClusterRuntimeState>,
     link: &ClusterLink,
@@ -528,11 +540,35 @@ fn is_follower_answer(response: &crate::outbound::OutboundResponse) -> bool {
         })
 }
 
-/// Send one request to whichever of `urls` leads its replica set.
+/// Send one request to whichever of `urls` leads its replica set, enforcing
+/// `options` (address policy and TLS trust).
 ///
 /// A member that cannot be reached, or that answers as a follower, is
 /// skipped; any other answer, success or error, is returned as it is, because
 /// it came from the server that owns the data.
+pub(crate) fn send_to_urls_with(
+    urls: &[String],
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    options: &OutboundOptions,
+) -> std::result::Result<crate::outbound::OutboundResponse, String> {
+    let mut last = String::from("the node has no address");
+    let mut follower = None;
+    for base in urls {
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        match send_http_with(&url, method, headers, body, CLUSTER_HTTP_TIMEOUT, options) {
+            Ok(response) if is_follower_answer(&response) => follower = Some(response),
+            Ok(response) => return Ok(response),
+            Err(error) => last = format!("{url}: {error}"),
+        }
+    }
+    follower.ok_or(last)
+}
+
+/// [`send_to_urls_with`] with the default peer address policy (blocks metadata,
+/// link-local, and reserved ranges).
 pub(crate) fn send_to_urls(
     urls: &[String],
     method: &str,
@@ -540,17 +576,7 @@ pub(crate) fn send_to_urls(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> std::result::Result<crate::outbound::OutboundResponse, String> {
-    let mut last = String::from("the node has no address");
-    let mut follower = None;
-    for base in urls {
-        let url = format!("{}{}", base.trim_end_matches('/'), path);
-        match send_http(&url, method, headers, body, CLUSTER_HTTP_TIMEOUT) {
-            Ok(response) if is_follower_answer(&response) => follower = Some(response),
-            Ok(response) => return Ok(response),
-            Err(error) => last = format!("{url}: {error}"),
-        }
-    }
-    follower.ok_or(last)
+    send_to_urls_with(urls, method, path, headers, body, &peer_outbound_options(None))
 }
 
 /// [`send_to_urls`] for the members of `node`.
@@ -564,6 +590,7 @@ pub(crate) fn send_to_node(
     send_to_urls(&node_urls(node), method, path, headers, body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_remote_http_query(
     urls: &[String],
     path: &str,
@@ -571,15 +598,36 @@ fn execute_remote_http_query(
     sql: &str,
     params: &[Value],
     guard: Option<&Database>,
+    database_name: Option<&str>,
+    runtime: Option<&ClusterRuntimeState>,
 ) -> std::result::Result<ShardResult, (u16, String)> {
-    match execute_remote_http_query_once(urls, path, token, sql, params, guard) {
+    match execute_remote_http_query_once(
+        urls,
+        path,
+        token,
+        sql,
+        params,
+        guard,
+        database_name,
+        runtime,
+    ) {
         // The node holds different rules. When both sides share security,
         // bring it up to date and try once more; otherwise refuse.
         Err((409, message)) if message.contains(crate::security_sync::MISMATCH) => {
-            let repaired =
-                guard.is_some_and(|database| crate::security_sync::repair(database, urls));
+            let repaired = guard.is_some_and(|database| {
+                crate::security_sync::repair(database_name, database, urls, runtime)
+            });
             if repaired {
-                execute_remote_http_query_once(urls, path, token, sql, params, guard)
+                execute_remote_http_query_once(
+                    urls,
+                    path,
+                    token,
+                    sql,
+                    params,
+                    guard,
+                    database_name,
+                    runtime,
+                )
             } else {
                 Err((
                     409,
@@ -594,6 +642,7 @@ fn execute_remote_http_query(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_remote_http_query_once(
     urls: &[String],
     path: &str,
@@ -601,6 +650,8 @@ fn execute_remote_http_query_once(
     sql: &str,
     params: &[Value],
     database: Option<&Database>,
+    database_name: Option<&str>,
+    runtime: Option<&ClusterRuntimeState>,
 ) -> std::result::Result<ShardResult, (u16, String)> {
     let url = urls.first().cloned().unwrap_or_default();
     let body = serde_json::to_vec(&ForwardQueryPayload {
@@ -618,12 +669,16 @@ fn execute_remote_http_query_once(
         auth_hdr = format!("Bearer {tok}");
         headers.push(("Authorization", &auth_hdr));
     }
+    if let Some(db_name) = database_name {
+        headers.push(("X-Spyd-Database", db_name));
+    }
     let fingerprint = database.map(|database| database.security_fingerprint_for(sql));
     if let Some(fingerprint) = &fingerprint {
         headers.push((crate::security_sync::HEADER, fingerprint));
     }
 
-    let resp = send_to_urls(urls, "POST", path, &headers, Some(&body))
+    let options = peer_outbound_options(runtime);
+    let resp = send_to_urls_with(urls, "POST", path, &headers, Some(&body), &options)
         .map_err(|e| (502, format!("peer HTTP call to {url} failed: {e}")))?;
     if resp.status >= 400 {
         let msg = String::from_utf8_lossy(&resp.body);
@@ -715,7 +770,16 @@ fn execute_on_node(
         NodeAuth::User(_) => Some(database.as_ref()),
         NodeAuth::Service => None,
     };
-    execute_remote_http_query(&node_urls(node), "/v1/query", tok, sql, params, guard)
+    execute_remote_http_query(
+        &node_urls(node),
+        "/v1/query",
+        tok,
+        sql,
+        params,
+        guard,
+        None,
+        None,
+    )
 }
 
 /// One shard a statement runs on: label, member URLs, caller token, whether
@@ -727,6 +791,8 @@ fn dispatch_parallel_queries(
     params: &[Value],
     database: &Arc<Database>,
     session: &Session,
+    database_name: Option<&str>,
+    runtime: Option<&ClusterRuntimeState>,
 ) -> std::result::Result<Vec<(String, ShardResult)>, (u16, String)> {
     if targets.len() <= 1 {
         let mut out = Vec::with_capacity(targets.len());
@@ -744,6 +810,8 @@ fn dispatch_parallel_queries(
                     &sql,
                     params,
                     Some(database),
+                    database_name,
+                    runtime,
                 )?
             };
             out.push((label, res));
@@ -773,6 +841,8 @@ fn dispatch_parallel_queries(
                                 &sql,
                                 &p,
                                 Some(&db),
+                                database_name,
+                                runtime,
                             )?
                         };
                         Ok((label, res))
@@ -3794,7 +3864,18 @@ pub(crate) fn cluster_query(
         }
     }
 
-    let local_results = match dispatch_parallel_queries(targets, &datum_params, database, session) {
+    let query_database_name = request
+        .header("x-spyd-database")
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let local_results = match dispatch_parallel_queries(
+        targets,
+        &datum_params,
+        database,
+        session,
+        query_database_name,
+        Some(&context.cluster_runtime),
+    ) {
         Ok(v) => v.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
         Err((code, msg)) => {
             return error_response(code, "scatter_query_failed", &msg, Some(request_id), None);
@@ -4365,6 +4446,15 @@ pub(crate) fn cluster_create_link(
             400,
             "invalid_link_name",
             &e.to_string(),
+            Some(request_id),
+            None,
+        );
+    }
+    if input.name.eq_ignore_ascii_case("local") {
+        return error_response(
+            400,
+            "invalid_link_name",
+            "link name `local` is reserved for this cluster",
             Some(request_id),
             None,
         );

@@ -5558,6 +5558,7 @@ impl Catalog {
     ) -> SpydResult<CatalogChange> {
         let mut catalog = self.clone();
         catalog.security.roles = roles;
+        catalog.security.touch();
         Ok(CatalogChange {
             catalog: catalog.clone(),
             operations: vec![catalog.security_entry()?, catalog.header_entry()?],

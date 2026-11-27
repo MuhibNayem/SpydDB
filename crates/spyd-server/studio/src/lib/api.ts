@@ -33,6 +33,11 @@ export function setUnauthorizedHandler(handler: (message: string) => void): void
   onUnauthorized = handler;
 }
 
+/** Notify the session store when a streaming or out-of-band request returns 401. */
+export function notifyUnauthorized(message: string): void {
+  onUnauthorized(message);
+}
+
 export interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;

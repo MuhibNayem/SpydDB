@@ -2122,6 +2122,19 @@ impl Server {
                 })?;
             worker_threads.push(handle);
         }
+        {
+            let sync = Arc::clone(&security_sync);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-security-links".to_owned())
+                .spawn(move || sync.run_link_pusher(stop))
+                .map_err(|error| {
+                    SpydError::Internal(format!(
+                        "security link sync worker cannot start: {error}"
+                    ))
+                })?;
+            worker_threads.push(handle);
+        }
         if let Some(secs) = synthetics_interval {
             let interval = Duration::from_secs(secs.max(1));
             let db = Arc::clone(&database);
@@ -2349,10 +2362,11 @@ impl Server {
         .into_iter()
         .chain(configuration.read().fleet_publish.clone().map(|publish| {
             let local = Arc::clone(&local_telemetry);
+            let runtime = Arc::clone(&cluster_runtime);
             let stop = Arc::clone(&worker_stop);
             (
                 "spyd-fleet-publish",
-                Box::new(move || fleet_publish::run(publish, local, stop))
+                Box::new(move || fleet_publish::run(publish, local, runtime, stop))
                     as Box<dyn FnOnce() + Send>,
             )
         })) {

@@ -322,3 +322,107 @@ fn an_opted_out_node_keeps_its_own_rules_and_is_refused_for_distributed_reads() 
     let r = reader_rows(a1);
     assert_eq!(r.status, 200, "{}", r.text());
 }
+
+#[test]
+fn sync_put_requires_json_and_coalesced_link_sync_reaches_linked_cluster() {
+    let d1 = TempDir::new().unwrap();
+    let d2 = TempDir::new().unwrap();
+    let hub = start_node(d1.path());
+    let spoke = start_node(d2.path());
+    let hub_addr = hub.http_address().unwrap();
+    let spoke_addr = spoke.http_address().unwrap();
+
+    // PUT /v1/cluster/security/sync without Content-Type: application/json gets 415.
+    let mut stream = TcpStream::connect(hub_addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = br#"{"node_id":"node-1","enabled":true}"#;
+    write!(
+        stream,
+        "PUT /v1/cluster/security/sync HTTP/1.1\r\nHost: {hub_addr}\r\nConnection: close\r\nAuthorization: Bearer admin-tok\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    )
+    .unwrap();
+    stream.write_all(payload).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let head = String::from_utf8_lossy(&raw);
+    assert!(head.starts_with("HTTP/1.1 415 "), "{head}");
+
+    // Opt spoke in so it accepts security snapshots from linked clusters.
+    let spoke_state = call(spoke_addr, "GET", "/v1/cluster/security/state", "admin-tok", None).json();
+    let spoke_node_id = spoke_state["local_node_id"].as_str().unwrap().to_owned();
+    opt_in(spoke_addr, &spoke_node_id, true);
+
+    // Link hub -> spoke with auth_token and enable sync_security via PUT.
+    let created = call(
+        hub_addr,
+        "POST",
+        "/v1/cluster/links",
+        "admin-tok",
+        Some(&json!({
+            "name": "spoke",
+            "seed_urls": [format!("http://{spoke_addr}")],
+            "auth_token": "admin-tok",
+            "environment": "staging",
+            "sync_security": false
+        })),
+    );
+    assert_eq!(created.status, 200, "{}", created.text());
+
+    // Create a role on hub BEFORE enabling sync_security on the link.
+    let r = sql(
+        hub_addr,
+        "admin-tok",
+        "create role analyst { grant select on database(*) }",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // Opting the link in reconciles that exact link immediately.
+    let enabled = call(
+        hub_addr,
+        "PUT",
+        "/v1/cluster/security/sync",
+        "admin-tok",
+        Some(&json!({ "link": "spoke", "enabled": true })),
+    );
+    assert_eq!(enabled.status, 200, "{}", enabled.text());
+    let spoke_cat = call(spoke_addr, "GET", "/v1/catalog", "admin-tok", None).json();
+    assert!(
+        spoke_cat["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "analyst"),
+        "expected immediate opt-in push to spoke: {spoke_cat}"
+    );
+
+    // Subsequent role changes are pushed by the single coalesced link worker.
+    let r = sql(
+        hub_addr,
+        "admin-tok",
+        "create role auditor { grant select on system(*) }",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let spoke_cat = call(spoke_addr, "GET", "/v1/catalog", "admin-tok", None).json();
+        if spoke_cat["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "auditor")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coalesced link worker did not push auditor role to spoke: {spoke_cat}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    hub.shutdown();
+    spoke.shutdown();
+}

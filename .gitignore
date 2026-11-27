@@ -1,5 +1,7 @@
 # Build artifacts
 /target/
+build/
+.cache/
 **/*.rs.bk
 
 # Criterion benchmark output

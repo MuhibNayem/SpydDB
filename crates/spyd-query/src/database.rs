@@ -1352,7 +1352,7 @@ impl Database {
         self.security_listener.read().is_some()
     }
 
-    fn notify_security(&self) {
+    pub(crate) fn notify_security(&self) {
         let listener = self.security_listener.read().clone();
         if let Some(listener) = listener {
             listener();
@@ -1426,12 +1426,19 @@ impl Database {
     /// cluster's role names.
     pub fn copy_roles_from(&self, source: &Database) -> SpydResult<()> {
         source.synchronize_replication()?;
-        let _backup = self.backup_lock.read_recursive();
-        let replica = self.enter_replica()?;
-        let _catalog = self.catalog_lock.write();
-        let roles = source.catalog().security().roles.clone();
-        let change = self.catalog.load_full().replace_roles(roles)?;
-        self.finish_replica(&replica, self.apply(change))
+        let before = self.catalog().security().security_version;
+        let outcome = {
+            let _backup = self.backup_lock.read_recursive();
+            let replica = self.enter_replica()?;
+            let _catalog = self.catalog_lock.write();
+            let roles = source.catalog().security().roles.clone();
+            let change = self.catalog.load_full().replace_roles(roles)?;
+            self.finish_replica(&replica, self.apply(change))
+        };
+        if outcome.is_ok() && self.catalog().security().security_version != before {
+            self.notify_security();
+        }
+        outcome
     }
 
     /// Restore the value that the next call to `nextval` returns for a named
@@ -11828,6 +11835,58 @@ mod geo_legacy_tests {
                 &database,
                 "places | where geo_contains(area, 40.5, 40.5) | count"
             ),
+            1
+        );
+    }
+
+    #[test]
+    fn transactional_security_ddl_and_copy_roles_bump_version_and_notify_listener() {
+        let dir1 = tempfile::TempDir::new().unwrap();
+        let mut cfg1 = SpydConfig::default();
+        cfg1.storage.data_dir = dir1.path().join("db1");
+        let db1 = Database::open(&cfg1).unwrap();
+
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&notifications);
+        db1.set_security_listener(Some(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        })));
+
+        // Security DDL inside an explicit transaction must fire the listener on commit.
+        let mut tx = db1.begin();
+        tx.execute(
+            &Session::system(),
+            "create role tx_reader { grant select on database(*) }",
+        )
+        .unwrap();
+        assert_eq!(
+            notifications.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "listener must not fire before commit"
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            notifications.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "listener must fire once on commit"
+        );
+        assert!(db1.security_snapshot().version >= 1);
+
+        // copy_roles_from must bump security_version and fire the target listener.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let mut cfg2 = SpydConfig::default();
+        cfg2.storage.data_dir = dir2.path().join("db2");
+        let db2 = Database::open(&cfg2).unwrap();
+        let copy_notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy_counter = Arc::clone(&copy_notifications);
+        db2.set_security_listener(Some(Arc::new(move || {
+            copy_counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        })));
+        assert_eq!(db2.security_snapshot().version, 0);
+        db2.copy_roles_from(&db1).unwrap();
+        assert!(db2.security_snapshot().version >= 1);
+        assert_eq!(
+            copy_notifications.load(std::sync::atomic::Ordering::Acquire),
             1
         );
     }

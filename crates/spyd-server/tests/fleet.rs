@@ -524,3 +524,162 @@ fn a_cluster_the_hub_cannot_reach_publishes_by_dialling_in() {
         fleet_cluster(hub_addr, "edge").is_none()
     });
 }
+
+#[test]
+fn link_and_proxy_hardening_rejects_reserved_names_encoded_traversal_and_duplicate_headers() {
+    let spoke_dir = TempDir::new().unwrap();
+    let hub_dir = TempDir::new().unwrap();
+    let spoke = start(spoke_dir.path(), Vec::new(), 16);
+    let hub = start(
+        hub_dir.path(),
+        vec![identity("edge-tok", "edge-pub", "monitor")],
+        16,
+    );
+    let spoke_addr = spoke.http_address().unwrap();
+    let hub_addr = hub.http_address().unwrap();
+
+    // Link name `local` (any case) is reserved.
+    for reserved in ["local", "LOCAL", "Local"] {
+        let r = call(
+            hub_addr,
+            "POST",
+            "/v1/cluster/links",
+            "admin-tok",
+            &[],
+            Some(&json!({
+                "name": reserved,
+                "seed_urls": [format!("http://{spoke_addr}")],
+                "environment": "staging"
+            })),
+        );
+        assert_eq!(r.status, 400, "{reserved}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "invalid_link_name");
+    }
+
+    // Create a valid pulled link and a dial-in link.
+    let r = call(
+        hub_addr,
+        "POST",
+        "/v1/cluster/links",
+        "admin-tok",
+        &[],
+        Some(&json!({
+            "name": "spoke",
+            "seed_urls": [format!("http://{spoke_addr}")],
+            "environment": "staging"
+        })),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = call(
+        hub_addr,
+        "POST",
+        "/v1/cluster/links",
+        "admin-tok",
+        &[],
+        Some(&json!({
+            "name": "edge",
+            "environment": "staging",
+            "inbound_user": "edge-pub"
+        })),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // Percent-encoded traversal and sibling prefix routes are blocked by the proxy.
+    for (method, path, payload) in [
+        ("GET", "/v1/apm/%2e%2e/cluster/catalog/sync", None),
+        ("GET", "/v1/slos-evil", None),
+        ("POST", "/v1/apm/synthetics-evil", Some(json!({}))),
+    ] {
+        let r = call(
+            hub_addr,
+            method,
+            path,
+            "admin-tok",
+            &[("X-Spyd-Cluster", "spoke")],
+            payload.as_ref(),
+        );
+        assert_eq!(r.status, 403, "{method} {path}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "route_not_proxied");
+    }
+
+    // Duplicate single-valued control headers are rejected with 400.
+    let dup = call(
+        hub_addr,
+        "GET",
+        "/v1/catalog",
+        "admin-tok",
+        &[("X-Spyd-Cluster", "spoke"), ("X-Spyd-Cluster", "spoke")],
+        None,
+    );
+    assert_eq!(dup.status, 400, "{}", dup.text());
+    assert_eq!(dup.json()["error"]["code"], "duplicate_header");
+
+    // Enabling push security sync on a dial-in link is refused cleanly.
+    let r = call(
+        hub_addr,
+        "PUT",
+        "/v1/cluster/security/sync",
+        "admin-tok",
+        &[],
+        Some(&json!({ "link": "edge", "enabled": true })),
+    );
+    assert_eq!(r.status, 400, "{}", r.text());
+    let view = call(
+        hub_addr,
+        "GET",
+        "/v1/cluster/security/sync",
+        "admin-tok",
+        &[],
+        None,
+    )
+    .json();
+    let edge_link = view["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "edge")
+        .unwrap();
+    assert_eq!(edge_link["dial_in"], true);
+
+    // An inbound publisher sending an oversized multi-line SSE payload is cut off.
+    until("dial-in link is registered", || {
+        fleet_cluster(hub_addr, "edge").is_some_and(|c| c["status"] == "waiting")
+    });
+    let mut raw = TcpStream::connect(hub_addr).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        raw,
+        "GET /v1/cluster/fleet/publish HTTP/1.1\r\nHost: {hub_addr}\r\nAuthorization: Bearer edge-tok\r\nX-Spyd-Cluster-Name: edge\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(raw.try_clone().unwrap());
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    assert!(status_line.contains("200"), "{status_line}");
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).unwrap();
+        if h == "\r\n" || h.is_empty() {
+            break;
+        }
+    }
+    let _ = raw.write_all(b"event: telemetry\n");
+    let big_line = format!("data: {}\n", "x".repeat(64 * 1024));
+    for _ in 0..20 {
+        if raw.write_all(big_line.as_bytes()).is_err() {
+            break;
+        }
+    }
+    let _ = raw.flush();
+    until("oversized publisher was disconnected with error", || {
+        fleet_cluster(hub_addr, "edge").is_some_and(|c| {
+            c["status"] == "reconnecting"
+                && c["last_error"]
+                    .as_str()
+                    .is_some_and(|err| err.contains("too large"))
+        })
+    });
+
+    hub.shutdown();
+    spoke.shutdown();
+}

@@ -30,14 +30,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use spyd_query::Database;
 use spyd_query::catalog::SecuritySnapshot;
 use spyd_query::sharding::{ClusterLink, ClusterNode, NodeStatus, ShardCatalog};
 
-use crate::cluster::{ClusterRuntimeState, call_cluster_link, node_urls, send_to_urls};
+use crate::cluster::{
+    ClusterRuntimeState, call_cluster_link, node_urls, peer_outbound_options, send_to_urls_with,
+};
 
 /// The header a coordinator sends with each forwarded statement.
 pub(crate) const HEADER: &str = "X-Spyd-Security";
@@ -47,6 +49,8 @@ pub(crate) const MISMATCH: &str = "security_mismatch";
 const GOSSIP_INTERVAL: Duration = Duration::from_secs(5);
 /// Most peers whose last outcome is remembered for the status view.
 const MAX_STATUS: usize = 4096;
+/// Most databases queued at once for coalesced background link pushes.
+const MAX_LINK_QUEUE: usize = 1024;
 
 /// The last outcome of sharing security with one peer.
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +65,13 @@ pub(crate) struct PeerStatus {
 
 pub(crate) struct SecuritySync {
     runtime: Arc<ClusterRuntimeState>,
-    status: Mutex<HashMap<(String, String), PeerStatus>>,
+    /// Keyed by `(database, kind, peer)` so a node and a linked cluster with
+    /// the same name never overwrite each other's status.
+    status: Mutex<HashMap<(String, &'static str, String), PeerStatus>>,
+    /// Coalesced databases waiting to push their latest snapshot to opted-in
+    /// linked clusters on the single background link-pusher thread.
+    link_queue: Mutex<HashMap<String, Weak<Database>>>,
+    link_wake: Condvar,
 }
 
 /// What `POST /v1/cluster/security/apply` answers.
@@ -97,6 +107,8 @@ impl SecuritySync {
         Arc::new(SecuritySync {
             runtime,
             status: Mutex::new(HashMap::new()),
+            link_queue: Mutex::new(HashMap::new()),
+            link_wake: Condvar::new(),
         })
     }
 
@@ -117,7 +129,7 @@ impl SecuritySync {
     }
 
     /// A role or policy changed on this node: share it before the statement
-    /// is acknowledged (nodes) and right away in the background (links).
+    /// is acknowledged (nodes) and enqueue a coalesced push for opted-in links.
     fn on_local_change(self: &Arc<Self>, name: &str, database: &Arc<Database>) {
         let Ok(catalog) = ShardCatalog::load(database.engine()) else {
             return;
@@ -128,43 +140,82 @@ impl SecuritySync {
             std::thread::scope(|scope| {
                 for node in peers {
                     let snapshot = &snapshot;
+                    let runtime = &self.runtime;
                     scope.spawn(move || {
-                        let result = push_to_node(Some(name), node, snapshot, database);
+                        let result =
+                            push_to_node(Some(name), node, snapshot, database, Some(runtime));
                         self.record(name, &node.node_id, "node", result);
                     });
                 }
             });
         }
-        let links: Vec<ClusterLink> = catalog
+        let has_links = catalog
             .links
             .values()
-            .filter(|link| link.sync_security && !link.seed_urls.is_empty())
-            .cloned()
-            .collect();
-        if !links.is_empty() {
-            let sync = Arc::clone(self);
-            let name = name.to_owned();
-            let database = Arc::clone(database);
-            let _ = std::thread::Builder::new()
-                .name("spyd-security-links".to_owned())
-                .spawn(move || {
-                    for link in &links {
-                        let result = sync.push_link(&name, link, &snapshot, &database);
-                        sync.record(&name, &link.name, "link", result);
+            .any(|link| link.sync_security && !link.seed_urls.is_empty());
+        if has_links {
+            self.enqueue_link_push(name, database);
+        }
+    }
+
+    fn enqueue_link_push(&self, name: &str, database: &Arc<Database>) {
+        let mut queue = self.link_queue.lock();
+        if queue.len() < MAX_LINK_QUEUE || queue.contains_key(name) {
+            queue.insert(name.to_owned(), Arc::downgrade(database));
+            self.link_wake.notify_one();
+        }
+    }
+
+    /// Single bounded background worker that coalesces rapid local changes and
+    /// pushes the latest snapshot to every opted-in linked cluster.
+    pub(crate) fn run_link_pusher(self: Arc<Self>, stop: Arc<AtomicBool>) {
+        while !stop.load(Ordering::Acquire) {
+            let batch: Vec<(String, Weak<Database>)> = {
+                let mut queue = self.link_queue.lock();
+                if queue.is_empty() {
+                    let _ = self
+                        .link_wake
+                        .wait_for(&mut queue, Duration::from_millis(200));
+                }
+                if queue.is_empty() {
+                    continue;
+                }
+                queue.drain().collect()
+            };
+            for (name, weak_db) in batch {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(database) = weak_db.upgrade() else {
+                    continue;
+                };
+                let Ok(catalog) = ShardCatalog::load(database.engine()) else {
+                    continue;
+                };
+                let snapshot = database.security_snapshot();
+                for link in catalog
+                    .links
+                    .values()
+                    .filter(|link| link.sync_security && !link.seed_urls.is_empty())
+                {
+                    if stop.load(Ordering::Acquire) {
+                        break;
                     }
-                });
+                    let result = self.push_link(&name, link, &snapshot, &database);
+                    self.record(&name, &link.name, "link", result);
+                }
+            }
         }
     }
 
     fn record(&self, database: &str, peer: &str, kind: &'static str, result: Result<(), String>) {
         let mut status = self.status.lock();
-        if status.len() >= MAX_STATUS
-            && !status.contains_key(&(database.to_owned(), peer.to_owned()))
-        {
+        let key = (database.to_owned(), kind, peer.to_owned());
+        if status.len() >= MAX_STATUS && !status.contains_key(&key) {
             status.clear();
         }
         status.insert(
-            (database.to_owned(), peer.to_owned()),
+            key,
             PeerStatus {
                 database: database.to_owned(),
                 peer: peer.to_owned(),
@@ -184,7 +235,7 @@ impl SecuritySync {
             .filter(|status| status.database == database)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.peer.cmp(&b.peer));
+        out.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.peer.cmp(&b.peer)));
         out
     }
 
@@ -209,6 +260,54 @@ impl SecuritySync {
         accept_reply(status, &reply, database)
     }
 
+    /// Reconcile a specific newly opted-in node immediately rather than
+    /// waiting for random gossip to pick it.
+    pub(crate) fn reconcile_node(&self, name: &str, target_node_id: &str, database: &Database) {
+        let Ok(catalog) = ShardCatalog::load(database.engine()) else {
+            return;
+        };
+        if !local_opted_in(&catalog) {
+            return;
+        }
+        let local = database.security_snapshot();
+        if target_node_id == catalog.local_node_id {
+            let peers: Vec<&ClusterNode> = sync_peers(&catalog).collect();
+            std::thread::scope(|scope| {
+                for node in peers {
+                    let local = &local;
+                    let runtime = &self.runtime;
+                    scope.spawn(move || {
+                        let result =
+                            push_to_node(Some(name), node, local, database, Some(runtime));
+                        self.record(name, &node.node_id, "node", result);
+                    });
+                }
+            });
+            return;
+        }
+        if let Some(node) = sync_peers(&catalog).find(|n| n.node_id == target_node_id) {
+            let result = push_to_node(Some(name), node, &local, database, Some(&self.runtime));
+            self.record(name, &node.node_id, "node", result);
+        }
+    }
+
+    /// Reconcile a specific newly opted-in link immediately rather than
+    /// waiting for random gossip to pick it.
+    pub(crate) fn reconcile_link(&self, name: &str, target_link: &str, database: &Database) {
+        let Ok(catalog) = ShardCatalog::load(database.engine()) else {
+            return;
+        };
+        if let Some(link) = catalog
+            .links
+            .get(target_link)
+            .filter(|l| l.sync_security && !l.seed_urls.is_empty())
+        {
+            let local = database.security_snapshot();
+            let result = self.push_link(name, link, &local, database);
+            self.record(name, &link.name, "link", result);
+        }
+    }
+
     /// One gossip round for one database: compare fingerprints with one
     /// random opted-in node and one random opted-in link, and reconcile.
     pub(crate) fn gossip(&self, name: &str, database: &Database) {
@@ -224,7 +323,7 @@ impl SecuritySync {
                     if remote == fingerprint {
                         Ok(())
                     } else {
-                        push_to_node(Some(name), node, &local, database)
+                        push_to_node(Some(name), node, &local, database, Some(&self.runtime))
                     }
                 });
                 self.record(name, &node.node_id, "node", result);
@@ -248,12 +347,14 @@ impl SecuritySync {
             .ok_or_else(|| format!("node `{}` has no service credential", node.node_id))?;
         let auth = format!("Bearer {token}");
         let headers = [("Authorization", auth.as_str()), ("X-Spyd-Database", name)];
-        let response = send_to_urls(
+        let options = peer_outbound_options(Some(&self.runtime));
+        let response = send_to_urls_with(
             &node_urls(node),
             "GET",
             "/v1/cluster/security/state",
             &headers,
             None,
+            &options,
         )?;
         if response.status != 200 {
             return Err(format!("state check answered HTTP {}", response.status));
@@ -288,12 +389,13 @@ impl SecuritySync {
 }
 
 /// Send `snapshot` to `node`. `name` selects the database there; `None`
-/// means its default database (where forwarded statements run).
+/// means its default database.
 fn push_to_node(
     name: Option<&str>,
     node: &ClusterNode,
     snapshot: &SecuritySnapshot,
     database: &Database,
+    runtime: Option<&ClusterRuntimeState>,
 ) -> Result<(), String> {
     let token = node
         .auth_token
@@ -308,19 +410,27 @@ fn push_to_node(
     if let Some(name) = name {
         headers.push(("X-Spyd-Database", name));
     }
-    let response = send_to_urls(
+    let options = peer_outbound_options(runtime);
+    let response = send_to_urls_with(
         &node_urls(node),
         "POST",
         "/v1/cluster/security/apply",
         &headers,
         Some(&body),
+        &options,
     )?;
     accept_reply(response.status, &response.body, database)
 }
 
 /// A coordinator found `urls` answering under different rules: when both
-/// sides opted in, share this node's snapshot so the statement can retry.
-pub(crate) fn repair(database: &Database, urls: &[String]) -> bool {
+/// sides opted in, share this node's snapshot for `database_name` so the
+/// statement can retry.
+pub(crate) fn repair(
+    database_name: Option<&str>,
+    database: &Database,
+    urls: &[String],
+    runtime: Option<&ClusterRuntimeState>,
+) -> bool {
     let Ok(catalog) = ShardCatalog::load(database.engine()) else {
         return false;
     };
@@ -332,7 +442,14 @@ pub(crate) fn repair(database: &Database, urls: &[String]) -> bool {
     else {
         return false;
     };
-    push_to_node(None, node, &database.security_snapshot(), database).is_ok()
+    push_to_node(
+        database_name,
+        node,
+        &database.security_snapshot(),
+        database,
+        runtime,
+    )
+    .is_ok()
 }
 
 /// Opted-in nodes other than this one that can be reached.
@@ -528,7 +645,13 @@ pub(crate) fn http_sync_get(
     let links: Vec<JsonValue> = catalog
         .links
         .values()
-        .map(|link| json!({ "name": link.name, "enabled": link.sync_security }))
+        .map(|link| {
+            json!({
+                "name": link.name,
+                "enabled": link.sync_security,
+                "dial_in": crate::fleet::is_inbound(link),
+            })
+        })
         .collect();
     HttpResponse::json_value(
         200,
@@ -552,7 +675,7 @@ struct SyncSetting {
 }
 
 /// `PUT /v1/cluster/security/sync`: opt a node or a link in or out. Turning a
-/// node on shares this node's roles and policies with it straight away.
+/// node or link on shares this node's roles and policies with it straight away.
 pub(crate) fn http_sync_put(
     sync: &Arc<SecuritySync>,
     database_name: &str,
@@ -564,6 +687,15 @@ pub(crate) fn http_sync_put(
 ) -> HttpResponse {
     if let Err(response) = require_cluster_admin(session, request_id) {
         return response;
+    }
+    if !is_json(request.header("content-type")) {
+        return error_response(
+            415,
+            "unsupported_media_type",
+            "the body must be application/json",
+            Some(request_id),
+            None,
+        );
     }
     let setting: SyncSetting = match serde_json::from_slice(&request.body) {
         Ok(setting) => setting,
@@ -602,7 +734,18 @@ pub(crate) fn http_sync_put(
                 }
             }
             (None, Some(link)) => match catalog.links.get_mut(link) {
-                Some(entry) => entry.sync_security = setting.enabled,
+                Some(entry) => {
+                    if setting.enabled && entry.seed_urls.is_empty() {
+                        return error_response(
+                            400,
+                            "invalid_request",
+                            "sync_security needs seed_urls: a dial-in link cannot be pushed to",
+                            Some(request_id),
+                            None,
+                        );
+                    }
+                    entry.sync_security = setting.enabled;
+                }
                 None => {
                     return error_response(
                         404,
@@ -627,9 +770,33 @@ pub(crate) fn http_sync_put(
             return response;
         }
     }
-    // Reconcile at once rather than waiting for the next gossip round.
+    // Reconcile the specific target that was just opted in right away.
     if setting.enabled {
-        sync.gossip(database_name, database);
+        match (&setting.node_id, &setting.link) {
+            (Some(node), None) => sync.reconcile_node(database_name, node, database),
+            (None, Some(link)) => sync.reconcile_link(database_name, link, database),
+            _ => {}
+        }
     }
     http_sync_get(sync, database_name, session, database, request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_status_separates_node_and_link_with_same_name() {
+        let sync = SecuritySync::new(Arc::new(ClusterRuntimeState::default()));
+        sync.record("spyddb", "eu-west", "node", Ok(()));
+        sync.record("spyddb", "eu-west", "link", Err("unreachable".to_owned()));
+        let entries = sync.status("spyddb");
+        assert_eq!(entries.len(), 2);
+        let link = entries.iter().find(|e| e.kind == "link").unwrap();
+        let node = entries.iter().find(|e| e.kind == "node").unwrap();
+        assert!(!link.ok);
+        assert_eq!(link.error.as_deref(), Some("unreachable"));
+        assert!(node.ok);
+        assert!(node.error.is_none());
+    }
 }

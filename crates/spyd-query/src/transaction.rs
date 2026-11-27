@@ -1040,6 +1040,7 @@ impl<'a> Transaction<'a> {
         }
         self.check_replica_epoch()?;
         let database = self.database;
+        let before_security = database.catalog().security().security_version;
         let replica = database.enter_replica()?;
         self.check_replica_epoch()?;
         let point = if self.catalog_changed {
@@ -1067,7 +1068,11 @@ impl<'a> Transaction<'a> {
             crate::failpoints::hit(point);
             self.graph.done = true;
         }
-        database.finish_replica(&replica, result)
+        let outcome = database.finish_replica(&replica, result);
+        if outcome.is_ok() && database.catalog().security().security_version != before_security {
+            database.notify_security();
+        }
+        outcome
     }
 
     /// Turn the write set (including transactional DDL catalog changes) into a

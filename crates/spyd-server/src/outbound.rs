@@ -103,22 +103,26 @@ pub(crate) fn tcp_connect_probe(
     target: &str,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
+    tcp_connect_probe_with(target, timeout, &AddressPolicy::peers(Vec::new()))
+}
+
+pub(crate) fn tcp_connect_probe_with(
+    target: &str,
+    timeout: Duration,
+    policy: &AddressPolicy,
+) -> std::result::Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let mut last_err = String::from("target resolves to no socket addresses");
-    let addrs = target
+    let addrs: Vec<SocketAddr> = target
         .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve `{target}`: {e}"))?;
-    for addr in addrs {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err("TCP connect deadline elapsed".to_owned());
-        }
-        match TcpStream::connect_timeout(&addr, rem) {
-            Ok(_) => return Ok(()),
-            Err(e) => last_err = e.to_string(),
-        }
+        .map_err(|e| format!("failed to resolve `{target}`: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("target resolves to no socket addresses".to_owned());
     }
-    Err(last_err)
+    for addr in &addrs {
+        policy.check(addr.ip())?;
+    }
+    connect_addrs(addrs, deadline).map(|_| ())
 }
 
 pub(crate) fn send_http(
@@ -321,6 +325,7 @@ fn read_http_response<R: Read>(
         .ok_or_else(|| format!("malformed HTTP status line `{status_line}`"))?;
 
     let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut chunked = false;
     let mut content_type: Option<String> = None;
     for line in lines {
@@ -330,13 +335,25 @@ fn read_http_response<R: Read>(
             if key.eq_ignore_ascii_case("content-type") && val.len() <= 256 {
                 content_type = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length header".to_owned())?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err("conflicting Content-Length headers".to_owned());
+                }
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+                if val.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
             }
         }
+    }
+    if content_length.is_some() && has_transfer_encoding {
+        return Err("conflicting Content-Length and Transfer-Encoding headers".to_owned());
     }
 
     let mut body = buf.split_off(header_end + 4);
@@ -400,6 +417,7 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 
 fn decode_chunked(mut src: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let mut saw_terminator = false;
     while let Some(pos) = src.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&src[..pos])
             .map_err(|_| "invalid chunked encoding header".to_owned())?
@@ -411,16 +429,77 @@ fn decode_chunked(mut src: &[u8]) -> std::result::Result<Vec<u8>, String> {
             .map_err(|_| "invalid chunked encoding size".to_owned())?;
         src = &src[pos + 2..];
         if size == 0 {
-            break;
+            // Require the final empty line (either immediate `\r\n` or after trailers).
+            if src.starts_with(b"\r\n") || src.windows(4).any(|w| w == b"\r\n\r\n") {
+                saw_terminator = true;
+                break;
+            }
+            return Err("truncated chunked response: incomplete trailer".to_owned());
         }
         if src.len() < size + 2 {
             return Err("truncated chunked response".to_owned());
         }
-        out.extend_from_slice(&src[..size]);
-        src = &src[size + 2..];
-        if out.len() > MAX_OUTBOUND_BODY_BYTES {
+        if &src[size..size + 2] != b"\r\n" {
+            return Err("malformed chunked response: missing CRLF after chunk".to_owned());
+        }
+        if out.len().saturating_add(size) > MAX_OUTBOUND_BODY_BYTES {
             return Err("chunked body exceeds bound".to_owned());
         }
+        out.extend_from_slice(&src[..size]);
+        src = &src[size + 2..];
+    }
+    if !saw_terminator {
+        return Err("truncated chunked response: missing final chunk".to_owned());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn tcp_probe_refuses_metadata_and_unspecified_addresses() {
+        let err = tcp_connect_probe("169.254.169.254:80", Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+        let err = tcp_connect_probe("0.0.0.0:80", Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+    }
+
+    #[test]
+    fn rejects_conflicting_content_length_and_transfer_encoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let err = read_http_response(&mut cursor, Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(err.contains("conflicting"), "{err}");
+    }
+
+    #[test]
+    fn rejects_conflicting_duplicate_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello";
+        let mut cursor = Cursor::new(&raw[..]);
+        let err = read_http_response(&mut cursor, Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(err.contains("conflicting"), "{err}");
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_truncated_and_accepts_valid_streams() {
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            decode_chunked(b"5;ext=1\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n").unwrap(),
+            b"hello"
+        );
+        // Missing final 0-length chunk must fail.
+        assert!(decode_chunked(b"5\r\nhello\r\n").is_err());
+        // Missing final CRLF after 0-length chunk must fail.
+        assert!(decode_chunked(b"5\r\nhello\r\n0\r\n").is_err());
+        // Missing CRLF after chunk payload must fail.
+        assert!(decode_chunked(b"5\r\nhelloXX0\r\n\r\n").is_err());
+    }
 }
