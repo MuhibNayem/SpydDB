@@ -2093,8 +2093,11 @@ pub fn catalog_rows(
         ));
     };
     let catalog = database.catalog();
-    let tables = select_tables(select);
-    let filter = parameter_collection(parameters, &catalog);
+    let tables: Vec<String> = select_tables(select)
+        .into_iter()
+        .map(|table| table.to_ascii_lowercase())
+        .collect();
+    let filter = parameter_collection(parameters, &catalog, session);
     let outer_derived = select
         .from
         .first()
@@ -2108,7 +2111,7 @@ pub fn catalog_rows(
         .from
         .iter()
         .filter_map(|table| match &table.relation {
-            TableFactor::Table { name, .. } => Some(qualified_name(name)),
+            TableFactor::Table { name, .. } => Some(qualified_name(name).to_ascii_lowercase()),
             _ => None,
         })
         .collect();
@@ -2137,9 +2140,9 @@ pub fn catalog_rows(
             .iter()
             .any(|table| table == "pg_constraint" || table == "pg_index")
     {
-        primary_key_rows(&catalog, select, parameters)
+        primary_key_rows(&catalog, session, select, parameters)
     } else if tables.iter().any(|table| table == "pg_attribute") {
-        attribute_rows(&catalog, select, filter.as_deref())
+        attribute_rows(&catalog, session, select, filter.as_deref())
     } else if tables.iter().any(|table| table == "pg_type") {
         type_rows(&catalog, select, parameters)
     } else if tables.iter().any(|table| table == "pg_namespace")
@@ -2149,7 +2152,7 @@ pub fn catalog_rows(
     } else if wants_views {
         (catalog_columns_for(select), Vec::new())
     } else if tables.iter().any(|table| table == "pg_class") {
-        class_rows(&catalog, select, filter.as_deref())
+        class_rows(&catalog, session, select, filter.as_deref())
     } else if tables.iter().any(|table| table == "pg_settings") {
         settings_rows(session, select)
     } else if tables.iter().any(|table| table == "pg_database") {
@@ -2311,11 +2314,18 @@ fn collect_subquery_tables(expr: &Expr, out: &mut Vec<String>) {
     });
 }
 
-fn parameter_collection(parameters: &[Value], catalog: &Catalog) -> Option<String> {
+fn parameter_collection(
+    parameters: &[Value],
+    catalog: &Catalog,
+    session: &Session,
+) -> Option<String> {
     parameters.iter().find_map(|value| match value {
         Value::Text(value) | Value::String(value) => {
             let name = value.to_string();
-            catalog.collection_str(&name).map(|_| name)
+            catalog
+                .collection_str(&name)
+                .filter(|collection| crate::security::may_select_collection(catalog, session, collection))
+                .map(|_| name)
         }
         _ => None,
     })
@@ -2359,6 +2369,7 @@ fn catalog_columns_for(select: &Select) -> Vec<SqlColumn> {
 
 fn primary_key_rows(
     catalog: &Catalog,
+    session: &Session,
     select: &Select,
     parameters: &[Value],
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
@@ -2381,11 +2392,17 @@ fn primary_key_rows(
         }?;
         catalog
             .collections()
-            .any(|collection| u64::from(collection.id) == id)
+            .any(|collection| {
+                u64::from(collection.id) == id
+                    && crate::security::may_select_collection(catalog, session, collection)
+            })
             .then_some(id)
     });
     let mut rows = Vec::new();
     for collection in catalog.collections() {
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
         if let Some(wanted) = wanted
             && u64::from(collection.id) != wanted
         {
@@ -2393,7 +2410,14 @@ fn primary_key_rows(
         }
         let mut keys = Vec::new();
         for id in &collection.primary_key {
-            if let Some(field) = collection.field_by_id(*id) {
+            if let Some(field) = collection.field_by_id(*id)
+                && crate::security::may_select_collection_field(
+                    catalog,
+                    session,
+                    collection,
+                    &field.name,
+                )
+            {
                 keys.push(field.name.clone());
             }
         }
@@ -2420,18 +2444,51 @@ fn primary_key_rows(
 
 fn class_rows(
     catalog: &Catalog,
+    session: &Session,
     select: &Select,
     filter: Option<&str>,
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
+    let want_names = filter
+        .map(|name| vec![name.to_owned()])
+        .or_else(|| catalog_filter_set(select, "relname"));
     let mut rows = Vec::new();
     for collection in catalog.collections() {
-        if let Some(filter) = filter
-            && collection.name != filter
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
+        if want_names
+            .as_ref()
+            .is_some_and(|names| !names.iter().any(|name| collection.name.eq_ignore_ascii_case(name)))
         {
             continue;
         }
-        let values = class_values(collection);
+        let visible_fields = collection
+            .live_fields()
+            .filter(|field| {
+                crate::security::may_select_collection_field(
+                    catalog,
+                    session,
+                    collection,
+                    &field.name,
+                )
+            })
+            .count();
+        let has_visible_index = collection.indexes.iter().any(|index| {
+            !index.fields.is_empty()
+                && index.fields.iter().all(|id| {
+                    collection.field_by_id(*id).is_some_and(|field| {
+                        !field.dropped
+                            && crate::security::may_select_collection_field(
+                                catalog,
+                                session,
+                                collection,
+                                &field.name,
+                            )
+                    })
+                })
+        });
+        let values = class_values(collection, visible_fields, has_visible_index);
         rows.push(project_row(&columns, &values));
     }
     (columns, rows)
@@ -2451,6 +2508,9 @@ fn information_schema_tables(
     let want_schema = catalog_filter(select, "table_schema");
     let mut rows = Vec::new();
     for collection in catalog.collections() {
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
         if want_table
             .as_deref()
             .is_some_and(|name| !collection.name.eq_ignore_ascii_case(name))
@@ -2481,6 +2541,21 @@ fn information_schema_tables(
     }
     // A view is a table a caller can read, and JDBC reports it as one.
     for view in catalog.views() {
+        if !crate::security::may_select_view(catalog, session, view) {
+            continue;
+        }
+        if want_table
+            .as_deref()
+            .is_some_and(|name| !view.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if want_schema
+            .as_deref()
+            .is_some_and(|name| !view.schema.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         let mut values = HashMap::new();
         values.insert(
             "table_catalog".to_owned(),
@@ -2511,6 +2586,9 @@ fn information_schema_columns(
     let want_schema = catalog_filter(select, "table_schema");
     let mut rows = Vec::new();
     for collection in catalog.collections() {
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
         if want_table
             .as_deref()
             .is_some_and(|name| !collection.name.eq_ignore_ascii_case(name))
@@ -2523,7 +2601,15 @@ fn information_schema_columns(
         {
             continue;
         }
-        for field in collection.live_fields() {
+        for (ordinal, field) in collection.live_fields().enumerate() {
+            if !crate::security::may_select_collection_field(
+                catalog,
+                session,
+                collection,
+                &field.name,
+            ) {
+                continue;
+            }
             let mut values = HashMap::new();
             values.insert(
                 "table_catalog".to_owned(),
@@ -2546,16 +2632,7 @@ fn information_schema_columns(
                 Value::Text(pg_type_name(&field.data_type).into()),
             );
             values.insert("is_nullable".to_owned(), Value::Text("YES".into()));
-            values.insert(
-                "ordinal_position".to_owned(),
-                Value::U64(
-                    collection
-                        .live_fields()
-                        .position(|f| f.id == field.id)
-                        .unwrap_or(0) as u64
-                        + 1,
-                ),
-            );
+            values.insert("ordinal_position".to_owned(), Value::U64(ordinal as u64 + 1));
             rows.push(project_row(&columns, &values));
         }
     }
@@ -2569,8 +2646,33 @@ fn information_schema_schemata(
     select: &Select,
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
+    let want_schema = catalog_filter(select, "schema_name");
+    let can_manage = session.is_system() || crate::security::authorize_manage(catalog, session).is_ok();
+    let mut visible_schemas = HashSet::new();
+    if !can_manage {
+        visible_schemas.insert(DEFAULT_SCHEMA.to_owned());
+        for collection in catalog.collections() {
+            if crate::security::may_select_collection(catalog, session, collection) {
+                visible_schemas.insert(collection.schema.clone());
+            }
+        }
+        for view in catalog.views() {
+            if crate::security::may_select_view(catalog, session, view) {
+                visible_schemas.insert(view.schema.clone());
+            }
+        }
+    }
     let mut rows = Vec::new();
     for schema in catalog.schemas() {
+        if !can_manage && !visible_schemas.contains(schema) {
+            continue;
+        }
+        if want_schema
+            .as_deref()
+            .is_some_and(|name| !schema.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         let mut values = HashMap::new();
         values.insert(
             "catalog_name".to_owned(),
@@ -2589,12 +2691,37 @@ fn information_schema_keys(
     select: &Select,
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
+    let want_table = catalog_filter(select, "table_name");
+    let want_schema = catalog_filter(select, "table_schema");
     let mut rows = Vec::new();
     for collection in catalog.collections() {
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
+        if want_table
+            .as_deref()
+            .is_some_and(|name| !collection.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if want_schema
+            .as_deref()
+            .is_some_and(|name| !collection.schema.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         for (order, position) in collection.primary_key.iter().enumerate() {
             let Some(field) = collection.field_by_id(*position) else {
                 continue;
             };
+            if !crate::security::may_select_collection_field(
+                catalog,
+                session,
+                collection,
+                &field.name,
+            ) {
+                continue;
+            }
             let mut values = HashMap::new();
             values.insert(
                 "table_catalog".to_owned(),
@@ -2643,7 +2770,13 @@ fn catalog_filter_set(select: &Select, column: &str) -> Option<Vec<String>> {
 
 /// Whether `side` names the catalog column being filtered.
 fn names_column(side: &Expr, column: &str) -> bool {
-    matches!(side, Expr::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(column))
+    match side {
+        Expr::Identifier(identifier) => identifier.value.eq_ignore_ascii_case(column),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|identifier| identifier.value.eq_ignore_ascii_case(column)),
+        _ => false,
+    }
 }
 
 /// A text literal's value, or `None` when the expression is not one.
@@ -2733,7 +2866,11 @@ fn walk_selection(expression: &Expr, column: &str, out: &mut Vec<String>) {
     }
 }
 
-fn class_values(collection: &crate::catalog::CollectionSchema) -> HashMap<String, Value> {
+fn class_values(
+    collection: &crate::catalog::CollectionSchema,
+    visible_fields: usize,
+    has_visible_index: bool,
+) -> HashMap<String, Value> {
     let mut values = HashMap::new();
     values.insert(
         "relname".to_owned(),
@@ -2744,32 +2881,43 @@ fn class_values(collection: &crate::catalog::CollectionSchema) -> HashMap<String
     values.insert("relkind".to_owned(), Value::Text("r".into()));
     values.insert("relpersistence".to_owned(), Value::Text("p".into()));
     values.insert("relowner".to_owned(), Value::U32(10));
-    values.insert(
-        "relhasindex".to_owned(),
-        Value::Bool(!collection.indexes.is_empty()),
-    );
+    values.insert("relhasindex".to_owned(), Value::Bool(has_visible_index));
     values.insert("reltuples".to_owned(), Value::F32(-1.0));
-    values.insert(
-        "relnatts".to_owned(),
-        Value::I16(collection.live_fields().count() as i16),
-    );
+    values.insert("relnatts".to_owned(), Value::I16(visible_fields as i16));
     values
 }
 
 fn attribute_rows(
     catalog: &Catalog,
+    session: &Session,
     select: &Select,
     filter: Option<&str>,
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
+    let want_names = filter
+        .map(|name| vec![name.to_owned()])
+        .or_else(|| catalog_filter_set(select, "relname"))
+        .or_else(|| catalog_filter_set(select, "table_name"));
     let mut rows = Vec::new();
     for collection in catalog.collections() {
-        if let Some(filter) = filter
-            && collection.name != filter
+        if !crate::security::may_select_collection(catalog, session, collection) {
+            continue;
+        }
+        if want_names
+            .as_ref()
+            .is_some_and(|names| !names.iter().any(|name| collection.name.eq_ignore_ascii_case(name)))
         {
             continue;
         }
         for (index, field) in collection.live_fields().enumerate() {
+            if !crate::security::may_select_collection_field(
+                catalog,
+                session,
+                collection,
+                &field.name,
+            ) {
+                continue;
+            }
             let mut values = HashMap::new();
             values.insert("name".to_owned(), Value::Text(field.name.clone().into()));
             values.insert("attname".to_owned(), Value::Text(field.name.clone().into()));
@@ -3113,19 +3261,32 @@ fn database_rows(session: &Session, select: &Select) -> (Vec<SqlColumn>, Vec<Vec
     (columns, rows)
 }
 
-/// `pg_roles`: the roles the catalog holds, plus the session's principal.
+/// `pg_roles`: the roles visible to `session`, plus the session's principal.
 fn role_rows(
     session: &Session,
     catalog: &Catalog,
     select: &Select,
 ) -> (Vec<SqlColumn>, Vec<Vec<Value>>) {
     let columns = catalog_columns_for(select);
-    // The catalog's own roles, and the principal that is connected: a session
-    // is authenticated against a role of the server's credential table, which
-    // need not be a role the catalog holds a grant for.
-    let mut names: Vec<String> = catalog.security().roles.keys().cloned().collect();
+    let want_names = catalog_filter_set(select, "rolname");
+    let can_manage =
+        session.is_system() || crate::security::authorize_manage(catalog, session).is_ok();
+    let mut names: Vec<String> = if can_manage {
+        catalog.security().roles.keys().cloned().collect()
+    } else {
+        let mut own = Vec::new();
+        for role in session.roles() {
+            if catalog.security().roles.contains_key(role) && !own.contains(role) {
+                own.push(role.clone());
+            }
+        }
+        own
+    };
     if !names.iter().any(|name| name == session.user()) {
         names.push(session.user().to_owned());
+    }
+    if let Some(want) = want_names {
+        names.retain(|name| want.iter().any(|candidate| name == candidate));
     }
     let rows = names
         .into_iter()
@@ -3248,7 +3409,9 @@ fn constant_value(session: &Session, catalog: &Catalog, expr: &Expr) -> Result<V
                 .and_then(arg_expr)
                 .and_then(|expr| constant_value(session, catalog, expr).ok());
             match name.as_str() {
-                "version" => Ok(Value::Text("PostgreSQL 16.0 (SpydDB 0.1.0)".into())),
+                "version" => Ok(Value::Text(
+                    concat!("PostgreSQL 16.0 (SpydDB ", env!("CARGO_PKG_VERSION"), ")").into(),
+                )),
                 "current_database" => Ok(Value::Text(session.database_name().into())),
                 "current_schema" => Ok(Value::Text(current_schema(session, catalog).into())),
                 "current_user" | "session_user" => Ok(Value::Text(session.user().into())),

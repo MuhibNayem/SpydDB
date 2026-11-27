@@ -2,247 +2,248 @@
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import Plus from "@lucide/svelte/icons/plus";
   import UserRound from "@lucide/svelte/icons/user-round";
+  import UsersRound from "@lucide/svelte/icons/users-round";
   import Filter from "@lucide/svelte/icons/filter";
   import Gavel from "@lucide/svelte/icons/gavel";
   import ScrollText from "@lucide/svelte/icons/scroll-text";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Lock from "@lucide/svelte/icons/lock";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import { toast } from "svelte-sonner";
   import { Button } from "$lib/components/ui/button";
-  import { Input } from "$lib/components/ui/input";
-  import { Badge } from "$lib/components/ui/badge";
-  import { Checkbox } from "$lib/components/ui/checkbox";
   import * as Tabs from "$lib/components/ui/tabs";
   import * as Sheet from "$lib/components/ui/sheet";
-  import * as ToggleGroup from "$lib/components/ui/toggle-group";
   import PageHeader from "$lib/components/common/PageHeader.svelte";
   import EmptyState from "$lib/components/common/EmptyState.svelte";
   import StatusBadge from "$lib/components/common/StatusBadge.svelte";
-  import StatementDialog from "$lib/components/common/StatementDialog.svelte";
-  import Choice from "$lib/components/common/Choice.svelte";
-  import Field from "$lib/components/common/Field.svelte";
+  import ConfirmDialog from "$lib/components/common/ConfirmDialog.svelte";
   import LocalGrid from "$lib/components/data-grid/LocalGrid.svelte";
   import type { GridColumn, GridRow } from "$lib/components/data-grid/types";
-  import { runQuery, type PrivilegeRule, type Role } from "$lib/api";
-  import { formatNumber } from "$lib/format";
-  import { ident, unwrap } from "$lib/spydql";
+  import { api, runQuery, type Policy, type Role, type RulePolicy } from "$lib/api";
+  import { ident } from "$lib/spydql";
   import { auth } from "$lib/session.svelte";
-  import { isSystemCollection } from "$lib/catalog";
-  import { cn } from "$lib/utils";
+  import RoleDialog from "./RoleDialog.svelte";
+  import PolicyDialog from "./PolicyDialog.svelte";
+  import RuleDialog from "./RuleDialog.svelte";
+  import AuditPanel from "./AuditPanel.svelte";
+  import { describeRule, literal, managesSecurity, permissionLabel } from "./security";
+
+  interface Identity {
+    user: string;
+    roles: string[];
+    tenant: number | null;
+    sign_in: "token" | "password";
+  }
 
   let tab = $state("roles");
   const catalog = $derived(auth.catalog);
-  const userCollections = $derived(
-    (catalog?.collections ?? []).filter((entry) => !isSystemCollection(entry.schema, entry.name)),
-  );
+  const canManage = $derived(!!auth.session?.can_manage);
+  const roles = $derived(catalog?.roles ?? []);
+  const policies = $derived(catalog?.policies ?? []);
+  const rules = $derived(catalog?.rule_policies ?? []);
+  const collections = $derived(catalog?.collections ?? []);
 
-  // ---- Readable summaries --------------------------------------------------
+  // ---- People (from the server configuration; managers only) --------------
 
-  function scope(rule: PrivilegeRule): string {
-    const objects =
-      rule.objects.length && !rule.objects.includes("*") ? rule.objects.join(", ") : "";
-    switch (rule.object_kind.toLowerCase()) {
-      case "database":
-        return "the database";
-      case "system":
-        return "system operations";
-      case "all":
-        return "everything";
-      default:
-        return objects ? objects : "all collections";
-    }
-  }
+  let people = $state<Identity[]>([]);
+  let directories = $state<string[]>([]);
 
-  function describeRule(rule: PrivilegeRule): string {
-    const privileges = rule.privileges.map((entry) => entry.toLowerCase()).join(", ");
-    return `${rule.grant ? "Allow" : "Deny"} ${privileges} on ${scope(rule)}`;
-  }
-
-  const roleColumns: GridColumn[] = [
-    { id: "name", label: "Role", width: 200 },
-    { id: "access", label: "Access", width: 440 },
-    { id: "rules", label: "Rules", numeric: true, width: 90 },
-  ];
-  const roleRows = $derived<GridRow[]>(
-    (catalog?.roles ?? []).map((role) => ({
-      name: role.name,
-      access: role.rules.map(describeRule).join("; "),
-      rules: role.rules.length,
-    })),
-  );
-
-  const policyColumns: GridColumn[] = [
-    { id: "name", label: "Policy", width: 180 },
-    { id: "collection", label: "Collection", width: 160 },
-    { id: "filter", label: "Rows visible when", width: 260 },
-    { id: "deny", label: "Writes denied when", width: 220 },
-    { id: "masks", label: "Masked fields", width: 160 },
-  ];
-  const policyRows = $derived<GridRow[]>(
-    (catalog?.policies ?? []).map((policy) => ({
-      name: policy.name,
-      collection:
-        policy.schema && policy.schema !== "public"
-          ? `${policy.schema}.${policy.collection}`
-          : policy.collection,
-      filter: policy.filter,
-      deny: policy.deny,
-      masks: policy.masks.map((mask) => mask.field).join(", ") || null,
-    })),
-  );
-
-  const ruleColumns: GridColumn[] = [
-    { id: "name", label: "Rule", width: 180 },
-    { id: "when", label: "When", width: 360 },
-    { id: "then", label: "Then", width: 120 },
-    { id: "log", label: "Logged", width: 100 },
-  ];
-  const ruleRows = $derived<GridRow[]>(
-    (catalog?.rule_policies ?? []).flatMap((policy) =>
-      policy.rules.map((rule, index) => ({
-        key: `${policy.name}:${index}`,
-        name: policy.name,
-        when: rule.condition,
-        then: rule.action,
-        log: policy.log ? "Yes" : "No",
-      })),
-    ),
-  );
-
-  // ---- Security posture (real counts from the engine) ----------------------
-
-  let posture = $state<{ metric: string; value: number }[]>([]);
-  let postureLoading = $state(false);
-
-  async function loadPosture(): Promise<void> {
-    postureLoading = true;
+  async function loadPeople(): Promise<void> {
+    if (!canManage) return;
     try {
-      const result = await runQuery("system | stats security");
-      posture = result.rows.map((row) => ({
-        metric: String(unwrap(row[0])),
-        value: Number(unwrap(row[1])),
-      }));
+      const reply = await api<{ identities: Identity[]; external_directories: string[] }>(
+        "/v1/admin/identities",
+      );
+      people = reply.identities;
+      directories = reply.external_directories;
     } catch {
-      posture = [];
-    } finally {
-      postureLoading = false;
+      people = [];
     }
   }
 
   $effect(() => {
     void auth.database;
-    void loadPosture();
+    void loadPeople();
   });
 
-  const POSTURE_LABELS: Record<string, string> = {
-    roles: "Roles",
-    policies: "Row policies",
-    masked_fields: "Masked fields",
-    encrypted_fields: "Encrypted fields",
-    field_grants: "Field-level grants",
-  };
+  function membersOf(role: string): Identity[] {
+    return people.filter((person) => person.roles.includes(role));
+  }
 
-  // ---- Role detail ---------------------------------------------------------
+  // Roles people hold that were never defined: their requests are refused.
+  const undefinedRoles = $derived(
+    [...new Set(people.flatMap((person) => person.roles))].filter(
+      (name) => !roles.some((role) => role.name === name),
+    ),
+  );
 
-  let detail = $state<Role | null>(null);
+  async function refresh(): Promise<void> {
+    await Promise.all([auth.refreshCatalog(), loadPeople()]);
+  }
+
+  // ---- Grids --------------------------------------------------------------
+
+  const roleColumns = $derived<GridColumn[]>([
+    { id: "name", label: "Role", width: 180 },
+    { id: "access", label: "Allows and denies", width: 520 },
+    ...(canManage ? [{ id: "members", label: "People", numeric: true, width: 90 }] : []),
+    { id: "rules", label: "Rules", numeric: true, width: 80 },
+  ]);
+  const roleRows = $derived<GridRow[]>(
+    roles.map((role) => ({
+      name: role.name,
+      access: role.rules.map(describeRule).join("; "),
+      members: canManage ? membersOf(role.name).length : null,
+      rules: role.rules.length,
+    })),
+  );
+
+  const policyColumns: GridColumn[] = [
+    { id: "name", label: "Policy", width: 170 },
+    { id: "collection", label: "Collection", width: 150 },
+    { id: "filter", label: "Rows visible when", width: 240 },
+    { id: "deny", label: "Rows hidden when", width: 220 },
+    { id: "masks", label: "Masked fields", width: 200 },
+  ];
+  const policyRows = $derived<GridRow[]>(
+    policies.map((policy) => ({
+      name: policy.name,
+      collection:
+        policy.schema && policy.schema !== "public"
+          ? `${policy.schema}.${policy.collection}`
+          : policy.collection,
+      filter: policy.filter ?? "Always",
+      deny: policy.deny ?? "Never",
+      masks:
+        policy.masks
+          .map((mask) =>
+            mask.roles.length ? `${mask.field} (${mask.roles.join(", ")})` : mask.field,
+          )
+          .join(", ") || "None",
+    })),
+  );
+
+  const ruleColumns: GridColumn[] = [
+    { id: "name", label: "Rule", width: 180 },
+    { id: "when", label: "Conditions", width: 440 },
+    { id: "log", label: "Recorded", width: 110 },
+  ];
+  const ruleRows = $derived<GridRow[]>(
+    rules.map((rule) => ({
+      name: rule.name,
+      when: rule.rules
+        .map(
+          (entry) =>
+            `${entry.condition} → ${entry.action === "audit" ? "allow and record" : "hide"}`,
+        )
+        .join("; "),
+      log: rule.log !== null ? "Yes" : "No",
+    })),
+  );
+
+  const peopleColumns: GridColumn[] = [
+    { id: "user", label: "Person", width: 180 },
+    { id: "sign_in", label: "Signs in with", width: 140 },
+    { id: "roles", label: "Roles", width: 320 },
+    { id: "tenant", label: "Tenant", width: 100 },
+  ];
+  const peopleRows = $derived<GridRow[]>(
+    people.map((person, index) => ({
+      key: `${person.user}:${index}`,
+      user: person.user,
+      sign_in: person.sign_in === "password" ? "Password" : "Access token",
+      roles: person.roles.join(", ") || "No roles",
+      tenant: person.tenant === null ? "None" : String(person.tenant),
+    })),
+  );
+
+  // ---- Details, edit, delete ------------------------------------------------
+
+  type Kind = "role" | "policy" | "rule";
+  let detailKind = $state<Kind>("role");
+  let detailName = $state("");
   let detailOpen = $state(false);
 
-  function openRole(row: GridRow): void {
-    detail = catalog?.roles.find((role) => role.name === row["name"]) ?? null;
-    detailOpen = detail !== null;
+  const detailRole = $derived(roles.find((role) => role.name === detailName) ?? null);
+  const detailPolicy = $derived(policies.find((policy) => policy.name === detailName) ?? null);
+  const detailRule = $derived(rules.find((rule) => rule.name === detailName) ?? null);
+
+  function show(kind: Kind, name: string): void {
+    detailKind = kind;
+    detailName = name;
+    detailOpen = true;
   }
 
-  // ---- Create dialogs --------------------------------------------------------
+  let roleEdit = $state<Role | null>(null);
+  let roleOpen = $state(false);
+  let policyEdit = $state<Policy | null>(null);
+  let policyOpen = $state(false);
+  let ruleEdit = $state<RulePolicy | null>(null);
+  let ruleOpen = $state(false);
 
-  type Mode = "role" | "policy" | "rule" | "audit";
-  let mode = $state<Mode>("role");
-  let dialogOpen = $state(false);
-
-  let name = $state("");
-  let ruleEffect = $state<"grant" | "deny">("grant");
-  const PRIVILEGES = ["select", "insert", "update", "delete", "manage"];
-  let privileges = $state<string[]>(["select"]);
-  let objectKind = $state("collection");
-  let objects = $state<string[]>([]);
-  let collection = $state("");
-  let filter = $state("");
-  let denyWhen = $state("");
-  let maskField = $state("");
-  let maskExpression = $state("");
-  let condition = $state("");
-  let action = $state("deny");
-  let log = $state(true);
-  let tracked = $state<string[]>(["insert", "update", "delete"]);
-
-  function open(next: Mode): void {
-    mode = next;
-    name = "";
-    ruleEffect = "grant";
-    privileges = ["select"];
-    objectKind = "collection";
-    objects = [];
-    collection = userCollections[0]?.name ?? "";
-    filter = "";
-    denyWhen = "";
-    maskField = "";
-    maskExpression = '"***"';
-    condition = "";
-    action = "deny";
-    log = true;
-    tracked = ["insert", "update", "delete"];
-    dialogOpen = true;
-  }
-
-  function toggle(list: string[], value: string): string[] {
-    return list.includes(value) ? list.filter((entry) => entry !== value) : [...list, value];
-  }
-
-  const NAME = /^[A-Za-z_]\w*$/;
-  const DENY_EXAMPLE = 'status == "locked"';
-
-  function compile(): string {
-    switch (mode) {
-      case "role": {
-        if (!NAME.test(name.trim()))
-          throw new Error("Name the role (letters, digits, underscores).");
-        if (!privileges.length) throw new Error("Choose at least one permission.");
-        const targets =
-          objectKind === "collection" ? (objects.length ? objects.join(", ") : "*") : "*";
-        return `create role ${ident(name.trim())} {\n  ${ruleEffect} ${privileges.join(", ")} on ${objectKind}(${targets})\n}`;
-      }
-      case "policy": {
-        if (!NAME.test(name.trim())) throw new Error("Name the policy.");
-        if (!collection) throw new Error("Choose a collection.");
-        const lines: string[] = [];
-        if (filter.trim()) lines.push(`  filter: ${filter.trim()}`);
-        if (denyWhen.trim()) lines.push(`  deny where ${denyWhen.trim()}`);
-        if (maskField.trim() && maskExpression.trim())
-          lines.push(`  mask ${ident(maskField.trim())}: ${maskExpression.trim()}`);
-        if (!lines.length)
-          throw new Error("Add a visibility filter, a write restriction, or a mask.");
-        return `policy ${ident(name.trim())} on ${ident(collection)} {\n${lines.join("\n")}\n}`;
-      }
-      case "rule":
-        if (!NAME.test(name.trim())) throw new Error("Name the rule.");
-        if (!condition.trim()) throw new Error("Write the condition.");
-        return `create policy ${ident(name.trim())} {\n  when ${condition.trim()} then ${action}${log ? "\n  log: true" : ""}\n}`;
-      case "audit":
-        if (!collection) throw new Error("Choose a collection.");
-        if (!tracked.length) throw new Error("Choose at least one action to record.");
-        return `audit on ${ident(collection)} {\n  track: ${tracked.join(", ")}\n}`;
+  function edit(kind: Kind, name: string | null): void {
+    detailOpen = false;
+    if (kind === "role") {
+      roleEdit = name ? (roles.find((role) => role.name === name) ?? null) : null;
+      roleOpen = true;
+    } else if (kind === "policy") {
+      policyEdit = name ? (policies.find((policy) => policy.name === name) ?? null) : null;
+      policyOpen = true;
+    } else {
+      ruleEdit = name ? (rules.find((rule) => rule.name === name) ?? null) : null;
+      ruleOpen = true;
     }
   }
 
-  const meta = $derived(
-    {
-      role: { title: "New role", submit: "Create role", success: "Role created" },
-      policy: { title: "New row policy", submit: "Create policy", success: "Policy created" },
-      rule: { title: "New access rule", submit: "Create rule", success: "Rule created" },
-      audit: { title: "Record changes", submit: "Turn on auditing", success: "Auditing turned on" },
-    }[mode],
-  );
+  let deleteOpen = $state(false);
+  let deleteKind = $state<Kind>("role");
+  let deleteName = $state("");
 
-  const collectionOptions = $derived(
-    userCollections.map((entry) => ({ value: entry.name, label: entry.name })),
+  function askDelete(kind: Kind, name: string): void {
+    detailOpen = false;
+    deleteKind = kind;
+    deleteName = name;
+    deleteOpen = true;
+  }
+
+  const deleteStatement = $derived(
+    deleteKind === "role" ? `drop role ${ident(deleteName)}` : `drop policy ${ident(deleteName)}`,
   );
+  const deleteText = $derived.by(() => {
+    if (deleteKind === "role") {
+      const holders = membersOf(deleteName).length;
+      return holders
+        ? `${holders} ${holders === 1 ? "person holds" : "people hold"} this role. Their requests are refused until the role is created again or removed from them in the server configuration.`
+        : "Nobody is assigned this role in the server configuration.";
+    }
+    if (deleteKind === "policy") {
+      const target = policies.find((policy) => policy.name === deleteName);
+      const effects: string[] = [];
+      if (target?.filter || target?.deny) effects.push("rows it hides become visible again");
+      if (target?.masks.length) effects.push("masked fields show their real values");
+      return effects.length
+        ? `For everyone it applies to, ${effects.join(", and ")}.`
+        : "It stops applying to the collection.";
+    }
+    return "Rows it hides become visible again, and it stops recording decisions.";
+  });
+
+  async function remove(): Promise<void> {
+    await runQuery(deleteStatement);
+    toast.success(
+      `${deleteKind === "role" ? "Role" : deleteKind === "policy" ? "Policy" : "Rule"} deleted`,
+    );
+    await refresh();
+  }
+
+  // A role the last manager depends on cannot be deleted; say so up front.
+  function isLastManager(role: Role): boolean {
+    return (
+      managesSecurity(role) && !roles.some((other) => other !== role && managesSecurity(other))
+    );
+  }
 </script>
 
 <div class="flex min-h-0 flex-1 flex-col gap-4 p-5">
@@ -253,17 +254,31 @@
     tone="sage"
   />
 
-  {#if posture.length}
+  {#if !canManage}
     <p
-      class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.8125rem] text-muted-foreground"
-      aria-busy={postureLoading}
+      class="flex items-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-[0.8125rem] text-muted-foreground"
     >
-      {#each posture.filter( (item) => ["encrypted_fields", "masked_fields", "field_grants"].includes(item.metric) ) as item (item.metric)}
-        <span>
-          <span class="tabular font-medium text-foreground">{formatNumber(item.value)}</span>
-          {(POSTURE_LABELS[item.metric] ?? item.metric).toLowerCase()}
-        </span>
-      {/each}
+      <Lock class="size-4 shrink-0" />
+      {#if auth.session?.roles.length}
+        You are signed in with the {auth.session.roles.join(", ")}
+        {auth.session.roles.length === 1 ? "role" : "roles"}. Only people who can administer
+        security see roles and policies in full and can change them.
+      {:else}
+        Only people who can administer security see roles and policies in full and can change them.
+      {/if}
+    </p>
+  {:else if undefinedRoles.length}
+    <p
+      class="flex items-start gap-2 rounded-lg bg-warning-soft px-4 py-2.5 text-[0.8125rem] text-warning"
+      role="note"
+    >
+      <TriangleAlert class="mt-0.5 size-4 shrink-0" />
+      <span>
+        {undefinedRoles.length === 1 ? "The role" : "The roles"}
+        <span class="font-medium">{undefinedRoles.join(", ")}</span>
+        {undefinedRoles.length === 1 ? "is" : "are"} given to people but not defined, so their requests
+        are refused. Create {undefinedRoles.length === 1 ? "it" : "them"} here.
+      </span>
     </p>
   {/if}
 
@@ -273,14 +288,17 @@
         <Tabs.Trigger value="roles"><UserRound />Roles</Tabs.Trigger>
         <Tabs.Trigger value="policies"><Filter />Row policies</Tabs.Trigger>
         <Tabs.Trigger value="rules"><Gavel />Access rules</Tabs.Trigger>
-        <Tabs.Trigger value="audit"><ScrollText />Audit</Tabs.Trigger>
+        {#if canManage}
+          <Tabs.Trigger value="people"><UsersRound />People</Tabs.Trigger>
+          <Tabs.Trigger value="audit"><ScrollText />Audit log</Tabs.Trigger>
+        {/if}
       </Tabs.List>
       <Button
         variant="ghost"
         size="icon-sm"
         class="ms-auto size-8"
         aria-label="Refresh"
-        onclick={() => (auth.refreshCatalog(), loadPosture())}
+        onclick={refresh}
       >
         <RefreshCw />
       </Button>
@@ -292,20 +310,31 @@
         columns={roleColumns}
         rows={roleRows}
         rowKey={(row) => String(row["name"])}
-        onRowOpen={openRole}
+        onRowOpen={(row) => show("role", String(row["name"]))}
       >
-        {#snippet toolbar()}<Button size="sm" class="h-7" onclick={() => open("role")}>
-            <Plus />New role
-          </Button>{/snippet}
+        {#snippet toolbar()}
+          {#if canManage}
+            <Button size="sm" class="h-7" onclick={() => edit("role", null)}>
+              <Plus />New role
+            </Button>
+          {/if}
+        {/snippet}
         {#snippet rowActions(row)}
           <Button
             variant="ghost"
             size="sm"
             class="h-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
-            onclick={() => openRole(row)}
+            onclick={() => show("role", String(row["name"]))}
           >
             Details
           </Button>
+        {/snippet}
+        {#snippet empty()}
+          <EmptyState
+            icon={UserRound}
+            title={canManage ? "No roles" : "No roles you can see"}
+            description="A role is a set of permissions that people receive in the server configuration."
+          />
         {/snippet}
       </LocalGrid>
     </Tabs.Content>
@@ -316,17 +345,34 @@
         columns={policyColumns}
         rows={policyRows}
         rowKey={(row) => String(row["name"])}
+        onRowOpen={(row) => show("policy", String(row["name"]))}
       >
-        {#snippet toolbar()}<Button size="sm" class="h-7" onclick={() => open("policy")}>
-            <Plus />New policy
-          </Button>{/snippet}
+        {#snippet toolbar()}
+          {#if canManage}
+            <Button size="sm" class="h-7" onclick={() => edit("policy", null)}>
+              <Plus />New policy
+            </Button>
+          {/if}
+        {/snippet}
+        {#snippet rowActions(row)}
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+            onclick={() => show("policy", String(row["name"]))}
+          >
+            Details
+          </Button>
+        {/snippet}
         {#snippet empty()}
           <EmptyState
             icon={Filter}
             title="No row policies"
-            description="Row policies limit which records a person sees or changes, and can mask sensitive fields."
+            description="Row policies decide which records people see or change, and can mask sensitive fields."
           >
-            <Button size="sm" onclick={() => open("policy")}><Plus />New policy</Button>
+            {#if canManage}
+              <Button size="sm" onclick={() => edit("policy", null)}><Plus />New policy</Button>
+            {/if}
           </EmptyState>
         {/snippet}
       </LocalGrid>
@@ -337,264 +383,224 @@
         label="Access rules"
         columns={ruleColumns}
         rows={ruleRows}
-        rowKey={(row) => String(row["key"])}
+        rowKey={(row) => String(row["name"])}
+        onRowOpen={(row) => show("rule", String(row["name"]))}
       >
-        {#snippet toolbar()}<Button size="sm" class="h-7" onclick={() => open("rule")}>
-            <Plus />New rule
-          </Button>{/snippet}
+        {#snippet toolbar()}
+          {#if canManage}
+            <Button size="sm" class="h-7" onclick={() => edit("rule", null)}>
+              <Plus />New rule
+            </Button>
+          {/if}
+        {/snippet}
+        {#snippet rowActions(row)}
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-7 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+            onclick={() => show("rule", String(row["name"]))}
+          >
+            Details
+          </Button>
+        {/snippet}
         {#snippet empty()}
           <EmptyState
             icon={Gavel}
             title="No access rules"
-            description="Rules apply everywhere: deny or record any operation that matches a condition."
+            description="Access rules apply to every collection: hide rows that match a condition, or allow and record them."
           >
-            <Button size="sm" onclick={() => open("rule")}><Plus />New rule</Button>
+            {#if canManage}
+              <Button size="sm" onclick={() => edit("rule", null)}><Plus />New rule</Button>
+            {/if}
           </EmptyState>
         {/snippet}
       </LocalGrid>
     </Tabs.Content>
 
-    <Tabs.Content value="audit">
-      <div class="rounded-lg border bg-card p-6 shadow-panel">
-        <EmptyState
-          icon={ScrollText}
-          title="Record changes to a collection"
-          description="Auditing writes who changed what, and when, to a tamper-evident log."
+    {#if canManage}
+      <Tabs.Content value="people" class="flex min-h-80 flex-1 flex-col gap-3">
+        <p class="text-[0.8125rem] text-muted-foreground">
+          People and their roles are set in the server configuration{directories.length
+            ? `, and by your ${directories.map((entry) => entry.toUpperCase()).join(", ")} directory`
+            : ""}. Tokens and passwords are never shown.
+        </p>
+        <LocalGrid
+          label="People"
+          columns={peopleColumns}
+          rows={peopleRows}
+          rowKey={(row) => String(row["key"])}
         >
-          <Button size="sm" onclick={() => open("audit")}><Plus />Turn on auditing</Button>
-        </EmptyState>
-      </div>
-    </Tabs.Content>
+          {#snippet empty()}
+            <EmptyState
+              icon={UsersRound}
+              title="No people in the configuration"
+              description={directories.length
+                ? "Everyone signs in through an external directory."
+                : "Add access tokens or password users to the server configuration."}
+            />
+          {/snippet}
+        </LocalGrid>
+      </Tabs.Content>
+
+      <Tabs.Content value="audit" class="flex min-h-80 flex-1 flex-col">
+        <!-- Mounted only while open, so it always shows the latest records. -->
+        {#if tab === "audit"}<AuditPanel />{/if}
+      </Tabs.Content>
+    {/if}
   </Tabs.Root>
 </div>
 
 <Sheet.Root bind:open={detailOpen}>
-  <Sheet.Content class="flex w-full flex-col gap-0 p-0 sm:max-w-lg">
+  <Sheet.Content
+    class="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
+  >
     <Sheet.Header class="border-b px-5 py-4">
-      <Sheet.Title>{detail?.name}</Sheet.Title>
+      <Sheet.Title>{detailName}</Sheet.Title>
       <Sheet.Description>
-        {detail?.rules.length}
-        {detail?.rules.length === 1 ? "rule" : "rules"}
+        {detailKind === "role" ? "Role" : detailKind === "policy" ? "Row policy" : "Access rule"}
       </Sheet.Description>
     </Sheet.Header>
-    <ul class="flex-1 divide-y overflow-y-auto">
-      {#each detail?.rules ?? [] as rule, index (index)}
-        <li class="flex flex-col gap-2 px-5 py-4">
-          <div class="flex items-center gap-2">
-            <StatusBadge
-              status={rule.grant ? "ok" : "error"}
-              label={rule.grant ? "Allow" : "Deny"}
-            />
-            <span class="text-sm font-medium">{scope(rule)}</span>
+
+    <div class="flex-1 overflow-y-auto">
+      {#if detailKind === "role" && detailRole}
+        <section class="border-b px-5 py-4">
+          <h3 class="mb-3 text-xs font-medium text-muted-foreground">Rules</h3>
+          <ul class="grid gap-3">
+            {#each detailRole.rules as rule, index (index)}
+              <li class="grid gap-2 rounded-lg border px-3 py-2.5">
+                <div class="flex items-center gap-2">
+                  <StatusBadge
+                    status={rule.grant ? "ok" : "error"}
+                    label={rule.grant ? "Allow" : "Deny"}
+                  />
+                  <span class="text-[0.8125rem]">
+                    {describeRule(rule).replace(/^(Allow|Deny) /, "")}
+                  </span>
+                </div>
+
+                {#each Object.entries(rule.fields) as [privilege, fields] (privilege)}
+                  <p class="text-xs text-muted-foreground">
+                    {permissionLabel(privilege)} only fields {fields.join(", ")}
+                  </p>
+                {/each}
+              </li>
+            {/each}
+          </ul>
+        </section>
+        {#if canManage}
+          <section class="px-5 py-4">
+            <h3 class="mb-2 text-xs font-medium text-muted-foreground">People with this role</h3>
+            {#if membersOf(detailRole.name).length}
+              <ul class="grid gap-1.5">
+                {#each membersOf(detailRole.name) as person (person.user + person.sign_in)}
+                  <li class="flex items-center gap-2 text-[0.8125rem]">
+                    <span class="font-medium">{person.user}</span>
+                    <span class="text-xs text-muted-foreground">
+                      {person.sign_in === "password"
+                        ? "password"
+                        : "access token"}{person.tenant !== null
+                        ? ` · tenant ${person.tenant}`
+                        : ""}
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="text-[0.8125rem] text-muted-foreground">
+                Nobody in the server configuration{directories.length
+                  ? "; directory users may still hold it"
+                  : ""}.
+              </p>
+            {/if}
+          </section>
+        {/if}
+      {:else if detailKind === "policy" && detailPolicy}
+        <dl class="grid gap-4 px-5 py-4 text-[0.8125rem]">
+          <div>
+            <dt class="text-xs text-muted-foreground">Collection</dt>
+            <dd class="mt-0.5 font-medium">{detailPolicy.collection}</dd>
           </div>
-          <div class="flex flex-wrap gap-1.5">
-            {#each rule.privileges as privilege (privilege)}<Badge
-                variant="secondary"
-                class="font-normal"
-              >
-                {privilege.toLowerCase()}
-              </Badge>{/each}
+          <div>
+            <dt class="text-xs text-muted-foreground">Rows visible when</dt>
+            <dd class="mt-0.5 font-mono text-xs">{detailPolicy.filter ?? "Always"}</dd>
           </div>
-          {#each Object.entries(rule.fields) as [object, fields] (object)}
-            <p class="text-xs text-muted-foreground">Only fields {fields.join(", ")} of {object}</p>
+          <div>
+            <dt class="text-xs text-muted-foreground">Rows hidden and protected when</dt>
+            <dd class="mt-0.5 font-mono text-xs">{detailPolicy.deny ?? "Never"}</dd>
+          </div>
+          <div>
+            <dt class="text-xs text-muted-foreground">Masked fields</dt>
+            <dd class="mt-1 grid gap-1.5">
+              {#each detailPolicy.masks as mask (mask.field)}
+                <p>
+                  <span class="font-medium">{mask.field}</span>
+                  <span class="text-muted-foreground">
+                    shown as <span class="font-mono text-xs text-foreground">
+                      {literal(mask.expression)}
+                    </span>
+                    to {mask.roles.length ? mask.roles.join(", ") : "everyone"}
+                  </span>
+                </p>
+              {:else}
+                <p class="text-muted-foreground">None</p>
+              {/each}
+            </dd>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            Applies to everyone who reads or writes {detailPolicy.collection}, administrators
+            included.
+          </p>
+        </dl>
+      {:else if detailKind === "rule" && detailRule}
+        <div class="grid gap-3 px-5 py-4 text-[0.8125rem]">
+          {#each detailRule.rules as entry, index (index)}
+            <div class="rounded-lg border px-3 py-2.5">
+              <p class="text-xs text-muted-foreground">When</p>
+              <p class="font-mono text-xs">{entry.condition}</p>
+              <p class="mt-2 text-xs text-muted-foreground">Then</p>
+              <p>{entry.action === "audit" ? "Allow and record" : "Hide the row"}</p>
+            </div>
           {/each}
-        </li>
-      {/each}
-    </ul>
+          <p class="text-xs text-muted-foreground">
+            {detailRule.log !== null
+              ? "Decisions are written to the audit log."
+              : "Decisions are not written to the audit log."}
+          </p>
+        </div>
+      {/if}
+    </div>
+
+    {#if canManage}
+      <div class="flex items-center justify-end gap-2 border-t px-5 py-3">
+        {#if detailKind === "role" && detailRole && isLastManager(detailRole)}
+          <p class="me-auto text-xs text-muted-foreground">
+            The only role that can administer security.
+          </p>
+        {/if}
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={detailKind === "role" && !!detailRole && isLastManager(detailRole)}
+          onclick={() => askDelete(detailKind, detailName)}
+        >
+          <Trash2 />Delete
+        </Button>
+        <Button size="sm" onclick={() => edit(detailKind, detailName)}><Pencil />Edit</Button>
+      </div>
+    {/if}
   </Sheet.Content>
 </Sheet.Root>
 
-<StatementDialog
-  bind:open={dialogOpen}
-  title={meta.title}
-  submitLabel={meta.submit}
-  success={meta.success}
-  {compile}
-  onDone={async () => (await auth.refreshCatalog(), await loadPosture())}
->
-  {#if mode === "role"}
-    <Field id="role-name" label="Name">
-      <Input
-        id="role-name"
-        bind:value={name}
-        placeholder="analyst"
-        spellcheck={false}
-        autocomplete="off"
-      />
-    </Field>
-    <div class="grid gap-1.5">
-      <p class="text-sm font-medium">Effect</p>
-      <ToggleGroup.Root
-        type="single"
-        variant="outline"
-        class="w-fit"
-        value={ruleEffect}
-        onValueChange={(next) => next && (ruleEffect = next as "grant" | "deny")}
-      >
-        <ToggleGroup.Item value="grant" class="px-3">Allow</ToggleGroup.Item>
-        <ToggleGroup.Item value="deny" class="px-3">Deny</ToggleGroup.Item>
-      </ToggleGroup.Root>
-    </div>
-    <div class="grid gap-1.5">
-      <p class="text-sm font-medium">Permissions</p>
-      <div class="flex flex-wrap gap-1.5">
-        {#each PRIVILEGES as privilege (privilege)}
-          <button
-            type="button"
-            aria-pressed={privileges.includes(privilege)}
-            class={cn(
-              "h-7 rounded-md border px-2.5 text-xs font-medium",
-              privileges.includes(privilege)
-                ? "border-primary/40 bg-accent text-accent-foreground"
-                : "hover:bg-muted",
-            )}
-            onclick={() => (privileges = toggle(privileges, privilege))}
-          >
-            {privilege}
-          </button>
-        {/each}
-      </div>
-    </div>
-    <Field id="role-scope" label="Applies to">
-      <Choice
-        id="role-scope"
-        bind:value={objectKind}
-        options={[
-          { value: "collection", label: "Collections" },
-          { value: "database", label: "The whole database" },
-        ]}
-      />
-    </Field>
-    {#if objectKind === "collection"}
-      <div class="grid gap-1.5">
-        <p class="text-sm font-medium">
-          Collections <span class="font-normal text-muted-foreground">(none chosen means all)</span>
-        </p>
-        <div class="flex flex-wrap gap-1.5">
-          {#each userCollections as entry (entry.name)}
-            <button
-              type="button"
-              aria-pressed={objects.includes(entry.name)}
-              class={cn(
-                "h-7 rounded-md border px-2.5 text-xs font-medium",
-                objects.includes(entry.name)
-                  ? "border-primary/40 bg-accent text-accent-foreground"
-                  : "hover:bg-muted",
-              )}
-              onclick={() => (objects = toggle(objects, entry.name))}
-            >
-              {entry.name}
-            </button>
-          {/each}
-        </div>
-      </div>
-    {/if}
-  {:else if mode === "policy"}
-    <div class="grid grid-cols-2 gap-3">
-      <Field id="pol-name" label="Name">
-        <Input
-          id="pol-name"
-          bind:value={name}
-          placeholder="tenant_isolation"
-          spellcheck={false}
-          autocomplete="off"
-        />
-      </Field>
-      <Field id="pol-col" label="Collection">
-        <Choice id="pol-col" bind:value={collection} options={collectionOptions} />
-      </Field>
-    </div>
-    <Field
-      id="pol-filter"
-      label="Rows visible when"
-      optional
-      hint="Records that do not match are hidden from everyone this policy covers."
-    >
-      <Input
-        id="pol-filter"
-        bind:value={filter}
-        placeholder="tenant == session.tenant"
-        class="font-mono text-xs"
-        spellcheck={false}
-      />
-    </Field>
-    <Field id="pol-deny" label="Writes denied when" optional>
-      <Input
-        id="pol-deny"
-        bind:value={denyWhen}
-        placeholder={DENY_EXAMPLE}
-        class="font-mono text-xs"
-        spellcheck={false}
-      />
-    </Field>
-    <div class="grid grid-cols-2 gap-3">
-      <Field id="pol-mask" label="Mask field" optional>
-        <Input id="pol-mask" bind:value={maskField} placeholder="email" spellcheck={false} />
-      </Field>
-      <Field id="pol-mask-expr" label="Shown as">
-        <Input
-          id="pol-mask-expr"
-          bind:value={maskExpression}
-          class="font-mono text-xs"
-          spellcheck={false}
-        />
-      </Field>
-    </div>
-  {:else if mode === "rule"}
-    <Field id="rule-name" label="Name">
-      <Input
-        id="rule-name"
-        bind:value={name}
-        placeholder="block_cross_tenant"
-        spellcheck={false}
-        autocomplete="off"
-      />
-    </Field>
-    <Field id="rule-when" label="When">
-      <Input
-        id="rule-when"
-        bind:value={condition}
-        placeholder="session.tenant != row.tenant"
-        class="font-mono text-xs"
-        spellcheck={false}
-      />
-    </Field>
-    <Field id="rule-then" label="Then">
-      <Choice
-        id="rule-then"
-        bind:value={action}
-        options={[
-          { value: "deny", label: "Deny the operation" },
-          { value: "audit", label: "Allow and record it" },
-        ]}
-      />
-    </Field>
-    <label class="flex items-center gap-2 text-sm">
-      <Checkbox bind:checked={log} />Write every match to the audit log
-    </label>
-  {:else}
-    <Field id="audit-col" label="Collection">
-      <Choice id="audit-col" bind:value={collection} options={collectionOptions} />
-    </Field>
-    <div class="grid gap-1.5">
-      <p class="text-sm font-medium">Record</p>
-      <div class="flex flex-wrap gap-1.5">
-        {#each ["select", "insert", "update", "delete"] as verb (verb)}
-          <button
-            type="button"
-            aria-pressed={tracked.includes(verb)}
-            class={cn(
-              "h-7 rounded-md border px-2.5 text-xs font-medium",
-              tracked.includes(verb)
-                ? "border-primary/40 bg-accent text-accent-foreground"
-                : "hover:bg-muted",
-            )}
-            onclick={() => (tracked = toggle(tracked, verb))}
-          >
-            {verb === "select" ? "reads" : `${verb}s`}
-          </button>
-        {/each}
-      </div>
-    </div>
-  {/if}
-</StatementDialog>
+<RoleDialog bind:open={roleOpen} role={roleEdit} {collections} onDone={refresh} />
+<PolicyDialog bind:open={policyOpen} policy={policyEdit} {collections} {roles} onDone={refresh} />
+<RuleDialog bind:open={ruleOpen} rule={ruleEdit} onDone={refresh} />
+
+<ConfirmDialog
+  bind:open={deleteOpen}
+  title={`Delete ${deleteName}?`}
+  description={deleteText}
+  statement={deleteStatement}
+  confirmLabel={`Delete ${deleteKind === "role" ? "role" : deleteKind === "policy" ? "policy" : "rule"}`}
+  destructive
+  onConfirm={remove}
+/>

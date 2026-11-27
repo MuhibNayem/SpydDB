@@ -567,7 +567,15 @@ fn cacheable_source(source: &str) -> bool {
 }
 
 /// A SpydDB database.
+/// Called after a statement on this node changes roles or policies.
+pub type SecurityListener = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Database {
+    /// Told about local security changes, so a server can share them with
+    /// the nodes that synchronise security with this one.
+    security_listener: parking_lot::RwLock<Option<SecurityListener>>,
+    /// Fingerprint pieces of the current catalog, keyed by its generation.
+    security_parts: parking_lot::Mutex<Option<(u64, Arc<crate::catalog::FingerprintParts>)>>,
     instance_identity: [u8; 16],
     engine: StorageEngine,
     replica_execution: RwLock<()>,
@@ -740,6 +748,8 @@ impl Database {
         })?;
         let replica_bound = engine.replication_required();
         let database = Database {
+            security_listener: parking_lot::RwLock::new(None),
+            security_parts: parking_lot::Mutex::new(None),
             instance_identity,
             engine,
             replica_execution: RwLock::new(()),
@@ -1329,6 +1339,86 @@ impl Database {
     /// The catalog as it is now.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.load_full()
+    }
+
+    /// Register the function told about local changes to roles and policies.
+    /// It runs after the change is durable and every catalog lock is released.
+    pub fn set_security_listener(&self, listener: Option<SecurityListener>) {
+        *self.security_listener.write() = listener;
+    }
+
+    /// Whether a security listener is registered.
+    pub fn has_security_listener(&self) -> bool {
+        self.security_listener.read().is_some()
+    }
+
+    fn notify_security(&self) {
+        let listener = self.security_listener.read().clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
+    /// This node's roles and policies, with their version.
+    pub fn security_snapshot(&self) -> crate::catalog::SecuritySnapshot {
+        self.catalog().security_snapshot()
+    }
+
+    /// Install another node's roles and policies when they are newer than this
+    /// node's. Returns whether anything changed. Never calls the listener, so
+    /// an installed snapshot is not sent back out.
+    pub fn install_security_snapshot(
+        &self,
+        snapshot: &crate::catalog::SecuritySnapshot,
+    ) -> SpydResult<bool> {
+        let _backup = self.backup_lock.read_recursive();
+        let replica = self.enter_replica()?;
+        let _catalog = self.catalog_lock.write();
+        match self
+            .catalog
+            .load_full()
+            .install_security_snapshot(snapshot)?
+        {
+            Some(change) => {
+                self.finish_replica(&replica, self.apply(change))?;
+                Ok(true)
+            }
+            None => {
+                self.finish_replica(&replica, Ok(()))?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The fingerprint of the rules that decide a statement: every role and
+    /// rule policy, and the row policies on collections the statement names.
+    /// Names are matched as words, which may include an unrelated collection
+    /// but never misses one the statement reads.
+    pub fn security_fingerprint_for(&self, source: &str) -> String {
+        let words: std::collections::BTreeSet<String> = source
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .flat_map(|word| {
+                let mut out = vec![word.to_owned()];
+                if let Some((_, last)) = word.rsplit_once('.') {
+                    out.push(last.to_owned());
+                }
+                out
+            })
+            .filter(|word| !word.is_empty())
+            .collect();
+        let (catalog, generation) = self.catalog_snapshot();
+        let parts = {
+            let mut cache = self.security_parts.lock();
+            match cache.as_ref() {
+                Some((cached, parts)) if *cached == generation => Arc::clone(parts),
+                _ => {
+                    let parts = Arc::new(catalog.security().fingerprint_parts());
+                    *cache = Some((generation, Arc::clone(&parts)));
+                    parts
+                }
+            }
+        };
+        parts.fingerprint(Some(&words))
     }
 
     /// Copy the roles of `source` into this database, keeping this database's
@@ -2611,6 +2701,13 @@ impl Database {
     /// retired between reading the manifest and reading the segment makes one
     /// pass disagree with the files, so a failing pass is repeated once
     /// against a fresh manifest before corruption is reported.
+    /// The most recent audit records, newest first. Each carries `seq`,
+    /// `time` (µs), `user`, `roles`, `tenant`, `action`, `target`, and
+    /// `outcome`, exactly as the tamper-evident log stores them.
+    pub fn recent_audit(&self, limit: usize) -> SpydResult<Vec<serde_json::Value>> {
+        crate::audit::read_recent(&self.data_directory, limit.min(2000))
+    }
+
     pub fn verify_audit(&self) -> SpydResult<crate::audit::AuditVerification> {
         match crate::audit::verify_chain(&self.data_directory) {
             Ok(report) => Ok(report),
@@ -3703,6 +3800,37 @@ impl Database {
     }
 
     fn run(
+        &self,
+        session: &Session,
+        statement: &Statement,
+        source: &str,
+        positional: &[Value],
+        named: &HashMap<String, Value>,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SpydResult<QueryResult> {
+        let changes_security = matches!(
+            statement.kind,
+            StatementKind::CreateRole(_)
+                | StatementKind::DropRole { .. }
+                | StatementKind::DropPolicy { .. }
+                | StatementKind::Policy(_)
+                | StatementKind::CreateRulePolicy(_)
+        );
+        if !changes_security {
+            return self.run_statement(session, statement, source, positional, named, cancellation);
+        }
+        let before = self.catalog().security().security_version;
+        let result =
+            self.run_statement(session, statement, source, positional, named, cancellation);
+        // Every lock taken for the statement is released by now, so the
+        // listener may call other nodes (which may call back) safely.
+        if result.is_ok() && self.catalog().security().security_version != before {
+            self.notify_security();
+        }
+        result
+    }
+
+    fn run_statement(
         &self,
         session: &Session,
         statement: &Statement,
@@ -5422,9 +5550,44 @@ impl Database {
                     .expect("a new role produces a change");
                 self.apply(change)?;
                 Ok(QueryResult::of_message(format!(
-                    "created role {}",
+                    "{} role {}",
+                    if role.replace { "replaced" } else { "created" },
                     role.name.value
                 )))
+            }
+            Bound::DropRole { name, if_exists } => {
+                let _catalog = self.catalog_lock.write();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_role(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped role {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "role {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropPolicy { name, if_exists } => {
+                let _catalog = self.catalog_lock.write();
+                let catalog = self.catalog.load_full();
+                match catalog.drop_policy(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.apply(change)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped policy {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "policy {} does not exist",
+                        name.value
+                    ))),
+                }
             }
             Bound::CreatePolicy(policy) => {
                 let _catalog = self.catalog_lock.write();
@@ -5434,7 +5597,12 @@ impl Database {
                     .expect("a new policy produces a change");
                 self.apply(change)?;
                 Ok(QueryResult::of_message(format!(
-                    "created policy {}",
+                    "{} policy {}",
+                    if policy.replace {
+                        "replaced"
+                    } else {
+                        "created"
+                    },
                     policy.name.value
                 )))
             }
@@ -5446,7 +5614,12 @@ impl Database {
                     .expect("a new rule policy produces a change");
                 self.apply(change)?;
                 Ok(QueryResult::of_message(format!(
-                    "created policy {}",
+                    "{} policy {}",
+                    if policy.replace {
+                        "replaced"
+                    } else {
+                        "created"
+                    },
                     policy.name.value
                 )))
             }
@@ -6375,6 +6548,8 @@ impl Database {
             | Bound::DropIndex { .. }
             | Bound::AlterCollection(_)
             | Bound::CreateRole(_)
+            | Bound::DropRole { .. }
+            | Bound::DropPolicy { .. }
             | Bound::CreatePolicy(_)
             | Bound::CreateRulePolicy(_)
             | Bound::CreateSchema { .. }
@@ -8186,9 +8361,40 @@ impl Database {
                     .expect("a new role produces a change");
                 self.write_catalog_change(store, catalog, change, changed)?;
                 Ok(QueryResult::of_message(format!(
-                    "created role {}",
+                    "{} role {}",
+                    if role.replace { "replaced" } else { "created" },
                     role.name.value
                 )))
+            }
+            Bound::DropRole { name, if_exists } => {
+                match catalog.drop_role(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped role {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "role {} does not exist",
+                        name.value
+                    ))),
+                }
+            }
+            Bound::DropPolicy { name, if_exists } => {
+                match catalog.drop_policy(name, *if_exists, source)? {
+                    Some(change) => {
+                        self.write_catalog_change(store, catalog, change, changed)?;
+                        Ok(QueryResult::of_message(format!(
+                            "dropped policy {}",
+                            name.value
+                        )))
+                    }
+                    None => Ok(QueryResult::of_message(format!(
+                        "policy {} does not exist",
+                        name.value
+                    ))),
+                }
             }
             Bound::CreatePolicy(policy) => {
                 let change = catalog
@@ -8196,7 +8402,12 @@ impl Database {
                     .expect("a new policy produces a change");
                 self.write_catalog_change(store, catalog, change, changed)?;
                 Ok(QueryResult::of_message(format!(
-                    "created policy {}",
+                    "{} policy {}",
+                    if policy.replace {
+                        "replaced"
+                    } else {
+                        "created"
+                    },
                     policy.name.value
                 )))
             }
@@ -8206,7 +8417,12 @@ impl Database {
                     .expect("a new rule policy produces a change");
                 self.write_catalog_change(store, catalog, change, changed)?;
                 Ok(QueryResult::of_message(format!(
-                    "created policy {}",
+                    "{} policy {}",
+                    if policy.replace {
+                        "replaced"
+                    } else {
+                        "created"
+                    },
                     policy.name.value
                 )))
             }
@@ -10867,6 +11083,8 @@ fn statement_action(statement: &Statement) -> &'static str {
         StatementKind::Merge(_) => "merge",
         StatementKind::CreateContinuousAggregate(_) => "create_continuous_aggregate",
         StatementKind::CreateRole(_) => "create_role",
+        StatementKind::DropRole { .. } => "drop_role",
+        StatementKind::DropPolicy { .. } => "drop_policy",
         StatementKind::CreateRulePolicy(_) => "create_rule_policy",
         StatementKind::Policy(_) => "create_policy",
         StatementKind::Audit(_) => "audit",

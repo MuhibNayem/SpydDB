@@ -62,7 +62,7 @@
           </p>
         {/if}
       </div>
-      <Dialog.Footer class="border-t px-5 py-3">
+      <Dialog.Footer class="m-0 rounded-b-xl border-t px-5 py-3">
         <Button type="button" variant="outline" disabled={busy} onclick={() => (open = false)}>
           Cancel
         </Button>

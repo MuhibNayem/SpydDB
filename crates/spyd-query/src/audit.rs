@@ -890,6 +890,51 @@ pub(crate) fn verify_chain(directory: &Path) -> SpydResult<AuditVerification> {
     })
 }
 
+/// The most recent audit records, newest first, at most `limit` of them.
+/// Records are read from the active segment back through sealed segments;
+/// a line still being written is skipped rather than reported.
+pub(crate) fn read_recent(directory: &Path, limit: usize) -> SpydResult<Vec<serde_json::Value>> {
+    let manifest_path = directory.join(MANIFEST_NAME);
+    if !manifest_path.exists() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let manifest = load_manifest(&manifest_path)?;
+    let mut files: Vec<PathBuf> = manifest
+        .segments
+        .iter()
+        .map(|segment| directory.join(&segment.name))
+        .collect();
+    files.push(directory.join(&manifest.active.name));
+    let mut out = Vec::new();
+    for path in files.iter().rev() {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let mut records = Vec::new();
+        for line in BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let Ok(outer) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Some(payload) = outer.get("payload").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if let Ok(record) = serde_json::from_str::<serde_json::Value>(payload) {
+                records.push(record);
+            }
+        }
+        for record in records.into_iter().rev() {
+            out.push(record);
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn open_legacy(
     directory: &Path,
     manifest_path: &Path,

@@ -9,7 +9,7 @@ SpydDB is a multi-protocol database engine written in Rust for mixed operational
 Pull the server image from [Docker Hub (`nayem7663/spyddb`)](https://hub.docker.com/r/nayem7663/spyddb):
 
 ```sh
-docker pull nayem7663/spyddb:0.1.0
+docker pull nayem7663/spyddb:1.0.0-rc.1
 
 docker run -d --name spyddb \
   --cap-drop ALL --cap-add IPC_LOCK \
@@ -17,7 +17,7 @@ docker run -d --name spyddb \
   -v spyd-data:/var/lib/spyd \
   -v $(pwd)/server.json:/etc/spyd/server.json:ro \
   -v $(pwd)/tls:/etc/spyd/tls:ro \
-  nayem7663/spyddb:0.1.0 --config /etc/spyd/server.json
+  nayem7663/spyddb:1.0.0-rc.1 --config /etc/spyd/server.json
 ```
 
 See [`docker/`](docker) for the Compose stack and local development setup.

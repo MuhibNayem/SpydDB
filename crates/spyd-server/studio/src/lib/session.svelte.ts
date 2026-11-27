@@ -1,7 +1,9 @@
 import { api, setCredentials, setUnauthorizedHandler, type Catalog, type Session } from "$lib/api";
+import { router } from "$lib/router.svelte";
 
 const TOKEN_KEY = "spyd_token";
 const DATABASE_KEY = "spyd_database";
+const CLUSTER_KEY = "spyd_cluster";
 
 function read(storage: Storage, key: string): string {
   try {
@@ -23,6 +25,10 @@ function write(storage: Storage, key: string, value: string | null): void {
 class SessionStore {
   token = $state("");
   database = $state("");
+  /** The linked cluster being browsed; empty for this server. */
+  cluster = $state("");
+  /** This server's own session, kept while a linked cluster is browsed. */
+  hubSession = $state<Session | null>(null);
   session = $state<Session | null>(null);
   catalog = $state<Catalog | null>(null);
   signOutMessage = $state("");
@@ -74,13 +80,35 @@ class SessionStore {
     write(localStorage, TOKEN_KEY, remember ? this.token : null);
     write(localStorage, DATABASE_KEY, remember ? this.database : null);
     this.session = session;
+    this.hubSession = session;
     this.signOutMessage = "";
+    await this.refreshCatalog();
+    const cluster = read(sessionStorage, CLUSTER_KEY);
+    if (cluster) await this.switchCluster(cluster).catch(() => this.switchCluster(""));
+  }
+
+  /**
+   * Browse a linked cluster through this server, or return to this server
+   * with "". The remote session decides the databases and permissions; a
+   * failure leaves the current view as it was.
+   */
+  async switchCluster(cluster: string): Promise<void> {
+    if (cluster === this.cluster) return;
+    const session = await api<Session>("/v1/session", { cluster, database: "" });
+    this.cluster = cluster;
+    this.session = cluster ? session : (this.hubSession ?? session);
+    this.database = session.database;
+    setCredentials({ token: this.token, database: this.database, cluster });
+    write(sessionStorage, CLUSTER_KEY, cluster || null);
+    write(sessionStorage, DATABASE_KEY, this.database);
+    // A collection or item in the address may not exist on the other cluster.
+    if (router.rest.length) router.replace(router.id);
     await this.refreshCatalog();
   }
 
   async switchDatabase(database: string): Promise<void> {
     if (database === this.database) return;
-    setCredentials({ token: this.token, database });
+    setCredentials({ token: this.token, database, cluster: this.cluster });
     this.session = await api<Session>("/v1/session");
     this.database = this.session.database;
     write(sessionStorage, DATABASE_KEY, this.database);
@@ -95,6 +123,8 @@ class SessionStore {
   async signOut(message = ""): Promise<void> {
     const token = this.token;
     this.token = "";
+    this.cluster = "";
+    this.hubSession = null;
     this.session = null;
     this.catalog = null;
     this.signOutMessage = message;
@@ -115,6 +145,7 @@ class SessionStore {
   private clearStorage(): void {
     write(sessionStorage, TOKEN_KEY, null);
     write(sessionStorage, DATABASE_KEY, null);
+    write(sessionStorage, CLUSTER_KEY, null);
     write(localStorage, TOKEN_KEY, null);
     write(localStorage, DATABASE_KEY, null);
   }

@@ -18,9 +18,11 @@ export class ApiError extends Error {
 interface Credentials {
   token: string;
   database: string;
+  /** A linked cluster browsed through this server; empty for this one. */
+  cluster?: string;
 }
 
-let credentials: Credentials = { token: "", database: "" };
+let credentials: Credentials = { token: "", database: "", cluster: "" };
 let onUnauthorized: (message: string) => void = () => {};
 
 export function setCredentials(next: Credentials): void {
@@ -40,6 +42,20 @@ export interface RequestOptions {
   /** Override the token for this request (used while signing in). */
   token?: string;
   database?: string;
+  /** Always ask this server, never the linked cluster being browsed. */
+  hub?: boolean;
+  /** Override the cluster for this request ("" for this server). */
+  cluster?: string;
+}
+
+/** The linked cluster requests currently go to; empty for this server. */
+export function activeCluster(): string {
+  return credentials.cluster ?? "";
+}
+
+/** Headers that carry the session, for requests made outside `api`. */
+export function authHeaders(): Record<string, string> {
+  return credentials.token ? { Authorization: `Bearer ${credentials.token}` } : {};
 }
 
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -48,6 +64,8 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
   const database = options.database ?? credentials.database;
   if (token) headers["Authorization"] = `Bearer ${token}`;
   if (database) headers["X-Spyd-Database"] = database;
+  const cluster = options.hub ? "" : (options.cluster ?? credentials.cluster ?? "");
+  if (cluster) headers["X-Spyd-Cluster"] = cluster;
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
 
   const init: RequestInit = {

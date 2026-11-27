@@ -518,6 +518,82 @@ pub(crate) fn audit_verify(
     }
 }
 
+/// `GET /v1/admin/audit/events?limit=N`: the most recent records of the
+/// tamper-evident audit log, newest first.
+pub(crate) fn audit_events(
+    request: &HttpRequest,
+    session: &Session,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = authorize(database, session, request_id) {
+        return response;
+    }
+    let limit = crate::apm_api::parse_query_map(&request.query)
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 2000);
+    match database.recent_audit(limit) {
+        Ok(events) => HttpResponse::json_value(200, &json!({ "events": events })),
+        Err(error) => fail(&error, request_id),
+    }
+}
+
+/// `GET /v1/admin/identities`: who may sign in and which roles each holds,
+/// from the server configuration. Secrets (tokens, password verifiers) are
+/// never returned. Users from external directories are not listed; the
+/// response says which directories are configured.
+pub(crate) fn identities(
+    session: &Session,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = authorize(database, session, request_id) {
+        return response;
+    }
+    let configuration = context.configuration.read();
+    let mut people: Vec<JsonValue> = Vec::new();
+    for identity in &configuration.tokens {
+        people.push(json!({
+            "user": identity.user,
+            "roles": identity.roles,
+            "tenant": identity.tenant,
+            "sign_in": "token",
+        }));
+    }
+    for identity in &configuration.scram {
+        people.push(json!({
+            "user": identity.user,
+            "roles": identity.roles,
+            "tenant": identity.tenant,
+            "sign_in": "password",
+        }));
+    }
+    let directories = &configuration.identity;
+    let mut external: Vec<&str> = Vec::new();
+    if directories.jwt.is_some() {
+        external.push("jwt");
+    }
+    if !directories.oidc.is_empty() {
+        external.push("oidc");
+    }
+    if !directories.saml.is_empty() {
+        external.push("saml");
+    }
+    if !directories.ldap.is_empty() {
+        external.push("ldap");
+    }
+    if !directories.kerberos.is_empty() {
+        external.push("kerberos");
+    }
+    HttpResponse::json_value(
+        200,
+        &json!({ "identities": people, "external_directories": external }),
+    )
+}
+
 /// `POST /v1/admin/keys/column/rotate`: a new column-encryption key, and
 /// every stored encrypted value re-encrypted under it, online.
 pub(crate) fn column_key_rotate(

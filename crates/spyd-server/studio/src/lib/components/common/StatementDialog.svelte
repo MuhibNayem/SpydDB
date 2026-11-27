@@ -80,9 +80,14 @@
         {@render children()}
         <div class="grid gap-1.5">
           <p class="text-xs font-medium text-muted-foreground">Statement</p>
-          <pre
-            class="min-h-10 overflow-auto rounded-md border bg-recessed px-3 py-2 font-mono text-xs whitespace-pre-wrap">{preview.text ||
-              "—"}</pre>
+          {#if preview.text}
+            <pre
+              class="min-h-10 overflow-auto rounded-md border bg-recessed px-3 py-2 font-mono text-xs whitespace-pre-wrap">{preview.text}</pre>
+          {:else}
+            <p class="rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+              {preview.problem || "Fill in the form to see the statement."}
+            </p>
+          {/if}
         </div>
         {#if error}
           <p
@@ -93,7 +98,7 @@
           </p>
         {/if}
       </div>
-      <Dialog.Footer class="border-t px-5 py-3">
+      <Dialog.Footer class="m-0 rounded-b-xl border-t px-5 py-3">
         <Button type="button" variant="outline" disabled={busy} onclick={() => (open = false)}>
           Cancel
         </Button>

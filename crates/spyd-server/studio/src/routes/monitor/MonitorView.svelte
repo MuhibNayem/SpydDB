@@ -26,9 +26,11 @@
   import Choice from "$lib/components/common/Choice.svelte";
   import Field from "$lib/components/common/Field.svelte";
   import Chart from "$lib/components/charts/Chart.svelte";
+  import FleetPanel from "./FleetPanel.svelte";
   import LocalGrid from "$lib/components/data-grid/LocalGrid.svelte";
   import type { GridColumn, GridRow } from "$lib/components/data-grid/types";
   import { api, runQuery } from "$lib/api";
+  import { auth } from "$lib/session.svelte";
   import { formatBytes, formatCompact, formatDuration, formatNumber } from "$lib/format";
   import { unwrap } from "$lib/spydql";
   import { formatInstant } from "$lib/time";
@@ -659,7 +661,15 @@
       </Tabs.Trigger>
       <Tabs.Trigger value="cluster">Cluster</Tabs.Trigger>
       <Tabs.Trigger value="replication">Replication</Tabs.Trigger>
+      {#if auth.hubSession?.can_manage && !auth.cluster}
+        <Tabs.Trigger value="fleet">Fleet</Tabs.Trigger>
+      {/if}
     </Tabs.List>
+    {#if auth.hubSession?.can_manage && !auth.cluster}
+      <Tabs.Content value="fleet">
+        {#if tab === "fleet"}<FleetPanel />{/if}
+      </Tabs.Content>
+    {/if}
 
     <Tabs.Content value="engine" class="flex min-h-96 flex-col">
       <LocalGrid

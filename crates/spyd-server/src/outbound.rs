@@ -3,11 +3,12 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConnection, StreamOwned};
+
+pub(crate) use crate::outbound_policy::{AddressPolicy, OutboundOptions, OutboundTls};
 use spyd_core::{SpydError, SpydResult};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -94,6 +95,8 @@ impl OutboundEndpoint {
 pub(crate) struct OutboundResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+    /// The response `Content-Type`, when the peer sent one.
+    pub(crate) content_type: Option<String>,
 }
 
 pub(crate) fn tcp_connect_probe(
@@ -125,9 +128,29 @@ pub(crate) fn send_http(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> std::result::Result<OutboundResponse, String> {
+    send_http_with(
+        url,
+        method,
+        headers,
+        body,
+        timeout,
+        &OutboundOptions::default(),
+    )
+}
+
+/// [`send_http`] with a TLS trust policy and an address policy, for calls to
+/// configured peers (cluster links) rather than arbitrary user URLs.
+pub(crate) fn send_http_with(
+    url: &str,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    options: &OutboundOptions,
+) -> std::result::Result<OutboundResponse, String> {
     let endpoint = OutboundEndpoint::parse(url).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
-    let stream = connect_with_timeout(&endpoint.host, endpoint.port, deadline)?;
+    let stream = connect_policy(&endpoint.host, endpoint.port, deadline, &options.addresses)?;
     configure_socket(&stream, deadline);
 
     let mut head = String::with_capacity(256 + headers.len() * 48);
@@ -162,14 +185,10 @@ pub(crate) fn send_http(
     }
 
     if endpoint.secure {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = options.tls.client_config()?;
         let server_name = ServerName::try_from(endpoint.host.clone())
             .map_err(|_| "invalid TLS server name".to_owned())?;
-        let conn = ClientConnection::new(Arc::new(config), server_name)
+        let conn = ClientConnection::new(config, server_name)
             .map_err(|e| format!("TLS setup failed: {e}"))?;
         let mut tls_stream = StreamOwned::new(conn, stream);
         write_all_deadline(&mut tls_stream, &wire, deadline)?;
@@ -183,10 +202,14 @@ pub(crate) fn send_http(
     }
 }
 
-fn connect_with_timeout(
+/// Resolve, check every resolved address against `policy`, then connect to
+/// exactly those addresses. Checking after resolution (not the host name)
+/// is what stops DNS rebinding from steering a call to a blocked address.
+pub(crate) fn connect_policy(
     host: &str,
     port: u16,
     deadline: Instant,
+    policy: &AddressPolicy,
 ) -> std::result::Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -195,6 +218,16 @@ fn connect_with_timeout(
     if addrs.is_empty() {
         return Err("host resolved to no socket addresses".to_owned());
     }
+    for addr in &addrs {
+        policy.check(addr.ip())?;
+    }
+    connect_addrs(addrs, deadline)
+}
+
+pub(crate) fn connect_addrs(
+    addrs: Vec<SocketAddr>,
+    deadline: Instant,
+) -> std::result::Result<TcpStream, String> {
     let mut last_err = String::from("connect failed");
     for addr in addrs {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -289,11 +322,14 @@ fn read_http_response<R: Read>(
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut content_type: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
+            if key.eq_ignore_ascii_case("content-type") && val.len() <= 256 {
+                content_type = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("content-length") {
                 content_length = val.parse::<usize>().ok();
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
@@ -351,7 +387,11 @@ fn read_http_response<R: Read>(
         body = decode_chunked(&body)?;
     }
 
-    Ok(OutboundResponse { status, body })
+    Ok(OutboundResponse {
+        status,
+        body,
+        content_type,
+    })
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {

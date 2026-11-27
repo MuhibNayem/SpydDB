@@ -67,7 +67,8 @@
       {:else if loaded && loaded.id === router.id}
         <!-- A screen unmounts as soon as the route leaves it, so its effects
              cannot act on another screen's address while the next one loads. -->
-        {#key loaded.id}<loaded.component />{/key}
+        <!-- Switching to another cluster starts the screen afresh against it. -->
+        {#key `${loaded.id}\u0000${auth.cluster}`}<loaded.component />{/key}
       {:else}
         <div class="grid flex-1 place-items-center text-muted-foreground">
           <LoaderCircle class="size-5 animate-spin" />

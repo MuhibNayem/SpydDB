@@ -155,6 +155,29 @@ fn default_ccr_auto_create() -> bool {
     true
 }
 
+/// Which credential the hub uses when an operator browses a linked cluster.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkAuthMode {
+    /// Forward the operator's own bearer token, so the remote cluster applies
+    /// that person's roles, row policies, and audit identity.
+    #[default]
+    CallerToken,
+    /// Use the link's own credential; only cluster administrators may browse.
+    LinkToken,
+}
+
+/// What a linked cluster is, shown as a safety label in the Studio.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterEnvironment {
+    #[default]
+    Production,
+    Staging,
+    Development,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClusterLink {
     pub name: String,
@@ -163,6 +186,32 @@ pub struct ClusterLink {
     pub auth_token: String,
     #[serde(default)]
     pub created_us: i64,
+    /// A least-privilege credential for the fleet stream; falls back to
+    /// `auth_token` when empty. Never returned by any view.
+    #[serde(default)]
+    pub telemetry_token: String,
+    #[serde(default)]
+    pub auth_mode: LinkAuthMode,
+    #[serde(default)]
+    pub environment: ClusterEnvironment,
+    /// PEM of a private CA that signs the linked cluster's certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_pem: Option<String>,
+    /// SHA-256 of the linked cluster's leaf certificate, 64 hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_pin: Option<String>,
+    /// Trust the pinned certificate alone (self-signed peers).
+    #[serde(default)]
+    pub pin_only: bool,
+    /// Share roles and policies with the linked cluster. Opt-in; the linked
+    /// cluster must also have its own node opted in to accept them.
+    #[serde(default)]
+    pub sync_security: bool,
+    /// For a cluster that dials in (reverse-dial fleet publishing): the user
+    /// that cluster authenticates as. Only that identity may publish under
+    /// this link's name. A link may have no seeds when this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -211,6 +260,10 @@ pub struct ShardCatalog {
     pub ccr_subscriptions: BTreeMap<String, CcrSubscription>,
     #[serde(default)]
     pub active_migrations: BTreeMap<String, ShardMigration>,
+    /// Nodes that share roles and policies: a security change on one of
+    /// them reaches the others before it is acknowledged. Opt-in per node.
+    #[serde(default)]
+    pub security_sync_nodes: BTreeSet<String>,
 }
 
 fn default_local_node_id() -> String {
@@ -229,6 +282,7 @@ impl Default for ShardCatalog {
             links: BTreeMap::new(),
             ccr_subscriptions: BTreeMap::new(),
             active_migrations: BTreeMap::new(),
+            security_sync_nodes: BTreeSet::new(),
         }
     }
 }
@@ -454,9 +508,10 @@ impl ShardCatalog {
         }
         for (link_key, link) in &self.links {
             validate_cluster_ident(link_key, "link name")?;
-            if link_key != &link.name || link.seed_urls.is_empty() {
+            if link_key != &link.name || (link.seed_urls.is_empty() && link.inbound_user.is_none())
+            {
                 return Err(SpydError::InvalidArgument(format!(
-                    "cluster link `{link_key}` must specify non-empty seed_urls"
+                    "cluster link `{link_key}` must specify non-empty seed_urls or an inbound_user"
                 )));
             }
             for u in &link.seed_urls {

@@ -328,6 +328,8 @@ fn administration_needs_the_manage_privilege() {
         ("GET", "/v1/admin/backups", None),
         ("POST", "/v1/admin/backups", Some(json!({ "name": "x" }))),
         ("GET", "/v1/admin/audit/verify", None),
+        ("GET", "/v1/admin/audit/events", None),
+        ("GET", "/v1/admin/identities", None),
         ("POST", "/v1/admin/keys/column/rotate", None),
     ] {
         let reply = call(fixture.address, method, path, READER, None, body);
@@ -367,6 +369,38 @@ fn the_audit_chain_verifies_and_a_tampered_record_is_detected() {
     assert!(
         report["chain"]["records"].as_u64().unwrap() >= 6,
         "{report}"
+    );
+
+    // The newest records come back first, with who did what.
+    let events = call(
+        address,
+        "GET",
+        "/v1/admin/audit/events?limit=3",
+        ADMIN,
+        None,
+        None,
+    );
+    assert_eq!(events.status, 200, "{}", events.text());
+    let events = events.json();
+    let list = events["events"].as_array().unwrap();
+    assert_eq!(list.len(), 3, "{events}");
+    assert!(
+        list[0]["seq"].as_u64() > list[1]["seq"].as_u64(),
+        "{events}"
+    );
+    assert!(
+        list[0]["user"].is_string() && list[0]["action"].is_string(),
+        "{events}"
+    );
+
+    // Identities name users and roles, never the secrets.
+    let people = call(address, "GET", "/v1/admin/identities", ADMIN, None, None);
+    assert_eq!(people.status, 200, "{}", people.text());
+    let text = people.text();
+    assert!(text.contains("\"reader\""), "{text}");
+    assert!(
+        !text.contains(ADMIN) && !text.contains(READER),
+        "a token leaked: {text}"
     );
 
     // Change one byte inside the first recorded line.

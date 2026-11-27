@@ -249,12 +249,117 @@ pub(crate) fn definer_session(
     Ok(session)
 }
 
+fn session_roles_valid(catalog: &Catalog, session: &Session) -> bool {
+    session.system
+        || (!session.roles.is_empty()
+            && session
+                .roles
+                .iter()
+                .all(|role| catalog.security().roles.contains_key(role)))
+}
+
+fn validate_session_roles(catalog: &Catalog, session: &Session) -> SpydResult<()> {
+    if session.roles.is_empty() {
+        return Err(denied(format!(
+            "the session for `{}` has no roles",
+            session.user
+        )));
+    }
+    for role in &session.roles {
+        if !catalog.security().roles.contains_key(role) {
+            return Err(denied(format!(
+                "the session for `{}` names the role `{role}`, which does not exist",
+                session.user
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `session` may select from `collection`.
 ///
 /// The catalog endpoint uses this to show only the collections a principal
 /// may read, so schema discovery cannot leak another tenant's namespace.
 pub fn may_select(catalog: &Catalog, session: &Session, collection: &str) -> bool {
-    allowed(catalog, session, "select", "collection", collection)
+    session.is_system()
+        || (session_roles_valid(catalog, session)
+            && allowed(catalog, session, "select", "collection", collection))
+}
+
+/// Whether `session` may discover `collection` in catalog listings.
+///
+/// Matches either collection-wide `select` or any readable field on the
+/// collection, checking both unqualified and schema-qualified names.
+pub fn may_select_collection(
+    catalog: &Catalog,
+    session: &Session,
+    collection: &crate::catalog::CollectionSchema,
+) -> bool {
+    if session.is_system() {
+        return true;
+    }
+    if !session_roles_valid(catalog, session) {
+        return false;
+    }
+    let qualified = collection.qualified_name();
+    let targets = [collection.name.as_str(), qualified.as_str()];
+    allowed_for(catalog, session, "select", "collection", &targets)
+        || collection
+            .live_fields()
+            .any(|field| field_allowed_for(catalog, session, "select", &targets, &field.name))
+}
+
+/// Whether `session` has `select` permission on `field` of `collection`.
+pub fn may_select_collection_field(
+    catalog: &Catalog,
+    session: &Session,
+    collection: &crate::catalog::CollectionSchema,
+    field: &str,
+) -> bool {
+    if session.is_system() {
+        return true;
+    }
+    if !session_roles_valid(catalog, session) {
+        return false;
+    }
+    let qualified = collection.qualified_name();
+    let targets = [collection.name.as_str(), qualified.as_str()];
+    field_allowed_for(catalog, session, "select", &targets, field)
+}
+
+/// Whether `session` may discover `view` in catalog listings.
+pub fn may_select_view(
+    catalog: &Catalog,
+    session: &Session,
+    view: &crate::catalog::ViewSchema,
+) -> bool {
+    if session.is_system() {
+        return true;
+    }
+    if !session_roles_valid(catalog, session) {
+        return false;
+    }
+    let display = view.display();
+    let targets = [view.name.as_str(), display.as_str()];
+    allowed_for(catalog, session, "select", "collection", &targets)
+}
+
+/// Check that `session` may `LISTEN` to `channel`.
+pub fn authorize_listen(catalog: &Catalog, session: &Session, channel: &str) -> SpydResult<()> {
+    if session.system {
+        return Ok(());
+    }
+    validate_session_roles(catalog, session)?;
+    require(catalog, session, "listen", "channel", channel)
+}
+
+/// Check that `session` may `NOTIFY` `channel`.
+pub fn authorize_notify(catalog: &Catalog, session: &Session, channel: &str) -> SpydResult<()> {
+    if session.system {
+        return Ok(());
+    }
+    validate_session_roles(catalog, session)?;
+    require(catalog, session, "notify", "channel", channel)
 }
 
 /// Check that `session` may perform administrative cluster/database control
@@ -263,20 +368,7 @@ pub fn authorize_manage(catalog: &Catalog, session: &Session) -> SpydResult<()> 
     if session.system {
         return Ok(());
     }
-    if session.roles.is_empty() {
-        return Err(denied(format!(
-            "the session for `{}` has no roles",
-            session.user
-        )));
-    }
-    for role in &session.roles {
-        if !catalog.security().roles.contains_key(role) {
-            return Err(denied(format!(
-                "the session for `{}` names the role `{role}`, which does not exist",
-                session.user
-            )));
-        }
-    }
+    validate_session_roles(catalog, session)?;
     require(catalog, session, "manage", "database", "security")
 }
 
@@ -285,20 +377,7 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
     if session.system {
         return Ok(());
     }
-    if session.roles.is_empty() {
-        return Err(denied(format!(
-            "the session for `{}` has no roles",
-            session.user
-        )));
-    }
-    for role in &session.roles {
-        if !catalog.security().roles.contains_key(role) {
-            return Err(denied(format!(
-                "the session for `{}` names the role `{role}`, which does not exist",
-                session.user
-            )));
-        }
-    }
+    validate_session_roles(catalog, session)?;
     match bound {
         Bound::CreateMaterializedView { plan, .. }
         | Bound::RefreshMaterializedView { plan, .. } => {
@@ -524,9 +603,11 @@ pub fn authorize(catalog: &Catalog, session: &Session, bound: &Bound) -> SpydRes
             suggest.collections.iter().map(|c| c.collection.as_ref()),
         ),
         Bound::GraphMatch(m) => authorize_graph_match(catalog, session, m),
-        Bound::CreateRole(_) | Bound::CreatePolicy(_) | Bound::CreateRulePolicy(_) => {
-            require(catalog, session, "manage", "database", "security")
-        }
+        Bound::CreateRole(_)
+        | Bound::DropRole { .. }
+        | Bound::DropPolicy { .. }
+        | Bound::CreatePolicy(_)
+        | Bound::CreateRulePolicy(_) => require(catalog, session, "manage", "database", "security"),
     }
 }
 
@@ -748,13 +829,15 @@ fn authorize_global_targets<'a>(
 }
 
 /// Whether `session` has `select` permission on `field` of `collection`.
-pub(crate) fn may_select_field(
+pub fn may_select_field(
     catalog: &Catalog,
     session: &Session,
     collection: &str,
     field: &str,
 ) -> bool {
-    session.is_system() || field_allowed(catalog, session, "select", collection, field)
+    session.is_system()
+        || (session_roles_valid(catalog, session)
+            && field_allowed(catalog, session, "select", collection, field))
 }
 
 /// Authorize the body of a trigger under `session`.
@@ -1151,6 +1234,16 @@ pub(crate) fn allowed(
     kind: &str,
     target: &str,
 ) -> bool {
+    allowed_for(catalog, session, privilege, kind, &[target])
+}
+
+pub(crate) fn allowed_for(
+    catalog: &Catalog,
+    session: &Session,
+    privilege: &str,
+    kind: &str,
+    targets: &[&str],
+) -> bool {
     let mut granted = false;
     for role_name in &session.roles {
         let Some(role) = catalog.security().roles.get(role_name) else {
@@ -1160,8 +1253,9 @@ pub(crate) fn allowed(
             let privilege_matches = rule.privileges.iter().any(|candidate| {
                 candidate == "all"
                     || candidate == privilege
-                    || (candidate == "read" && privilege == "select")
-                    || (candidate == "write" && matches!(privilege, "insert" | "update" | "delete"))
+                    || (candidate == "read" && matches!(privilege, "select" | "listen"))
+                    || (candidate == "write"
+                        && matches!(privilege, "insert" | "update" | "delete" | "notify"))
             });
             if !privilege_matches {
                 continue;
@@ -1175,14 +1269,14 @@ pub(crate) fn allowed(
             }
             let kind_matches = rule.object_kind == "all"
                 || rule.object_kind == kind
-                || (rule.object_kind == "database" && kind == "collection");
+                || (rule.object_kind == "database" && matches!(kind, "collection" | "channel"));
             if !kind_matches {
                 continue;
             }
             let target_matches = rule
                 .objects
                 .iter()
-                .any(|object| object == "*" || object == target);
+                .any(|object| object == "*" || targets.contains(&object.as_str()));
             if !target_matches {
                 continue;
             }
@@ -1205,6 +1299,16 @@ pub(crate) fn field_allowed(
     session: &Session,
     privilege: &str,
     collection: &str,
+    field: &str,
+) -> bool {
+    field_allowed_for(catalog, session, privilege, &[collection], field)
+}
+
+pub(crate) fn field_allowed_for(
+    catalog: &Catalog,
+    session: &Session,
+    privilege: &str,
+    targets: &[&str],
     field: &str,
 ) -> bool {
     let mut granted = false;
@@ -1231,7 +1335,7 @@ pub(crate) fn field_allowed(
             let target_matches = rule
                 .objects
                 .iter()
-                .any(|object| object == "*" || object == collection);
+                .any(|object| object == "*" || targets.contains(&object.as_str()));
             if !target_matches {
                 continue;
             }

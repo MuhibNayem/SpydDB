@@ -213,6 +213,14 @@ pub enum Bound {
         name: Name,
     },
     CreateRole(crate::ast::RoleDefinition),
+    DropRole {
+        name: Name,
+        if_exists: bool,
+    },
+    DropPolicy {
+        name: Name,
+        if_exists: bool,
+    },
     CreatePolicy(crate::ast::CollectionPolicy),
     CreateRulePolicy(crate::ast::RulePolicy),
     CreateView {
@@ -2924,6 +2932,14 @@ impl<'a> Analyzer<'a> {
             StatementKind::Suggest(suggest) => self.suggest_statement(suggest),
             StatementKind::GraphMatch(gm) => self.graph_match_statement(gm),
             StatementKind::CreateRole(role) => Ok(Bound::CreateRole(role.clone())),
+            StatementKind::DropRole { name, if_exists } => Ok(Bound::DropRole {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
+            StatementKind::DropPolicy { name, if_exists } => Ok(Bound::DropPolicy {
+                name: name.clone(),
+                if_exists: *if_exists,
+            }),
             StatementKind::CreateRulePolicy(policy) => Ok(Bound::CreateRulePolicy(policy.clone())),
             StatementKind::Policy(policy) => Ok(Bound::CreatePolicy(policy.clone())),
             StatementKind::Audit(audit) => Err(not_available(

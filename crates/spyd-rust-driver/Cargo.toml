@@ -17,8 +17,8 @@ default = []
 async = ["dep:tokio", "dep:tokio-rustls"]
 
 [dependencies]
-spyd-core = { version = "0.1.0", path = "../spyd-core" }
-spyd-wire = { version = "0.1.0", path = "../spyd-wire" }
+spyd-core = { version = "1.0.0-rc.1", path = "../spyd-core" }
+spyd-wire = { version = "1.0.0-rc.1", path = "../spyd-wire" }
 serde_json.workspace = true
 sha2.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

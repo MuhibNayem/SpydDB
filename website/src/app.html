@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>SpydDB Documentation · One Rust Engine. Zero Sidecars.</title>
+    <meta
+      name="description"
+      content="Official documentation for SpydDB: transactional multi-model Rust database with SQL (pgwire), SpydQL, BM25 search, column encryption, SHA-256 audit, OTLP APM, and embedded Web Studio."
+    />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem('spyd_docs_theme');
+          if (saved === 'dark') {
+            document.documentElement.classList.add('dark');
+          }
+        } catch {
+          // ignore storage errors
+        }
+      })();
+    </script>
+    %sveltekit.head%
+  </head>
+  <body class="bg-background text-foreground antialiased selection:bg-primary/20 selection:text-foreground">
+    <div style="display: contents">%sveltekit.body%</div>
+  </body>
+</html>

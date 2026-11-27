@@ -13,7 +13,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 /// Upper bounds, in microseconds, of the latency histogram.
-const LATENCY_BUCKETS_MICROS: [u64; 8] = [
+pub(crate) const LATENCY_BUCKETS_MICROS: [u64; 8] = [
     1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
 ];
 

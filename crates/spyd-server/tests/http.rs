@@ -1295,12 +1295,15 @@ fn studio_assets_session_stats_and_enriched_catalog_enforce_contracts() {
         .unwrap();
     db.execute("policy items_rls on items { filter: value > 0 }")
         .unwrap();
+    db.execute("create role field_reader { grant select(id) on collection(items) }")
+        .unwrap();
 
     let handle = Server::start(
         db,
         engine(directory.path()),
         configuration(vec![
             identity("reader-tok", "alice", &["reader"]),
+            identity("field-tok", "bob", &["field_reader"]),
             identity("admin-tok", "root_admin", &["admin"]),
         ]),
     )
@@ -1423,6 +1426,19 @@ fn studio_assets_session_stats_and_enriched_catalog_enforce_contracts() {
     assert!(reader_cat["schemas"].as_array().unwrap().len() >= 2);
     assert!(reader_cat["roles"].as_array().unwrap().is_empty());
     assert!(reader_cat["policies"].as_array().unwrap().is_empty());
+
+    let field_cat = get_in_database(addr, "/v1/catalog", "spyddb", "field-tok").json();
+    let field_colls = field_cat["collections"].as_array().unwrap();
+    assert_eq!(field_colls.len(), 1);
+    assert_eq!(field_colls[0]["name"], "items");
+    let visible_fields: Vec<&str> = field_colls[0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible_fields, vec!["id"]);
+    assert!(field_cat["views"].as_array().unwrap().is_empty());
 
     let admin_cat = get_in_database(addr, "/v1/catalog", "spyddb", "admin-tok").json();
     assert!(!admin_cat["roles"].as_array().unwrap().is_empty());

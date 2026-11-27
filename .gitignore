@@ -29,6 +29,10 @@ __pycache__/
 node_modules/
 dist/
 *.tsbuildinfo
+.svelte-kit/
+website/build/
+website/src/lib/generated/
+.netlify/
 
 # Generated development certificates, local compose overrides, and keys
 /docker/tls/

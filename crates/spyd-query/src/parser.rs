@@ -809,9 +809,13 @@ impl Parser<'_> {
         if or_replace {
             return self.word_at(3, "procedure")
                 || self.word_at(3, "function")
-                || self.word_at(3, "aggregate");
+                || self.word_at(3, "aggregate")
+                || self.word_at(3, "role")
+                || self.peek_at(3).kind == TokenKind::Keyword(Keyword::Policy);
         }
         self.word_at(1, "view")
+            || self.word_at(1, "role")
+            || self.peek_at(1).kind == TokenKind::Keyword(Keyword::Policy)
             || self.word_at(1, "external")
             || self.word_at(1, "function")
             || self.word_at(1, "procedure")
@@ -1670,7 +1674,19 @@ impl Parser<'_> {
                 self.advance();
                 return self.aggregate_definition(true);
             }
-            return self.unexpected("`procedure`, `function`, or `aggregate` after `or replace`");
+            if self.at_word("role") {
+                self.advance();
+                let mut role = self.role()?;
+                role.replace = true;
+                return Ok(StatementKind::CreateRole(role));
+            }
+            if self.at_keyword(Keyword::Policy) {
+                self.advance();
+                return self.create_policy(true);
+            }
+            return self.unexpected(
+                "`procedure`, `function`, `aggregate`, `role`, or `policy` after `or replace`",
+            );
         }
         match self.kind() {
             TokenKind::Keyword(Keyword::Collection) => {
@@ -1696,7 +1712,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Policy) => {
                 self.advance();
-                Ok(StatementKind::CreateRulePolicy(self.rule_policy()?))
+                self.create_policy(false)
             }
             _ if self.at_word("unique")
                 && self.peek_at(1).kind == TokenKind::Keyword(Keyword::Index) =>
@@ -1862,6 +1878,22 @@ impl Parser<'_> {
 
     fn drop(&mut self) -> SpydResult<StatementKind> {
         self.expect_word("drop")?;
+        if self.at_word("role") {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropRole {
+                name: self.name("the name of the role")?,
+                if_exists,
+            });
+        }
+        if self.at_keyword(Keyword::Policy) {
+            self.advance();
+            let if_exists = self.if_exists()?;
+            return Ok(StatementKind::DropPolicy {
+                name: self.name("the name of the policy")?,
+                if_exists,
+            });
+        }
         if self.at_word("materialized") {
             self.advance();
             self.expect_word("view")?;
@@ -3171,7 +3203,25 @@ impl Parser<'_> {
             });
         }
         self.expect(&TokenKind::RightBrace, "`}`")?;
-        Ok(RoleDefinition { name, rules })
+        Ok(RoleDefinition {
+            name,
+            rules,
+            replace: false,
+        })
+    }
+
+    /// After `create [or replace] policy`: `name on collection { ... }` is a
+    /// row policy, `name { when ... }` a rule policy.
+    fn create_policy(&mut self, replace: bool) -> SpydResult<StatementKind> {
+        if self.peek_at(1).kind == TokenKind::Keyword(Keyword::On) {
+            let name = self.name("the name of the policy")?;
+            let mut policy = self.collection_policy_body(name)?;
+            policy.replace = replace;
+            return Ok(StatementKind::Policy(policy));
+        }
+        let mut policy = self.rule_policy()?;
+        policy.replace = replace;
+        Ok(StatementKind::CreateRulePolicy(policy))
     }
 
     fn rule_policy(&mut self) -> SpydResult<RulePolicy> {
@@ -3203,7 +3253,12 @@ impl Parser<'_> {
             }
         }
         self.expect(&TokenKind::RightBrace, "`}`")?;
-        Ok(RulePolicy { name, rules, log })
+        Ok(RulePolicy {
+            name,
+            rules,
+            log,
+            replace: false,
+        })
     }
 
     /// Whether the current word is `word` followed by a colon.
@@ -3214,6 +3269,11 @@ impl Parser<'_> {
     fn collection_policy(&mut self) -> SpydResult<CollectionPolicy> {
         self.expect_keyword(Keyword::Policy)?;
         let name = self.name("the name of the policy")?;
+        self.collection_policy_body(name)
+    }
+
+    /// `on collection { filter: ... deny where ... mask ... }` after the name.
+    fn collection_policy_body(&mut self, name: Name) -> SpydResult<CollectionPolicy> {
         self.expect_keyword(Keyword::On)?;
         let collection = self.object_name("a collection")?;
         self.expect(&TokenKind::LeftBrace, "`{`")?;
@@ -3269,6 +3329,7 @@ impl Parser<'_> {
             name,
             collection,
             items,
+            replace: false,
         })
     }
 

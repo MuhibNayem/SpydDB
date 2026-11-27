@@ -208,3 +208,206 @@ fn non_aggregate_order_by_keeps_source_columns_and_resolves_output_aliases() {
         ]
     );
 }
+
+#[test]
+fn sql_catalog_views_enforce_collection_field_schema_and_role_permissions() {
+    let dir = TempDir::new().unwrap();
+    let db = open(dir.path());
+    db.execute("create schema hr").unwrap();
+    db.execute(
+        "create collection customers { id: u64 primary, name: text, email: text, ssn: text }",
+    )
+    .unwrap();
+    db.execute("create index by_email on customers (email)")
+        .unwrap();
+    db.execute("create collection orders { id: u64 primary, total: u64 }")
+        .unwrap();
+    db.execute("create collection hr.salaries { id: u64 primary, amount: u64 }")
+        .unwrap();
+    db.execute("create view customer_names as customers | pick id, name")
+        .unwrap();
+
+    db.execute("create role admin { grant all on database(*) }")
+        .unwrap();
+    db.execute("create role limited_reader { grant select(id, name) on collection(customers) }")
+        .unwrap();
+    db.execute(
+        "create role denied_ssn { \
+            grant select on collection(customers) \
+            deny select(ssn) on collection(customers) \
+        }",
+    )
+    .unwrap();
+    db.execute("create role orders_only { grant select on collection(orders) }")
+        .unwrap();
+
+    let text_col = |rows: &[Vec<Value>], col: usize| -> Vec<String> {
+        rows.iter()
+            .map(|r| match &r[col] {
+                Value::Text(s) | Value::String(s) => s.to_string(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. Field-limited reader sees only `customers` and only `id`, `name`.
+    let limited = Session::new("lim", ["limited_reader"]);
+    let tables = db
+        .execute_sql_as(
+            &limited,
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables",
+        )
+        .unwrap();
+    assert_eq!(text_col(&tables.rows, 1), vec!["customers"]);
+
+    let cols = db
+        .execute_sql_as(
+            &limited,
+            "SELECT table_name, column_name FROM information_schema.columns",
+        )
+        .unwrap();
+    assert_eq!(text_col(&cols.rows, 1), vec!["id", "name"]);
+
+    let keys = db
+        .execute_sql_as(
+            &limited,
+            "SELECT table_name, column_name FROM information_schema.key_column_usage",
+        )
+        .unwrap();
+    assert_eq!(text_col(&keys.rows, 1), vec!["id"]);
+
+    let schemata = db
+        .execute_sql_as(&limited, "SELECT schema_name FROM information_schema.schemata")
+        .unwrap();
+    assert_eq!(text_col(&schemata.rows, 0), vec!["public"]);
+
+    let pg_class = db
+        .execute_sql_as(
+            &limited,
+            "SELECT relname, relnatts, relhasindex FROM pg_class",
+        )
+        .unwrap();
+    assert_eq!(
+        pg_class.rows,
+        vec![vec![
+            Value::Text(Arc::from("customers")),
+            Value::I16(2),
+            Value::Bool(false),
+        ]]
+    );
+
+    // Explicit filter on unauthorized table returns empty, including aliased & parameterized forms.
+    let hidden_class = db
+        .execute_sql_as(&limited, "SELECT c.relname FROM pg_class c WHERE c.relname = 'orders'")
+        .unwrap();
+    assert!(hidden_class.rows.is_empty());
+    let hidden_param = db
+        .execute_sql_with_as(
+            &limited,
+            "SELECT relname FROM pg_class WHERE relname = $1",
+            &[Value::Text(Arc::from("orders"))],
+        )
+        .unwrap();
+    // Since `orders` is invisible, parameter does not resolve to `orders`; either empty or only visible tables.
+    assert!(!text_col(&hidden_param.rows, 0).contains(&"orders".to_owned()));
+
+    let pg_attr = db
+        .execute_sql_as(&limited, "SELECT relname, attname FROM pg_attribute")
+        .unwrap();
+    assert_eq!(text_col(&pg_attr.rows, 1), vec!["id", "name"]);
+
+    let pg_roles = db
+        .execute_sql_as(&limited, "SELECT rolname FROM pg_roles")
+        .unwrap();
+    let role_names = text_col(&pg_roles.rows, 0);
+    assert_eq!(role_names, vec!["limited_reader", "lim"]);
+
+    // 2. Explicit field deny hides `ssn` everywhere.
+    let denied = Session::new("den", ["denied_ssn"]);
+    let denied_cols = db
+        .execute_sql_as(
+            &denied,
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'customers'",
+        )
+        .unwrap();
+    assert_eq!(text_col(&denied_cols.rows, 0), vec!["id", "name", "email"]);
+    let denied_attr = db
+        .execute_sql_as(
+            &denied,
+            "SELECT attname FROM pg_attribute WHERE relname = 'customers'",
+        )
+        .unwrap();
+    assert_eq!(text_col(&denied_attr.rows, 0), vec!["id", "name", "email"]);
+
+    // 3. `orders_only` cannot see `customers` via literal WHERE on information_schema or pg_class.
+    let orders_only = Session::new("ord", ["orders_only"]);
+    let no_cust = db
+        .execute_sql_as(
+            &orders_only,
+            "SELECT t.table_name FROM information_schema.tables t WHERE t.table_name = 'customers'",
+        )
+        .unwrap();
+    assert!(no_cust.rows.is_empty());
+
+    // 4. No-role and unknown-role sessions fail closed with zero tables/columns/catalog roles.
+    for empty_sess in [
+        Session::new("nobody", std::iter::empty::<&str>()),
+        Session::new("ghost", ["no_such_role"]),
+    ] {
+        assert!(
+            db.execute_sql_as(&empty_sess, "SELECT table_name FROM information_schema.tables")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(
+            db.execute_sql_as(&empty_sess, "SELECT column_name FROM information_schema.columns")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(
+            db.execute_sql_as(&empty_sess, "SELECT relname FROM pg_class")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(
+            db.execute_sql_as(&empty_sess, "SELECT attname FROM pg_attribute")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        let roles = db
+            .execute_sql_as(&empty_sess, "SELECT rolname FROM pg_roles")
+            .unwrap();
+        assert_eq!(text_col(&roles.rows, 0), vec![empty_sess.user()]);
+    }
+
+    // 5. Manager sees all collections, views, schemas, fields, indexes, and roles.
+    let admin = Session::new("root", ["admin"]);
+    let admin_tables = db
+        .execute_sql_as(&admin, "SELECT table_name FROM information_schema.tables")
+        .unwrap();
+    let names = text_col(&admin_tables.rows, 0);
+    assert!(names.contains(&"customers".to_owned()));
+    assert!(names.contains(&"orders".to_owned()));
+    assert!(names.contains(&"salaries".to_owned()));
+    assert!(names.contains(&"customer_names".to_owned()));
+
+    let admin_schemas = db
+        .execute_sql_as(&admin, "SELECT schema_name FROM information_schema.schemata")
+        .unwrap();
+    let schema_names = text_col(&admin_schemas.rows, 0);
+    assert!(schema_names.contains(&"hr".to_owned()));
+    assert!(schema_names.contains(&"public".to_owned()));
+
+    let admin_roles = db
+        .execute_sql_as(&admin, "SELECT rolname FROM pg_roles")
+        .unwrap();
+    let admin_role_names = text_col(&admin_roles.rows, 0);
+    assert!(admin_role_names.contains(&"admin".to_owned()));
+    assert!(admin_role_names.contains(&"limited_reader".to_owned()));
+    assert!(admin_role_names.contains(&"denied_ssn".to_owned()));
+    assert!(admin_role_names.contains(&"orders_only".to_owned()));
+}

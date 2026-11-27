@@ -68,10 +68,22 @@ pub(crate) struct PgContext {
     pub(crate) pool: Arc<spyd_query::pool::StatementPool>,
 }
 
+const MAX_NOTIFICATION_CHANNEL_BYTES: usize = 63;
+const MAX_NOTIFICATION_PAYLOAD_BYTES: usize = 8000;
+const MAX_LISTENS_PER_CONNECTION: usize = 256;
+const MAX_PENDING_NOTIFICATIONS: usize = 1024;
+
 #[derive(Clone)]
 struct Notification {
     channel: String,
     payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NotificationKey {
+    database: String,
+    tenant: Option<u64>,
+    channel: String,
 }
 
 struct NotificationListener {
@@ -81,58 +93,69 @@ struct NotificationListener {
 
 #[derive(Default)]
 pub(crate) struct NotificationHub {
-    listeners: parking_lot::Mutex<HashMap<String, Vec<NotificationListener>>>,
+    listeners: parking_lot::Mutex<HashMap<NotificationKey, Vec<NotificationListener>>>,
 }
 
 impl NotificationHub {
-    fn subscribe(&self, id: u32, channel: &str, sender: Sender<Notification>) {
+    fn subscribe(&self, id: u32, key: NotificationKey, sender: Sender<Notification>) {
         let mut listeners = self.listeners.lock();
-        let entries = listeners.entry(channel.to_owned()).or_default();
+        let entries = listeners.entry(key).or_default();
         if entries.iter().all(|entry| entry.id != id) {
             entries.push(NotificationListener { id, sender });
         }
     }
 
-    fn unsubscribe(&self, id: u32, channel: Option<&str>) {
+    fn unsubscribe(&self, id: u32, database: &str, tenant: Option<u64>, channel: Option<&str>) {
         let mut listeners = self.listeners.lock();
         match channel {
             Some(channel) => {
-                if let Some(entries) = listeners.get_mut(channel) {
+                let key = NotificationKey {
+                    database: database.to_owned(),
+                    tenant,
+                    channel: channel.to_owned(),
+                };
+                if let Some(entries) = listeners.get_mut(&key) {
                     entries.retain(|entry| entry.id != id);
                     if entries.is_empty() {
-                        listeners.remove(channel);
+                        listeners.remove(&key);
                     }
                 }
             }
             None => {
-                for entries in listeners.values_mut() {
-                    entries.retain(|entry| entry.id != id);
+                for (key, entries) in listeners.iter_mut() {
+                    if key.database == database && key.tenant == tenant {
+                        entries.retain(|entry| entry.id != id);
+                    }
                 }
                 listeners.retain(|_, entries| !entries.is_empty());
             }
         }
     }
 
-    fn notify(&self, channel: &str, payload: &str) {
+    fn notify(&self, key: &NotificationKey, payload: &str) {
         let mut listeners = self.listeners.lock();
-        if let Some(entries) = listeners.get_mut(channel) {
+        if let Some(entries) = listeners.get_mut(key) {
             entries.retain(|entry| {
                 entry
                     .sender
                     .send(Notification {
-                        channel: channel.to_owned(),
+                        channel: key.channel.clone(),
                         payload: payload.to_owned(),
                     })
                     .is_ok()
             });
             if entries.is_empty() {
-                listeners.remove(channel);
+                listeners.remove(key);
             }
         }
     }
 
     fn remove(&self, id: u32) {
-        self.unsubscribe(id, None);
+        let mut listeners = self.listeners.lock();
+        for entries in listeners.values_mut() {
+            entries.retain(|entry| entry.id != id);
+        }
+        listeners.retain(|_, entries| !entries.is_empty());
     }
 }
 
@@ -1364,6 +1387,22 @@ enum NotificationCommand {
     Notify(String, String),
 }
 
+fn validate_notification_channel(channel: &str) -> Result<(), SqlError> {
+    if channel.contains('\0') {
+        return Err(SqlError::new(
+            "22023",
+            "notification channel must not contain NUL bytes",
+        ));
+    }
+    if channel.len() > MAX_NOTIFICATION_CHANNEL_BYTES {
+        return Err(SqlError::new(
+            "42602",
+            format!("notification channel name exceeds {MAX_NOTIFICATION_CHANNEL_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 fn notification_command(sql: &str) -> Option<Result<NotificationCommand, SqlError>> {
     let text = sql.trim().trim_end_matches(';').trim();
     let (keyword, rest) = text.split_once(char::is_whitespace)?;
@@ -1372,6 +1411,9 @@ fn notification_command(sql: &str) -> Option<Result<NotificationCommand, SqlErro
             let channel = notification_name(rest);
             if channel.is_empty() {
                 return Some(Err(SqlError::new("42601", "LISTEN needs a channel")));
+            }
+            if let Err(error) = validate_notification_channel(&channel) {
+                return Some(Err(error));
             }
             NotificationCommand::Listen(channel)
         }
@@ -1387,6 +1429,9 @@ fn notification_command(sql: &str) -> Option<Result<NotificationCommand, SqlErro
                         "UNLISTEN needs a channel or `*`",
                     )));
                 }
+                if let Err(error) = validate_notification_channel(&channel) {
+                    return Some(Err(error));
+                }
                 NotificationCommand::Unlisten(Some(channel))
             }
         }
@@ -1396,6 +1441,9 @@ fn notification_command(sql: &str) -> Option<Result<NotificationCommand, SqlErro
             if channel.is_empty() {
                 return Some(Err(SqlError::new("42601", "NOTIFY needs a channel")));
             }
+            if let Err(error) = validate_notification_channel(&channel) {
+                return Some(Err(error));
+            }
             let payload = payload.trim();
             let payload =
                 if payload.starts_with('\'') && payload.ends_with('\'') && payload.len() >= 2 {
@@ -1403,6 +1451,18 @@ fn notification_command(sql: &str) -> Option<Result<NotificationCommand, SqlErro
                 } else {
                     payload.to_owned()
                 };
+            if payload.contains('\0') {
+                return Some(Err(SqlError::new(
+                    "22023",
+                    "notification payload must not contain NUL bytes",
+                )));
+            }
+            if payload.len() > MAX_NOTIFICATION_PAYLOAD_BYTES {
+                return Some(Err(SqlError::new(
+                    "22023",
+                    format!("notification payload exceeds {MAX_NOTIFICATION_PAYLOAD_BYTES} bytes"),
+                )));
+            }
             NotificationCommand::Notify(channel, payload)
         }
         _ => return None,
@@ -1712,8 +1772,30 @@ impl Connection {
         result.map_err(engine_error)
     }
 
+    fn notification_key(&self, channel: String) -> NotificationKey {
+        NotificationKey {
+            database: self.session.database_name().to_owned(),
+            tenant: self.session.tenant(),
+            channel,
+        }
+    }
+
     fn drain_notifications(&mut self) -> io::Result<()> {
+        let mut catalog = None;
         while let Ok(notification) = self.notification_receiver.try_recv() {
+            let cat = catalog.get_or_insert_with(|| self.database.catalog());
+            if spyd_query::security::authorize_listen(cat, &self.session, &notification.channel)
+                .is_err()
+            {
+                self.listened.remove(&notification.channel);
+                self.notifications.unsubscribe(
+                    self.backend_pid,
+                    self.session.database_name(),
+                    self.session.tenant(),
+                    Some(&notification.channel),
+                );
+                continue;
+            }
             let mut body =
                 Vec::with_capacity(4 + notification.channel.len() + notification.payload.len() + 2);
             body.extend_from_slice(&self.backend_pid.to_be_bytes());
@@ -1729,10 +1811,24 @@ impl Connection {
     fn run_notification_command(&mut self, command: NotificationCommand) -> Result<(), SqlError> {
         match command {
             NotificationCommand::Listen(channel) => {
+                let catalog = self.database.catalog();
+                spyd_query::security::authorize_listen(&catalog, &self.session, &channel)
+                    .map_err(engine_error)?;
+                if !self.listened.contains(&channel)
+                    && self.listened.len() >= MAX_LISTENS_PER_CONNECTION
+                {
+                    return Err(SqlError::new(
+                        "54000",
+                        format!(
+                            "cannot listen on more than {MAX_LISTENS_PER_CONNECTION} channels per connection"
+                        ),
+                    ));
+                }
                 if self.listened.insert(channel.clone()) {
+                    let key = self.notification_key(channel);
                     self.notifications.subscribe(
                         self.backend_pid,
-                        &channel,
+                        key,
                         self.notification_sender.clone(),
                     );
                 }
@@ -1742,21 +1838,42 @@ impl Connection {
                 match channel {
                     Some(channel) => {
                         self.listened.remove(&channel);
-                        self.notifications
-                            .unsubscribe(self.backend_pid, Some(&channel));
+                        self.notifications.unsubscribe(
+                            self.backend_pid,
+                            self.session.database_name(),
+                            self.session.tenant(),
+                            Some(&channel),
+                        );
                     }
                     None => {
                         self.listened.clear();
-                        self.notifications.unsubscribe(self.backend_pid, None);
+                        self.notifications.unsubscribe(
+                            self.backend_pid,
+                            self.session.database_name(),
+                            self.session.tenant(),
+                            None,
+                        );
                     }
                 }
                 self.command_complete("UNLISTEN")
             }
             NotificationCommand::Notify(channel, payload) => {
+                let catalog = self.database.catalog();
+                spyd_query::security::authorize_notify(&catalog, &self.session, &channel)
+                    .map_err(engine_error)?;
                 if self.transaction_handle.is_some() {
+                    if self.pending_notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+                        return Err(SqlError::new(
+                            "54000",
+                            format!(
+                                "cannot queue more than {MAX_PENDING_NOTIFICATIONS} notifications per transaction"
+                            ),
+                        ));
+                    }
                     self.pending_notifications.push((channel, payload));
                 } else {
-                    self.notifications.notify(&channel, &payload);
+                    let key = self.notification_key(channel);
+                    self.notifications.notify(&key, &payload);
                 }
                 self.command_complete("NOTIFY")
             }
@@ -1764,8 +1881,18 @@ impl Connection {
     }
 
     fn flush_pending_notifications(&mut self) {
+        let catalog = self.database.catalog();
+        let database = self.session.database_name().to_owned();
+        let tenant = self.session.tenant();
         for (channel, payload) in self.pending_notifications.drain(..) {
-            self.notifications.notify(&channel, &payload);
+            if spyd_query::security::authorize_notify(&catalog, &self.session, &channel).is_ok() {
+                let key = NotificationKey {
+                    database: database.clone(),
+                    tenant,
+                    channel,
+                };
+                self.notifications.notify(&key, &payload);
+            }
         }
     }
 
@@ -3686,6 +3813,9 @@ fn engine_error(error: SpydError) -> SqlError {
         }
         SpydError::Query(spyd_core::error::QueryError::DeadlockDetected(message)) => {
             SqlError::new("40P01", message)
+        }
+        SpydError::Query(spyd_core::error::QueryError::PermissionDenied(message)) => {
+            SqlError::new("42501", message)
         }
         SpydError::Query(query) => {
             let message = query.to_string();

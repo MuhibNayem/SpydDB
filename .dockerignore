@@ -10,6 +10,7 @@ fuzz
 dashboards
 examples
 scripts
+website
 **/node_modules
 **/__pycache__
 *.md

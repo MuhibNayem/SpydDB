@@ -7,6 +7,11 @@
   import { Kbd } from "$lib/components/ui/kbd";
   import AppSidebar from "./AppSidebar.svelte";
   import DatabaseSwitcher from "./DatabaseSwitcher.svelte";
+  import ClusterSwitcher from "./ClusterSwitcher.svelte";
+  import Globe from "@lucide/svelte/icons/globe";
+  import { auth } from "$lib/session.svelte";
+  import { ENVIRONMENT_LABEL, fleet } from "$lib/fleet.svelte";
+  import { toast } from "svelte-sonner";
   import CommandPalette from "./CommandPalette.svelte";
   import { navItem } from "$lib/nav";
   import { router } from "$lib/router.svelte";
@@ -71,9 +76,36 @@
           <span>Go to…</span>
           <Kbd class="ms-auto">{isMac ? "⌘" : "Ctrl"} K</Kbd>
         </button>
+        <ClusterSwitcher />
         <DatabaseSwitcher />
       </div>
     </header>
+    {#if auth.cluster}
+      {@const viewed = fleet.clusters.find((cluster) => cluster.name === auth.cluster)}
+      <div
+        class="flex items-center gap-2 border-b bg-accent/60 px-4 py-1.5 text-xs text-accent-foreground"
+        role="status"
+      >
+        <Globe class="size-3.5 shrink-0" />
+        <span>
+          Viewing the linked cluster <span class="font-medium">{auth.cluster}</span>{viewed
+            ? ` · ${ENVIRONMENT_LABEL[viewed.environment]}`
+            : ""}. Everything you do here runs there, with your own permissions on that cluster.
+        </span>
+        <button
+          type="button"
+          class="ms-auto rounded px-2 py-0.5 font-medium hover:bg-background/60"
+          onclick={() =>
+            auth
+              .switchCluster("")
+              .catch((error: unknown) =>
+                toast.error(error instanceof Error ? error.message : "Could not switch back."),
+              )}
+        >
+          Back to this cluster
+        </button>
+      </div>
+    {/if}
     <main class="flex min-h-0 flex-1 flex-col overflow-y-auto">
       {@render children()}
     </main>

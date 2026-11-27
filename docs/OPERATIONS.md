@@ -409,6 +409,98 @@ shutdown drain as the other transports. `grpc_max_request_bytes`,
 bound a call. The integration proof is
 `cargo test -p spyd-server --test grpc`.
 
+## Fleet monitoring and linked clusters
+
+One Studio can watch and browse every cluster linked to its server.
+
+**Linking.** `POST /v1/cluster/links` (cluster administrators) takes `name`,
+`seed_urls`, and optionally:
+
+| Field | Meaning |
+|---|---|
+| `auth_token` | Credential for CCR and for `link_token` browsing. Never returned. |
+| `telemetry_token` | Least-privilege credential for the fleet stream (a `monitor` role on the linked cluster). Falls back to `auth_token`. |
+| `auth_mode` | `caller_token` (default): the operator's own bearer token is forwarded, so the linked cluster applies that person's roles, policies, and audit identity. Needs a shared identity provider or token list. `link_token`: the link credential is used, and only cluster administrators may browse. |
+| `environment` | `production` (default), `staging`, `development`, or `local`. A production link to another host must use `https://`. |
+| `ca_cert_pem` | A private CA for the linked cluster's certificates (64 KiB at most). |
+| `certificate_pin` | SHA-256 of the linked cluster's leaf certificate (64 hex characters), checked in addition to the chain. |
+| `pin_only` | Trust the pinned certificate alone, for self-signed peers. Needs a pin. |
+| `sync_security` | Share roles and policies with this cluster (see below). |
+| `inbound_user` | For a cluster that dials in (below): the identity it signs in as. With it, `seed_urls` may be empty. |
+
+Every connection to a link resolves the host and checks each address before
+connecting: cloud metadata, link-local, unspecified, broadcast, and multicast
+addresses are always refused. `cluster_allowed_cidrs` (server configuration)
+further confines links to the listed networks.
+
+**Watching.** Every server publishes a summary of itself, built from counters
+it keeps in memory, on `GET /v1/cluster/telemetry/stream` (cluster
+administrators and `monitor` roles). A hub follows that stream over one
+connection per link; all links share one two-thread runtime, reconnect with
+exponential backoff and full jitter, and stagger their first connects.
+`GET /v1/cluster/fleet` returns the latest state of every cluster (`offset`,
+`limit`), and `GET /v1/cluster/fleet/stream` pushes changes, coalesced twice a
+second, to the Studio. Event streams are served by one thread off the HTTP
+workers, so they never use a request slot; `max_fleet_subscribers` (default
+256) caps how many may be open.
+
+**Clusters that dial in.** A cluster the hub cannot reach (behind NAT or an
+outbound-only firewall) publishes instead. On the hub, create a link with no
+`seed_urls` and an `inbound_user`; on the cluster, set `fleet_publish` in its
+server configuration:
+
+```json
+"fleet_publish": {
+  "hub_url": "https://hub.example:8443",
+  "token": "<a token on the hub whose user is the link's inbound_user>",
+  "name": "edge-eu",
+  "certificate_pin": "<optional SHA-256 of the hub's certificate>"
+}
+```
+
+The cluster opens `GET /v1/cluster/fleet/publish` with `X-Spyd-Cluster-Name`
+and then writes its summary every two seconds on that one connection,
+reconnecting with jittered backoff. The hub accepts it only when the signed-in
+user is that link's `inbound_user` (any other identity or unknown name gets
+the same `403`), reads it on a small dedicated thread rather than an HTTP
+worker, applies at most two updates a second, and drops a publisher that is
+silent for 45 seconds. A newer connection for the same name replaces the
+older one. Such a cluster is shown as watch only: the hub has no address for
+it, so it cannot be browsed and cannot share roles and policies.
+
+**Browsing.** A request with `X-Spyd-Cluster: <link>` is forwarded to that
+link. Only Studio routes are forwarded (never sign-in, health, catalog
+replication, security apply, or streams); a forwarded request carries
+`X-Spyd-Proxy-Hop` and cannot be forwarded again; a remote `401` comes back as
+`502 remote_cluster_unauthorized`; at most `max_cluster_proxy_requests`
+(default 32) are in flight.
+
+## Shared roles and policies
+
+A distributed query runs on every node under that node's own roles and row
+policies. Two mechanisms keep a node from ever answering under different
+rules:
+
+* **The guard (always on).** A coordinator sends the fingerprint of the rules
+  that decide each forwarded statement. A node whose fingerprint differs
+  answers `409 security_mismatch` instead of data.
+* **Sharing (opt-in).** `PUT /v1/cluster/security/sync` with
+  `{"node_id": "...", "enabled": true}` or `{"link": "...", "enabled": true}`
+  opts a node or a linked cluster in. A role or policy change on an opted-in
+  node reaches every other opted-in node before the statement is acknowledged;
+  opted-in links are told at once in the background. A gossip round (one peer
+  per node every few seconds) repairs anything a down node missed, and a
+  coordinator that meets a stale opted-in node repairs it and retries once.
+  Concurrent changes on two nodes keep the newer one (version, then time,
+  then content hash). `GET /v1/cluster/security/sync` shows who shares and the
+  last outcome for each peer.
+
+Security statements: `create [or replace] role`, `drop role [if exists]`,
+`create [or replace] policy name on collection { ... }` (row policy),
+`create [or replace] policy name { when ... then ... }` (access rule), and
+`drop policy [if exists]`. The last role that can manage security cannot be
+dropped or replaced without that permission.
+
 ## Consistency qualification
 
 `cargo test -p spyd-query --test consistency` runs a deterministic

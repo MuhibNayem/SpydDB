@@ -318,8 +318,8 @@ fn data_rows(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
 fn pgwire_listen_and_notify_deliver_across_connections() {
     let directory = TempDir::new().unwrap();
     let (_handle, port) = start(directory.path());
-    let mut listener = connect(port);
-    let mut notifier = connect(port);
+    let mut listener = connect_as(port, "admin", "admin-secret");
+    let mut notifier = connect_as(port, "admin", "admin-secret");
 
     let listen = simple(&mut listener, "LISTEN alerts");
     assert_no_error(&listen);
@@ -345,8 +345,8 @@ fn pgwire_listen_and_notify_deliver_across_connections() {
 fn pgwire_idle_listener_receives_notification_without_a_command() {
     let directory = TempDir::new().unwrap();
     let (_handle, port) = start(directory.path());
-    let mut listener = connect(port);
-    let mut notifier = connect(port);
+    let mut listener = connect_as(port, "admin", "admin-secret");
+    let mut notifier = connect_as(port, "admin", "admin-secret");
 
     assert_no_error(&simple(&mut listener, "LISTEN idle_alerts"));
     assert_no_error(&simple(&mut notifier, "NOTIFY idle_alerts, 'wake'"));
@@ -369,8 +369,8 @@ fn pgwire_idle_listener_receives_notification_without_a_command() {
 fn pgwire_notify_is_deferred_until_commit() {
     let directory = TempDir::new().unwrap();
     let (_handle, port) = start(directory.path());
-    let mut listener = connect(port);
-    let mut notifier = connect(port);
+    let mut listener = connect_as(port, "admin", "admin-secret");
+    let mut notifier = connect_as(port, "admin", "admin-secret");
     assert_no_error(&simple(&mut listener, "LISTEN tx_alerts"));
     assert_no_error(&simple(&mut notifier, "BEGIN"));
     assert_no_error(&simple(&mut notifier, "NOTIFY tx_alerts, 'committed'"));
@@ -1668,4 +1668,329 @@ fn pgwire_join_of_multi_clause_skip_locked_self_join_and_outer_join_rules() {
 
     drop((admin, worker, probe));
     server.shutdown();
+}
+
+#[test]
+fn pgwire_catalog_views_filter_by_caller_permissions() {
+    let directory = TempDir::new().unwrap();
+    let engine = config(directory.path());
+    let database = Arc::new(Database::open(&engine).unwrap());
+    database
+        .execute("create collection items { id: u64 primary, value: i64 }")
+        .unwrap();
+    database
+        .execute("create collection customers { id: u64 primary, name: text, secret: text }")
+        .unwrap();
+    database.execute("create schema sales").unwrap();
+    database
+        .execute("create collection sales.orders { id: u64 primary, total: u64 }")
+        .unwrap();
+    database
+        .execute("create role reader { grant select on collection(items) }")
+        .unwrap();
+    database
+        .execute("create role field_reader { grant select(id, name) on collection(customers) }")
+        .unwrap();
+    database
+        .execute("create role admin { grant all on database(*) }")
+        .unwrap();
+    let server_config = ServerConfig {
+        pgwire_bind: Some("127.0.0.1:0".to_owned()),
+        tokens: vec![
+            ClientIdentity {
+                token: "secret".to_owned(),
+                user: "tester".to_owned(),
+                roles: vec!["reader".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "field-secret".to_owned(),
+                user: "field_user".to_owned(),
+                roles: vec!["field_reader".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "admin-secret".to_owned(),
+                user: "admin".to_owned(),
+                roles: vec!["admin".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+        ],
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(database, engine, server_config).unwrap();
+    let port = handle.pgwire_address().expect("pgwire listener").port();
+
+    let mut reader = connect_as(port, "tester", "secret");
+    let tables = data_rows(&simple(
+        &mut reader,
+        "SELECT table_name FROM information_schema.tables",
+    ));
+    assert_eq!(tables, vec![vec![Some("items".to_owned())]]);
+    let cols = data_rows(&simple(
+        &mut reader,
+        "SELECT table_name, column_name FROM information_schema.columns",
+    ));
+    assert_eq!(
+        cols,
+        vec![
+            vec![Some("items".to_owned()), Some("id".to_owned())],
+            vec![Some("items".to_owned()), Some("value".to_owned())],
+        ]
+    );
+    let classes = data_rows(&simple(&mut reader, "SELECT relname FROM pg_class"));
+    assert_eq!(classes, vec![vec![Some("items".to_owned())]]);
+    let roles = data_rows(&simple(&mut reader, "SELECT rolname FROM pg_roles"));
+    assert_eq!(
+        roles,
+        vec![
+            vec![Some("reader".to_owned())],
+            vec![Some("tester".to_owned())],
+        ]
+    );
+
+    let mut field_user = connect_as(port, "field_user", "field-secret");
+    let fcols = data_rows(&simple(
+        &mut field_user,
+        "SELECT column_name FROM information_schema.columns",
+    ));
+    assert_eq!(
+        fcols,
+        vec![vec![Some("id".to_owned())], vec![Some("name".to_owned())]]
+    );
+    let fclass = data_rows(&simple(
+        &mut field_user,
+        "SELECT relname, relnatts FROM pg_class",
+    ));
+    assert_eq!(
+        fclass,
+        vec![vec![Some("customers".to_owned()), Some("2".to_owned())]]
+    );
+
+    let mut admin = connect_as(port, "admin", "admin-secret");
+    let admin_tables: Vec<String> = data_rows(&simple(
+        &mut admin,
+        "SELECT table_name FROM information_schema.tables",
+    ))
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect();
+    assert!(admin_tables.contains(&"items".to_owned()));
+    assert!(admin_tables.contains(&"customers".to_owned()));
+    assert!(admin_tables.contains(&"orders".to_owned()));
+
+    drop((reader, field_user, admin));
+    handle.shutdown();
+}
+
+#[test]
+fn pgwire_listen_and_notify_enforce_rbac_tenant_and_database_isolation() {
+    let directory = TempDir::new().unwrap();
+    let mut engine_alpha = config(directory.path());
+    engine_alpha.storage.data_dir = directory.path().join("alpha");
+    let mut engine_beta = config(directory.path());
+    engine_beta.storage.data_dir = directory.path().join("beta");
+
+    let db_alpha = Arc::new(Database::open(&engine_alpha).unwrap());
+    let db_beta = Arc::new(Database::open(&engine_beta).unwrap());
+
+    for db in [&db_alpha, &db_beta] {
+        db.execute("create role admin { grant all on database(*) }")
+            .unwrap();
+        db.execute("create role reader { grant select on collection(*) }")
+            .unwrap();
+        db.execute(
+            "create role listen_only { \
+                grant listen on channel(*) \
+                deny listen on channel(restricted) \
+            }",
+        )
+        .unwrap();
+        db.execute("create role notify_only { grant notify on channel(alerts) }")
+            .unwrap();
+    }
+
+    let databases = Databases::new("alpha", Arc::clone(&db_alpha)).with("beta", db_beta);
+
+    let server_config = ServerConfig {
+        pgwire_bind: Some("127.0.0.1:0".to_owned()),
+        tokens: vec![
+            ClientIdentity {
+                token: "admin-tok".to_owned(),
+                user: "admin".to_owned(),
+                roles: vec!["admin".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "reader-tok".to_owned(),
+                user: "reader_user".to_owned(),
+                roles: vec!["reader".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "nobody-tok".to_owned(),
+                user: "nobody".to_owned(),
+                roles: vec![],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "sub-t1-tok".to_owned(),
+                user: "sub_t1".to_owned(),
+                roles: vec!["listen_only".to_owned()],
+                tenant: Some(1),
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "sub-t2-tok".to_owned(),
+                user: "sub_t2".to_owned(),
+                roles: vec!["listen_only".to_owned()],
+                tenant: Some(2),
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "sub-none-tok".to_owned(),
+                user: "sub_none".to_owned(),
+                roles: vec!["listen_only".to_owned()],
+                tenant: None,
+                attributes: Default::default(),
+            },
+            ClientIdentity {
+                token: "pub-t1-tok".to_owned(),
+                user: "pub_t1".to_owned(),
+                roles: vec!["notify_only".to_owned()],
+                tenant: Some(1),
+                attributes: Default::default(),
+            },
+        ],
+        ..ServerConfig::default()
+    };
+
+    let handle = Server::start_with_databases(databases, engine_alpha, server_config).unwrap();
+    let port = handle.pgwire_address().expect("pgwire listener").port();
+
+    // 1. Unauthorized roles fail closed with SQLSTATE 42501.
+    let mut reader = connect_to(port, "reader_user", "reader-tok", "alpha");
+    assert!(has_sqlstate(&simple(&mut reader, "LISTEN alerts"), "42501"));
+    assert!(has_sqlstate(
+        &simple(&mut reader, "NOTIFY alerts, 'x'"),
+        "42501"
+    ));
+
+    let mut nobody = connect_to(port, "nobody", "nobody-tok", "alpha");
+    assert!(has_sqlstate(&simple(&mut nobody, "LISTEN alerts"), "42501"));
+    assert!(has_sqlstate(
+        &simple(&mut nobody, "NOTIFY alerts, 'x'"),
+        "42501"
+    ));
+
+    let mut sub_t1 = connect_to(port, "sub_t1", "sub-t1-tok", "alpha");
+    let mut sub_t2 = connect_to(port, "sub_t2", "sub-t2-tok", "alpha");
+    let mut sub_none = connect_to(port, "sub_none", "sub-none-tok", "alpha");
+    let mut pub_t1 = connect_to(port, "pub_t1", "pub-t1-tok", "alpha");
+    let mut admin_alpha = connect_to(port, "admin", "admin-tok", "alpha");
+    let mut admin_beta = connect_to(port, "admin", "admin-tok", "beta");
+
+    // 2. Explicit deny & separation of listen vs notify privileges.
+    assert!(has_sqlstate(
+        &simple(&mut sub_t1, "LISTEN restricted"),
+        "42501"
+    ));
+    assert!(has_sqlstate(
+        &simple(&mut sub_t1, "NOTIFY alerts, 'nope'"),
+        "42501"
+    ));
+    assert!(has_sqlstate(
+        &simple(&mut pub_t1, "LISTEN alerts"),
+        "42501"
+    ));
+    assert!(has_sqlstate(
+        &simple(&mut pub_t1, "NOTIFY other, 'nope'"),
+        "42501"
+    ));
+
+    // 3. Channel/payload bounds checks.
+    let long_chan = "c".repeat(64);
+    assert!(has_sqlstate(
+        &simple(&mut admin_alpha, &format!("LISTEN {long_chan}")),
+        "42602"
+    ));
+    let long_payload = "p".repeat(8001);
+    assert!(has_sqlstate(
+        &simple(&mut admin_alpha, &format!("NOTIFY alerts, '{long_payload}'")),
+        "22023"
+    ));
+
+    // 4. Tenant isolation: tenant 1 notification delivers ONLY to tenant 1 listener.
+    assert_no_error(&simple(&mut sub_t1, "LISTEN alerts"));
+    assert_no_error(&simple(&mut sub_t2, "LISTEN alerts"));
+    assert_no_error(&simple(&mut sub_none, "LISTEN alerts"));
+    assert_no_error(&simple(&mut pub_t1, "NOTIFY alerts, 'tenant1-msg'"));
+
+    let t1_msgs = simple(&mut sub_t1, "SELECT 1");
+    assert!(
+        t1_msgs
+            .iter()
+            .any(|(kind, body)| *kind == b'A' && body.ends_with(b"tenant1-msg\0")),
+        "tenant 1 listener should receive tenant 1 payload: {t1_msgs:?}"
+    );
+    let t2_msgs = simple(&mut sub_t2, "SELECT 1");
+    assert!(
+        !t2_msgs.iter().any(|(kind, _)| *kind == b'A'),
+        "tenant 2 listener must not receive tenant 1 notification: {t2_msgs:?}"
+    );
+    let none_msgs = simple(&mut sub_none, "SELECT 1");
+    assert!(
+        !none_msgs.iter().any(|(kind, _)| *kind == b'A'),
+        "tenant-less listener must not receive tenant 1 notification: {none_msgs:?}"
+    );
+
+    // 5. Database isolation: `alpha` notification delivers to `alpha`, never `beta`.
+    assert_no_error(&simple(&mut admin_beta, "LISTEN alerts"));
+    assert_no_error(&simple(&mut admin_alpha, "NOTIFY alerts, 'alpha-msg'"));
+    let beta_msgs = simple(&mut admin_beta, "SELECT 1");
+    assert!(
+        !beta_msgs.iter().any(|(kind, _)| *kind == b'A'),
+        "beta listener must not receive alpha notification: {beta_msgs:?}"
+    );
+    let alpha_none_msgs = simple(&mut sub_none, "SELECT 1");
+    assert!(
+        alpha_none_msgs
+            .iter()
+            .any(|(kind, body)| *kind == b'A' && body.ends_with(b"alpha-msg\0")),
+        "alpha tenant-less listener should receive alpha payload: {alpha_none_msgs:?}"
+    );
+
+    // 6. Live revocation stops queued delivery and subsequent LISTEN.
+    db_alpha
+        .execute("create or replace role listen_only { deny listen on channel(alerts) }")
+        .unwrap();
+    assert_no_error(&simple(&mut admin_alpha, "NOTIFY alerts, 'after-revoke'"));
+    let revoked_msgs = simple(&mut sub_none, "SELECT 1");
+    assert!(
+        !revoked_msgs.iter().any(|(kind, _)| *kind == b'A'),
+        "revoked listener must not receive notification: {revoked_msgs:?}"
+    );
+    assert!(has_sqlstate(
+        &simple(&mut sub_none, "LISTEN alerts"),
+        "42501"
+    ));
+
+    drop((
+        reader,
+        nobody,
+        sub_t1,
+        sub_t2,
+        sub_none,
+        pub_t1,
+        admin_alpha,
+        admin_beta,
+    ));
+    handle.shutdown();
 }

@@ -22,16 +22,16 @@ use spyd_query::ast::{
 use spyd_query::parse_statement;
 use spyd_query::security::Session;
 use spyd_query::sharding::{
-    CcrSubscription, ClusterLink, ClusterNode, ConflictPolicy, MigrationPhase, NodeRole,
-    NodeStatus, SHARD_NAMESPACE, ShardCatalog, ShardDescriptor, ShardMigration, ShardStrategy,
-    ShardedCollection, compare_shard_keys, create_initial_shards, normalize_collection_name,
-    normalize_http_url, prune_shards, validate_cluster_ident,
+    CcrSubscription, ClusterEnvironment, ClusterLink, ClusterNode, ConflictPolicy, LinkAuthMode,
+    MigrationPhase, NodeRole, NodeStatus, SHARD_NAMESPACE, ShardCatalog, ShardDescriptor,
+    ShardMigration, ShardStrategy, ShardedCollection, compare_shard_keys, create_initial_shards,
+    normalize_collection_name, normalize_http_url, prune_shards, validate_cluster_ident,
 };
 use spyd_storage::StorageEngine;
 
 use crate::apm_api::datum_to_json;
 use crate::http::{HttpContext, HttpRequest, HttpResponse, error_response, is_json};
-use crate::outbound::send_http;
+use crate::outbound::{AddressPolicy, OutboundOptions, OutboundTls, send_http, send_http_with};
 use crate::replication_api::ensure_not_fenced;
 
 pub(crate) const CLUSTER_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -163,6 +163,10 @@ pub(crate) struct ClusterRuntimeState {
     pub tx_lock: Mutex<()>,
     /// The Raft groups this server takes part in, when it is replicated.
     pub replication: RwLock<Option<Arc<crate::config::ReplicationCluster>>>,
+    /// Networks cluster links may reach (`cluster_allowed_cidrs`).
+    pub allowed_networks: RwLock<Vec<(std::net::IpAddr, u8)>>,
+    /// Requests being forwarded to linked clusters right now.
+    pub proxy_inflight: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ClusterRuntimeState {
@@ -172,6 +176,8 @@ impl Default for ClusterRuntimeState {
             seed_health: Mutex::new(SeedHealthTracker::default()),
             tx_lock: Mutex::new(()),
             replication: RwLock::new(None),
+            allowed_networks: RwLock::new(Vec::new()),
+            proxy_inflight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -185,6 +191,29 @@ impl ClusterRuntimeState {
         let mut map = self.shard_write_fences.write();
         Arc::clone(map.entry(key).or_insert_with(|| Arc::new(RwLock::new(()))))
     }
+}
+
+/// The trust and address policy for calls to `link`: its private CA and pin,
+/// the always-on metadata block list, and the configured allowlist.
+pub(crate) fn link_outbound_options(
+    runtime: Option<&ClusterRuntimeState>,
+    link: &ClusterLink,
+) -> std::result::Result<OutboundOptions, String> {
+    let pin = match link.certificate_pin.as_deref() {
+        Some(pin) => Some(OutboundTls::parse_pin(pin)?),
+        None => None,
+    };
+    let allow = runtime
+        .map(|rt| rt.allowed_networks.read().clone())
+        .unwrap_or_default();
+    Ok(OutboundOptions {
+        tls: OutboundTls {
+            ca_pem: link.ca_cert_pem.clone(),
+            pin,
+            pin_only: link.pin_only,
+        },
+        addresses: AddressPolicy::peers(allow),
+    })
 }
 
 pub(crate) fn call_cluster_link(
@@ -206,6 +235,7 @@ pub(crate) fn call_cluster_link(
             format!("cluster link `{}` has no seed_urls", link.name),
         ));
     }
+    let options = link_outbound_options(runtime, link).map_err(|e| (502, e))?;
     let auth_hdr = (!link.auth_token.is_empty()).then(|| format!("Bearer {}", link.auth_token));
     let mut headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 2);
     if body.is_some() {
@@ -219,7 +249,14 @@ pub(crate) fn call_cluster_link(
     let mut last_err: (u16, String) = (502, format!("no seeds succeeded for `{}`", link.name));
     for seed in urls {
         let full_url = format!("{}{}", seed.trim_end_matches('/'), path);
-        match send_http(&full_url, method, &headers, body, CLUSTER_HTTP_TIMEOUT) {
+        match send_http_with(
+            &full_url,
+            method,
+            &headers,
+            body,
+            CLUSTER_HTTP_TIMEOUT,
+            &options,
+        ) {
             Ok(resp) => {
                 if resp.status >= 500 {
                     let msg = format!(
@@ -464,6 +501,14 @@ fn query_result_to_shard(res: spyd_query::QueryResult) -> ShardResult {
 
 /// Every address of `node`: its advertised URL, then the other members of its
 /// Raft replica set.
+/// Compare two byte strings without stopping at the first difference.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub(crate) fn node_urls(node: &ClusterNode) -> Vec<String> {
     let mut urls = vec![node.http_url.clone()];
     for member in &node.members {
@@ -525,6 +570,37 @@ fn execute_remote_http_query(
     token: Option<&str>,
     sql: &str,
     params: &[Value],
+    guard: Option<&Database>,
+) -> std::result::Result<ShardResult, (u16, String)> {
+    match execute_remote_http_query_once(urls, path, token, sql, params, guard) {
+        // The node holds different rules. When both sides share security,
+        // bring it up to date and try once more; otherwise refuse.
+        Err((409, message)) if message.contains(crate::security_sync::MISMATCH) => {
+            let repaired =
+                guard.is_some_and(|database| crate::security_sync::repair(database, urls));
+            if repaired {
+                execute_remote_http_query_once(urls, path, token, sql, params, guard)
+            } else {
+                Err((
+                    409,
+                    format!(
+                        "{message}; turn on security sync for both nodes, or make the same \
+                         role and policy changes on each"
+                    ),
+                ))
+            }
+        }
+        other => other,
+    }
+}
+
+fn execute_remote_http_query_once(
+    urls: &[String],
+    path: &str,
+    token: Option<&str>,
+    sql: &str,
+    params: &[Value],
+    database: Option<&Database>,
 ) -> std::result::Result<ShardResult, (u16, String)> {
     let url = urls.first().cloned().unwrap_or_default();
     let body = serde_json::to_vec(&ForwardQueryPayload {
@@ -541,6 +617,10 @@ fn execute_remote_http_query(
     if let Some(tok) = token {
         auth_hdr = format!("Bearer {tok}");
         headers.push(("Authorization", &auth_hdr));
+    }
+    let fingerprint = database.map(|database| database.security_fingerprint_for(sql));
+    if let Some(fingerprint) = &fingerprint {
+        headers.push((crate::security_sync::HEADER, fingerprint));
     }
 
     let resp = send_to_urls(urls, "POST", path, &headers, Some(&body))
@@ -627,7 +707,15 @@ fn execute_on_node(
         return Err((503, format!("cluster node `{node_id}` is unreachable")));
     }
     let tok = Some(node_token(node, auth)?);
-    execute_remote_http_query(&node_urls(node), "/v1/query", tok, sql, params)
+    // A user's statement runs on the peer under that user's roles and
+    // policies, so both nodes must hold the same ones. Maintenance under the
+    // service credential (placement, schema changes) reads no rows on a
+    // user's behalf and must not be held up by a difference in user rules.
+    let guard = match auth {
+        NodeAuth::User(_) => Some(database.as_ref()),
+        NodeAuth::Service => None,
+    };
+    execute_remote_http_query(&node_urls(node), "/v1/query", tok, sql, params, guard)
 }
 
 /// One shard a statement runs on: label, member URLs, caller token, whether
@@ -649,7 +737,14 @@ fn dispatch_parallel_queries(
                     .map_err(|e| (400, e.to_string()))?;
                 query_result_to_shard(r)
             } else {
-                execute_remote_http_query(&url, "/v1/query", tok.as_deref(), &sql, params)?
+                execute_remote_http_query(
+                    &url,
+                    "/v1/query",
+                    tok.as_deref(),
+                    &sql,
+                    params,
+                    Some(database),
+                )?
             };
             out.push((label, res));
         }
@@ -671,7 +766,14 @@ fn dispatch_parallel_queries(
                                 .map_err(|e| (400, e.to_string()))?;
                             query_result_to_shard(r)
                         } else {
-                            execute_remote_http_query(&url, "/v1/query", tok.as_deref(), &sql, &p)?
+                            execute_remote_http_query(
+                                &url,
+                                "/v1/query",
+                                tok.as_deref(),
+                                &sql,
+                                &p,
+                                Some(&db),
+                            )?
                         };
                         Ok((label, res))
                     })
@@ -821,7 +923,7 @@ fn save_catalog(
 /// Publication to the other cluster nodes is a cache refresh: each node keeps
 /// only a newer generation, and one that misses it is caught up by the next
 /// publication or by the background worker.
-fn save_catalog_replicated(
+pub(crate) fn save_catalog_replicated(
     database: &Database,
     catalog: &mut ShardCatalog,
     request_id: &str,
@@ -917,6 +1019,14 @@ struct LinkView<'a> {
     name: &'a str,
     seed_urls: &'a [String],
     has_auth_token: bool,
+    has_telemetry_token: bool,
+    auth_mode: LinkAuthMode,
+    environment: ClusterEnvironment,
+    has_ca_cert: bool,
+    certificate_pin: Option<&'a str>,
+    pin_only: bool,
+    sync_security: bool,
+    inbound_user: Option<&'a str>,
     created_us: i64,
     seed_health: Vec<SeedEndpointHealth>,
 }
@@ -955,6 +1065,14 @@ fn redacted_topology_json(
                     name: &l.name,
                     seed_urls: &l.seed_urls,
                     has_auth_token: !l.auth_token.is_empty(),
+                    has_telemetry_token: !l.telemetry_token.is_empty(),
+                    auth_mode: l.auth_mode,
+                    environment: l.environment,
+                    has_ca_cert: l.ca_cert_pem.is_some(),
+                    certificate_pin: l.certificate_pin.as_deref(),
+                    pin_only: l.pin_only,
+                    sync_security: l.sync_security,
+                    inbound_user: l.inbound_user.as_deref(),
                     created_us: l.created_us,
                     seed_health,
                 }
@@ -972,6 +1090,7 @@ fn redacted_topology_json(
         "links": links,
         "ccr_subscriptions": ccr,
         "active_migrations": active_migrations,
+        "security_sync_nodes": catalog.security_sync_nodes,
     })
 }
 
@@ -4116,11 +4235,103 @@ pub(crate) fn distributed_search(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateLinkInput {
     name: String,
+    #[serde(default)]
     seed_urls: Vec<String>,
     #[serde(default)]
     auth_token: String,
+    #[serde(default)]
+    telemetry_token: String,
+    #[serde(default)]
+    auth_mode: LinkAuthMode,
+    #[serde(default)]
+    environment: ClusterEnvironment,
+    #[serde(default)]
+    ca_cert_pem: Option<String>,
+    #[serde(default)]
+    certificate_pin: Option<String>,
+    #[serde(default)]
+    pin_only: bool,
+    #[serde(default)]
+    sync_security: bool,
+    #[serde(default)]
+    inbound_user: Option<String>,
+}
+
+/// Most seeds one link may list.
+const MAX_LINK_URLS: usize = 16;
+/// Largest CA bundle a link may carry.
+const MAX_LINK_CA_BYTES: usize = 64 * 1024;
+
+/// Plaintext is refused for production links unless the peer is on this host.
+fn check_link_transport(
+    url: &str,
+    environment: ClusterEnvironment,
+) -> std::result::Result<(), String> {
+    if environment != ClusterEnvironment::Production || url.starts_with("https://") {
+        return Ok(());
+    }
+    let endpoint = crate::outbound::OutboundEndpoint::parse(url).map_err(|e| e.to_string())?;
+    let loopback = endpoint.host == "localhost"
+        || endpoint
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{url}` is plaintext; a production link to another host must use https:// \
+             (or set environment to staging or development)"
+        ))
+    }
+}
+
+/// Validate the optional fleet and trust settings of a new link.
+fn validate_link_input(input: &CreateLinkInput) -> std::result::Result<(), String> {
+    if input.seed_urls.len() > MAX_LINK_URLS {
+        return Err(format!("a link lists at most {MAX_LINK_URLS} seeds"));
+    }
+    for url in &input.seed_urls {
+        check_link_transport(url, input.environment)?;
+    }
+    if let Some(pin) = &input.certificate_pin {
+        OutboundTls::parse_pin(pin)?;
+    }
+    if input.pin_only && input.certificate_pin.is_none() {
+        return Err("pin_only needs a certificate_pin".to_owned());
+    }
+    if let Some(pem) = &input.ca_cert_pem {
+        if pem.len() > MAX_LINK_CA_BYTES {
+            return Err("the CA bundle is larger than 64 KiB".to_owned());
+        }
+        OutboundTls::validate_ca(pem)?;
+    }
+    if let Some(user) = &input.inbound_user
+        && (user.is_empty()
+            || user.len() > 256
+            || user.contains(|c: char| c.is_control() || c.is_whitespace()))
+    {
+        return Err("inbound_user must be a user name without spaces".to_owned());
+    }
+    if input.seed_urls.is_empty() && input.sync_security {
+        return Err(
+            "sync_security needs seed_urls: roles and policies are pushed to the \
+                    linked cluster, which a dial-in link cannot reach"
+                .to_owned(),
+        );
+    }
+    if input.auth_mode == LinkAuthMode::LinkToken && input.auth_token.is_empty() {
+        return Err("auth_mode link_token needs an auth_token".to_owned());
+    }
+    for token in [&input.auth_token, &input.telemetry_token] {
+        if token.len() > 8192 || token.contains(|c: char| c.is_control() || c == ' ') {
+            return Err("a link token must be printable, without spaces, at most 8 KiB".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// `POST /v1/cluster/links`
@@ -4158,11 +4369,11 @@ pub(crate) fn cluster_create_link(
             None,
         );
     }
-    if input.seed_urls.is_empty() {
+    if input.seed_urls.is_empty() && input.inbound_user.is_none() {
         return error_response(
             400,
             "invalid_request",
-            "seed_urls must be non-empty",
+            "seed_urls must be non-empty (or set inbound_user for a cluster that dials in)",
             Some(request_id),
             None,
         );
@@ -4177,6 +4388,13 @@ pub(crate) fn cluster_create_link(
         }
     }
 
+    match validate_link_input(&input) {
+        Ok(()) => {}
+        Err(message) => {
+            return error_response(400, "invalid_link", &message, Some(request_id), None);
+        }
+    };
+
     let _g = context.cluster_lock.lock();
     let mut cat = match load_catalog(database, request_id) {
         Ok(c) => c,
@@ -4187,11 +4405,20 @@ pub(crate) fn cluster_create_link(
         seed_urls: norm_urls,
         auth_token: input.auth_token,
         created_us: now_micros(),
+        telemetry_token: input.telemetry_token,
+        auth_mode: input.auth_mode,
+        environment: input.environment,
+        ca_cert_pem: input.ca_cert_pem,
+        certificate_pin: input.certificate_pin,
+        pin_only: input.pin_only,
+        sync_security: input.sync_security,
+        inbound_user: input.inbound_user,
     };
     cat.links.insert(input.name.clone(), link);
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
         return resp;
     }
+    context.fleet.reconcile();
     HttpResponse::json_value(
         200,
         &redacted_topology_json(&cat, Some(&context.cluster_runtime)),
@@ -4227,6 +4454,7 @@ pub(crate) fn cluster_delete_link(
     if let Err(resp) = save_catalog_replicated(database, &mut cat, request_id) {
         return resp;
     }
+    context.fleet.reconcile();
     HttpResponse::json_value(200, &json!({ "deleted": true, "link": name }))
 }
 

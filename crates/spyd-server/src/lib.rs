@@ -42,6 +42,9 @@ mod admin_api;
 mod alerting;
 mod apm_api;
 mod cluster;
+pub(crate) mod cluster_proxy;
+pub(crate) mod fleet;
+pub(crate) mod fleet_publish;
 pub mod identity;
 pub mod lifecycle;
 mod metrics;
@@ -49,8 +52,11 @@ mod ops;
 mod otlp;
 pub mod otlp_ingest;
 pub(crate) mod outbound;
+pub(crate) mod outbound_policy;
 mod pgwire;
 mod replication_api;
+pub(crate) mod security_sync;
+pub(crate) mod stream_hub;
 pub(crate) mod studio;
 pub mod synthetics;
 mod tx_coordinator;
@@ -59,6 +65,7 @@ pub use config::{
     GroupReport, RaftFiles, RaftGroupFiles, RaftPeerFiles, ReplicatedGroup, ReplicationCluster,
     ServerFileConfig, TlsFiles,
 };
+pub use fleet_publish::FleetPublishConfig;
 pub use hardening::{drop_remaining_capabilities, harden_process, harden_process_before_open};
 pub use identity::{escape_ldap_filter, map_identity_roles};
 pub use metrics::MetricsSnapshot;
@@ -984,6 +991,20 @@ pub struct ServerConfig {
     /// Browser origins allowed to call the HTTP query API.
     #[serde(default)]
     pub http_cors_origins: Vec<String>,
+    /// Networks cluster links may connect to; empty allows any address
+    /// outside the always-blocked metadata and link-local ranges.
+    #[serde(skip)]
+    pub cluster_allowed_networks: Vec<(std::net::IpAddr, u8)>,
+    /// Most Studio browsers following the live fleet stream at once.
+    #[serde(default = "default_max_fleet_subscribers")]
+    pub max_fleet_subscribers: usize,
+    /// Most requests proxied to linked clusters at the same time.
+    #[serde(default = "default_max_cluster_proxy_requests")]
+    pub max_cluster_proxy_requests: usize,
+    /// Publish this cluster's telemetry to a fleet hub that cannot dial it
+    /// (the hub's link for this cluster names `inbound_user`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_publish: Option<FleetPublishConfig>,
     /// Optional address for the authenticated gRPC listener. When it is
     /// absent no gRPC socket is bound.
     #[serde(default)]
@@ -1196,6 +1217,14 @@ fn default_http_request_timeout() -> Duration {
     Duration::from_secs(15)
 }
 
+fn default_max_fleet_subscribers() -> usize {
+    256
+}
+
+fn default_max_cluster_proxy_requests() -> usize {
+    32
+}
+
 fn default_grpc_max_request() -> usize {
     8 * 1024 * 1024
 }
@@ -1301,6 +1330,10 @@ impl Default for ServerConfig {
             http_max_response_bytes: default_http_max_response(),
             http_request_timeout: default_http_request_timeout(),
             http_cors_origins: Vec::new(),
+            cluster_allowed_networks: Vec::new(),
+            max_fleet_subscribers: default_max_fleet_subscribers(),
+            max_cluster_proxy_requests: default_max_cluster_proxy_requests(),
+            fleet_publish: None,
             statement_workers: 0,
             statement_queue_depth: default_statement_queue_depth(),
             statement_queue_timeout: default_statement_queue_timeout(),
@@ -2071,9 +2104,24 @@ impl Server {
         let otlp_sampler = Arc::new(otlp_ingest::TailSampler::new(tail_sampling));
         let cluster_lock = Arc::new(Mutex::new(()));
         let cluster_runtime = Arc::new(cluster::ClusterRuntimeState::default());
+        *cluster_runtime.allowed_networks.write() = configuration.cluster_allowed_networks.clone();
         let alert_lock = Arc::new(Mutex::new(()));
         let worker_stop = Arc::new(AtomicBool::new(false));
         let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
+        let security_sync = security_sync::SecuritySync::new(Arc::clone(&cluster_runtime));
+        security_sync.attach(databases.default_name(), &database);
+        {
+            let sync = Arc::clone(&security_sync);
+            let registry = Arc::clone(&databases);
+            let stop = Arc::clone(&worker_stop);
+            let handle = thread::Builder::new()
+                .name("spyd-security-sync".to_owned())
+                .spawn(move || sync.run_gossip(registry, stop))
+                .map_err(|error| {
+                    SpydError::Internal(format!("security sync worker cannot start: {error}"))
+                })?;
+            worker_threads.push(handle);
+        }
         if let Some(secs) = synthetics_interval {
             let interval = Duration::from_secs(secs.max(1));
             let db = Arc::clone(&database);
@@ -2264,6 +2312,56 @@ impl Server {
                     .with_queue_timeout(configuration.statement_queue_timeout),
             )
         };
+        // Event streams (fleet telemetry, the Studio's fleet view) are served
+        // by one thread off the HTTP workers; links by one small runtime.
+        let streams = stream_hub::StreamHub::new(configuration.read().max_fleet_subscribers);
+        let local_telemetry = fleet::LocalTelemetry::new(
+            Arc::clone(&databases),
+            Arc::clone(&metrics),
+            Arc::clone(&statement_pool),
+            Arc::clone(&draining),
+        );
+        let fleet_hub = fleet::FleetHub::new(
+            Arc::clone(&local_telemetry),
+            Arc::clone(&databases),
+            Arc::clone(&cluster_runtime),
+        );
+        streams.register(
+            stream_hub::StreamKind::Telemetry,
+            Arc::clone(&local_telemetry) as Arc<dyn stream_hub::FrameSource>,
+        );
+        streams.register(
+            stream_hub::StreamKind::Fleet,
+            Arc::clone(&fleet_hub) as Arc<dyn stream_hub::FrameSource>,
+        );
+        for (name, job) in [
+            ("spyd-streams", {
+                let streams = Arc::clone(&streams);
+                let stop = Arc::clone(&worker_stop);
+                Box::new(move || streams.run(stop)) as Box<dyn FnOnce() + Send>
+            }),
+            ("spyd-fleet-links", {
+                let fleet = Arc::clone(&fleet_hub);
+                let stop = Arc::clone(&worker_stop);
+                Box::new(move || fleet.run(stop)) as Box<dyn FnOnce() + Send>
+            }),
+        ]
+        .into_iter()
+        .chain(configuration.read().fleet_publish.clone().map(|publish| {
+            let local = Arc::clone(&local_telemetry);
+            let stop = Arc::clone(&worker_stop);
+            (
+                "spyd-fleet-publish",
+                Box::new(move || fleet_publish::run(publish, local, stop))
+                    as Box<dyn FnOnce() + Send>,
+            )
+        })) {
+            let handle = thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(job)
+                .map_err(|error| SpydError::Internal(format!("{name} cannot start: {error}")))?;
+            worker_threads.push(handle);
+        }
         let notifications = Arc::new(pgwire::NotificationHub::default());
         let metrics_running = Arc::new(AtomicBool::new(true));
         let (metrics_address, metrics_accept) = match metrics_bind {
@@ -2362,6 +2460,9 @@ impl Server {
                     pool: Arc::clone(&statement_pool),
                     replication_mgr: Arc::new(replication_api::ReplicationManager::default()),
                     cluster_runtime: Arc::clone(&cluster_runtime),
+                    security_sync: Arc::clone(&security_sync),
+                    streams: Arc::clone(&streams),
+                    fleet: Arc::clone(&fleet_hub),
                 };
                 let (address, thread) =
                     http::start(&bind, tls.clone(), context, maximum_connections)?;

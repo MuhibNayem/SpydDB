@@ -490,6 +490,13 @@ impl ForeignKeySchema {
 /// The persisted roles and row policies of a database.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SecurityCatalog {
+    /// Bumped by every change to roles, row policies, or rule policies, so
+    /// nodes that share security can tell which of two catalogs is newer.
+    #[serde(default)]
+    pub security_version: u64,
+    /// When the roles and policies last changed, in microseconds.
+    #[serde(default)]
+    pub security_updated_us: i64,
     #[serde(default)]
     pub roles: BTreeMap<String, RoleSchema>,
     #[serde(default)]
@@ -534,6 +541,115 @@ pub struct SecurityCatalog {
     /// Stream jobs: a windowed aggregation over a change stream.
     #[serde(default)]
     pub stream_jobs: BTreeMap<String, crate::streamjob::StreamJobSchema>,
+}
+
+impl SecurityCatalog {
+    /// Record that roles or policies changed.
+    pub(crate) fn touch(&mut self) {
+        self.security_version = self.security_version.saturating_add(1);
+        self.security_updated_us = crate::database::now_micros();
+    }
+
+    /// The hashed pieces a fingerprint is composed from, computed once per
+    /// catalog so that fingerprinting a statement is a lookup, not a
+    /// serialisation of every role.
+    pub fn fingerprint_parts(&self) -> FingerprintParts {
+        let base = serde_json::json!({
+            "roles": self.roles,
+            "rule_policies": self.rule_policies,
+        });
+        FingerprintParts {
+            base: sha256(base.to_string().as_bytes()),
+            policies: self
+                .policies
+                .values()
+                .map(|policy| {
+                    let body = serde_json::to_string(policy).unwrap_or_default();
+                    (
+                        policy.name.clone(),
+                        policy.collection.clone(),
+                        format!("{}.{}", policy.collection_schema, policy.collection),
+                        sha256(body.as_bytes()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A hash of everything that decides access to `collections`: every
+    /// role, every rule policy, and the row policies on those collections
+    /// (all row policies when `collections` is `None`). Two nodes with the
+    /// same fingerprint answer a statement over those collections alike.
+    pub fn fingerprint(&self, collections: Option<&BTreeSet<String>>) -> String {
+        self.fingerprint_parts().fingerprint(collections)
+    }
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+}
+
+/// Precomputed hashes of a security catalog: one for all roles and rule
+/// policies, one per row policy.
+#[derive(Debug, Clone)]
+pub struct FingerprintParts {
+    base: [u8; 32],
+    /// Name, collection, schema-qualified collection, and hash of each policy,
+    /// in name order.
+    policies: Vec<(String, String, String, [u8; 32])>,
+}
+
+impl FingerprintParts {
+    /// Combine the base hash with the hashes of the policies on `collections`.
+    pub fn fingerprint(&self, collections: Option<&BTreeSet<String>>) -> String {
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut hasher, self.base);
+        for (name, collection, qualified, digest) in &self.policies {
+            let relevant =
+                collections.is_none_or(|set| set.contains(collection) || set.contains(qualified));
+            if relevant {
+                sha2::Digest::update(&mut hasher, name.as_bytes());
+                sha2::Digest::update(&mut hasher, [0u8]);
+                sha2::Digest::update(&mut hasher, digest);
+            }
+        }
+        sha2::Digest::finalize(hasher)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+/// The roles and policies of one node, as shipped to another node that shares
+/// security with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecuritySnapshot {
+    pub version: u64,
+    pub updated_us: i64,
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleSchema>,
+    #[serde(default)]
+    pub policies: BTreeMap<String, PolicySchema>,
+    #[serde(default)]
+    pub rule_policies: BTreeMap<String, RulePolicySchema>,
+}
+
+impl SecuritySnapshot {
+    /// The whole-catalog fingerprint of this snapshot.
+    pub fn fingerprint(&self) -> String {
+        SecurityCatalog {
+            roles: self.roles.clone(),
+            policies: self.policies.clone(),
+            rule_policies: self.rule_policies.clone(),
+            ..SecurityCatalog::default()
+        }
+        .fingerprint(None)
+    }
+
+    /// Newer-than order: version, then time, then content hash.
+    fn order_key(&self) -> (u64, i64, String) {
+        (self.version, self.updated_us, self.fingerprint())
+    }
 }
 
 impl SecurityCatalog {
@@ -4466,6 +4582,8 @@ fn known_privilege(privilege: &str) -> bool {
             | "manage"
             | "system"
             | "execute"
+            | "listen"
+            | "notify"
     )
 }
 
@@ -4479,6 +4597,7 @@ fn canonical_object_kind(kind: &str) -> Option<&'static str> {
         "index" | "indexes" | "indices" => "index",
         "audit" => "audit",
         "function" | "functions" => "function",
+        "channel" | "channels" => "channel",
         "all" => "all",
         _ => return None,
     })
@@ -4513,6 +4632,25 @@ fn refuse_row_in_log(source: &str, span: Span, text: &str) -> SpydResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `role` alone may manage security: it grants `manage` (or `all`)
+/// on the database without a matching deny. Mirrors `security::allowed`.
+fn role_manages_security(role: &RoleSchema) -> bool {
+    let mut granted = false;
+    for rule in &role.rules {
+        let privilege = rule.privileges.iter().any(|p| p == "manage" || p == "all");
+        let kind = rule.object_kind == "all" || rule.object_kind == "database";
+        let target = rule.objects.iter().any(|o| o == "*" || o == "security");
+        if !(privilege && kind && target) || rule.fields.contains_key("manage") {
+            continue;
+        }
+        if !rule.grant {
+            return false;
+        }
+        granted = true;
+    }
+    granted
 }
 
 fn policy_mask_roles(expression: &Expression, source: &str) -> SpydResult<Vec<String>> {
@@ -5376,6 +5514,41 @@ impl Catalog {
 
     fn security_entry(&self) -> SpydResult<BatchOperation> {
         put_entry(security_key(), &self.security, "the security catalog")
+    }
+
+    /// The roles and policies of this catalog, for another node to install.
+    pub fn security_snapshot(&self) -> SecuritySnapshot {
+        SecuritySnapshot {
+            version: self.security.security_version,
+            updated_us: self.security.security_updated_us,
+            roles: self.security.roles.clone(),
+            policies: self.security.policies.clone(),
+            rule_policies: self.security.rule_policies.clone(),
+        }
+    }
+
+    /// Install `snapshot` if it is newer than this catalog's security, by
+    /// version, then time, then content hash (so every node picks the same
+    /// winner between two concurrent changes). `None` means it is not newer.
+    pub(crate) fn install_security_snapshot(
+        &self,
+        snapshot: &SecuritySnapshot,
+    ) -> SpydResult<Option<CatalogChange>> {
+        let local = self.security_snapshot();
+        if snapshot.order_key() <= local.order_key() {
+            return Ok(None);
+        }
+        let mut catalog = self.clone();
+        catalog.security.roles = snapshot.roles.clone();
+        catalog.security.policies = snapshot.policies.clone();
+        catalog.security.rule_policies = snapshot.rule_policies.clone();
+        catalog.security.security_version = snapshot.version;
+        catalog.security.security_updated_us = snapshot.updated_us;
+        let operations = vec![catalog.security_entry()?, catalog.header_entry()?];
+        Ok(Some(CatalogChange {
+            catalog,
+            operations,
+        }))
     }
 
     /// Replace the roles of this catalog, keeping every other object.
@@ -8209,11 +8382,14 @@ impl Catalog {
         source: &str,
     ) -> SpydResult<Option<CatalogChange>> {
         let name = &definition.name;
-        if self.security.roles.contains_key(&name.value) {
+        if !definition.replace && self.security.roles.contains_key(&name.value) {
             return Err(semantic_error(
                 source,
                 name.span,
-                format!("the role `{}` exists already", name.value),
+                format!(
+                    "the role `{}` exists already; use `create or replace role` to change it",
+                    name.value
+                ),
             ));
         }
         let mut rules = Vec::with_capacity(definition.rules.len());
@@ -8289,16 +8465,111 @@ impl Catalog {
                     .collect(),
             });
         }
+        let role = RoleSchema {
+            name: name.value.clone(),
+            rules,
+        };
+        // Replacing a role must not take away the last way to manage security.
+        if definition.replace
+            && self
+                .security
+                .roles
+                .get(&name.value)
+                .is_some_and(role_manages_security)
+            && !role_manages_security(&role)
+            && !self.another_role_manages_security(&name.value)
+        {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "`{}` is the only role that can manage security; keep `manage` on \
+                     `database(*)` in it, or give it to another role first",
+                    name.value
+                ),
+            ));
+        }
         let mut catalog = self.clone();
-        catalog.security.roles.insert(
-            name.value.clone(),
-            RoleSchema {
-                name: name.value.clone(),
-                rules,
-            },
-        );
+        catalog.security.roles.insert(name.value.clone(), role);
+        catalog.security.touch();
         let mut operations = vec![catalog.security_entry()?];
         operations.push(catalog.header_entry()?);
+        Ok(Some(CatalogChange {
+            catalog,
+            operations,
+        }))
+    }
+
+    /// Whether a role other than `except` grants `manage` on the database.
+    fn another_role_manages_security(&self, except: &str) -> bool {
+        self.security
+            .roles
+            .values()
+            .any(|role| role.name != except && role_manages_security(role))
+    }
+
+    /// Drop the role `name`. `None` means it does not exist and the statement
+    /// said `if exists`. The last role that can manage security cannot be
+    /// dropped, so security can always be administered.
+    pub fn drop_role(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SpydResult<Option<CatalogChange>> {
+        let Some(role) = self.security.roles.get(&name.value) else {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the role `{}` does not exist", name.value),
+            ));
+        };
+        if role_manages_security(role) && !self.another_role_manages_security(&name.value) {
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!(
+                    "`{}` is the only role that can manage security, so it cannot be dropped",
+                    name.value
+                ),
+            ));
+        }
+        let mut catalog = self.clone();
+        catalog.security.roles.remove(&name.value);
+        catalog.security.touch();
+        let operations = vec![catalog.security_entry()?, catalog.header_entry()?];
+        Ok(Some(CatalogChange {
+            catalog,
+            operations,
+        }))
+    }
+
+    /// Drop the row policy or rule policy `name`. `None` means it does not
+    /// exist and the statement said `if exists`.
+    pub fn drop_policy(
+        &self,
+        name: &Name,
+        if_exists: bool,
+        source: &str,
+    ) -> SpydResult<Option<CatalogChange>> {
+        let mut catalog = self.clone();
+        let removed = catalog.security.policies.remove(&name.value).is_some()
+            || catalog.security.rule_policies.remove(&name.value).is_some();
+        catalog.security.touch();
+        if !removed {
+            if if_exists {
+                return Ok(None);
+            }
+            return Err(semantic_error(
+                source,
+                name.span,
+                format!("the policy `{}` does not exist", name.value),
+            ));
+        }
+        let operations = vec![catalog.security_entry()?, catalog.header_entry()?];
         Ok(Some(CatalogChange {
             catalog,
             operations,
@@ -8311,13 +8582,24 @@ impl Catalog {
         policy: &CollectionPolicy,
         source: &str,
     ) -> SpydResult<Option<CatalogChange>> {
-        if self.security.policies.contains_key(&policy.name.value)
-            || self.security.rule_policies.contains_key(&policy.name.value)
-        {
+        if self.security.rule_policies.contains_key(&policy.name.value) {
             return Err(semantic_error(
                 source,
                 policy.name.span,
-                format!("the policy `{}` exists already", policy.name.value),
+                format!(
+                    "the policy `{}` exists already as an access rule",
+                    policy.name.value
+                ),
+            ));
+        }
+        if !policy.replace && self.security.policies.contains_key(&policy.name.value) {
+            return Err(semantic_error(
+                source,
+                policy.name.span,
+                format!(
+                    "the policy `{}` exists already; use `create or replace policy` to change it",
+                    policy.name.value
+                ),
             ));
         }
         let Some(collection) = self.collection(&policy.collection) else {
@@ -8407,6 +8689,7 @@ impl Catalog {
                 masks,
             },
         );
+        catalog.security.touch();
         let mut operations = vec![catalog.security_entry()?];
         operations.push(catalog.header_entry()?);
         Ok(Some(CatalogChange {
@@ -8421,13 +8704,24 @@ impl Catalog {
         policy: &RulePolicy,
         source: &str,
     ) -> SpydResult<Option<CatalogChange>> {
-        if self.security.policies.contains_key(&policy.name.value)
-            || self.security.rule_policies.contains_key(&policy.name.value)
-        {
+        if self.security.policies.contains_key(&policy.name.value) {
             return Err(semantic_error(
                 source,
                 policy.name.span,
-                format!("the policy `{}` exists already", policy.name.value),
+                format!(
+                    "the policy `{}` exists already as a row policy",
+                    policy.name.value
+                ),
+            ));
+        }
+        if !policy.replace && self.security.rule_policies.contains_key(&policy.name.value) {
+            return Err(semantic_error(
+                source,
+                policy.name.span,
+                format!(
+                    "the policy `{}` exists already; use `create or replace policy` to change it",
+                    policy.name.value
+                ),
             ));
         }
         if policy.rules.is_empty() {
@@ -8477,6 +8771,7 @@ impl Catalog {
                 log,
             },
         );
+        catalog.security.touch();
         let mut operations = vec![catalog.security_entry()?];
         operations.push(catalog.header_entry()?);
         Ok(Some(CatalogChange {

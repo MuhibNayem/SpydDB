@@ -759,6 +759,19 @@ pub struct ServerFileConfig {
     /// Browser origins allowed to call the HTTP query API.
     #[serde(default)]
     pub http_cors_origins: Vec<String>,
+    /// Networks that cluster links may connect to (CIDR). Empty allows any
+    /// address except metadata, link-local, and reserved ranges.
+    #[serde(default)]
+    pub cluster_allowed_cidrs: Vec<String>,
+    /// Most Studio browsers that may follow the live fleet stream at once.
+    #[serde(default)]
+    pub max_fleet_subscribers: Option<usize>,
+    /// Most requests the hub proxies to linked clusters at the same time.
+    #[serde(default)]
+    pub max_cluster_proxy_requests: Option<usize>,
+    /// Publish this cluster's telemetry to a fleet hub that cannot dial it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_publish: Option<crate::FleetPublishConfig>,
     /// Target size of one audit segment in bytes.
     #[serde(default)]
     pub audit_segment_bytes: Option<u64>,
@@ -879,6 +892,10 @@ impl Default for ServerFileConfig {
             http_max_response_bytes: None,
             http_request_timeout_secs: None,
             http_cors_origins: Vec::new(),
+            cluster_allowed_cidrs: Vec::new(),
+            max_fleet_subscribers: None,
+            fleet_publish: None,
+            max_cluster_proxy_requests: None,
             audit_segment_bytes: None,
             audit_retention_secs: None,
             audit_min_sealed_segments: None,
@@ -1110,6 +1127,22 @@ impl ServerFileConfig {
                     "http_request_timeout_secs must be between 1 and 3600".to_owned(),
                 ));
             }
+            for network in &self.cluster_allowed_cidrs {
+                crate::outbound_policy::AddressPolicy::parse_cidr(network)
+                    .map_err(SpydError::InvalidArgument)?;
+            }
+            if let Some(publish) = &self.fleet_publish {
+                publish.validate().map_err(SpydError::InvalidArgument)?;
+            }
+            if matches!(self.max_fleet_subscribers, Some(0) | Some(100_001..))
+                || matches!(self.max_cluster_proxy_requests, Some(0) | Some(10_001..))
+            {
+                return Err(SpydError::InvalidArgument(
+                    "max_fleet_subscribers must be 1..=100000 and max_cluster_proxy_requests \
+                     1..=10000"
+                        .to_owned(),
+                ));
+            }
             for origin in &self.http_cors_origins {
                 if origin != "*" {
                     let valid = (origin.starts_with("http://") || origin.starts_with("https://"))
@@ -1315,6 +1348,16 @@ impl ServerFileConfig {
                 .map(Duration::from_secs)
                 .unwrap_or_else(|| ServerConfig::default().http_request_timeout),
             http_cors_origins: self.http_cors_origins.clone(),
+            cluster_allowed_networks: self
+                .cluster_allowed_cidrs
+                .iter()
+                .filter_map(|network| {
+                    crate::outbound_policy::AddressPolicy::parse_cidr(network).ok()
+                })
+                .collect(),
+            max_fleet_subscribers: self.max_fleet_subscribers.unwrap_or(256),
+            max_cluster_proxy_requests: self.max_cluster_proxy_requests.unwrap_or(32),
+            fleet_publish: self.fleet_publish.clone(),
             grpc_bind: self.grpc_bind.clone(),
             grpc_max_request_bytes: self
                 .grpc_max_request_bytes

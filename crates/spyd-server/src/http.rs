@@ -103,6 +103,12 @@ pub(crate) struct HttpContext {
     pub(crate) pool: Arc<spyd_query::pool::StatementPool>,
     pub(crate) replication_mgr: Arc<crate::replication_api::ReplicationManager>,
     pub(crate) cluster_runtime: Arc<crate::cluster::ClusterRuntimeState>,
+    /// Opt-in sharing of roles and policies with other nodes and clusters.
+    pub(crate) security_sync: Arc<crate::security_sync::SecuritySync>,
+    /// Open server-sent event streams, served off the HTTP workers.
+    pub(crate) streams: Arc<crate::stream_hub::StreamHub>,
+    /// The live view of every linked cluster.
+    pub(crate) fleet: Arc<crate::fleet::FleetHub>,
 }
 
 /// Bind and start the HTTP listener.
@@ -242,15 +248,65 @@ fn serve(
             let Ok(connection) = ServerConnection::new(tls) else {
                 return;
             };
-            let mut stream = rustls::StreamOwned::new(connection, stream);
-            let _ = serve_connection(&mut stream, peer, context, busy, true);
-            stream.conn.send_close_notify();
-            let _ = stream.flush();
+            let stream = rustls::StreamOwned::new(connection, stream);
+            let (mut stream, upgrade) = serve_connection(stream, peer, context, busy, true);
+            match upgrade {
+                Some(Upgrade::Stream(kind)) => context.streams.adopt(kind, Box::new(stream)),
+                Some(Upgrade::Publisher(name, generation)) => {
+                    let _ = stream.sock.set_read_timeout(Some(PUBLISHER_READ_TIMEOUT));
+                    spawn_publisher_reader(context, name, generation, Box::new(stream));
+                }
+                None => {
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                }
+            }
         }
         None => {
-            let mut stream = stream;
-            let _ = serve_connection(&mut stream, peer, context, busy, false);
+            let (stream, upgrade) = serve_connection(stream, peer, context, busy, false);
+            match upgrade {
+                Some(Upgrade::Stream(kind)) => context.streams.adopt(kind, Box::new(stream)),
+                Some(Upgrade::Publisher(name, generation)) => {
+                    let _ = stream.set_read_timeout(Some(PUBLISHER_READ_TIMEOUT));
+                    spawn_publisher_reader(context, name, generation, Box::new(stream));
+                }
+                None => {}
+            }
         }
+    }
+}
+
+/// What a connection becomes after its last response, instead of closing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Upgrade {
+    /// A server-sent event stream, served by the stream hub.
+    Stream(crate::stream_hub::StreamKind),
+    /// A cluster publishing its telemetry to this hub: the link name and the
+    /// generation the hub accepted it under.
+    Publisher(String, u64),
+}
+
+/// How long a publisher reader waits on one read before checking whether
+/// it is still wanted.
+const PUBLISHER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn spawn_publisher_reader(
+    context: &HttpContext,
+    name: String,
+    generation: u64,
+    stream: Box<dyn Read + Send>,
+) {
+    let hub = Arc::clone(&context.fleet);
+    let thread_hub = Arc::clone(&hub);
+    let thread_name = name.clone();
+    let spawned = std::thread::Builder::new()
+        .name("spyd-fleet-in".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            crate::fleet_publish::read_publisher(thread_hub, thread_name, generation, stream);
+        });
+    if spawned.is_err() {
+        hub.inbound_disconnected(&name, generation, "the hub is out of threads".to_owned());
     }
 }
 
@@ -576,6 +632,40 @@ impl<S: Read + Write> Connection<S> {
         }))
     }
 
+    /// The headers of an event stream: no length, kept open, never cached.
+    fn write_stream_head(
+        &mut self,
+        response: &HttpResponse,
+        secure: bool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut head = String::with_capacity(512);
+        head.push_str("HTTP/1.1 200 OK\r\nServer: spyddb\r\nContent-Type: ");
+        head.push_str(response.content_type);
+        head.push_str("\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
+        head.push_str("Content-Security-Policy: ");
+        head.push_str(response.csp);
+        head.push_str("\r\nConnection: keep-alive\r\n");
+        if secure {
+            head.push_str("Strict-Transport-Security: max-age=31536000\r\n");
+        }
+        if let Some(request_id) = &response.request_id {
+            head.push_str("X-Request-Id: ");
+            head.push_str(request_id);
+            head.push_str("\r\n");
+        }
+        for (name, value) in &response.headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n: open\n\n");
+        let writer = self.reader.get_mut();
+        write_all_deadline(writer, head.as_bytes(), deadline)?;
+        flush_deadline(writer, deadline)
+    }
+
     fn write_response(
         &mut self,
         response: &HttpResponse,
@@ -770,28 +860,44 @@ fn flush_deadline<W: Write>(writer: &mut W, deadline: Instant) -> io::Result<()>
     }
 }
 
+/// Serve requests on `stream` until it closes. Returns the stream, and the
+/// stream kind when the last response opened an event stream (the caller
+/// hands the socket to the hub).
 fn serve_connection<S: Read + Write>(
     stream: S,
     peer: IpAddr,
     context: &HttpContext,
     busy: &Arc<AtomicBool>,
     secure: bool,
-) -> io::Result<()> {
+) -> (S, Option<Upgrade>) {
     let mut connection = Connection::new(stream);
+    let upgrade = serve_requests(&mut connection, peer, context, busy, secure)
+        .ok()
+        .flatten();
+    (connection.reader.into_inner(), upgrade)
+}
+
+fn serve_requests<S: Read + Write>(
+    connection: &mut Connection<S>,
+    peer: IpAddr,
+    context: &HttpContext,
+    busy: &Arc<AtomicBool>,
+    secure: bool,
+) -> io::Result<Option<Upgrade>> {
     let mut served = 0usize;
     loop {
         busy.store(false, Ordering::Release);
         if context.draining.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
         let request_timeout = context.configuration.read().http_request_timeout;
         let outcome = match connection.read_request(context, Instant::now() + request_timeout) {
             Ok(outcome) => outcome,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(None),
         };
         busy.store(true, Ordering::Release);
         let request = match outcome {
-            ReadOutcome::Closed => return Ok(()),
+            ReadOutcome::Closed => return Ok(None),
             ReadOutcome::Reject(response) => {
                 context.metrics.http_request(true);
                 connection.write_response(
@@ -802,7 +908,7 @@ fn serve_connection<S: Read + Write>(
                     &context.metrics,
                     Instant::now() + request_timeout,
                 )?;
-                return Ok(());
+                return Ok(None);
             }
             ReadOutcome::Request(request) => request,
         };
@@ -821,6 +927,23 @@ fn serve_connection<S: Read + Write>(
             }
         };
         let head_only = request.method == "HEAD";
+        if let Some(upgrade) = response
+            .stream
+            .clone()
+            .filter(|_| response.status == 200 && !head_only)
+        {
+            if let Err(error) =
+                connection.write_stream_head(&response, secure, Instant::now() + request_timeout)
+            {
+                if let Upgrade::Publisher(name, generation) = *upgrade {
+                    context
+                        .fleet
+                        .inbound_disconnected(&name, generation, error.to_string());
+                }
+                return Err(error);
+            }
+            return Ok(Some(*upgrade));
+        }
         connection.write_response(
             &response,
             keep_alive,
@@ -831,7 +954,7 @@ fn serve_connection<S: Read + Write>(
         )?;
         served += 1;
         if !keep_alive || context.draining.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
     }
 }
@@ -919,6 +1042,14 @@ fn route(
     }
     let mut session = identity.session();
     let tenant = identity.tenant;
+    // Browsing a linked cluster: forward before choosing a local database,
+    // which may not exist here at all.
+    if let Some(cluster) = request
+        .header(crate::cluster_proxy::CLUSTER_HEADER)
+        .filter(|name| !name.is_empty() && *name != "local")
+    {
+        return crate::cluster_proxy::forward(request, &session, cluster, context, request_id);
+    }
     let database_name = request
         .header("x-spyd-database")
         .filter(|name| !name.is_empty())
@@ -933,8 +1064,68 @@ fn route(
         );
     };
     session = session.with_database_name(database_name);
+    context.security_sync.attach(database_name, &database);
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/v1/query") => query(request, &session, tenant, context, &database, request_id),
+        ("GET", "/v1/cluster/telemetry") => match require_fleet_reader(&session, request_id) {
+            Ok(()) => HttpResponse::json(200, context.fleet_local_summary()),
+            Err(response) => response,
+        },
+        ("GET", "/v1/cluster/telemetry/stream") => open_stream(
+            context,
+            &session,
+            crate::stream_hub::StreamKind::Telemetry,
+            request_id,
+        ),
+        ("GET", "/v1/cluster/fleet") => match require_fleet_reader(&session, request_id) {
+            Ok(()) => {
+                let params = crate::apm_api::parse_query_map(&request.query);
+                let number = |key: &str, default: usize| {
+                    params
+                        .get(key)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(default)
+                };
+                HttpResponse::json_value(
+                    200,
+                    &context
+                        .fleet
+                        .snapshot_json(number("offset", 0), number("limit", 500).clamp(1, 5000)),
+                )
+            }
+            Err(response) => response,
+        },
+        ("GET", "/v1/cluster/fleet/publish") => {
+            accept_publisher(request, &session, context, &database, request_id)
+        }
+        ("GET", "/v1/cluster/fleet/stream") => open_stream(
+            context,
+            &session,
+            crate::stream_hub::StreamKind::Fleet,
+            request_id,
+        ),
+        ("GET", "/v1/cluster/security/state") => {
+            crate::security_sync::http_state(&session, &database, request_id)
+        }
+        ("POST", "/v1/cluster/security/apply") => {
+            crate::security_sync::http_apply(request, &session, &database, request_id)
+        }
+        ("GET", "/v1/cluster/security/sync") => crate::security_sync::http_sync_get(
+            &context.security_sync,
+            database_name,
+            &session,
+            &database,
+            request_id,
+        ),
+        ("PUT", "/v1/cluster/security/sync") => crate::security_sync::http_sync_put(
+            &context.security_sync,
+            database_name,
+            request,
+            &session,
+            context,
+            &database,
+            request_id,
+        ),
         ("POST", "/v1/search") => search(request, &session, tenant, context, &database, request_id),
         ("POST", "/v1/suggest") => {
             suggest(request, &session, tenant, context, &database, request_id)
@@ -1220,6 +1411,12 @@ fn route(
         ("GET", "/v1/admin/audit/verify") => {
             crate::admin_api::audit_verify(&session, &database, request_id)
         }
+        ("GET", "/v1/admin/audit/events") => {
+            crate::admin_api::audit_events(request, &session, &database, request_id)
+        }
+        ("GET", "/v1/admin/identities") => {
+            crate::admin_api::identities(&session, context, &database, request_id)
+        }
         ("POST", "/v1/admin/keys/column/rotate") => {
             crate::admin_api::column_key_rotate(&session, &database, request_id)
         }
@@ -1318,10 +1515,21 @@ fn route(
 }
 
 const JSON_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
-const STUDIO_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// The Studio's policy. Style attributes are refused except one exact value,
+/// `display: contents;`, which the command-menu component writes into its
+/// markup; it is allowed by hash alone, never with `'unsafe-inline'`.
+const STUDIO_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-hashes' 'sha256-iaOezIDcQIoxCULa6FBKKuLUu09R7kG+Mlu+JVfU3Rw='; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 fn studio_asset(request: &HttpRequest, request_id: &str) -> Option<HttpResponse> {
-    let file = crate::studio::lookup(request.path.as_str())?;
+    let Some(file) = crate::studio::lookup(request.path.as_str()) else {
+        if request.path.starts_with("/studio/") {
+            if request.method != "GET" && request.method != "HEAD" {
+                return Some(method_not_allowed("GET, HEAD", request_id));
+            }
+            return Some(not_found(request_id));
+        }
+        return None;
+    };
     if request.method != "GET" && request.method != "HEAD" {
         return Some(method_not_allowed("GET, HEAD", request_id));
     }
@@ -2342,6 +2550,121 @@ fn close_prepared(
     }
 }
 
+/// Fleet views are for cluster administrators and for read-only monitoring
+/// identities (a `monitor` role), such as a hub's telemetry credential.
+fn require_fleet_reader(
+    session: &Session,
+    request_id: &str,
+) -> std::result::Result<(), HttpResponse> {
+    let monitor = session
+        .roles()
+        .iter()
+        .any(|role| role.eq_ignore_ascii_case("monitor"));
+    if monitor || crate::cluster::is_cluster_admin(session) {
+        Ok(())
+    } else {
+        Err(error_response(
+            403,
+            "forbidden",
+            "fleet monitoring needs cluster administration or the monitor role",
+            Some(request_id),
+            None,
+        ))
+    }
+}
+
+fn open_stream(
+    context: &HttpContext,
+    session: &Session,
+    kind: crate::stream_hub::StreamKind,
+    request_id: &str,
+) -> HttpResponse {
+    if let Err(response) = require_fleet_reader(session, request_id) {
+        return response;
+    }
+    if !context.streams.has_room() {
+        return error_response(
+            503,
+            "too_many_streams",
+            "this server is already serving its limit of live streams",
+            Some(request_id),
+            None,
+        );
+    }
+    HttpResponse::event_stream(kind)
+}
+
+/// `GET /v1/cluster/fleet/publish`: a cluster that cannot be dialled opens
+/// this and then writes its telemetry events. Only the `inbound_user` of the
+/// named link may publish under that name.
+fn accept_publisher(
+    request: &HttpRequest,
+    session: &Session,
+    context: &HttpContext,
+    database: &Arc<Database>,
+    request_id: &str,
+) -> HttpResponse {
+    let refuse = |status: u16, code: &str, message: &str| {
+        error_response(status, code, message, Some(request_id), None)
+    };
+    let Some(name) = request.header("x-spyd-cluster-name") else {
+        return refuse(
+            400,
+            "invalid_request",
+            "X-Spyd-Cluster-Name names the link this cluster publishes as",
+        );
+    };
+    let Ok(catalog) = spyd_query::sharding::ShardCatalog::load(database.engine()) else {
+        return refuse(503, "unavailable", "the cluster catalog could not be read");
+    };
+    // One answer for "no such link", "not a dial-in link" and "another
+    // user's link", so a publisher cannot probe which links exist.
+    let allowed = catalog.links.get(name).is_some_and(|link| {
+        crate::fleet::is_inbound(link)
+            && link.inbound_user.as_deref().is_some_and(|user| {
+                crate::cluster::constant_time_eq(user.as_bytes(), session.user().as_bytes())
+            })
+    });
+    if !allowed {
+        return refuse(
+            403,
+            "forbidden",
+            "this identity may not publish under that cluster name",
+        );
+    }
+    if context.draining.load(Ordering::Acquire) {
+        return refuse(503, "unavailable", "the hub is shutting down");
+    }
+    if !context.fleet.inbound_has_room() {
+        return refuse(
+            503,
+            "too_many_publishers",
+            "this hub is already reading its limit of publishing clusters",
+        );
+    }
+    match context.fleet.inbound_accept(name) {
+        Some(generation) => {
+            let mut response = HttpResponse::json(200, Vec::new());
+            response.content_type = "text/event-stream; charset=utf-8";
+            response.stream = Some(Box::new(Upgrade::Publisher(name.to_owned(), generation)));
+            response.with_header("Cache-Control", "no-cache")
+        }
+        // The link was created a moment ago and the hub has not picked it up.
+        None => refuse(
+            503,
+            "unavailable",
+            "the hub is not ready for this cluster yet; retry",
+        ),
+    }
+}
+
+impl HttpContext {
+    fn fleet_local_summary(&self) -> Vec<u8> {
+        let summary = self.fleet.snapshot_json(0, 1);
+        serde_json::to_vec(&summary["clusters"][0]["summary"]).unwrap_or_default()
+    }
+}
+
 fn query(
     request: &HttpRequest,
     session: &Session,
@@ -2388,6 +2711,20 @@ fn query(
             Some(request_id),
             None,
         );
+    }
+    // A coordinator forwarding part of a distributed statement says which
+    // rules it decided under. Never answer under different ones.
+    if let Some(expected) = request.header(crate::security_sync::HEADER) {
+        let actual = database.security_fingerprint_for(&body.sql);
+        if !crate::cluster::constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+            return error_response(
+                409,
+                crate::security_sync::MISMATCH,
+                "this node's roles or policies for the statement differ from the coordinator's",
+                Some(request_id),
+                None,
+            );
+        }
     }
     if let Ok(parsed) = spyd_query::parse_statement(&body.sql)
         && matches!(
@@ -3371,36 +3708,68 @@ fn catalog_response(database: &Database, session: &Session) -> Result<CatalogRes
     let schemas = visible.schemas().map(str::to_owned).collect();
     let collections = visible
         .collections()
-        .filter(|collection| spyd_query::security::may_select(visible, session, &collection.name))
+        .filter(|collection| {
+            spyd_query::security::may_select_collection(visible, session, collection)
+        })
         .map(|collection| {
             let foreign_keys = collection
                 .foreign_keys
                 .iter()
-                .map(|fk| {
+                .filter_map(|fk| {
+                    let local_fields: Vec<String> = fk
+                        .fields
+                        .iter()
+                        .filter_map(|id| {
+                            collection
+                                .field_by_id(*id)
+                                .filter(|field| {
+                                    !field.dropped
+                                        && spyd_query::security::may_select_collection_field(
+                                            visible,
+                                            session,
+                                            collection,
+                                            &field.name,
+                                        )
+                                })
+                                .map(|field| field.name.clone())
+                        })
+                        .collect();
+                    if local_fields.len() != fk.fields.len() {
+                        return None;
+                    }
                     let parent_coll = visible
                         .collections()
-                        .find(|c| c.schema == fk.parent_schema && c.name == fk.parent);
-                    let parent_fields = fk
+                        .find(|c| c.schema == fk.parent_schema && c.name == fk.parent)
+                        .filter(|pc| {
+                            spyd_query::security::may_select_collection(visible, session, pc)
+                        })?;
+                    let parent_fields: Vec<String> = fk
                         .parent_fields
                         .iter()
                         .filter_map(|id| {
                             parent_coll
-                                .and_then(|pc| pc.field_by_id(*id))
+                                .field_by_id(*id)
+                                .filter(|field| {
+                                    !field.dropped
+                                        && spyd_query::security::may_select_collection_field(
+                                            visible,
+                                            session,
+                                            parent_coll,
+                                            &field.name,
+                                        )
+                                })
                                 .map(|field| field.name.clone())
                         })
                         .collect();
-                    ForeignKeyResponse {
+                    if parent_fields.len() != fk.parent_fields.len() {
+                        return None;
+                    }
+                    Some(ForeignKeyResponse {
                         name: fk.name.clone(),
-                        fields: fk
-                            .fields
-                            .iter()
-                            .filter_map(|id| {
-                                collection.field_by_id(*id).map(|field| field.name.clone())
-                            })
-                            .collect(),
+                        fields: local_fields,
                         parent: fk.parent_display(),
                         parent_fields,
-                    }
+                    })
                 })
                 .collect();
             CollectionResponse {
@@ -3409,6 +3778,14 @@ fn catalog_response(database: &Database, session: &Session) -> Result<CatalogRes
                 schemaless: collection.schemaless,
                 fields: collection
                     .live_fields()
+                    .filter(|field| {
+                        spyd_query::security::may_select_collection_field(
+                            visible,
+                            session,
+                            collection,
+                            &field.name,
+                        )
+                    })
                     .map(|field| FieldResponse {
                         name: field.name.clone(),
                         data_type: format!("{:?}", field.data_type),
@@ -3426,18 +3803,35 @@ fn catalog_response(database: &Database, session: &Session) -> Result<CatalogRes
                 indexes: collection
                     .indexes
                     .iter()
-                    .map(|index| IndexResponse {
-                        name: index.name.clone(),
-                        fields: index
+                    .filter_map(|index| {
+                        let fields: Vec<String> = index
                             .fields
                             .iter()
                             .filter_map(|id| {
-                                collection.field_by_id(*id).map(|field| field.name.clone())
+                                collection
+                                    .field_by_id(*id)
+                                    .filter(|field| {
+                                        !field.dropped
+                                            && spyd_query::security::may_select_collection_field(
+                                                visible,
+                                                session,
+                                                collection,
+                                                &field.name,
+                                            )
+                                    })
+                                    .map(|field| field.name.clone())
                             })
-                            .collect(),
-                        unique: index.unique,
-                        kind: index.kind.as_str().to_owned(),
-                        building: index.building,
+                            .collect();
+                        if fields.len() != index.fields.len() {
+                            return None;
+                        }
+                        Some(IndexResponse {
+                            name: index.name.clone(),
+                            fields,
+                            unique: index.unique,
+                            kind: index.kind.as_str().to_owned(),
+                            building: index.building,
+                        })
                     })
                     .collect(),
                 foreign_keys,
@@ -3446,10 +3840,7 @@ fn catalog_response(database: &Database, session: &Session) -> Result<CatalogRes
         .collect();
     let views = visible
         .views()
-        .filter(|view| {
-            spyd_query::security::may_select(visible, session, &view.name)
-                || spyd_query::security::may_select(visible, session, &view.display())
-        })
+        .filter(|view| spyd_query::security::may_select_view(visible, session, view))
         .map(|view| ViewResponse {
             schema: view.schema.clone(),
             name: view.name.clone(),
@@ -3629,7 +4020,7 @@ fn preflight(request: &HttpRequest, context: &HttpContext, request_id: &str) -> 
         )
         .with_header(
             "Access-Control-Allow-Headers",
-            "authorization, content-type, x-request-id, x-spyd-database",
+            "authorization, content-type, x-request-id, x-spyd-database, x-spyd-cluster",
         )
         .with_header("Access-Control-Max-Age", "600")
 }
@@ -3742,9 +4133,22 @@ pub(crate) struct HttpResponse {
     headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
     request_id: Option<String>,
+    /// Set for a server-sent event stream: after the headers, the socket is
+    /// handed to the stream hub instead of carrying a body.
+    stream: Option<Box<Upgrade>>,
 }
 
 impl HttpResponse {
+    /// An event stream of `kind`; the connection is handed to the hub.
+    pub(crate) fn event_stream(kind: crate::stream_hub::StreamKind) -> HttpResponse {
+        let mut response = HttpResponse::json(200, Vec::new());
+        response.content_type = "text/event-stream; charset=utf-8";
+        response.stream = Some(Box::new(Upgrade::Stream(kind)));
+        response
+            .with_header("Cache-Control", "no-cache")
+            .with_header("X-Accel-Buffering", "no")
+    }
+
     pub(crate) fn json(status: u16, body: Vec<u8>) -> HttpResponse {
         HttpResponse {
             status,
@@ -3753,6 +4157,7 @@ impl HttpResponse {
             headers: Vec::new(),
             body,
             request_id: None,
+            stream: None,
         }
     }
 
@@ -3769,6 +4174,7 @@ impl HttpResponse {
             headers: Vec::new(),
             body,
             request_id: None,
+            stream: None,
         }
     }
 
@@ -3951,6 +4357,7 @@ mod tests {
         configuration.storage.data_dir = directory.join("store");
         let database = Arc::new(Database::open(&configuration).unwrap());
         let databases = Arc::new(Databases::new("spyddb", Arc::clone(&database)));
+        let databases_for_fleet = Arc::clone(&databases);
         HttpContext {
             database,
             databases,
@@ -3981,6 +4388,24 @@ mod tests {
             pool: spyd_query::pool::StatementPool::new(spyd_query::pool::PoolConfig::new(4, 64)),
             replication_mgr: Arc::new(crate::replication_api::ReplicationManager::default()),
             cluster_runtime: Arc::new(crate::cluster::ClusterRuntimeState::default()),
+            security_sync: crate::security_sync::SecuritySync::new(Arc::new(
+                crate::cluster::ClusterRuntimeState::default(),
+            )),
+            streams: crate::stream_hub::StreamHub::new(8),
+            fleet: {
+                let pool =
+                    spyd_query::pool::StatementPool::new(spyd_query::pool::PoolConfig::new(1, 1));
+                crate::fleet::FleetHub::new(
+                    crate::fleet::LocalTelemetry::new(
+                        Arc::clone(&databases_for_fleet),
+                        Arc::new(Metrics::default()),
+                        pool,
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                    databases_for_fleet,
+                    Arc::new(crate::cluster::ClusterRuntimeState::default()),
+                )
+            },
         }
     }
 

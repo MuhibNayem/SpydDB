@@ -268,8 +268,12 @@ pub enum StatementKind {
     DropStreamJob { name: Name, if_exists: bool },
     /// `drop transform name [if exists]`.
     DropTransform { name: Name, if_exists: bool },
-    /// `create role name { grant ... deny ... }`.
+    /// `create [or replace] role name { grant ... deny ... }`.
     CreateRole(RoleDefinition),
+    /// `drop role [if exists] name`.
+    DropRole { name: Name, if_exists: bool },
+    /// `drop policy [if exists] name`: a row policy or a rule policy.
+    DropPolicy { name: Name, if_exists: bool },
     /// `create policy name { when ... then ... }`.
     CreateRulePolicy(RulePolicy),
     /// `policy name on collection { filter: ... mask ... }`.
@@ -1508,6 +1512,8 @@ pub struct ContinuousAggregate {
 pub struct RoleDefinition {
     pub name: Name,
     pub rules: Vec<PrivilegeRule>,
+    /// `create or replace role`: replace a role of the same name.
+    pub replace: bool,
 }
 
 /// `grant|deny privilege, ... on kind(targets)`.
@@ -1529,6 +1535,8 @@ pub struct RulePolicy {
     pub name: Name,
     pub rules: Vec<PolicyRule>,
     pub log: Option<Expression>,
+    /// `create or replace policy`: replace a rule policy of the same name.
+    pub replace: bool,
 }
 
 /// `when <condition> then <action>`.
@@ -1545,6 +1553,9 @@ pub struct CollectionPolicy {
     pub name: Name,
     pub collection: Name,
     pub items: Vec<PolicyItem>,
+    /// `create or replace policy name on collection`: replace a row policy
+    /// of the same name.
+    pub replace: bool,
 }
 
 /// An item of a collection policy.
